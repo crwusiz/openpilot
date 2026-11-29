@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import os
 import time
 
@@ -16,10 +17,12 @@ from opendbc.car.can_definitions import CanData, CanRecvCallable, CanSendCallabl
 from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
+from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.addon.cruise_controller import CruiseController, cruise_debug_logging
-from openpilot.selfdrive.addon.navi_controller import navi_debug_logging
+from openpilot.selfdrive.addon.navi_can_diagnostics import NaviCanDiagnostics
+from openpilot.selfdrive.addon.navi_controller import log as navi_log, navi_debug_logging
 
 REPLAY = "REPLAY" in os.environ
 
@@ -154,12 +157,19 @@ class Car:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     self.cruise_controller = CruiseController(self.CP, self.CI)
+    self.navi_can_diagnostics = None
+    if not REPLAY and self.CP.brand == "hyundai" and self.CP.flags & HyundaiFlags.CANFD:
+      self.navi_can_diagnostics = NaviCanDiagnostics()
 
   def state_update(self) -> tuple[car.CarState, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    if self.navi_can_diagnostics is not None and can_list:
+      received_ns = time.monotonic_ns()
+      for _, frames in can_list:
+        self.navi_can_diagnostics.observe(frames, received_ns)
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
@@ -233,6 +243,8 @@ class Car:
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, MD)
       self.cruise_controller.spam_message(CS, can_sends)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+      if self.navi_can_diagnostics is not None:
+        self.navi_can_diagnostics.observe(can_sends, now_nanos, outgoing=True)
 
       self.CC_prev = CC
 
@@ -245,6 +257,13 @@ class Car:
                    self.sm.seen['onroadEvents'])
     if not self.CP.passive and initialized:
       self.controls_update(CS, self.sm['carControl'])
+
+    if self.navi_can_diagnostics is not None:
+      frames = self.navi_can_diagnostics.report(time.monotonic_ns())
+      if frames:
+        navi_log.info("[NAVI CAN] can_valid=%d route=%d curve_m=%.1f curve_kph=%.1f speed_kph=%.1f steer_deg=%.1f frames=%s",
+                      CS.canValid, CS.naviCurveRouteState, CS.naviCurveDistance, CS.naviCurveSpeed,
+                      CS.vEgo * 3.6, CS.steeringAngleDeg, json.dumps(frames, separators=(',', ':')))
 
     self.initialized_prev = initialized
     self.CS_prev = CS

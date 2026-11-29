@@ -5,11 +5,11 @@
 | 사용 기능 | 설치 그룹 | 추가 Python 패키지 |
 | --- | --- | --- |
 | 대시보드 | dashboard | NiceGUI, ansi2html |
-| USB H.264 | cluster-render + cluster-usb | OpenCV, Pillow, PyUSB, PyCryptodome |
+| USB H.264 | cluster-render + cluster-usb | OpenCV, Pillow, PyUSB |
 | Network H.264의 C4 송신기 | cluster-h264 | libdatachannel-py; 저장소의 teleoprtc 사용 |
 | cluster 꺼짐 | 없음 | cluster 그룹을 설치하지 않음 |
 
-`cluster-render` 그룹의 OpenCV·Pillow는 C4에서 USB 화면을 합성할 때 사용합니다. NumPy는 기존 openpilot 환경을 사용합니다. USB 벤더의 DES 암호화에 사용하는 PyCryptodome은 `cluster-usb`에서 버전과 import를 확인하며, 기존 openpilot/opendbc 환경의 버전이 일치하면 추가 설치를 생략합니다. USB의 네이티브 libusb도 기기 환경에 필요합니다.
+`cluster-render` 그룹의 OpenCV·Pillow는 C4에서 USB 화면을 합성할 때 사용합니다. NumPy와 USB 벤더의 DES 암호화에 쓰는 PyCryptodome은 기본 Python 환경을 사용합니다. C4는 AGNOS에 포함된 PyCryptodome을, PC는 openpilot의 uv 환경에 설치된 PyCryptodome을 사용합니다. `cluster-usb`는 시작 전에 `Crypto.Cipher.DES`를 import할 수 있는지 확인합니다. USB의 네이티브 libusb도 기기 환경에 필요합니다.
 
 USB H.264는 C4의 V4L2 하드웨어 인코더와 저장소 빌드에서 생성한 전용 네이티브 라이브러리를 사용합니다. USB H.264 선택 때문에 Network 전용 `cluster-h264`나 Pi의 aiortc/PyAV를 설치하지 않습니다. 지원되지 않는 기기나 빌드에서는 인코더 오류를 터미널과 로그에 표시합니다. USB와 Network 모두 H.264 전용이며 코덱 선택 파라미터는 없습니다.
 

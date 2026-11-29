@@ -259,6 +259,62 @@ def test_udp_logs_distinct_and_periodic_road_limit_snapshots(monkeypatch):
     debug.assert_called_with("[3843 RECV] %s", closer_road)
 
 
+def test_udp_diagnostics_report_schema_rejections_and_link_gap(monkeypatch, caplog):
+  server = navi_controller.NaviServer(start_broadcast=False)
+  sock = MagicMock()
+  now = 100.0
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+  monkeypatch.setattr(navi_controller.time, "monotonic", lambda: now)
+  caplog.set_level("DEBUG", logger="navi")
+
+  def receive(payload):
+    wire_data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    sock.recvfrom.return_value = wire_data, ("192.0.2.1", 20000)
+    server.udp_recv(sock)
+
+  def report():
+    server.check()
+    server._log_udp_diagnostics(
+      now, connected=server.remote_addr is not None, road_present=server.json_road_limit is not None,
+      road_at=server.last_updated, heartbeat_at=server.last_updated_active,
+      source_age=None, source_expired=False, active=server.active,
+    )
+    return [r.message for r in caplog.records if r.message.startswith("[NAVI UDP]")]
+
+  receive({"active": 1, "road_limit": {"cam_distance_id": 25, "cam_distance_age": 0.5, "detail": "private data"},
+           "additional_field": "private text"})
+  initial, = report()
+  assert "event=started accepted=1 heartbeat=1 road_limit=1" in initial
+  assert "source_age_packets=1 source_id_packets=1 extra_root_fields=1 extra_road_fields=1" in initial
+  assert all(text not in initial for text in ("private data", "private text", "192.0.2.1", "additional_field"))
+
+  now = 101.0
+  receive({"active": 1, "road_limit": {"cam_distance_id": 24}})
+  receive({"active": "bad"})
+  receive({"active": 1, "road_limit": {}})
+  receive(b"{" * navi_controller.NAVI_UDP_BUFFER_SIZE)
+  assert report() == [initial]
+
+  now = 105.0
+  _, summary = report()
+  assert "event=sample accepted=1 heartbeat=1 road_limit=1 empty_road_limit=1" in summary
+  assert "at_buffer_limit=1 rejected=3 reject_reasons=invalid_active:1,invalid_json:1,reordered:1" in summary
+
+  now = 108.0
+  _, _, gap = report()
+  assert "event=gap" in gap
+  assert "connected=0 road_present=0 road_age_s=7.00 heartbeat_age_s=7.00" in gap
+  assert "published_active=0" in gap
+
+  now = 109.0
+  assert len(report()) == 3
+  receive({"active": 2, "road_limit": {"road_limit_speed": 80}})
+  _, _, _, recovered = report()
+  assert "event=recovered accepted=1" in recovered
+  assert "connected=1 road_present=1 road_age_s=0.00" in recovered
+  assert "published_active=2" in recovered
+
+
 def test_target_speed_logs_new_deceleration_immediately(limiter, monkeypatch, caplog):
   limiter.naviData = make_navi_data(75, distance=399)
   monotonic = MagicMock()
@@ -659,7 +715,8 @@ def rear_section_road_limit(distance):
   return values
 
 
-def test_publisher_rear_source_expiry_releases_all_guidance_and_section_limit(monkeypatch, limiter):
+def test_publisher_rear_source_expiry_releases_all_guidance_and_section_limit(monkeypatch, limiter, caplog):
+  caplog.set_level("DEBUG", logger="navi")
   published = run_publisher(monkeypatch, rear_section_road_limit(100.0))
   assert published[0].active == 1
   assert published[0].sectionLimitSpeed == 60
@@ -675,6 +732,10 @@ def test_publisher_rear_source_expiry_releases_all_guidance_and_section_limit(mo
   assert expired.sectionAvgSpeed == 0
   assert expired.sectionAdjustSpeed is False
   assert expired.currentRoadName == ""
+  received_log, expired_log = [r.message for r in caplog.records if r.message.startswith("[NAVI UDP]")]
+  assert "source_age_s=0.50 source_expired=0 published_active=1" in received_log
+  assert "event=source_expired" in expired_log
+  assert "source_age_s=3.00 source_expired=1 published_active=0" in expired_log
   limiter.naviData = expired
   assert not limiter.get_camera_limit_active()
   assert limiter.get_max_speed(80) == (0, False)

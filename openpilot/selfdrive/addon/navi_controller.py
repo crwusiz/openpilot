@@ -13,7 +13,7 @@ import numpy as np
 import logging
 import math
 
-from collections import deque
+from collections import Counter, deque
 from threading import Thread
 from openpilot.cereal import messaging
 from openpilot.common.realtime import Ratekeeper
@@ -55,8 +55,15 @@ NAVI_INT_FIELDS = frozenset({
 NAVI_BOOL_FIELDS = frozenset({"is_highway", "section_adjust_speed"})
 NAVI_ACTIVE_MIN = 0
 NAVI_ACTIVE_MAX = 32767
+NAVI_UDP_BUFFER_SIZE = 2048
+NAVI_UDP_TIMEOUT_S = 6.0
+NAVI_UDP_LOG_INTERVAL_S = 5.0
 NAVI_ROAD_LOG_DUPLICATE_S = 1.0
 NAVI_EVENT_LOG_INTERVAL_S = 1.0
+NAVI_UDP_FIELDS = frozenset({"active", "road_limit", "traffic_signal", "cmd", "echo", "echo_cmd"})
+NAVI_ROAD_LIMIT_FIELDS = NAVI_INT_FIELDS | NAVI_BOOL_FIELDS | frozenset({
+  "current_road_name", "cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age", "cam_distance_id", "section_left_time",
+})
 
 class NaviServer:
   def __init__(self, start_broadcast=True):
@@ -71,6 +78,10 @@ class NaviServer:
     self.remote_addr = None
     self.last_camera_source_id = 0
     self.source_generation = 0
+    self._udp_log_counts = Counter()
+    self._udp_log_rejections = Counter()
+    self._udp_log_at = 0.0
+    self._udp_log_state = None
 
     if start_broadcast:
       Thread(target=self.broadcast_thread, daemon=True).start()
@@ -161,27 +172,40 @@ class NaviServer:
 
   def udp_recv(self, sock):
     ret = False
+    result = ""
+    packet_size = 0
+    json_obj = None
     try:
       ready = select.select([sock], [], [], 1.)
       ret = bool(ready[0])
       if ret:
-        data, remote_addr = sock.recvfrom(2048)
+        result = "receive_error"
+        data, remote_addr = sock.recvfrom(NAVI_UDP_BUFFER_SIZE)
+        packet_size = len(data)
+        result = "invalid_json"
         json_obj = json.loads(data.decode())
         if not isinstance(json_obj, dict):
+          result = "invalid_root"
           raise ValueError("navi command must be a JSON object")
         if 'active' in json_obj:
           active = json_obj['active']
           if isinstance(active, bool) or not isinstance(active, int) or not NAVI_ACTIVE_MIN <= active <= NAVI_ACTIVE_MAX:
+            result = "invalid_active"
             raise ValueError(f"active must be an integer between {NAVI_ACTIVE_MIN} and {NAVI_ACTIVE_MAX}")
-        if 'road_limit' in json_obj and not self._valid_road_limit(json_obj['road_limit']):
-          raise ValueError("invalid road_limit payload")
+        if 'road_limit' in json_obj:
+          result = "invalid_road_limit"
+          if not self._valid_road_limit(json_obj['road_limit']):
+            raise ValueError("invalid road_limit payload")
 
+        result = "processing_error"
         with self.lock:
-          if self.remote_addr is None or self.remote_addr[0] != remote_addr[0] or time.monotonic() - self.last_updated_active > 6.:
+          if (self.remote_addr is None or self.remote_addr[0] != remote_addr[0] or
+              time.monotonic() - self.last_updated_active > NAVI_UDP_TIMEOUT_S):
             self.last_camera_source_id = 0
             self.source_generation += 1
           source_id = json_obj.get('road_limit', {}).get('cam_distance_id', 0)
           if source_id and source_id < self.last_camera_source_id:
+            result = "reordered"
             log.debug(f"Ignoring reordered camera sample: {source_id} < {self.last_camera_source_id}")
             return False
           self.last_camera_source_id = max(source_id, self.last_camera_source_id)
@@ -229,20 +253,93 @@ class NaviServer:
 
           if 'traffic_signal' in json_obj:
             self.json_traffic_signal = json_obj['traffic_signal']
+        result = "accepted"
 
     except Exception as e:
       log.debug(f"Exception in udp_recv: {e}")
+    finally:
+      if result:
+        self._record_udp_diagnostics(json_obj, packet_size, result)
 
     return ret
+
+  def _record_udp_diagnostics(self, packet, packet_size, result):
+    packet = packet if isinstance(packet, dict) else {}
+    road = packet.get("road_limit")
+    road_fields = set(road) if isinstance(road, dict) else set()
+    with self.lock:
+      counts = self._udp_log_counts
+      # Count unexpected fields without recording their names or values.
+      counts["extra_root_fields"] += len(packet.keys() - NAVI_UDP_FIELDS)
+      counts["extra_road_fields"] += len(road_fields - NAVI_ROAD_LIMIT_FIELDS)
+      counts["at_buffer_limit"] += packet_size == NAVI_UDP_BUFFER_SIZE
+      if result == "accepted":
+        counts["accepted"] += 1
+        counts["heartbeat"] += "active" in packet
+        counts["road_limit"] += "road_limit" in packet
+        counts["empty_road_limit"] += road == {}
+        counts["source_age_packets"] += "cam_distance_age" in road_fields
+        counts["source_id_packets"] += "cam_distance_id" in road_fields
+      else:
+        self._udp_log_rejections[result] += 1
+
+  def _log_udp_diagnostics(self, now, *, connected, road_present, road_at, heartbeat_at,
+                           source_age, source_expired, active):
+    with self.lock:
+      old_connected, old_road_present, old_source_expired = self._udp_log_state or (False, False, False)
+      gap = (old_connected and not connected) or (old_road_present and not road_present)
+      link_restored = (connected and not old_connected) or (road_present and not old_road_present)
+      expiry_changed = old_source_expired != source_expired
+      counts = self._udp_log_counts
+      rejected = self._udp_log_rejections
+      if not (gap or link_restored or expiry_changed):
+        relevant = connected or road_present or counts["accepted"] or rejected
+        if not relevant or now - self._udp_log_at < NAVI_UDP_LOG_INTERVAL_S:
+          return
+      event = "sample"
+      if gap:
+        event = "gap"
+      elif link_restored:
+        event = "started" if self._udp_log_state is None else "recovered"
+      elif expiry_changed:
+        event = "source_expired" if source_expired else "source_expiry_cleared"
+      if gap or link_restored or expiry_changed:
+        self._udp_log_state = (connected, road_present, source_expired)
+      self._udp_log_at = now
+      self._udp_log_counts = Counter()
+      self._udp_log_rejections = Counter()
+
+    fields = {
+      "event": event,
+      "accepted": counts["accepted"],
+      "heartbeat": counts["heartbeat"],
+      "road_limit": counts["road_limit"],
+      "empty_road_limit": counts["empty_road_limit"],
+      "source_age_packets": counts["source_age_packets"],
+      "source_id_packets": counts["source_id_packets"],
+      "extra_root_fields": counts["extra_root_fields"],
+      "extra_road_fields": counts["extra_road_fields"],
+      "at_buffer_limit": counts["at_buffer_limit"],
+      "rejected": sum(rejected.values()),
+      "reject_reasons": ",".join(f"{reason}:{count}" for reason, count in sorted(rejected.items())) or "-",
+      "connected": int(connected),
+      "road_present": int(road_present),
+      "road_age_s": f"{max(now - road_at, 0.0):.2f}" if road_at else "-",
+      "heartbeat_age_s": f"{max(now - heartbeat_at, 0.0):.2f}" if heartbeat_at else "-",
+      "source_age_s": f"{source_age:.2f}" if source_age is not None else "-",
+      "source_expired": int(source_expired),
+      "published_active": active,
+    }
+    log.debug("[NAVI UDP] %s", " ".join(f"{key}={value}" for key, value in fields.items()))
 
   def check(self):
     now = time.monotonic()
     with self.lock:
-      if now - self.last_updated > 6.:
+      if now - self.last_updated > NAVI_UDP_TIMEOUT_S:
         self.json_road_limit = None
         self.json_traffic_signal = None
 
-      if now - self.last_updated_active > 6.:
+      if now - self.last_updated_active > NAVI_UDP_TIMEOUT_S:
         self.active = 0
         self.remote_addr = None
         self.last_camera_source_id = 0
@@ -294,6 +391,8 @@ def publish_thread(server):
       navi.camSpeedFactor = server.get_limit_val("cam_speed_factor", 1.0)
       navi.currentRoadName = server.get_limit_val("current_road_name", "")
       last_updated = server.last_updated
+      last_updated_active = server.last_updated_active
+      road_present = server.json_road_limit is not None
       connected = server.remote_addr is not None
       source_generation = server.source_generation
 
@@ -334,7 +433,8 @@ def publish_thread(server):
     if not camera_valid:
       navi.camLimitSpeed = 0
       navi.camRearHoldDist = 0.0
-    if navi.camType in REAR_CAMERA_TYPES and navi.camDistanceId > 0 and camera_age >= CAMERA_SOURCE_TIMEOUT:
+    source_expired = navi.camType in REAR_CAMERA_TYPES and navi.camDistanceId > 0 and camera_age >= CAMERA_SOURCE_TIMEOUT
+    if source_expired:
       # This age belongs to the whole GuidanceData, including the section and road limits.
       navi.active = 0
       navi.roadLimitSpeed = 0
@@ -347,6 +447,10 @@ def publish_thread(server):
       navi.sectionLeftDist = int(max(navi.sectionLeftDist - t_since_last_update * v_ego, 0))
 
     naviData.send(dat.to_bytes())
+    server._log_udp_diagnostics(
+      now, connected=connected, road_present=road_present, road_at=last_updated, heartbeat_at=last_updated_active,
+      source_age=camera_age if navi.camDistanceId > 0 else None, source_expired=source_expired, active=navi.active,
+    )
     rk.keep_time()
 
   car_state_sock.close()

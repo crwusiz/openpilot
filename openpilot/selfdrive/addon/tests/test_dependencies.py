@@ -44,10 +44,12 @@ class TestDependencySelection(unittest.TestCase):
     with self.assertRaisesRegex(deps.DependencyError, "Unknown addon"):
       deps.groups_ready(("typo",))
 
-  def test_usb_group_checks_the_vendor_des_cipher(self):
+  def test_usb_group_checks_the_vendor_des_cipher_from_the_base_environment(self):
     self.assertIn("Crypto.Cipher.DES", deps.GROUP_MODULES["cluster-usb"])
     _path, _content, pins = deps._requirements("cluster-usb")
-    self.assertIn(("pycryptodome", "3.23.0"), pins)
+    packages = {name for name, _version in pins}
+    self.assertIn("pyusb", packages)
+    self.assertNotIn("pycryptodome", packages)
 
   def test_cache_root_can_be_overridden(self):
     with patch.dict(os.environ, {"ADDON_DEPS_ROOT": "a-local-cache"}):
