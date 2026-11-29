@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import raylib_nb as rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import left_column_rect
 from openpilot.selfdrive.ui.mici.onroad import hud_renderer as hud
 from openpilot.selfdrive.ui.mici.onroad import status as onroad_status
@@ -37,7 +38,7 @@ class TestHudRenderer(unittest.TestCase):
     self.addCleanup(fade_patch.stop)
 
     self.renderer = hud.HudRenderer.__new__(hud.HudRenderer)
-    self.renderer.set_speed = hud.SET_SPEED_NA
+    self.renderer.set_speed = hud_render_support.SET_SPEED_NA
     self.renderer.cruise_speed = 100.0
     self.renderer.apply_speed = 90.0
     self.renderer.v_ego_cluster_seen = False

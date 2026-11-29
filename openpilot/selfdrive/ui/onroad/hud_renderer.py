@@ -1,10 +1,7 @@
 import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
-from openpilot.selfdrive.hud_render_support import (
-  KM_TO_MILE, SET_SPEED_NA, current_speed_color, format_speed_limit_distance, ignore_limit_ratio, is_cruise_speed_set,
-  select_vehicle_speed, speed_limit_warning_level, tpms_reading, traffic_light_index,
-)
+from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState, UIStatus
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -53,7 +50,7 @@ class HudRenderer(Widget):
     # Basic cruise state
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
-    self.set_speed: float = SET_SPEED_NA
+    self.set_speed: float = hud_render_support.SET_SPEED_NA
     self.cruise_speed: float = 0.0
     self.apply_speed: float = 0.0
     self.speed: float = 0.0
@@ -93,6 +90,7 @@ class HudRenderer(Widget):
     self.cam_limit_speed: float = 0.0
     self.cam_limit_speed_left_dist: float = 0.0
     self.cam_limit_active: bool = False
+    self.cam_type: int = 0
     self.section_limit_speed: float = 0.0
     self.section_left_dist: float = 0.0
     self.school_zone_active: bool = False
@@ -206,7 +204,7 @@ class HudRenderer(Widget):
     sm = ui_state.sm
     if not ui_state.received_since_started("carState"):
       self.is_cruise_set = False
-      self.set_speed = SET_SPEED_NA
+      self.set_speed = hud_render_support.SET_SPEED_NA
       self.speed = 0.0
       self.ignore_limit_timer = 0.0
       return
@@ -224,16 +222,18 @@ class HudRenderer(Widget):
     # Cruise speed
     self.apply_speed = car_state.vCruise
     self.set_speed = car_state.vCruiseCluster
-    self.is_cruise_set = is_cruise_speed_set(self.set_speed)
+    self.is_cruise_set = hud_render_support.is_cruise_speed_set(self.set_speed)
     self.is_cruise_available = self.set_speed != -1
 
     if self.is_cruise_set and not ui_state.is_metric:
-      self.set_speed *= KM_TO_MILE
-      self.cruise_speed *= KM_TO_MILE
-      self.apply_speed *= KM_TO_MILE
+      self.set_speed *= hud_render_support.KM_TO_MILE
+      self.cruise_speed *= hud_render_support.KM_TO_MILE
+      self.apply_speed *= hud_render_support.KM_TO_MILE
 
     # Current speed
-    v_ego, self.v_ego_cluster_seen = select_vehicle_speed(car_state.vEgo, car_state.vEgoCluster, self.v_ego_cluster_seen)
+    v_ego, self.v_ego_cluster_seen = hud_render_support.select_vehicle_speed(
+      car_state.vEgo, car_state.vEgoCluster, self.v_ego_cluster_seen,
+    )
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
 
@@ -281,14 +281,15 @@ class HudRenderer(Widget):
     self.steer_torque = car_state.steeringTorque if hasattr(car_state, 'steeringTorque') else 0
 
     self.cam_limit_active = False
+    self.cam_type = getattr(navi_data, 'camType', 0)
+    self.section_limit_speed = getattr(navi_data, 'sectionLimitSpeed', 0)
+    self.section_left_dist = getattr(navi_data, 'sectionLeftDist', 0)
     if navi_data:
       self.nda_state = navi_data.active if hasattr(navi_data, 'active') else 0
       self.road_limit_speed = navi_data.roadLimitSpeed if hasattr(navi_data, 'roadLimitSpeed') else 0
       self.cam_limit_speed = navi_data.camLimitSpeed if hasattr(navi_data, 'camLimitSpeed') else 0
       self.cam_limit_speed_left_dist = camera_limit_distance(navi_data)
       self.cam_limit_active = camera_limit_active(navi_data)
-      self.section_limit_speed = navi_data.sectionLimitSpeed if hasattr(navi_data, 'sectionLimitSpeed') else 0
-      self.section_left_dist = navi_data.sectionLeftDist if hasattr(navi_data, 'sectionLeftDist') else 0
 
     if longitudinal_plan:
       self.traffic_state = longitudinal_plan.trafficState if hasattr(longitudinal_plan, 'trafficState') else 0
@@ -368,7 +369,7 @@ class HudRenderer(Widget):
     self._draw_ignore_limit_timer(rect)
 
   def _draw_ignore_limit_timer(self, rect: rl.Rectangle) -> None:
-    bar_width = int(rect.width * ignore_limit_ratio(self.ignore_limit_timer))
+    bar_width = int(rect.width * hud_render_support.ignore_limit_ratio(self.ignore_limit_timer))
     if bar_width > 0:
       bar_x = rect.x + (rect.width - bar_width) / 2
       rl.draw_rectangle(int(bar_x), int(rect.y), bar_width, 10, colors_alpha(Colors.ORANGE, 150))
@@ -470,7 +471,7 @@ class HudRenderer(Widget):
 
       # Color based on speed limit
       if limit_speed > 0 and ui_state.status != UIStatus.DISENGAGED and ui_state.status != UIStatus.OVERRIDE:
-        warning = speed_limit_warning_level(self.cruise_speed, limit_speed)
+        warning = hud_render_support.speed_limit_warning_level(self.cruise_speed, limit_speed)
         speed_color = (rl.WHITE, Colors.AMBER, Colors.ORANGE, Colors.RED)[warning]
 
     # Max speed box with background
@@ -542,7 +543,8 @@ class HudRenderer(Widget):
     traffic_y = traffic_box.y + (traffic_box.height - traffic_h) / 2
     traffic_center_y = traffic_y + traffic_h / 2
 
-    traffic = (self.traffic_off_img, self.traffic_red_img, self.traffic_green_img)[traffic_light_index(self.traffic_state)]
+    traffic_index = hud_render_support.traffic_light_index(self.traffic_state)
+    traffic = (self.traffic_off_img, self.traffic_red_img, self.traffic_green_img)[traffic_index]
 
     rl.draw_texture_pro(
       traffic,
@@ -584,7 +586,7 @@ class HudRenderer(Widget):
         self._draw_text_with_background(
           x=center_x,
           y=center_y + radius + 10,
-          text=format_speed_limit_distance(left_dist),
+          text=hud_render_support.format_speed_limit_distance(left_dist),
           font_size=FontSizes.middle,
           text_color=colors_alpha(rl.WHITE, 200),
         )
@@ -594,13 +596,14 @@ class HudRenderer(Widget):
     sign_h = 150
     sign_x = traffic_x + 250
     sign_y = traffic_center_y - sign_h / 2
+    section_active = self.nda_state > 0 and self.section_limit_speed > 0 and self.section_left_dist > 0
 
     road_sign = None
-    if self.speed_bump_distance > 0:
+    if self.speed_bump_distance > 0 or (self.cam_limit_active and self.cam_type == 22):
       road_sign = self.speed_bump_img
     elif self.school_zone_active:
       road_sign = self.school_zone_img
-    elif self.cam_limit_active:
+    elif self.cam_limit_active or section_active:
       road_sign = self.speed_camera_img
 
     if road_sign is not None:
@@ -610,6 +613,22 @@ class HudRenderer(Widget):
         rl.Rectangle(sign_x, sign_y, sign_w, sign_h),
         rl.Vector2(0, 0), 0, rl.WHITE
       )
+      if road_sign is self.speed_camera_img:
+        label = hud_render_support.speed_camera_badge_label(self.cam_type, section_active)
+        self._draw_speed_camera_badge(sign_x + sign_w / 2, sign_y, sign_w, label)
+
+  @staticmethod
+  def _draw_speed_camera_badge(center_x: float, top: float, size: float, label: str) -> None:
+    x, y, width, height = hud_render_support.speed_camera_badge_bounds(center_x, top, size)
+    badge_color = rl.Color(*hud_render_support.SPEED_CAMERA_BADGE_RGB, 255)
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), 0.18, 6, badge_color)
+
+    # Draw with the Korean font regardless of the selected UI language.
+    font = gui_app.fallback_font("ko")
+    font_size = round(height * 0.65)
+    text_size = measure_text_cached(font, label, font_size)
+    position = rl.Vector2(center_x - text_size.x / 2, y + (height - text_size.y) / 2)
+    rl.draw_text_ex(font, label, position, font_size, 0, rl.WHITE)
 
   def _get_current_limit_speed(self) -> float:
     if self.nda_state > 0:
@@ -626,7 +645,7 @@ class HudRenderer(Widget):
     return 0
 
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
-    speed_color = rl.Color(*current_speed_color(self.accel), 255)
+    speed_color = rl.Color(*hud_render_support.current_speed_color(self.accel), 255)
     speed_text = str(round(self.speed))
     center_x = rect.x + rect.width / 2
 
@@ -776,7 +795,7 @@ class HudRenderer(Widget):
     )
 
     for pressure, x, y in ((self.fl, 28, 43), (self.fr, 136, 43), (self.rl, 28, 158), (self.rr, 136, 158)):
-      value, low = tpms_reading(pressure)
+      value, low = hud_render_support.tpms_reading(pressure)
       color = Colors.ORANGE if value == "--" else Colors.RED if low else rl.BLACK
       self._draw_text(tpms_x + x, tpms_y + y, value, FontSizes.info_text, color)
 

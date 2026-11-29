@@ -2,9 +2,7 @@ import math
 import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
-from openpilot.selfdrive.hud_render_support import (
-  KM_TO_MILE, SET_SPEED_NA, current_speed_color, ignore_limit_ratio, is_cruise_speed_set, select_vehicle_speed, traffic_light_index,
-)
+from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad.status import status_fade
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
@@ -40,7 +38,7 @@ class HudRenderer(Widget):
     """Initialize the HUD renderer."""
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
-    self.set_speed: float = SET_SPEED_NA
+    self.set_speed: float = hud_render_support.SET_SPEED_NA
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
 
@@ -103,7 +101,7 @@ class HudRenderer(Widget):
     sm = ui_state.sm
     if not ui_state.received_since_started("carState"):
       self.is_cruise_set = False
-      self.set_speed = SET_SPEED_NA
+      self.set_speed = hud_render_support.SET_SPEED_NA
       self.speed = 0.0
       self.traffic_state = 0
       self.ignore_limit_timer = 0.0
@@ -118,11 +116,13 @@ class HudRenderer(Widget):
 
     self.set_speed = set_speed
     self.cruise_speed = set_speed
-    self.is_cruise_set = is_cruise_speed_set(self.set_speed)
+    self.is_cruise_set = hud_render_support.is_cruise_speed_set(self.set_speed)
     self.is_cruise_available = self.set_speed != -1
 
     # Update Current Speed
-    v_ego, self.v_ego_cluster_seen = select_vehicle_speed(car_state.vEgo, car_state.vEgoCluster, self.v_ego_cluster_seen)
+    v_ego, self.v_ego_cluster_seen = hud_render_support.select_vehicle_speed(
+      car_state.vEgo, car_state.vEgoCluster, self.v_ego_cluster_seen,
+    )
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
     self.accel = car_state.aEgo
@@ -168,7 +168,7 @@ class HudRenderer(Widget):
     )
 
   def _draw_ignore_limit_timer(self, rect: rl.Rectangle) -> None:
-    ratio = ignore_limit_ratio(self.ignore_limit_timer)
+    ratio = hud_render_support.ignore_limit_ratio(self.ignore_limit_timer)
     if ratio <= 0.0:
       return
 
@@ -338,8 +338,8 @@ class HudRenderer(Widget):
     speed_color = colors_alpha(speed_color, round(speed_color.a * alpha))
     cruise_speed, apply_speed = self.cruise_speed, self.apply_speed
     if not ui_state.is_metric:
-      cruise_speed *= KM_TO_MILE
-      apply_speed *= KM_TO_MILE
+      cruise_speed *= hud_render_support.KM_TO_MILE
+      apply_speed *= hud_render_support.KM_TO_MILE
 
     # Max speed box
     max_speed_box_bg = left_column_rect(rect, 0)
@@ -402,7 +402,7 @@ class HudRenderer(Widget):
     if not self._can_draw_top_icons or ui_state.cluster_connected:
       return
 
-    speed_color = rl.Color(*current_speed_color(self.accel), 255)
+    speed_color = rl.Color(*hud_render_support.current_speed_color(self.accel), 255)
     speed_text = str(round(self.speed))
     center_x = rect.x + rect.width / 2
 
@@ -425,7 +425,8 @@ class HudRenderer(Widget):
     img_x = rect.x + rect.width - RIGHT_ICON_CENTER_OFFSET - img_w / 2
     img_y = rect.y + 10
 
-    traffic = (self._traffic_off, self._traffic_red, self._traffic_green)[traffic_light_index(self.traffic_state)]
+    traffic_index = hud_render_support.traffic_light_index(self.traffic_state)
+    traffic = (self._traffic_off, self._traffic_red, self._traffic_green)[traffic_index]
 
     rl.draw_texture_pro(
       traffic,

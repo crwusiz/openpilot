@@ -126,6 +126,7 @@ class ClusterModels:
     self.stock_limit_speed = 0.0
     self.stock_limit_speed_left_dist = 0.0
     self.stock_road_limit_speed = 0.0
+    self.stock_section_active = False
     self.nav_limit_speed = 0.0
     self.cam_limit_speed = 0.0
     self.cam_limit_speed_left_dist = 0.0
@@ -293,7 +294,7 @@ class ClusterModels:
       self.set_speed = getattr(car_state, 'vCruise', self.cruise_speed)
       self.is_cruise_set = is_cruise_speed_set(self.cruise_speed)
       navi_active = bool(getattr(car_state, 'naviActive', False))
-      navi_section_active = bool(getattr(car_state, 'naviSectionActive', False))
+      self.stock_section_active = navi_active and bool(getattr(car_state, 'naviSectionActive', False))
       navi_speed_kph = float(getattr(car_state, 'naviSpeed', 0.0) or 0.0)
       navi_speed_clu = self.conv.kph_to_clu(navi_speed_kph) if navi_speed_kph > 0 else 0.0
       stock_camera_active = bool(car_state.speedLimit > 0 and car_state.speedLimitDistance > 0)
@@ -302,7 +303,7 @@ class ClusterModels:
       self._stock_school_zone = bool(car_state.schoolZoneActive)
       self._stock_speed_bump = car_state.speedBumpDistance > 0
       self._stock_speed_camera = bool(
-        (stock_camera_active or (navi_active and navi_section_active)) and
+        (stock_camera_active or self.stock_section_active) and
         not self._stock_school_zone and not self._stock_speed_bump
       )
       self._refresh_stock_road_events()
@@ -676,6 +677,7 @@ class ClusterModels:
       "stock_limit_speed": self.stock_limit_speed,
       "stock_limit_speed_left_dist": self.stock_limit_speed_left_dist,
       "stock_road_limit_speed": self.stock_road_limit_speed,
+      "stock_section_active": self.stock_section_active,
       "nav_limit_speed": self.nav_limit_speed,
       "cam_limit_speed": self.cam_limit_speed,
       "cam_limit_speed_left_dist": self.cam_limit_speed_left_dist,

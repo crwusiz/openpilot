@@ -1340,7 +1340,19 @@ class ClusterRenderer:
     elif data.get("speed_camera"):
       road_sign = "speed_camera"
     if road_sign:
-      self._icon(image, road_sign, left_cx, self.row_centers[1], 92, True)
+      sign_y, sign_size = self.row_centers[1], 92
+      self._icon(image, road_sign, left_cx, sign_y, sign_size, True)
+      if road_sign == "speed_camera" and road_sign in self.icons:
+        if data.get("nda_state", 0) > 0:
+          cam_type = data.get("cam_type", 0)
+          section_active = data.get("section_limit_speed", 0) > 0 and data.get("section_left_dist", 0) > 0
+        else:
+          cam_type = 0
+          section_active = data.get("stock_section_active", False)
+        label = hud_render_support.speed_camera_badge_label(cam_type, section_active)
+        x, y, width, height = hud_render_support.speed_camera_badge_bounds(left_cx, sign_y - sign_size / 2, sign_size)
+        draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=hud_render_support.SPEED_CAMERA_BADGE_RGB)
+        self._centered(draw, left_cx, y + height / 2, label, self.font_label, white)
 
     autohold_state = data.get("autohold_state") or 0
     if autohold_state >= 1:

@@ -6,6 +6,8 @@ from enum import Enum
 SET_SPEED_NA = 255
 KM_TO_MILE = 0.621371
 
+SPEED_CAMERA_BADGE_RGB = (217, 30, 0)  # Ring color in icons/speed_camera.png.
+
 LONG_INDICATOR_ASSET_DIR = "icons_mici/longitudinal"
 LONG_INDICATOR_HIGHLIGHT_TIME = 2.5  # seconds
 _LONG_INDICATOR_DISTANCE_BARS = (
@@ -19,6 +21,19 @@ LONG_INDICATOR_ICONS = (("car", (35, 27), -20), ("car_green", (50, 42), -20)) + 
   for i, (white, green, y) in enumerate(_LONG_INDICATOR_DISTANCE_BARS, start=1)
   for suffix, size in (("", white), ("_green", green))
 )
+
+
+def speed_camera_badge_label(cam_type: int = 0, section_active: bool = False) -> str:
+  if section_active or cam_type in (2, 86, 87, 88, 89):
+    return "구간"
+  if cam_type in (75, 76):
+    return "후면"
+  return "속도"
+
+
+def speed_camera_badge_bounds(center_x: float, top: float, size: float) -> tuple[float, float, float, float]:
+  width = size * 0.84
+  return center_x - width / 2, top + size * 0.82, width, size * 0.32
 
 
 class LongIndicatorState:
