@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+from datetime import datetime, timezone
 import logging
 import math
 from pathlib import Path
@@ -35,6 +36,7 @@ RECOVERY_INTERVAL = 0.5
 RECOVERY_POLL_INTERVAL = 0.1
 DECODE_RECOVERY_SECONDS = 0.35
 RECOVERY_CONTROL_STALE_SECONDS = 2.0
+RTP_SOURCE_MAX_AGE_SECONDS = 10.0
 LOOP_HEARTBEAT_INTERVAL = 0.1
 RGB_BURST_INTERVAL = 0.025
 RGB_CATCHUP_MAX_AGE = 0.030
@@ -217,6 +219,7 @@ class H264Receiver:
     self._tearing_down = self._cancel_requested = False
     self._async_error = None
     self._send_lock = None
+    self._rtp_receiver = None
     self._recovery_event = None
     self._recovered_decoder_errors = 0
     self._last_recovery_at = None
@@ -494,6 +497,29 @@ class H264Receiver:
       else:
         raise ValueError(f"Unexpected H.264 control message: {kind}")
 
+  def _latest_rtp_age_ms(self):
+    # aiortc observes synchronization sources on the media receiver before
+    # jitter-buffer reassembly. Use only their timestamps for diagnostics.
+    try:
+      get_sources = getattr(self._rtp_receiver, "getSynchronizationSources", None)
+      if not callable(get_sources):
+        return None
+      sources = get_sources()
+      # The standalone Pi receiver supports Python 3.10, before datetime.UTC.
+      now = datetime.now(timezone.utc)  # noqa: UP017
+      latest_age = None
+      for source in sources:
+        timestamp = getattr(source, "timestamp", None)
+        if not isinstance(timestamp, datetime) or timestamp.utcoffset() is None:
+          continue
+        age = (now - timestamp).total_seconds()
+        if 0 <= age <= RTP_SOURCE_MAX_AGE_SECONDS:
+          latest_age = age if latest_age is None else min(latest_age, age)
+      return None if latest_age is None else latest_age * 1000
+    except Exception:
+      # Legacy or failed optional statistics must never block a recovery request.
+      return None
+
   def _take_recovery_request(self, now, started=None):
     # Called on the signaling loop by both recovery and regular telemetry.
     # Claim before sending so simultaneous wakes cannot request duplicate IDRs.
@@ -523,9 +549,14 @@ class H264Receiver:
       decode_age_ms = None if decoded_at is None else max(0.0, now - decoded_at) * 1000
       payload = {"screen_off": self.screen_off, "keyframe_request": True, "decoder_errors": self.decoder_errors,
                  "recovery_reason": reason, "video_age_ms": video_age_ms}
-    LOG.info("[CLUSTER_H264_RECOVERY_REQUEST] reason=%s | video_age_ms=%s | decoder_errors=%d | decode_age_ms=%s",
+    if decode_age_ms is not None:
+      payload["decode_age_ms"] = decode_age_ms
+    rtp_age_ms = self._latest_rtp_age_ms()
+    if rtp_age_ms is not None:
+      payload["latest_rtp_age_ms"] = rtp_age_ms
+    LOG.info("[CLUSTER_H264_RECOVERY_REQUEST] reason=%s | video_age_ms=%s | decoder_errors=%d | decode_age_ms=%s | latest_rtp_age_ms=%s",
              reason, "none" if video_age_ms is None else f"{video_age_ms:.1f}", payload["decoder_errors"],
-             "none" if decode_age_ms is None else f"{decode_age_ms:.1f}")
+             "none" if decode_age_ms is None else f"{decode_age_ms:.1f}", "none" if rtp_age_ms is None else f"{rtp_age_ms:.1f}")
     return payload
 
   async def _recover_video(self):
@@ -761,6 +792,7 @@ class H264Receiver:
 
     try:
       transceiver = peer.addTransceiver("video", direction="recvonly")
+      self._rtp_receiver = getattr(transceiver, "receiver", None)
       h264 = [codec for codec in RTCRtpSender.getCapabilities("video").codecs if codec.mimeType.lower() == "video/h264"]
       if not h264:
         raise H264ConfigurationError("Pi WebRTC stack has no H.264 decoder")
@@ -808,6 +840,7 @@ class H264Receiver:
         raise self._async_error
     finally:
       self._tearing_down = True
+      self._rtp_receiver = None
       for task in tasks + video_tasks:
         task.cancel()
       await asyncio.gather(*(tasks + video_tasks), return_exceptions=True)

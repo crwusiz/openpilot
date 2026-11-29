@@ -1,6 +1,7 @@
 import asyncio
 import builtins
 import contextlib
+from datetime import UTC, datetime, timedelta
 import gc
 import logging
 from pathlib import Path
@@ -237,6 +238,7 @@ def fake_aiortc(monkeypatch):
       self.handlers = {}
       self.closed = False
       self.connectionState = "new"
+      self.get_sync_sources = Mock(return_value=[])
       peers.append(self)
 
     def on(self, name):
@@ -247,7 +249,8 @@ def fake_aiortc(monkeypatch):
 
     def addTransceiver(self, kind, direction):
       assert (kind, direction) == ("video", "recvonly")
-      return SimpleNamespace(setCodecPreferences=lambda codecs: setattr(self, "codecs", codecs))
+      return SimpleNamespace(setCodecPreferences=lambda codecs: setattr(self, "codecs", codecs),
+                             receiver=SimpleNamespace(getSynchronizationSources=self.get_sync_sources))
 
     async def createOffer(self):
       return SimpleNamespace(sdp="v=0\r\na=recvonly\r\n", type="offer")
@@ -303,6 +306,7 @@ def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_fra
     assert feedback["decoder_backend"] == "aiortc_pyav_software"
     assert feedback["screen_off"] is False
     assert [codec.mimeType for codec in fake_aiortc[0].codecs] == ["video/H264"]
+    fake_aiortc[0].get_sync_sources.assert_not_called()
   finally:
     receiver.close()
     c4_sock.close()
@@ -853,19 +857,55 @@ def test_silent_video_stall_requests_idr_before_the_periodic_fps_report(monkeypa
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
       receiver.start()
       assert read_control(c4_sock)[0] == OFFER
+      fake_aiortc[0].get_sync_sources.side_effect = lambda: [SimpleNamespace(timestamp=datetime.now(UTC))]
       c4_sock.sendall(pack_control(ANSWER, {"type": "answer", "sdp": "v=0\r\n"}))
       wait_until(lambda: receiver.received_frames == 1)
       kind, _, payload = read_control(c4_sock)
     assert kind == FEEDBACK and payload["keyframe_request"] is True
     assert payload["recovery_reason"] == "video_stale" and payload["decoder_errors"] == 0
     assert 350 <= payload["video_age_ms"] < 900
+    assert 350 <= payload["decode_age_ms"] < 900 and 0 <= payload["latest_rtp_age_ms"] < 350
     assert "display_fps" not in payload
     assert "reason=video_stale" in caplog.text
-    assert "decode_age_ms=" in caplog.text
+    assert "decode_age_ms=" in caplog.text and "latest_rtp_age_ms=" in caplog.text
   finally:
     receiver.close()
     c4_sock.close()
     pi_sock.close()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_recovery_reports_only_latest_bounded_rtp_age(monkeypatch, caplog, failed):
+  class Clock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+      return cls(2026, 11, 29, tzinfo=tz)
+
+  monkeypatch.setattr(h264_receiver, "datetime", Clock)
+  now = Clock.now(UTC)
+  sources = Mock(return_value=[
+    SimpleNamespace(timestamp=now - timedelta(milliseconds=200), source=101),
+    SimpleNamespace(timestamp=now - timedelta(milliseconds=2), source=102),
+    SimpleNamespace(timestamp=now + timedelta(milliseconds=1), source=103),
+    SimpleNamespace(timestamp=now.replace(tzinfo=None), source=104),
+    SimpleNamespace(timestamp=now - timedelta(seconds=20), source=105),
+    SimpleNamespace(timestamp="invalid", source=106),
+  ], side_effect=RuntimeError("unavailable") if failed else None)
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._rtp_receiver = SimpleNamespace(getSynchronizationSources=sources)
+  receiver._last_decoded_at = receiver.last_video_at = 10.0
+  assert receiver._take_recovery_request(10.2) is None
+  sources.assert_not_called()
+  with caplog.at_level(logging.INFO, logger="cluster_receiver"):
+    request = receiver._take_recovery_request(10.4)
+  sources.assert_called_once()
+  assert request["keyframe_request"] and request["decode_age_ms"] == pytest.approx(400)
+  assert "source" not in request and "source=" not in caplog.text
+  if failed:
+    assert "latest_rtp_age_ms" not in request and "latest_rtp_age_ms=none" in caplog.text
+  else:
+    assert request["latest_rtp_age_ms"] == pytest.approx(2)
+    assert "latest_rtp_age_ms=2.0" in caplog.text
 
 
 @pytest.mark.parametrize("new_frame_at", [None, 10.15])

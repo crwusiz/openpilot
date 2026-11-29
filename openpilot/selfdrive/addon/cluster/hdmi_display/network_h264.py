@@ -515,12 +515,14 @@ class H264NetworkServer:
         connected = (not self.screen_off and payload.get("state_stale") is False
                      and type(display_fps) in (int, float) and 0 < display_fps <= 1e9)
         publish_cluster_connection("network", connected)
-      if payload.get("keyframe_request") is True:
+      recovery_requested = payload.get("keyframe_request") is True
+      recovery_reason = payload.get("recovery_reason")
+      if recovery_requested:
         now = time.monotonic()
         # Native sends can still succeed while the Pi is missing video.
         # A fast good report clears active pressure, but recovery must still
         # account for the stall even if both reports arrived between samples.
-        if (not self.screen_off and payload.get("recovery_reason") == "video_stale"
+        if (not self.screen_off and recovery_reason == "video_stale"
             and type(video_age_ms) in (int, float) and RECEIVER_STALL_MIN_MS <= video_age_ms <= RECEIVER_STALL_MAX_MS):
           self.receiver_stall_at = now
           self.receiver_stall_pending = True
@@ -534,6 +536,12 @@ class H264NetworkServer:
       # Only bounded scalar telemetry is accepted; no vehicle messages/params
       # are published from a receiver's input.
       fields = []
+      if recovery_requested and recovery_reason in ("video_stale", "video_startup", "decoder_error"):
+        fields.append(f"recovery_reason={recovery_reason}")
+        for key, maximum in (("decode_age_ms", 60_000), ("latest_rtp_age_ms", 10_000)):
+          value = payload.get(key)
+          if type(value) in (float, int) and 0 <= value <= maximum:
+            fields.append(f"{key}={value:.2f}")
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",

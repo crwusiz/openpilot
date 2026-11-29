@@ -484,7 +484,9 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
     (wire.FEEDBACK, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
-    (wire.FEEDBACK, 1, {"keyframe_request": True}), (wire.FEEDBACK, 2, {"keyframe_request": True}),
+    (wire.FEEDBACK, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
+                        "video_age_ms": 352, "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5}),
+    (wire.FEEDBACK, 2, {"keyframe_request": True}),
     (wire.FEEDBACK, 3, {"keyframe_request": True}), EOFError(),
   ]))
   track = SimpleNamespace(request_recovery=Mock())
@@ -495,6 +497,29 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
   assert sum("[CLUSTER_H264_RECOVERY]" in message for message in messages) == 2
   assert any("decoder_errors=2.00" in message for message in messages)
   assert any("camera_display_fps=14.75" in message for message in messages)
+  assert any("recovery_reason=video_stale | decode_age_ms=351.50 | latest_rtp_age_ms=11.50" in message for message in messages)
+
+
+@pytest.mark.parametrize("changes", [
+  {"keyframe_request": False},
+  {"recovery_reason": "unknown\nfield"},
+  {"decode_age_ms": True, "latest_rtp_age_ms": 10_001},
+  {"decode_age_ms": float("inf"), "latest_rtp_age_ms": -1},
+])
+@asyncio_test
+async def test_recovery_timing_telemetry_requires_a_known_request_and_bounded_ages(monkeypatch, changes):
+  messages = []
+  monkeypatch.setattr(network, "flog", messages.append)
+  payload = {"keyframe_request": True, "recovery_reason": "video_stale",
+             "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5, **changes}
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, payload), EOFError()]))
+  server = network.H264NetworkServer(config(), models())
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace())
+  assert len(messages) == 1
+  assert "decode_age_ms=" not in messages[0] and "latest_rtp_age_ms=" not in messages[0]
+  assert "unknown" not in messages[0]
+  assert server.receiver_stall_at is None  # Diagnostic ages never feed bitrate adaptation.
 
 
 @pytest.mark.parametrize("changes,following,accepted", [
