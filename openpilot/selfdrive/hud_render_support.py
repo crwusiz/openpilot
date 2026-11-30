@@ -28,10 +28,10 @@ def speed_camera_badge_label(cam_type: int = 0, section_active: bool = False) ->
     return "구간"
   if cam_type in (75, 76):
     return "후면"
-  return "속도"
+  return "과속"
 
 
-def speed_camera_badge_bounds(center_x: float, top: float, size: float) -> tuple[float, float, float, float]:
+def speed_sign_badge_bounds(center_x: float, top: float, size: float) -> tuple[float, float, float, float]:
   width = size * 0.84
   return center_x - width / 2, top + size * 0.82, width, size * 0.32
 

@@ -104,6 +104,11 @@ def _acceleration_path_gradient(track_y, sample_indices, acceleration_x, height)
   return colors, stops
 
 
+@lru_cache(maxsize=16)
+def _resized_font(font, size):
+  return font.font_variant(size=size)
+
+
 @lru_cache(maxsize=128)
 def _alpha_blend_lut(color, alpha):
   """Precompute the same uint8 blend without allocating a solid-color image."""
@@ -1322,14 +1327,14 @@ class ClusterRenderer:
     # Draw distance from the same source used for the displayed limit.
     if left_dist > 0:
       dist_text = hud_render_support.format_speed_limit_distance(left_dist)
-      text_y = speed_limit_y + outer_radius + 10
-      bbox = draw.textbbox((left_cx, text_y), dist_text, font=self.font_small, anchor="mm")
-      padding_x, padding_y = 7, 3
-      draw.rounded_rectangle(
-        [bbox[0] - padding_x, bbox[1] - padding_y, bbox[2] + padding_x, bbox[3] + padding_y],
-        radius=5, fill=Colors.DISTANCE_BADGE,
-      )
-      self._centered(draw, left_cx, text_y, dist_text, self.font_small, white)
+      x, y, width, height = hud_render_support.speed_sign_badge_bounds(left_cx, speed_limit_y - outer_radius, 2 * outer_radius)
+      draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=red)
+      font = self.font_small
+      text_width = draw.textlength(dist_text, font=font)
+      max_text_width = width * 0.9
+      if text_width > max_text_width and isinstance(font, ImageFont.FreeTypeFont):
+        font = _resized_font(font, max(1, int(font.size * max_text_width / text_width)))
+      self._centered(draw, left_cx, y + height / 2, dist_text, font, white)
 
     # road_sign
     road_sign = None
@@ -1350,7 +1355,7 @@ class ClusterRenderer:
           cam_type = 0
           section_active = data.get("stock_section_active", False)
         label = hud_render_support.speed_camera_badge_label(cam_type, section_active)
-        x, y, width, height = hud_render_support.speed_camera_badge_bounds(left_cx, sign_y - sign_size / 2, sign_size)
+        x, y, width, height = hud_render_support.speed_sign_badge_bounds(left_cx, sign_y - sign_size / 2, sign_size)
         draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=hud_render_support.SPEED_CAMERA_BADGE_RGB)
         self._centered(draw, left_cx, y + height / 2, label, self.font_label, white)
 

@@ -163,7 +163,6 @@ class ClusterColors(Colors):
   DIVIDER = (42, 54, 68, 255)
   MUTED_TEXT = (120, 132, 148, 255)
   SIGN_TEXT = (20, 25, 30, 255)
-  DISTANCE_BADGE = (18, 25, 34, 255)
   MAX_ACTIVE = Colors.ENGAGED
   CAUTION = Colors.AMBER
 

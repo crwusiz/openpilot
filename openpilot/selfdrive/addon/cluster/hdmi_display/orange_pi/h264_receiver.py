@@ -85,6 +85,25 @@ def _arrival_metrics(stats):
           "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"])}
 
 
+def _make_rgb_converter():
+  try:
+    from av import VideoFrame
+    from av.video.reformatter import VideoReformatter
+  except ImportError:
+    return lambda frame: frame.to_ndarray(format="rgb24")
+
+  # One conversion runs at a time on this track. Keep the scaling context
+  # across frames so PyAV can reuse it when the format and dimensions match.
+  reformatter = VideoReformatter()
+
+  def convert(frame):
+    if isinstance(frame, VideoFrame):
+      return reformatter.reformat(frame, format="rgb24").to_ndarray()
+    return frame.to_ndarray(format="rgb24")
+
+  return convert
+
+
 class H264ConfigurationError(RuntimeError):
   retry_delay_s = 5.0
 
@@ -461,13 +480,14 @@ class H264Receiver:
 
     async def convert_latest():
       nonlocal pending
+      convert_rgb = _make_rgb_converter()
       while not self.closing:
         await ready.wait()
         ready.clear()
         frame, decoded_at = pending
         pending = None
         started = time.monotonic()
-        rgb = await asyncio.to_thread(frame.to_ndarray, format="rgb24")
+        rgb = await asyncio.to_thread(convert_rgb, frame)
         # One conversion is in flight, and the replacement slot stays bounded.
         # Include conversion time in video age instead of refreshing its clock.
         self.publish_rgb(rgb, received_at=decoded_at, convert_elapsed=time.monotonic() - started)

@@ -556,13 +556,14 @@ class HudRenderer(Widget):
     # Draw speed limit sign
     if limit_speed > 0:
       radius = 60
+      outer_radius = radius + 15
 
-      center_x = traffic_x + traffic_w + 20 + radius + 15
+      center_x = traffic_x + traffic_w + 20 + outer_radius
       center_y = traffic_y + traffic_h / 2
 
       # Draw circles for sign
-      rl.draw_circle(int(center_x), int(center_y), radius + 15, rl.WHITE)
-      rl.draw_circle(int(center_x), int(center_y), radius + 14, Colors.RED)
+      rl.draw_circle(int(center_x), int(center_y), outer_radius, rl.WHITE)
+      rl.draw_circle(int(center_x), int(center_y), outer_radius - 1, Colors.RED)
       rl.draw_circle(int(center_x), int(center_y), radius, rl.WHITE)
 
       # Draw speed number
@@ -583,12 +584,9 @@ class HudRenderer(Widget):
         left_dist = self.section_left_dist
 
       if left_dist > 0:
-        self._draw_text_with_background(
-          x=center_x,
-          y=center_y + radius + 10,
-          text=hud_render_support.format_speed_limit_distance(left_dist),
-          font_size=FontSizes.middle,
-          text_color=colors_alpha(rl.WHITE, 200),
+        text = hud_render_support.format_speed_limit_distance(left_dist)
+        self._draw_speed_sign_badge(
+          center_x, center_y - outer_radius, outer_radius * 2, text, Colors.RED, self._font_bold,
         )
 
     # Road sign
@@ -615,18 +613,21 @@ class HudRenderer(Widget):
       )
       if road_sign is self.speed_camera_img:
         label = hud_render_support.speed_camera_badge_label(self.cam_type, section_active)
-        self._draw_speed_camera_badge(sign_x + sign_w / 2, sign_y, sign_w, label)
+        badge_color = rl.Color(*hud_render_support.SPEED_CAMERA_BADGE_RGB, 255)
+        # Draw the camera type in Korean regardless of the selected UI language.
+        self._draw_speed_sign_badge(sign_x + sign_w / 2, sign_y, sign_w, label, badge_color, gui_app.fallback_font("ko"))
 
   @staticmethod
-  def _draw_speed_camera_badge(center_x: float, top: float, size: float, label: str) -> None:
-    x, y, width, height = hud_render_support.speed_camera_badge_bounds(center_x, top, size)
-    badge_color = rl.Color(*hud_render_support.SPEED_CAMERA_BADGE_RGB, 255)
-    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), 0.18, 6, badge_color)
+  def _draw_speed_sign_badge(center_x: float, top: float, size: float, label: str, color: rl.Color, font: rl.Font) -> None:
+    x, y, width, height = hud_render_support.speed_sign_badge_bounds(center_x, top, size)
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), 0.18, 6, color)
 
-    # Draw with the Korean font regardless of the selected UI language.
-    font = gui_app.fallback_font("ko")
     font_size = round(height * 0.65)
     text_size = measure_text_cached(font, label, font_size)
+    max_text_width = width * 0.9
+    if text_size.x > max_text_width:
+      font_size = max(1, math.floor(font_size * max_text_width / text_size.x))
+      text_size = measure_text_cached(font, label, font_size)
     position = rl.Vector2(center_x - text_size.x / 2, y + (height - text_size.y) / 2)
     rl.draw_text_ex(font, label, position, font_size, 0, rl.WHITE)
 

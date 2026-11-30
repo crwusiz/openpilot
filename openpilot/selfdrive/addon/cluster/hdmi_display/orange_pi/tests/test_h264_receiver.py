@@ -28,6 +28,42 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources
 HELLO_DATA = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 480, "fps": 20}
 
 
+def test_rgb_converter_reuses_context_and_preserves_rgb_pixels(monkeypatch):
+  av = pytest.importorskip("av")
+  reformatter_module = pytest.importorskip("av.video.reformatter")
+  reformatter = Mock(wraps=reformatter_module.VideoReformatter())
+  factory = Mock(return_value=reformatter)
+  monkeypatch.setattr(reformatter_module, "VideoReformatter", factory)
+  convert = h264_receiver._make_rgb_converter()
+  random = np.random.default_rng(30)
+  formats = [(32, 24, "yuv420p"), (32, 24, "yuv420p"), (48, 26, "nv12"), (32, 24, "yuvj420p")]
+  for index, (width, height, pixel_format) in enumerate(formats):
+    frame = av.VideoFrame(width, height, pixel_format)
+    for plane in frame.planes:
+      plane.update(random.integers(0, 256, plane.buffer_size, dtype=np.uint8))
+    if hasattr(frame, "color_range"):
+      frame.color_range = 1 + index % 2
+    np.testing.assert_array_equal(convert(frame), frame.to_ndarray(format="rgb24"))
+  factory.assert_called_once_with()
+  assert reformatter.reformat.call_count == len(formats)
+
+
+@pytest.mark.parametrize("legacy_av", [False, True])
+def test_rgb_converter_handles_non_av_frames_and_missing_optional_reformatter(monkeypatch, legacy_av):
+  if legacy_av:
+    real_import = builtins.__import__
+
+    def legacy_import(name, *args, **kwargs):
+      if name == "av.video.reformatter":
+        raise ImportError("missing VideoReformatter")
+      return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", legacy_import)
+  frame = SimpleNamespace(to_ndarray=Mock(return_value="rgb"))
+  assert h264_receiver._make_rgb_converter()(frame) == "rgb"
+  frame.to_ndarray.assert_called_once_with(format="rgb24")
+
+
 def test_slow_frame_keeps_render_and_present_stalls_separate_and_bounds_logs(caplog):
   assert h264_receiver._log_slow_frame(None, 10, 10.01, 10.03, 0.01, None, None, 9.99) is None
   assert not caplog.records
