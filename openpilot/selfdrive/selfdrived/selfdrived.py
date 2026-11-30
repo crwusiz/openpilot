@@ -640,12 +640,19 @@ class SelfdriveD:
     self.rk.monitor_time()
 
     if lag_started:
+      # Reuse hardwared's latest sample and report its age in case hardwared was also delayed.
+      cpu_usage_percent = list(self.sm['deviceState'].cpuUsagePercent) if self.sm.valid['deviceState'] else []
+      cpu_sample_ns = self.sm.logMonoTime['deviceState']
+      now_ns = time.monotonic_ns()
+      cpu_sample_age_ms = (now_ns - cpu_sample_ns) / 1e6 if cpu_usage_percent and 0 < cpu_sample_ns <= now_ns else None
       (receive_times, processing_times, timeouts, card_lags, publish_gaps, delivery_times,
        brake_states, gas_states, longitudinal_accels) = zip(*self.loop_timings, strict=True)
       receive_max = max(receive_times)
       slowest_receive = receive_times.index(receive_max)
       cloudlog.event("selfdrived.lagging",
                      loop_avg_ms=loop_avg_ms,
+                     cpu_usage_percent=cpu_usage_percent,
+                     cpu_sample_age_ms=cpu_sample_age_ms,
                      car_state_receive_max_ms=receive_max * 1000.,
                      processing_max_ms=max(processing_times) * 1000.,
                      car_state_timeouts=sum(timeouts),

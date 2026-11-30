@@ -30,6 +30,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 from nicegui import app, ui
 
+from openpilot.common.linux import LinuxSystemStats
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION_PATH, ClusterActions
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import get_connected_pi_ip
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import (
@@ -723,10 +724,30 @@ def apply_styles():
     }
     .log-error { border-left-color: #EF4444 !important; color: #FCA5A5 !important; }
 
-    .device-position-panel {
+    .device-position-panel, .device-cpu-panel {
         background: #111827; border: 1.5px solid #3A4A6B; border-radius: 12px;
         padding: 16px; width: 100%;
     }
+    .device-cpu-grid {
+        display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+        gap: 6px 20px;
+    }
+    .device-cpu-row {
+        display: grid; grid-template-columns: minmax(6ch, max-content) minmax(0, 1fr) 6ch;
+        align-items: center; gap: 8px; font: 0.8rem monospace;
+    }
+    .device-cpu-percent { text-align: right; }
+    .device-cpu-meter {
+        position: relative; height: 12px; border-radius: 3px; overflow: hidden; background: #2A3851;
+    }
+    .device-cpu-meter::after {
+        content: ''; position: absolute; inset: 0;
+        background: repeating-linear-gradient(90deg, transparent 0 calc(5% - 1px), #111827 calc(5% - 1px) 5%);
+    }
+    .device-cpu-fill { height: 100%; background: #69E2B5; }
+    .device-cpu-fill[data-load="high"] { background: #FCA5A5; }
+    .device-cpu-fill[data-load="elevated"] { background: #FCD34D; }
+    .device-cpu-status { color: #C0CDE3; font-size: 0.82rem; }
     .device-position-grid {
         display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
         align-items: stretch; gap: 12px;
@@ -803,7 +824,7 @@ def apply_styles():
     }
 
     @media (min-width: 769px) and (max-height: 540px) {
-        .device-position-panel { padding: 10px; }
+        .device-position-panel, .device-cpu-panel { padding: 10px; }
         .device-orientation-scene { height: clamp(100px, calc(100vh - 320px), 228px); }
     }
     @media (min-width: 769px) and (max-height: 335px) {
@@ -841,7 +862,7 @@ def apply_styles():
         .tabs-custom .q-tab { flex: 0 0 auto !important; padding: 0 6px !important; min-width: 48px !important; min-height: 48px !important; }
         .tabs-custom .q-tab__icon { font-size: 1.25em !important; }
         .tabs-custom .q-tab__label { font-size: 0.6rem !important; }
-        .device-position-panel { padding: 14px; }
+        .device-position-panel, .device-cpu-panel { padding: 14px; }
         .device-position-grid { grid-template-columns: minmax(0, 1fr); }
         .device-orientation-scene { height: 226px; }
         .device-position-readings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1098,11 +1119,33 @@ class DeviceMountSession:
     self.after_accel_ns = self.after_gyro_ns = self.started_ns
 
 
+def _device_cpu_html(usage: dict[int, float] | None) -> str:
+  if usage is None:
+    return '<div class="device-cpu-status">CPU 부하 데이터를 읽을 수 없습니다.</div>'
+  if not usage:
+    return '<div class="device-cpu-status">CPU 부하 측정 중…</div>'
+
+  rows = []
+  for core, percent in usage.items():
+    load = 'high' if percent >= 90 else 'elevated' if percent >= 70 else 'normal'
+    rows.append(f'''
+      <div class="device-cpu-row">
+        <span aria-hidden="true">CPU {core}</span>
+        <div class="device-cpu-meter" role="meter" aria-label="CPU {core}"
+             aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent:.1f}">
+          <div class="device-cpu-fill" data-load="{load}" style="width: {percent:.1f}%"></div>
+        </div>
+        <span class="device-cpu-percent" aria-hidden="true">{percent:.1f}%</span>
+      </div>''')
+  return '<div class="device-cpu-grid">' + ''.join(rows) + '</div>'
+
+
 def render_tab_device(tabs):
   lock = asyncio.Lock()
   saved_position = None
   displayed_position = (None, False, False)
   mount = None
+  cpu_stats = None
 
   def update_position(position, *, live=False, relative=False):
     nonlocal displayed_position
@@ -1118,12 +1161,26 @@ def render_tab_device(tabs):
     if mount is None:
       update_position(position)
 
-  async def refresh_position():
+  def read_device_metrics(stats: LinuxSystemStats | None):
+    position = _read_device_position()
+    if sys.platform == 'linux':
+      try:
+        if stats is None:
+          return position, LinuxSystemStats(), {}
+        return position, stats, stats.cpu_usage_percent_by_core() or None
+      except (OSError, ValueError):
+        pass
+    return position, None, None
+
+  async def refresh_device():
+    nonlocal cpu_stats
     if tabs.value != 'DEVICE' or lock.locked():
       return
     async with lock:
-      position = await asyncio.to_thread(_read_device_position)
-      if tabs.value == 'DEVICE':
+      position, stats, usage = await asyncio.to_thread(read_device_metrics, cpu_stats)
+      if tabs.value == 'DEVICE' and not cpu_panel.is_deleted:
+        cpu_stats = stats
+        cpu_panel.content = _device_cpu_html(usage)
         update_saved_position(position)
 
   def finish_mount(status=MOUNT_IDLE_STATUS):
@@ -1205,6 +1262,9 @@ def render_tab_device(tabs):
       update_saved_position(None)
 
   with ui.column().classes('w-full max-w-4xl mt-2 mx-auto'):
+    with ui.column().classes('device-cpu-panel gap-2'):
+      ui.label('CPU 코어별 부하').classes('text-lg font-bold')
+      cpu_panel = ui.html(_device_cpu_html({})).classes('w-full').props('id="device-cpu"')
     with ui.column().classes('device-position-panel gap-2'):
       with ui.row().classes('w-full items-center justify-between gap-2'):
         ui.label('Device Position').classes('text-lg font-bold')
@@ -1221,15 +1281,18 @@ def render_tab_device(tabs):
         saved_angles = ui.label('Pitch — · Yaw —')
       saved_row.set_visibility(False)
 
-  timer = ui.timer(1.0, refresh_position, active=tabs.value == 'DEVICE')
+  timer = ui.timer(1.0, refresh_device, active=tabs.value == 'DEVICE')
   live_timer = ui.timer(0.1, refresh_mount, active=False)
 
   async def change_tab(event):
+    nonlocal cpu_stats
     if event.value == 'DEVICE':
       timer.activate()
-      await refresh_position()
+      await refresh_device()
     else:
       timer.deactivate()
+      cpu_stats = None
+      cpu_panel.content = _device_cpu_html({})
       finish_mount()
 
   tabs.on_value_change(change_tab)

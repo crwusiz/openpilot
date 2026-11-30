@@ -25,7 +25,8 @@ _TEXT_LINE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (\[[A-Z]
 _SWAGLOG_NAME = re.compile(r'swaglog\.([0-9]+)')
 _LAG_EVENT = 'selfdrived.lagging'
 _LAG_FIELDS = frozenset({
-  'loop_avg_ms', 'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
+  'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
+  'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
   'card_lag_ms', 'card_lag_max_ms', 'car_state_publish_gap_max_ms', 'car_state_delivery_max_ms',
   'brake_pressed_at_receive_max', 'gas_pressed_at_receive_max', 'longitudinal_accel_at_receive_max',
   'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
@@ -193,3 +194,13 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
     selected.append((stamp, is_lag, i, text))
 
   return DrivingLogSnapshot(header + ''.join(text + '\n' for _, _, _, text in sorted(selected)), len(selected))
+
+
+if __name__ == '__main__':
+  import argparse
+  import sys
+
+  parser = argparse.ArgumentParser(description='Export the merged driving diagnostics log.')
+  parser.add_argument('log_dir', type=Path)
+  args = parser.parse_args()
+  sys.stdout.buffer.write(read_driving_log(args.log_dir, args.log_dir).text.encode('utf-8'))

@@ -7,8 +7,10 @@ class LinuxSystemStats:
     cpu_times = {}
     with open('/proc/stat') as f:
       for line in f:
+        if not line.startswith('cpu'):
+          break
         name, *values = line.split()
-        if not name.startswith('cpu') or not name[3:].isdigit():
+        if not name[3:].isdigit():
           continue
 
         times = [int(value) for value in values]
@@ -17,22 +19,17 @@ class LinuxSystemStats:
         cpu_times[int(name[3:])] = (idle, total)
     return cpu_times
 
-  def cpu_usage_percent(self) -> list[float]:
+  def cpu_usage_percent_by_core(self) -> dict[int, float]:
     current_cpu_times = self._read_cpu_times()
-    usage = []
+    usage = {}
     for cpu, (idle, total) in sorted(current_cpu_times.items()):
-      last_times = self._last_cpu_times.get(cpu)
-      if last_times is None:
-        usage.append(0.)
-        continue
-
-      last_idle, last_total = last_times
+      last_idle, last_total = self._last_cpu_times.get(cpu, (idle, total))
       idle_delta = idle - last_idle
       total_delta = total - last_total
       if idle_delta < 0 or total_delta <= 0:
-        usage.append(0.)
+        usage[cpu] = 0.
       else:
-        usage.append(max(0., min(100., 100. * (total_delta - idle_delta) / total_delta)))
+        usage[cpu] = max(0., min(100., 100. * (total_delta - idle_delta) / total_delta))
 
     self._last_cpu_times = current_cpu_times
     return usage

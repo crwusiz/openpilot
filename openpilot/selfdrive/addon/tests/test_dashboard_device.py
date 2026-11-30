@@ -120,11 +120,47 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
         client=client, tabs=tabs, params=params, values=values, callbacks=callbacks, timers=timers, notify=notify,
         position=next(element for element in client.elements.values()
                       if isinstance(element, ui.html) and element.props.get('id') == 'device-position'),
+        cpu=next(element for element in client.elements.values()
+                 if isinstance(element, ui.html) and element.props.get('id') == 'device-cpu'),
       )
 
   async def select_tab(self, page, tab):
     page.tabs.value = tab
     await invoke(page.tabs.on_value_change.call_args.args[0], SimpleNamespace(value=tab))
+
+  async def test_cpu_load_refreshes_on_device_tab_and_preserves_cpu_ids(self):
+    counts = [
+      {0: (100, 200), 3: (100, 200), 7: (100, 200)},
+      {0: (175, 300), 3: (125, 300), 7: (100, 300)},
+      {0: (275, 400), 7: (120, 400)},
+      {0: (285, 500), 7: (150, 500)},
+      OSError('CPU counters unavailable'),
+    ]
+    with (self.device_page() as page,
+          patch.object(dashboard, 'sys', SimpleNamespace(platform='linux')),
+          patch.object(dashboard.LinuxSystemStats, '_read_cpu_times', side_effect=counts) as read_times):
+      timer = page.timers[1.0]
+      await invoke(timer.tick)
+      read_times.assert_not_called()
+
+      await self.select_tab(page, 'DEVICE')
+      assert '측정 중' in page.cpu.content
+      await invoke(timer.tick)
+      assert 'aria-label="CPU 0"' in page.cpu.content and '25.0%' in page.cpu.content
+      assert 'aria-label="CPU 3"' in page.cpu.content and '75.0%' in page.cpu.content
+      assert 'aria-label="CPU 7"' in page.cpu.content and '100.0%' in page.cpu.content
+
+      await invoke(timer.tick)
+      assert 'aria-label="CPU 3"' not in page.cpu.content
+      assert 'aria-label="CPU 7"' in page.cpu.content and '80.0%' in page.cpu.content
+
+      await self.select_tab(page, 'FUNCTIONS')
+      await invoke(timer.tick)
+      assert read_times.call_count == 3
+      await self.select_tab(page, 'DEVICE')
+      assert '측정 중' in page.cpu.content
+      await invoke(timer.tick)
+      assert 'CPU 부하 데이터를 읽을 수 없습니다.' in page.cpu.content
 
   async def test_position_refreshes_only_on_device_tab_and_reset_clears_pose(self):
     with self.device_page() as page:

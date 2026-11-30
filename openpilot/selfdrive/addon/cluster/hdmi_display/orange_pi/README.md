@@ -1649,14 +1649,15 @@ PC 창 모드 점검에서는 `requirements.txt`를 PC 가상 환경에 설치�
 이 정리를 수행하지 않습니다. 일반 `restart.sh`와 manager 재시작은 기존 미전송 사본
 보존 정책을 유지합니다. NAS에 이미 전송된 파일은 이 로컬 초기화로 삭제되지 않습니다.
 
-### Cluster·crash·Pi 로그 함께 업로드
+### Cluster·주행·crash·Pi 로그 함께 업로드
 
-대시보드 **System Logs → Cluster Debug → UPLOAD**, C4 설정의 **커뮤니티 → Cluster 로그 업로드**, Pi P 주차 화면의 **로그 전송**은 같은 업로드 경로를 사용합니다. C4 `cluster_debug.log`를 전송하고, 같은 디렉터리에 `cluster_crash.log` 또는 회전 보관본 `cluster_crash.log.1`이 있으면 실제 오류 기록이 있는 파일만 별도로 함께 전송합니다. 빈 파일과 완전한 정상 시작·종료 기록만 있는 파일은 생략하며 USB·Network 모두 적용됩니다. 알 수 없는 데이터나 잘린 스택은 오류로 보존하고 원본을 수정하지 않습니다. **Pi SSH 수집과 보관된 Pi 파일의 재전송은 Cluster Enable이 켜져 있고 Network 디스플레이일 때만 수행합니다.**
+대시보드 **System Logs → Cluster Debug → UPLOAD**, C4 설정의 **커뮤니티 → Cluster 로그 업로드**, Pi P 주차 화면의 **로그 전송**은 같은 업로드 경로를 사용합니다. C4 `cluster_debug.log`와 대시보드의 **Driving Debug** 형식으로 만든 `driving_debug.log`를 함께 전송합니다. 같은 디렉터리에 `cluster_crash.log` 또는 회전 보관본 `cluster_crash.log.1`이 있으면 실제 오류 기록이 있는 파일도 함께 전송합니다. 빈 크래시 파일과 완전한 정상 시작·종료 기록만 있는 크래시 파일은 생략하며 USB·Network 모두 적용됩니다. 알 수 없는 데이터나 잘린 스택은 오류로 보존하고 원본을 수정하지 않습니다. **Pi SSH 수집과 보관된 Pi 파일의 재전송은 Cluster Enable이 켜져 있고 Network 디스플레이일 때만 수행합니다.**
 
-보관 경로를 사용할 수 있으면 작업별로 C4·crash 파일의 사본을 먼저 만들어 원본이 바뀌어도 재전송에는 당시 내용을 사용합니다. 같은 작업의 모든 파일은 시각·작업 ID·차량·기기 접두사가 같으며, 같은 분에 다시 업로드해도 새 작업 ID로 이전 파일을 덮어쓰지 않습니다.
+보관 경로를 사용할 수 있으면 작업별로 C4·주행·crash 파일의 사본을 먼저 만들어 원본이 바뀌어도 재전송에는 당시 내용을 사용합니다. 같은 작업의 모든 파일은 시각·작업 ID·차량·기기 접두사가 같으며, 같은 분에 다시 업로드해도 새 작업 ID로 이전 파일을 덮어쓰지 않습니다.
 
 ```text
 ..._cluster_debug.log       C4 렌더링·전송·자원 상태
+..._driving_debug.log       시간순으로 합친 주행 기록·selfdrived 지연 진단
 ..._cluster_crash.log       C4 크래시 원본 (오류 기록이 있을 때)
 ..._cluster_crash.log.1     C4 이전 크래시 원본 (오류 기록이 있을 때)
 ..._cluster_pi_debug.log    Pi 서비스 journal·출력 성능·수집 상태
@@ -1670,9 +1671,9 @@ Pi 파일에는 최근 `cluster-hdmi.service` 로그 최대 2500줄, 수집 시�
 
 Pi는 수집할 때 켜져 있고 C4와 같은 핫스팟에 연결되어 있어야 합니다. 현재 연결된 IP가 없으면 C4 주행 로그의 마지막 Pi 연결 주소를 사용합니다. 다른 주소·계정을 쓰면 `CLUSTER_PI_HOST`, `CLUSTER_PI_USER`, `CLUSTER_PI_IDENTITY`, `CLUSTER_PI_PASSWORD` 환경 변수로 지정할 수 있습니다. 수집은 25초 제한을 공유하며 주소 검색도 로그 뒤에서 최대 32 MiB만 읽습니다. 수집 시작부터 보고서를 원자적으로 저장해 프로세스가 중단돼도 `collecting` 상태와 당시 수집 정보를 남깁니다. Pi 수집에 실패해도 C4 로그 업로드는 유지하고, Pi 파일에 실패 상태를 기록하며 대시보드와 커뮤니티 화면에는 경고를 표시합니다. 명확한 USB 전용 로그는 SSH를 시도하지 않고 수집 생략 상태를 기록합니다. Pi journal이 재부팅 후 남아 있지 않으면 이전 주행 로그를 복구할 수는 없습니다.
 
-crash·Pi 파일의 NAS 전송에 실패하면 `/data/log/.cluster-pi-pending/pending.<작업 ID>/`에 사본과 접두사를 보관합니다. 다음 명시적 Cluster 업로드에서 이전 작업을 최대 2개, 총 20초 범위로 재전송합니다. 이미 수집한 파일은 다시 수집하거나 덮어쓰지 않고 원래 C4 파일의 접두사를 사용하며, 성공한 파일은 표시해 실패한 파일만 재시도합니다. 중단된 Pi 수집은 당시 실패 보고서로 전송하며 나중의 Pi 상태를 이전 주행 로그로 붙이지 않습니다. 모든 파일의 전송이 끝나야 해당 작업의 사본을 정리합니다.
+주행·crash·Pi 파일의 NAS 전송에 실패하면 `/data/log/.cluster-pi-pending/pending.<작업 ID>/`에 사본과 접두사를 보관합니다. 다음 명시적 Cluster 업로드에서 이전 작업을 최대 2개, 총 20초 범위로 재전송합니다. 이미 수집한 파일은 다시 수집하거나 덮어쓰지 않고 원래 C4 파일의 접두사를 사용하며, 성공한 파일은 표시해 실패한 파일만 재시도합니다. 중단된 Pi 수집은 당시 실패 보고서로 전송하며 나중의 Pi 상태를 이전 주행 로그로 붙이지 않습니다. 모든 파일의 전송이 끝나야 해당 작업의 사본을 정리합니다.
 
-보관 예산은 최대 64 MiB 또는 16개 작업이며 crash 사본과 진행 중인 Pi 보고서 공간도 계산합니다. 한도에 도달하면 이전 파일을 보존하고 신규 C4 파일과 crash 파일의 별도 전송을 시도하며 새 Pi 수집은 생략합니다. 보관 경로를 사용할 수 없어 crash 전송 실패의 재시도 사본을 남기지 못한 경우에도 명시적으로 경고합니다. `/data/log/.cluster-pi-pending/history.log`에는 수집·전송·재시도 단계 요약을 최대 약 64 KiB로 기록합니다. `CLUSTER_LOG_UPLOAD` 출력과 이 파일로 SSH 수집 실패와 NAS 전송 실패를 구분할 수 있습니다. Dashboard와 C4 설정은 `CLUSTER_LOG_WARNING`과 기존 `CLUSTER_PI_LOG_WARNING`을 부분 완료로 표시합니다.
+보관 예산은 최대 64 MiB 또는 16개 작업이며 주행·crash 사본과 진행 중인 Pi 보고서 공간도 계산합니다. 한도에 도달하면 이전 파일을 보존하고 신규 C4·주행·crash 파일의 별도 전송을 시도하며 새 Pi 수집은 생략합니다. 보관 경로를 사용할 수 없어 주행·crash 전송 실패의 재시도 사본을 남기지 못한 경우에도 명시적으로 경고합니다. `/data/log/.cluster-pi-pending/history.log`에는 수집·전송·재시도 단계 요약을 최대 약 64 KiB로 기록합니다. `CLUSTER_LOG_UPLOAD` 출력과 이 파일로 SSH 수집 실패와 NAS 전송 실패를 구분할 수 있습니다. Dashboard와 C4 설정은 `CLUSTER_LOG_WARNING`과 기존 `CLUSTER_PI_LOG_WARNING`을 부분 완료로 표시합니다.
 
 C4 SSH에서 직접 업로드할 수도 있습니다. 이 명령도 해당하는 로그를 함께 처리합니다.
 

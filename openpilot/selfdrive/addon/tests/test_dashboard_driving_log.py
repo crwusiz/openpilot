@@ -29,6 +29,8 @@ def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
   record = swag_record(local_time + .375, {
     'event': 'selfdrived.lagging',
     'loop_avg_ms': 12.5,
+    'cpu_usage_percent': [14, 27, 30, 32, 96, 44, 0, 81],
+    'cpu_sample_age_ms': 137.5,
     'car_state_timeouts': 2,
     'card_lag_max_ms': 18.5,
     'car_state_publish_gap_max_ms': 30.0,
@@ -59,6 +61,8 @@ def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
   assert f'{second}.375' in lag_line
   payload = json.loads(lag_line.split('selfdrived.lagging ', 1)[1])
   assert payload['loop_avg_ms'] == 12.5
+  assert payload['cpu_usage_percent'] == [14, 27, 30, 32, 96, 44, 0, 81]
+  assert payload['cpu_sample_age_ms'] == 137.5
   assert payload['car_state_timeouts'] == 2
   assert payload['card_lag_max_ms'] == 18.5
   assert payload['car_state_publish_gap_max_ms'] == 30.0

@@ -294,14 +294,14 @@ def hardware_thread(end_event, hw_queue) -> None:
       pass
 
     memory_usage = system_stats.memory_usage_percent() if system_stats is not None else 0.
-    cpu_usage = system_stats.cpu_usage_percent() if system_stats is not None else []
+    cpu_usage = system_stats.cpu_usage_percent_by_core() if system_stats is not None else {}
 
     msg.deviceState.freeSpacePercent = get_available_percent(default=100.0)
     msg.deviceState.memoryUsagePercent = int(round(memory_usage))
     msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
-    online_cpu_usage = [int(round(n)) for n in cpu_usage]
-    offline_cpu_usage = [0., ] * (len(msg.deviceState.cpuTempC) - len(online_cpu_usage))
-    msg.deviceState.cpuUsagePercent = online_cpu_usage + offline_cpu_usage
+    # Keep the list indexed by CPU ID even when some cores go offline.
+    cpu_count = max(len(msg.deviceState.cpuTempC), max(cpu_usage, default=-1) + 1)
+    msg.deviceState.cpuUsagePercent = [int(round(cpu_usage.get(cpu, 0.))) for cpu in range(cpu_count)]
 
     msg.deviceState.networkType = last_hw_state.network_type
     msg.deviceState.networkMetered = last_hw_state.network_metered

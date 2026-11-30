@@ -77,6 +77,7 @@ ftp_upload_file() {
     return 1
   fi
   if [[ $(basename "$1") == cluster_debug.log && ${MOCK_C4_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
+  if [[ $(basename "$1") == driving_debug.log && ${MOCK_DRIVING_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_pi_debug.log && ${MOCK_PI_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_crash.log && ${MOCK_CRASH_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_crash.log.1 && ${MOCK_ROTATED_CRASH_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
@@ -84,6 +85,8 @@ ftp_upload_file() {
 ''', encoding="utf-8", newline="\n")
   collector = root / "openpilot/selfdrive/addon/cluster/hdmi_display/pi_log_collector.py"
   collector.parent.mkdir(parents=True)
+  exporter = root / "openpilot/selfdrive/addon/dashboard_driving_log.py"
+  shutil.copyfile(ROOT / "openpilot/selfdrive/addon/dashboard_driving_log.py", exporter)
   collector.write_text('''import argparse
 import os
 from pathlib import Path
@@ -105,6 +108,7 @@ raise SystemExit(1 if failed else 0)
   (tmp_path / "uploaded").mkdir()
   (tmp_path / "temporary files").mkdir()
   (tmp_path / "cluster_debug.log").write_text("C4 driving log\n", encoding="utf-8")
+  (tmp_path / "navi_debug.log").write_text("2026-11-30 12:00:00.000 [INFO] navigation sample\n", encoding="utf-8")
   return root
 
 
@@ -151,17 +155,93 @@ def test_reset_lock_failure_does_not_snapshot_or_upload(sandbox):
   assert not (sandbox.parent / ".cluster-pi-pending").exists()
 
 
-def test_cluster_uploads_two_files_with_identical_prefix_and_cleans_private_temp(sandbox):
+def test_cluster_uploads_c4_driving_and_pi_with_identical_prefix_and_cleans_private_temp(sandbox):
+  (sandbox.parent / "swaglog.1").write_text(
+    '{"created":1796036400,"msg":{"event$s":"selfdrived.lagging","processing_max_ms$f":27.5}}\n', encoding="utf-8",
+  )
   result = _upload(sandbox)
   assert result.returncode == 0, result.stderr
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  assert len(names) == 2
+  assert len(names) == 3
   assert names[0].endswith("_TEST_CAR_test-dongle_cluster_debug.log")
-  assert names[1] == names[0].removesuffix("cluster_debug.log") + "cluster_pi_debug.log"
+  prefix = names[0].removesuffix("cluster_debug.log")
+  assert names[1:] == [prefix + "driving_debug.log", prefix + "cluster_pi_debug.log"]
   assert (sandbox.parent / "uploaded/cluster_debug.log").read_text() == "C4 driving log\n"
+  driving = (sandbox.parent / "uploaded/driving_debug.log").read_text()
+  assert "[NAVI] [INFO] navigation sample" in driving
+  assert '[SELFDRIVED] [INFO] selfdrived.lagging {"processing_max_ms":27.5}' in driving
   assert "display_fps=20" in (sandbox.parent / "uploaded/cluster_pi_debug.log").read_text()
   assert "CLUSTER_PI_LOG_WARNING:" not in result.stdout
   assert not _temporary_work_files(sandbox)
+
+
+def test_failed_driving_upload_retries_original_snapshot_with_same_prefix_without_pi(sandbox):
+  first = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", MOCK_DRIVING_UPLOAD_FAIL="1")
+  assert first.returncode == 0
+  assert "CLUSTER_LOG_WARNING: driving_debug.log" in first.stdout
+  job = next((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+  prefix = job.joinpath("prefix").read_text().strip()
+  original = job.joinpath("driving_debug.log").read_bytes()
+  (sandbox.parent / "navi_debug.log").write_text("2026-11-30 12:01:00.000 [INFO] later navigation sample\n", encoding="utf-8")
+
+  second = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
+  assert second.returncode == 0, second.stderr
+  assert "CLUSTER_LOG_WARNING:" not in second.stdout
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  assert names.count(f"/logs/{prefix}_cluster_debug.log") == 1
+  assert names.count(f"/logs/{prefix}_driving_debug.log") == 2
+  assert (sandbox.parent / "uploaded" / f"{prefix}_driving_debug.log".replace(":", "_")).read_bytes() == original
+  assert b"later navigation sample" in (sandbox.parent / "uploaded/driving_debug.log").read_bytes()
+  assert not job.exists()
+
+
+def test_failed_driving_collection_warns_and_keeps_cluster_uploads(sandbox):
+  exporter = sandbox / "openpilot/selfdrive/addon/dashboard_driving_log.py"
+  exporter.write_text('print("partial export")\nraise SystemExit(1)\n', encoding="utf-8")
+  result = _upload(sandbox)
+  assert result.returncode == 0, result.stderr
+  assert "CLUSTER_LOG_WARNING: Driving" in result.stdout
+  assert not (sandbox.parent / "uploaded/driving_debug.log").exists()
+  assert (sandbox.parent / "uploaded/cluster_debug.log").exists()
+  assert (sandbox.parent / "uploaded/cluster_pi_debug.log").exists()
+  assert not list((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+
+
+def test_interrupted_driving_collection_does_not_publish_incomplete_job(sandbox):
+  startup = sandbox.parent / "interrupt-driving-copy.sh"
+  startup.write_text('''chmod() {
+  if [[ "${!#}" == *".driving_debug.log.snapshot" ]]; then
+    printf 'partial' > "${!#}"
+    exit 143
+  fi
+  command chmod "$@"
+}
+''', encoding="utf-8", newline="\n")
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", BASH_ENV=startup.as_posix())
+  assert result.returncode != 0
+  assert not (sandbox.parent / "upload-names.txt").exists()
+  job = next((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+  assert job.joinpath(".driving_debug.log.snapshot").read_bytes() == b"partial"
+
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
+  assert result.returncode == 0, result.stderr
+  assert not job.exists()
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  assert len(names) == 2
+  assert b"navigation sample" in (sandbox.parent / "uploaded/driving_debug.log").read_bytes()
+
+
+def test_missing_live_cluster_log_still_retries_saved_driving_upload(sandbox):
+  assert _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", MOCK_DRIVING_UPLOAD_FAIL="1").returncode == 0
+  job = next((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+  original = job.joinpath("driving_debug.log").read_bytes()
+  sandbox.parent.joinpath("cluster_debug.log").unlink()
+
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
+  assert result.returncode != 0
+  assert "Log file not found" in result.stdout
+  assert not job.exists()
+  assert sandbox.parent.joinpath("uploaded/driving_debug.log").read_bytes() == original
 
 
 @pytest.mark.parametrize("enabled,transport", [("1", "network"), ("1", "usb"), ("0", "network"), ("0", "usb")])
@@ -177,7 +257,7 @@ def test_cluster_uploads_current_and_rotated_crash_as_unchanged_raw_companions(s
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log").read_bytes() == current
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log.1").read_bytes() == previous
   pi_enabled = enabled == "1" and transport == "network"
-  assert len(names) == (4 if pi_enabled else 3)
+  assert len(names) == (5 if pi_enabled else 4)
   assert sandbox.parent.joinpath("collector-call.txt").exists() is pi_enabled
   assert not list(sandbox.parent.joinpath(".cluster-pi-pending").glob("pending.*"))
   assert "CLUSTER_LOG_WARNING:" not in result.stdout
@@ -188,9 +268,9 @@ def test_empty_rotated_crash_is_not_uploaded_or_snapshotted(sandbox):
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 1 and names[0].endswith("_cluster_debug.log")
+  assert len(names) == 2 and names[0].endswith("_cluster_debug.log") and names[1].endswith("_driving_debug.log")
   assert not sandbox.parent.joinpath("uploaded/cluster_crash.log.1").exists()
-  assert not sandbox.parent.joinpath(".cluster-pi-pending").exists()
+  assert not list(sandbox.parent.joinpath(".cluster-pi-pending").glob("pending.*"))
 
 
 NORMAL_START = b"[2026-10-21 08:32:09] [CLUSTER_PROCESS_START] pid=7329 native_bootstrap=0\n"
@@ -254,7 +334,7 @@ def test_normal_start_and_exit_crash_files_are_omitted_without_touching_original
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT=transport)
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == (2 if transport == "network" else 1)
+  assert len(names) == (3 if transport == "network" else 2)
   assert not any("_cluster_crash.log" in name for name in names)
   assert sandbox.parent.joinpath("cluster_crash.log").read_bytes() == current
   assert sandbox.parent.joinpath("cluster_crash.log.1").read_bytes() == NORMAL_START
@@ -271,7 +351,7 @@ def test_shutdown_breadcrumbs_do_not_hide_mixed_or_incomplete_crash_uploads(sand
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 2 and names[1].endswith("_cluster_crash.log")
+  assert len(names) == 3 and names[1].endswith("_cluster_crash.log")
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log").read_bytes() == content
   assert sandbox.parent.joinpath("cluster_crash.log").read_bytes() == content
 
@@ -304,7 +384,7 @@ def test_legacy_normal_crash_snapshot_is_finished_without_uploading_it_or_losing
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 1 and names[0].endswith("_cluster_debug.log")
+  assert len(names) == 2 and names[0].endswith("_cluster_debug.log")
   assert job.exists() is saved_pi
   if saved_pi:
     assert job.joinpath("cluster_pi_debug.log").read_bytes() == report
@@ -320,7 +400,7 @@ def test_fallback_omits_normal_current_crash_but_uploads_rotated_native_failure(
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 2 and names[1].endswith("_cluster_crash.log.1")
+  assert len(names) == 3 and names[1].endswith("_cluster_crash.log.1")
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log.1").read_bytes() == b"native failure\x00\xff"
 
 
@@ -362,7 +442,7 @@ def test_crash_failure_keeps_snapshot_after_pi_success_and_retries_only_the_fail
   sandbox.parent.joinpath("cluster_crash.log").write_bytes(b"a later crash")
   assert _upload(sandbox).returncode == 0
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert names[4] == f"/logs/{prefix}_cluster_crash.log"
+  assert names[5] == f"/logs/{prefix}_cluster_crash.log"
   assert names.count(f"/logs/{prefix}_cluster_pi_debug.log") == 1
   assert names.count(f"/logs/{prefix}_cluster_crash.log.1") == 1
   assert sandbox.parent.joinpath("uploaded", f"{prefix}_cluster_crash.log".replace(":", "_")).read_bytes() == original
@@ -394,8 +474,8 @@ def test_disabled_cluster_retries_saved_crash_without_collecting_or_retrying_sav
   result = _upload(sandbox, MOCK_CLUSTER_ENABLE="0")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert names[3] == f"/logs/{prefix}_cluster_crash.log"
-  assert len(names) == 5 and names[4].endswith("_cluster_debug.log")
+  assert names[4] == f"/logs/{prefix}_cluster_crash.log"
+  assert len(names) == 7 and names[5].endswith("_cluster_debug.log")
   assert job.joinpath("cluster_pi_debug.log").read_bytes() == pi_report
   assert not job.joinpath("pi_uploaded").exists()
   assert len(sandbox.parent.joinpath("collector-call.txt").read_text().splitlines()) == 1
@@ -414,7 +494,7 @@ def test_completed_crash_job_left_after_cancellation_is_removed_under_its_lock(s
   assert _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb").returncode == 0
   assert not job.exists()
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 4 and names[-1].endswith("_cluster_debug.log")
+  assert len(names) == 6 and names[-2].endswith("_cluster_debug.log")
 
 
 def test_usb_job_interrupted_before_raw_snapshot_retries_saved_c4_after_crash_source_disappeared(sandbox):
@@ -426,7 +506,7 @@ def test_usb_job_interrupted_before_raw_snapshot_retries_saved_c4_after_crash_so
   result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert len(names) == 2 and names[0] == "/logs/original_saved_prefix_cluster_debug.log"
+  assert len(names) == 3 and names[0] == "/logs/original_saved_prefix_cluster_debug.log"
   assert sandbox.parent.joinpath("uploaded/original_saved_prefix_cluster_debug.log").read_bytes() == b"original saved C4 bytes\x00\xff"
   assert not job.exists()
   assert not sandbox.parent.joinpath("collector-call.txt").exists()
@@ -491,7 +571,7 @@ def test_every_outbox_fallback_still_attempts_raw_crashes_with_matching_unique_p
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
   prefix = names[0].removesuffix("cluster_debug.log")
-  assert names == [prefix + filename for filename in ("cluster_debug.log", "cluster_crash.log", "cluster_crash.log.1")]
+  assert names == [prefix + filename for filename in ("cluster_debug.log", "cluster_crash.log", "cluster_crash.log.1", "driving_debug.log")]
   assert "-" in prefix.rsplit("_TEST_CAR_test-dongle_", 1)[0]
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log").read_bytes() == b"raw crash\x00\xff"
   assert not sandbox.parent.joinpath("collector-call.txt").exists()
@@ -516,21 +596,21 @@ def test_quick_fallback_uploads_use_different_names_and_warn_if_raw_retry_cannot
   assert first.returncode == second.returncode == 0
   assert "자동 재전송 사본은 남기지 못했습니다" in first.stdout
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert names[0] != names[2]
+  assert names[0] != names[3]
   assert names[1] == names[0].removesuffix("cluster_debug.log") + "cluster_crash.log"
-  assert names[3] == names[2].removesuffix("cluster_debug.log") + "cluster_crash.log"
+  assert names[4] == names[3].removesuffix("cluster_debug.log") + "cluster_crash.log"
   assert not _temporary_work_files(sandbox)
 
 
 @pytest.mark.parametrize("enabled,transport", [("0", "network"), ("1", "usb"), ("0", "usb"),
                                              ("", "network"), ("1", ""), ("Unknown", "network"), ("1", "invalid")])
-def test_disabled_or_non_network_cluster_uploads_only_c4_without_collecting_pi(sandbox, enabled, transport):
+def test_disabled_or_non_network_cluster_uploads_c4_and_driving_without_collecting_pi(sandbox, enabled, transport):
   result = _upload(sandbox, MOCK_CLUSTER_ENABLE=enabled, MOCK_CLUSTER_TRANSPORT=transport)
   assert result.returncode == 0, result.stderr
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  assert len(names) == 1 and names[0].endswith("_cluster_debug.log")
+  assert len(names) == 2 and names[0].endswith("_cluster_debug.log") and names[1].endswith("_driving_debug.log")
   assert not (sandbox.parent / "collector-call.txt").exists()
-  assert not (sandbox.parent / ".cluster-pi-pending").exists()
+  assert not list((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
   assert "CLUSTER_PI_LOG_WARNING:" not in result.stdout
 
 
@@ -540,16 +620,15 @@ def test_pi_pending_report_is_preserved_while_disabled_and_retried_when_network_
   job = next((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
   original = job.joinpath("cluster_pi_debug.log").read_bytes()
   prefix = job.joinpath("prefix").read_text().strip()
-  history = (job.parent / "history.log").read_bytes()
   assert _upload(sandbox, **disabled).returncode == 0
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  assert len(names) == 3 and names[-1].endswith("_cluster_debug.log")
+  assert len(names) == 5 and names[-2].endswith("_cluster_debug.log")
   assert job.joinpath("cluster_pi_debug.log").read_bytes() == original
-  assert (job.parent / "history.log").read_bytes() == history
+  assert "retry_started" not in (job.parent / "history.log").read_text()
   assert len((sandbox.parent / "collector-call.txt").read_text().splitlines()) == 1
   assert _upload(sandbox).returncode == 0
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  assert names[3] == f"/logs/{prefix}_cluster_pi_debug.log"
+  assert names[5] == f"/logs/{prefix}_cluster_pi_debug.log"
   assert not list(job.parent.glob("pending.*"))
 
 
@@ -567,7 +646,7 @@ def test_pi_collection_failure_uploads_failure_report_and_preserves_c4_success(s
   assert result.returncode == 0, result.stderr
   assert "CLUSTER_PI_LOG_WARNING:" in result.stdout
   assert "Collection status: failed" in (sandbox.parent / "uploaded/cluster_pi_debug.log").read_text()
-  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 2
+  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 3
   assert not _temporary_work_files(sandbox)
 
 
@@ -595,8 +674,8 @@ def test_failed_pi_upload_keeps_original_report_and_prefix_for_explicit_retry(sa
   second = _upload(sandbox, MOCK_COLLECT_FAIL="1")
   assert second.returncode == 0
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  assert names[2] == f"/logs/{prefix}_cluster_pi_debug.log"
-  assert names[3] != names[0]  # A quick retry cannot overwrite the previous NAS pair.
+  assert names[3] == f"/logs/{prefix}_cluster_pi_debug.log"
+  assert names[4] != names[0]  # A quick retry cannot overwrite the previous NAS files.
   assert (sandbox.parent / "uploaded" / f"{prefix}_cluster_pi_debug.log".replace(":", "_")).read_text() == original
   assert len((sandbox.parent / "collector-call.txt").read_text().splitlines()) == 2
   assert "display_fps=20" in original
@@ -655,7 +734,7 @@ def test_interrupted_atomic_report_temp_does_not_block_retry_or_consume_outbox_s
   retry = _upload(sandbox)
   assert retry.returncode == 0, retry.stderr
   assert not list((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
-  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 5
+  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 7
 
 
 def test_retry_lock_open_does_not_hide_ftp_stderr(sandbox):
@@ -675,8 +754,8 @@ def test_retry_does_not_recreate_lock_removed_during_other_uploader_cleanup(sand
   assert retry.returncode == 0, retry.stderr
   assert not job.joinpath("lock").exists()
   assert job.joinpath("cluster_pi_debug.log").read_text() == report
-  # Retry must skip the disappearing job, then upload only the new C4/Pi pair.
-  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 4
+  # Retry must skip the disappearing job and upload the new files.
+  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 6
 
 
 def test_retry_rechecks_job_removed_by_other_uploader_after_lock_open(sandbox):
@@ -696,7 +775,7 @@ exit 0
   retry = _upload(sandbox, PATH=f"{_bash_path(mocks)}:/usr/bin:/bin", MOCK_REMOVE_JOB=_bash_path(job))
   assert retry.returncode == 0, retry.stderr
   assert not list((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
-  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 4
+  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 6
 
 
 def test_outbox_job_limit_keeps_previous_reports_and_uploads_new_c4_with_warning(sandbox):
@@ -708,9 +787,9 @@ def test_outbox_job_limit_keeps_previous_reports_and_uploads_new_c4_with_warning
   result = _upload(sandbox)
   assert result.returncode == 0
   assert "CLUSTER_PI_LOG_WARNING:" in result.stdout
-  assert "outbox_limit_c4_only" in result.stdout
+  assert "outbox_limit_skip_pi" in result.stdout
   assert not (sandbox.parent / "collector-call.txt").exists()
-  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 1
+  assert len((sandbox.parent / "upload-names.txt").read_text().splitlines()) == 2
   for number in range(16):
     assert (outbox / f"pending.saved{number}/cluster_pi_debug.log").read_text() == f"saved report {number}\n"
 
