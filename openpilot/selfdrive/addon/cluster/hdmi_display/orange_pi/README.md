@@ -138,7 +138,7 @@ bash scripts/pi_update.sh
 
 각 단계는 겹쳐 실행되므로 소요 시간을 단순 합산해 FPS를 계산하지 않습니다. C4 소스 age와 Pi 수신 후 age는 각 기기의 로컬 시계 기준이며 촬영부터 HDMI 표시까지의 종단 지연 측정값이 아닙니다.
 
-Pi는 영상 트랙마다 PyAV RGB 변환기를 재사용합니다. 변환 작업은 한 번에 한 장을 처리하며 대기 슬롯에는 최신 디코딩 프레임 한 장만 둡니다. RGB 변환 시간은 `rgb_convert_avg_ms`로 확인합니다.
+Pi는 영상 트랙마다 PyAV RGB 변환기를 재사용합니다. 변환 작업은 한 번에 한 장을 처리하며 대기 슬롯에는 최신 디코딩 프레임 한 장만 둡니다. 전체 변환 시간 `rgb_convert_avg_ms`를 작업 시작 대기 `rgb_dispatch_wait_avg_ms`, 작업 실행 `rgb_worker_avg_ms`, 완료 후 수신 루프 복귀 대기 `rgb_resume_wait_avg_ms`로 나눠 볼 수 있습니다. Pi의 `[CLUSTER_H264_RGB_BACKEND]`에는 사용한 변환 방식과 확인 가능한 PyAV 버전이 기록됩니다.
 
 ### 2026-10-17 H.264 프레임·복구 보완
 

@@ -85,16 +85,29 @@ def _arrival_metrics(stats):
           "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"])}
 
 
+def _rgb_worker_metrics(stats):
+  count = stats["rgb_worker_count"]
+  if not count:
+    return {}
+  return {"rgb_dispatch_wait_avg_ms": stats["rgb_dispatch_wait"] * 1000 / count,
+          "rgb_worker_avg_ms": stats["rgb_worker"] * 1000 / count,
+          "rgb_resume_wait_avg_ms": stats["rgb_resume_wait"] * 1000 / count}
+
+
 def _make_rgb_converter():
   try:
+    import av
     from av import VideoFrame
     from av.video.reformatter import VideoReformatter
   except ImportError:
+    LOG.info("[CLUSTER_H264_RGB_BACKEND] backend=frame_to_ndarray")
     return lambda frame: frame.to_ndarray(format="rgb24")
 
   # One conversion runs at a time on this track. Keep the scaling context
   # across frames so PyAV can reuse it when the format and dimensions match.
   reformatter = VideoReformatter()
+  version = getattr(av, "__version__", None)
+  LOG.info("[CLUSTER_H264_RGB_BACKEND] backend=cached_reformatter | pyav=%r", version[:32] if isinstance(version, str) else "unknown")
 
   def convert(frame):
     if isinstance(frame, VideoFrame):
@@ -258,6 +271,7 @@ class H264Receiver:
   @staticmethod
   def _empty_stats():
     keys = ["render_count", "render", "display", "queue_count", "queue", "convert_count", "convert", "gap", "camera_gap",
+            "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait",
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
             "decoded_intervals", "decoded_gap", "rgb_intervals", "rgb_gap", "rgb_burst_frames", "rgb_catchup_dequeued",
@@ -302,7 +316,7 @@ class H264Receiver:
         self.done = True
         self.condition.notify_all()
 
-  def publish_rgb(self, rgb, received_at=None, convert_elapsed=0.0):
+  def publish_rgb(self, rgb, received_at=None, convert_elapsed=0.0, *, convert_timing=None):
     published_at = time.monotonic()
     received_at = published_at if received_at is None else received_at
     with self.condition:
@@ -328,6 +342,12 @@ class H264Receiver:
       self.last_video_at = received_at
       self._stats["convert_count"] += 1
       self._stats["convert"] += convert_elapsed
+      if convert_timing is not None:
+        dispatch_wait, worker_elapsed, resume_wait = convert_timing
+        self._stats["rgb_worker_count"] += 1
+        self._stats["rgb_dispatch_wait"] += dispatch_wait
+        self._stats["rgb_worker"] += worker_elapsed
+        self._stats["rgb_resume_wait"] += resume_wait
       self.condition.notify_all()
 
   def record_pending_replacement(self):
@@ -481,16 +501,24 @@ class H264Receiver:
     async def convert_latest():
       nonlocal pending
       convert_rgb = _make_rgb_converter()
+
+      def convert_in_worker(frame):
+        worker_started = time.monotonic()
+        rgb = convert_rgb(frame)
+        return rgb, worker_started, time.monotonic()
+
       while not self.closing:
         await ready.wait()
         ready.clear()
         frame, decoded_at = pending
         pending = None
         started = time.monotonic()
-        rgb = await asyncio.to_thread(convert_rgb, frame)
+        rgb, worker_started, worker_finished = await asyncio.to_thread(convert_in_worker, frame)
+        finished = time.monotonic()
         # One conversion is in flight, and the replacement slot stays bounded.
         # Include conversion time in video age instead of refreshing its clock.
-        self.publish_rgb(rgb, received_at=decoded_at, convert_elapsed=time.monotonic() - started)
+        self.publish_rgb(rgb, received_at=decoded_at, convert_elapsed=finished - started,
+                         convert_timing=(worker_started - started, worker_finished - worker_started, finished - worker_finished))
 
     tasks = [asyncio.create_task(receive_decoded()), asyncio.create_task(convert_latest())]
     try:
@@ -683,6 +711,7 @@ class H264Receiver:
           "state_age_ms": None if self.last_state_at is None else max(0, now - self.last_state_at) * 1000,
           "video_stale": video_stale,
           "state_stale": self.last_state_at is None or now - self.last_state_at >= 0.5,
+          **_rgb_worker_metrics(stats),
           **_loop_metrics(stats),
           **_arrival_metrics(stats),
           **udp,
@@ -714,6 +743,7 @@ class H264Receiver:
                           for name, value in _loop_metrics(logged_stats).items())
         stages += "".join(f" | {name}={value:.2f}" if value is not None else f" | {name}=none"
                           for name, value in _arrival_metrics(logged_stats).items())
+        stages += "".join(f" | {name}={value:.2f}" for name, value in _rgb_worker_metrics(logged_stats).items())
         udp_window = {**udp, "udp_drops_delta": logged_udp_drops if logged_udp_complete else None,
                       "udp_rmem_peak_bytes": logged_udp_peak}
         stages += "".join(f" | {name}={value}" if value is not None else f" | {name}=none"

@@ -28,13 +28,15 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources
 HELLO_DATA = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 480, "fps": 20}
 
 
-def test_rgb_converter_reuses_context_and_preserves_rgb_pixels(monkeypatch):
+def test_rgb_converter_reuses_context_and_preserves_rgb_pixels(monkeypatch, caplog):
   av = pytest.importorskip("av")
   reformatter_module = pytest.importorskip("av.video.reformatter")
   reformatter = Mock(wraps=reformatter_module.VideoReformatter())
   factory = Mock(return_value=reformatter)
   monkeypatch.setattr(reformatter_module, "VideoReformatter", factory)
-  convert = h264_receiver._make_rgb_converter()
+  with caplog.at_level(logging.INFO, logger=h264_receiver.LOG.name):
+    convert = h264_receiver._make_rgb_converter()
+  assert "[CLUSTER_H264_RGB_BACKEND] backend=cached_reformatter" in caplog.text
   random = np.random.default_rng(30)
   formats = [(32, 24, "yuv420p"), (32, 24, "yuv420p"), (48, 26, "nv12"), (32, 24, "yuvj420p")]
   for index, (width, height, pixel_format) in enumerate(formats):
@@ -49,7 +51,7 @@ def test_rgb_converter_reuses_context_and_preserves_rgb_pixels(monkeypatch):
 
 
 @pytest.mark.parametrize("legacy_av", [False, True])
-def test_rgb_converter_handles_non_av_frames_and_missing_optional_reformatter(monkeypatch, legacy_av):
+def test_rgb_converter_handles_non_av_frames_and_missing_optional_reformatter(monkeypatch, caplog, legacy_av):
   if legacy_av:
     real_import = builtins.__import__
 
@@ -60,7 +62,10 @@ def test_rgb_converter_handles_non_av_frames_and_missing_optional_reformatter(mo
 
     monkeypatch.setattr(builtins, "__import__", legacy_import)
   frame = SimpleNamespace(to_ndarray=Mock(return_value="rgb"))
-  assert h264_receiver._make_rgb_converter()(frame) == "rgb"
+  with caplog.at_level(logging.INFO, logger=h264_receiver.LOG.name):
+    assert h264_receiver._make_rgb_converter()(frame) == "rgb"
+  if legacy_av:
+    assert "[CLUSTER_H264_RGB_BACKEND] backend=frame_to_ndarray" in caplog.text
   frame.to_ndarray.assert_called_once_with(format="rgb24")
 
 
@@ -337,6 +342,9 @@ def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_fra
     assert feedback["display_avg_ms"] == pytest.approx(10.0)
     assert feedback["queue_wait_avg_ms"] == pytest.approx(40.0)
     assert feedback["rgb_convert_avg_ms"] >= 0
+    conversion = next(item for item in feedbacks if "rgb_worker_avg_ms" in item)
+    assert conversion["rgb_convert_avg_ms"] == pytest.approx(
+      conversion["rgb_dispatch_wait_avg_ms"] + conversion["rgb_worker_avg_ms"] + conversion["rgb_resume_wait_avg_ms"])
     assert feedback["camera_display_fps"] > 0
     assert not feedback["video_stale"] and not feedback["state_stale"]
     assert feedback["decoder_backend"] == "aiortc_pyav_software"
@@ -1601,7 +1609,7 @@ def test_decoded_burst_converts_only_the_latest_pending_picture_and_keeps_contro
   asyncio.run(run())
 
 
-def test_video_freshness_includes_rgb_conversion_time(monkeypatch):
+def test_video_freshness_and_rgb_timing_include_worker_scheduling(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   clock = [10.0]
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
@@ -1609,6 +1617,14 @@ def test_video_freshness_includes_rgb_conversion_time(monkeypatch):
   def convert(**_kwargs):
     clock[0] = 10.05
     return "RGB pixels"
+
+  async def run_worker(converter, frame):
+    clock[0] = 10.01
+    result = converter(frame)
+    clock[0] = 10.07
+    return result
+
+  monkeypatch.setattr(h264_receiver.asyncio, "to_thread", run_worker)
 
   async def run():
     receiver.stop_event = asyncio.Event()
@@ -1628,7 +1644,10 @@ def test_video_freshness_includes_rgb_conversion_time(monkeypatch):
           break
         await asyncio.sleep(0.001)
       assert receiver.latest_rgb == ("RGB pixels", 10.0)
-      assert receiver._stats["convert"] == pytest.approx(0.05)
+      assert receiver._stats["convert"] == pytest.approx(0.07)
+      assert h264_receiver._rgb_worker_metrics(receiver._stats) == pytest.approx({
+        "rgb_dispatch_wait_avg_ms": 10, "rgb_worker_avg_ms": 40, "rgb_resume_wait_avg_ms": 20,
+      })
     finally:
       task.cancel()
       with pytest.raises(asyncio.CancelledError):
