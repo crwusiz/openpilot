@@ -213,7 +213,7 @@ def cancel_teardown(state: ServerState):
     state.teardown = None
 
 
-def schedule_teardown(state: ServerState):
+def schedule_teardown(state: ServerState, delay: float = 5.0):
   cancel_teardown(state)
 
   def clear():
@@ -224,8 +224,7 @@ def schedule_teardown(state: ServerState):
     elif not state.streams:
       Params().put_bool("IsLiveStreaming", False)
 
-  # if nothing connects for 5 seconds, tear down livestreaming processes
-  state.teardown = asyncio.get_running_loop().call_later(5.0, clear)
+  state.teardown = asyncio.get_running_loop().call_later(delay, clear)
 
 
 def _json_response(obj: Any, status: int = 200) -> tuple[int, bytes, str]:
@@ -464,7 +463,8 @@ def webrtcd_thread(host: str, port: int):
   server = WebrtcdHTTPServer((host, port), WebrtcdHandler)
   server.state = state
   server.loop = loop
-  loop.call_soon(schedule_teardown, state)
+  # Athena's session can end before its first stream request reaches webrtcd.
+  loop.call_soon(schedule_teardown, state, 30.0)
 
   # serve HTTP on a daemon thread so the asyncio loop can own the main thread
   http_thread = threading.Thread(target=server.serve_forever, name="webrtcd-http", daemon=True)

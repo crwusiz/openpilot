@@ -116,12 +116,13 @@ class TestWebrtcIdleLifecycle(unittest.IsolatedAsyncioTestCase):
     api = load_lifecycle(loop, self.params)
     api.webrtcd_thread('127.0.0.1', 5001)
     self.assertEqual(len(self.timer_loop.timers), 1)
+    self.assertEqual(self.timer_loop.timers[0].delay, 30.0)
     self.timer_loop.timers[0].fire()
     self.params.put_bool.assert_called_once_with('IsLiveStreaming', False)
     api.WebrtcdHTTPServer.assert_called_once_with(('127.0.0.1', 5001), api.WebrtcdHandler)
 
   async def test_successful_negotiation_cancels_idle_timer_and_preserves_session(self):
-    self.api.schedule_teardown(self.state)
+    self.api.schedule_teardown(self.state, 30.0)
     initial_timer = self.state.teardown
     status, raw, _ = await self.request()
     initial_timer.fire()
