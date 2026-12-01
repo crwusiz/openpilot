@@ -32,6 +32,7 @@ enum SpiError {
   NACK = -2,
   ACK_TIMEOUT = -3,
   SILENT = -4,
+  SENDCAN_EXPIRED = -5,
 };
 
 const unsigned int SPI_MIN_TIMEOUT = 100; // milliseconds
@@ -147,9 +148,9 @@ int PandaSpiHandle::control_read(uint8_t request, uint16_t param1, uint16_t para
   return spi_transfer_retry(0, (uint8_t *) &packet, sizeof(packet), data, length, timeout);
 }
 
-int PandaSpiHandle::bulk_write(unsigned char endpoint, unsigned char* data, int length, unsigned int timeout) {
+int PandaSpiHandle::bulk_write(unsigned char endpoint, unsigned char* data, int length, unsigned int timeout, uint64_t send_deadline_ns) {
   for (int pos = 0; pos < length; pos += SPI_XFER_SIZE) {
-    int ret = spi_transfer_retry(endpoint, data + pos, std::min(SPI_XFER_SIZE, length - pos), NULL, 0, timeout);
+    int ret = spi_transfer_retry(endpoint, data + pos, std::min(SPI_XFER_SIZE, length - pos), NULL, 0, timeout, send_deadline_ns);
     if (ret < 0) {
       return ret;
     }
@@ -222,7 +223,8 @@ static bool check_crc(const uint8_t *data, uint32_t len) {
 }
 
 
-int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len, unsigned int timeout) {
+int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
+                                      unsigned int timeout, uint64_t send_deadline_ns) {
   // timeout of 0 means forever
   const double deadline = (timeout == 0) ? INFINITY : millis_since_boot() + std::max(timeout, SPI_MIN_TIMEOUT);
 
@@ -230,15 +232,20 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
   uint32_t id = random_id();
   int ret;
   int nack_count = 0;
+  // After an uncertain response, retry the same ID so Panda can return its
+  // cached result. A valid matching NACK means this ID was not admitted.
+  bool new_request = true;
   while (true) {
-    ret = spi_transfer(endpoint, id, tx_data, tx_len, rx_data, max_rx_len, deadline);
-    if (ret >= 0) {
+    ret = spi_transfer(endpoint, id, tx_data, tx_len, rx_data, max_rx_len, deadline, new_request ? send_deadline_ns : 0);
+    if (ret >= 0 || ret == SpiError::SENDCAN_EXPIRED) {
       break;
     }
 
-    if (ret == SpiError::NACK) {
+    new_request = ret == SpiError::NACK;
+    if (new_request) {
       // the panda NACKs while its CAN TX buffers are full. that's not a comms
-      // failure, so keep trying regardless of the timeout, without busy waiting.
+      // failure, so retry without busy waiting. CAN admission still has its
+      // separate deadline when the next SPI request starts.
       // a new id, since the panda would answer the same id with the same NACK
       id = random_id();
       nack_count += 1;
@@ -257,7 +264,9 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
     std::this_thread::yield();
   }
 
-  if (ret < 0) {
+  if (ret == SpiError::SENDCAN_EXPIRED) {
+    LOGW("SPI: CAN send expired before admission | nacks=%d", nack_count);
+  } else if (ret < 0) {
     SPILOG(LOGE, "SPI: transfer failed with %d", ret);
   }
   return ret;
@@ -297,7 +306,8 @@ int PandaSpiHandle::lltransfer(spi_ioc_transfer &t) {
 // One request and its response. Resends until the panda got the request and we got its response,
 // or the deadline. Every transfer either sees all of what the panda queued from its first byte, or
 // nothing it can mistake for a response. Returns the response length, or a negative SpiError
-int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len, double deadline) {
+int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
+                                double deadline, uint64_t send_deadline_ns) {
   static const auto poll = [] {
     std::array<uint8_t, SPI_BUF_SIZE> p;
     p.fill(SPI_POLL);
@@ -305,6 +315,10 @@ int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data
   }();
 
   LockEx lock(spi_fd, hw_lock);
+  // Lock and NACK backoff can consume the remaining lifetime of a CAN event.
+  if (send_deadline_ns != 0 && nanos_since_boot() >= send_deadline_ns) {
+    return SpiError::SENDCAN_EXPIRED;
+  }
 
   // the response is always read in one transfer of rx_len
   const uint32_t rx_len = sizeof(spi_resp_header) + max_rx_len + SPI_CRC_SIZE;

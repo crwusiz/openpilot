@@ -50,6 +50,7 @@ Panda *connect(std::string serial) {
 void can_send_thread(Panda *panda, bool fake_send) {
   util::set_thread_name("pandad_can_send");
 
+  constexpr uint64_t sendcan_max_age_ns = 1'000'000'000ULL;
   AlignedBuffer aligned_buf;
   std::unique_ptr<SubSocket> subscriber(SubSocket::create("sendcan", false, services.at("sendcan").queue_size));
   assert(subscriber != NULL);
@@ -65,11 +66,13 @@ void can_send_thread(Panda *panda, bool fake_send) {
     capnp::FlatArrayMessageReader cmsg(aligned_buf.align(msg.get()));
     cereal::Event::Reader event = cmsg.getRoot<cereal::Event>();
 
-    // Don't send if older than 1 second
-    if ((nanos_since_boot() - event.getLogMonoTime() < 1e9) && !fake_send) {
-      panda->can_send(event.getSendcan());
+    const uint64_t published_ns = event.getLogMonoTime();
+    const uint64_t now_ns = nanos_since_boot();
+    // Use the same absolute deadline for every SPI chunk of this event.
+    if (!fake_send && published_ns <= now_ns && now_ns - published_ns < sendcan_max_age_ns) {
+      panda->can_send(event.getSendcan(), published_ns + sendcan_max_age_ns);
     } else {
-      LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, nanos_since_boot(), event.getLogMonoTime());
+      LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, now_ns, published_ns);
     }
   }
 }

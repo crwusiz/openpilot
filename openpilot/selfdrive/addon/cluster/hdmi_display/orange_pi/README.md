@@ -133,7 +133,7 @@ bash scripts/pi_update.sh
 | C4 `[CLUSTER_H264_BITRATE]` | 비트레이트 조정 이유. TCP 상태 전송이 250ms 이상 밀렸을 때 C4 영상 송신 실패가 250ms 이상 지속되면 `video_tcp_backpressure`, Pi 영상 정체 보고가 최근에 들어왔으면 `receiver_tcp_backpressure`로 하향을 판단합니다. Pi 정체 보고와 TCP 쓰기 대기가 겹치면 500ms 정기 점검을 기다리지 않고 평가합니다. Pi가 영상 정체를 보고하면 비트레이트 상향에 필요한 연속 정상 구간을 다시 집계합니다. |
 | Pi `[CLUSTER_H264_RX_PERF]`, C4 `[CLUSTER_H264_PI_PERF]` | `display_fps`, RGB 변환·합성·출력 시간, 큐 대기·최대 표시 간격, 영상·상태 stale. `rgb_catchup_dequeued`는 GPU가 바로 그릴 수 있어 추가로 꺼낸 디코딩 후 30ms 이내 RGB 프레임 수입니다. 카메라 표시 간격 집계는 주차 화면과 화면 끄기 구간에서 끊습니다. |
 | Pi `[CLUSTER_H264_RECOVERY_REQUEST]`, C4 `[CLUSTER_H264_PI_PERF]`의 복구 보고 | 요청 이유와 마지막 디코딩·RGB 준비 후 경과 시간. `latest_rtp_age_ms`는 Pi가 복구를 요청할 때 WebRTC 영상 수신기에 마지막 RTP 패킷이 들어온 지 얼마나 지났는지 나타냅니다. 재전송 패킷도 반영될 수 있으므로 디코딩 공백과 함께 봅니다. 값은 수신기에서 관측할 수 있을 때 기록합니다. Pi는 마지막 디코딩 후 350ms가 되는 시각에 IDR 조건을 확인하고, 상태 수신도 2초 이상 중단되면 요청을 보류합니다. |
-| C4 `[CLUSTER_RESOURCE_PERF]`, `[CLUSTER_LOAD_GUARD]`, `[CLUSTER_INPUT_DIAG]` | CPU·RSS, 모델·위치 입력 age, 통신 경고, 부하 보호와 복구 |
+| C4 `[CLUSTER_RESOURCE_PERF]`, `[CLUSTER_LOAD_GUARD]`, `[CLUSTER_INPUT_DIAG]` | CPU·RSS, 모델·위치 입력 age, 통신 경고, 부하 보호와 복구. `pandaTxPressure`에는 Panda CAN 송신 버퍼 초과 증가량, 컨트롤러별 수신·포워딩 시도·송신 FIFO 제출량, 인터럽트 부하가 기록됩니다. 컨트롤러 번호는 하네스 방향에 따라 논리 버스 번호와 달라질 수 있습니다. |
 | Pi `[CLUSTER_PI_RESOURCE_PERF]` | CPU·RSS·스레드·온도·주파수·팬 PWM |
 
 각 단계는 겹쳐 실행되므로 소요 시간을 단순 합산해 FPS를 계산하지 않습니다. C4 소스 age와 Pi 수신 후 age는 각 기기의 로컬 시계 기준이며 촬영부터 HDMI 표시까지의 종단 지연 측정값이 아닙니다.

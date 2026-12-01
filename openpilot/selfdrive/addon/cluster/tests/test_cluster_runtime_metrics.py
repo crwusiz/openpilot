@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
+from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics, read_process_resources
 
 
@@ -97,6 +98,73 @@ def test_health_latches_actual_comm_issue_and_alert_before_render_samples(cluste
   assert events[1]['not_alive'] == ['modelV2', 'deviceMotion'] and events[1]['process'] == 1200
   assert events[2]['alert_type'] == ''
   assert state.models.get_health_data()['diagnostic_events'] == ()
+
+
+def _panda_state(overflow, forward, transmit, *, panda_type=10, harness=1, uptime=60):
+  def controller(**fields):
+    return SimpleNamespace(totalRxCnt=0, totalTxLostCnt=0, totalErrorCnt=0, canCoreResetCnt=0,
+                           busOff=False, **fields)
+
+  return SimpleNamespace(pandaType=panda_type, harnessStatus=harness, uptime=uptime, txBufferOverflow=overflow, interruptLoad=0.93,
+                         canState0=controller(totalFwdCnt=forward, totalTxCnt=0),
+                         canState1=controller(totalFwdCnt=0, totalTxCnt=0),
+                         canState2=controller(totalFwdCnt=0, totalTxCnt=transmit))
+
+
+def _observe_panda(state, panda, elapsed=0.0, valid=True):
+  state.clock.now += elapsed
+  state.updated['pandaStates'] = True
+  state.models.sm.valid['pandaStates'] = valid
+  state.messages['pandaStates'] = [] if panda is None else [panda]
+  state.models._update_health_data()
+  return state.models.get_health_data()
+
+
+def test_health_logs_first_panda_tx_overflow_and_retains_throttled_deltas(cluster_models):
+  assert 'pandaStates' in cluster_models.models.sm.services
+  assert not _observe_panda(cluster_models, _panda_state(7062, 10000, 9000))['diagnostic_events']
+  first = _observe_panda(cluster_models, _panda_state(7144, 10250, 9168), 0.25)
+  event, = first['diagnostic_events']
+  assert event['event'] == 'pandaTxPressure'
+  assert event['mono'] == 100.25 and event['interval_ms'] == 250
+  assert event['tx_buffer_overflow'] == 7144 and event['tx_buffer_overflow_delta'] == 82
+  assert event['controllers'][0]['fwd_attempts'] == 250
+  assert event['controllers'][2]['tx_fifo'] == 168 and event['controllers'][2]['controller'] == 2
+  assert event['harness'] == 1 and event['interrupt_load_pct'] == 93.0
+  assert ClusterHealthGuard().update(first, 100.25) is None
+
+  assert not _observe_panda(cluster_models, _panda_state(7164, 10400, 9298), 0.25)['diagnostic_events']
+  assert not _observe_panda(cluster_models, _panda_state(7174, 10550, 9438), 0.25)['diagnostic_events']
+  later = _observe_panda(cluster_models, _panda_state(7174, 10600, 9488), 0.5)
+  event, = later['diagnostic_events']
+  assert event['interval_ms'] == 1000 and event['tx_buffer_overflow_delta'] == 30
+  assert event['controllers'][0]['fwd_attempts'] == 350 and event['controllers'][2]['tx_fifo'] == 320
+  assert not _observe_panda(cluster_models, _panda_state(7174, 10610, 9498), 1.0)['diagnostic_events']
+
+
+@pytest.mark.parametrize('interrupted, valid', [
+  (_panda_state(102, 210, 108), False),
+  (None, True),
+  (_panda_state(102, 210, 108, panda_type=0), True),
+  (_panda_state(102, 210, 108, panda_type=9), True),
+  (_panda_state(102, 210, 108, harness=2), True),
+  (_panda_state(102, 210, 108, uptime=0), True),
+  (_panda_state(102, 0, 108), True),
+  (_panda_state(0, 210, 108), True),
+])
+def test_health_does_not_report_panda_overflow_across_invalid_or_reset_samples(cluster_models, interrupted, valid):
+  assert not _observe_panda(cluster_models, _panda_state(100, 200, 100))['diagnostic_events']
+  assert not _observe_panda(cluster_models, interrupted, 0.25, valid)['diagnostic_events']
+
+
+def test_health_discards_pending_panda_deltas_after_restart(cluster_models):
+  _observe_panda(cluster_models, _panda_state(100, 200, 100))
+  assert _observe_panda(cluster_models, _panda_state(120, 300, 180), 0.25)['diagnostic_events']
+  assert not _observe_panda(cluster_models, _panda_state(140, 400, 260), 0.25)['diagnostic_events']
+  assert not _observe_panda(cluster_models, _panda_state(0, 0, 0, uptime=0), 0.25)['diagnostic_events']
+  assert not _observe_panda(cluster_models, _panda_state(0, 300, 300, uptime=1), 0.5)['diagnostic_events']
+  event, = _observe_panda(cluster_models, _panda_state(10, 400, 390, uptime=1), 0.25)['diagnostic_events']
+  assert event['interval_ms'] == 250 and event['tx_buffer_overflow_delta'] == 10
 
 
 def test_manager_pid_changes_are_recorded_once_and_comm_issue_queue_is_bounded(cluster_models):

@@ -73,7 +73,7 @@ public:
   void set_power_saving(bool power_saving);
   void send_heartbeat(bool engaged);
   void set_can_fd_auto(uint16_t bus, bool enabled);
-  void can_send(const capnp::List<cereal::CanData>::Reader &can_data_list);
+  void can_send(const capnp::List<cereal::CanData>::Reader &can_data_list, uint64_t send_deadline_ns);
   bool can_receive(std::vector<can_frame>& out_vec);
   void can_reset_communications();
 

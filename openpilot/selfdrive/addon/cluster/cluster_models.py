@@ -33,6 +33,11 @@ RENDER_SERVICES = frozenset({
   'narrowRoadCameraState', 'extrinsicsCalibration', 'gpsLocationExternal',
   'naviData', 'longitudinalPlan', 'modelV2', 'radarState',
 })
+PANDA_CAN_COUNTER_FIELDS = (
+  ('rx', 'totalRxCnt'), ('fwd_attempts', 'totalFwdCnt'), ('tx_fifo', 'totalTxCnt'),
+  ('tx_lost', 'totalTxLostCnt'), ('errors', 'totalErrorCnt'), ('core_resets', 'canCoreResetCnt'),
+)
+PANDA_TX_DIAG_INTERVAL_S = 1.0
 
 
 def _enum_value(value):
@@ -83,7 +88,7 @@ class ClusterModels:
       'carParams', 'deviceState', 'gpsLocationExternal', 'gpsLocation', 'naviData',
       'longitudinalPlan', 'vehicleParameters', 'extrinsicsCalibration',
       'narrowRoadCameraState', 'radarState', 'deviceMotion',
-      'managerState', 'errorLogMessage',
+      'managerState', 'errorLogMessage', 'pandaStates',
     ])
 
     self.v_ego = 0.0  # m/s 단위 속도
@@ -152,6 +157,8 @@ class ClusterModels:
     self._health_received_at = dict.fromkeys(HEALTH_AGE_SERVICES)
     self._diagnostic_events = deque(maxlen=16)
     self._manager_snapshot = None
+    self._panda_tx_latest = self._panda_tx_start = None
+    self._panda_tx_reported_at = -math.inf
     self.conv = UnitConverter()
 
     try:
@@ -456,6 +463,9 @@ class ClusterModels:
         event['mono'] = received_at
         self._diagnostic_events.append(event)
 
+    if self.sm.updated.get('pandaStates', False):
+      self._update_panda_tx_diagnostics(received_at)
+
     if self.sm.updated.get('managerState', False):
       selected = []
       for process in self.sm['managerState'].processes:
@@ -505,6 +515,55 @@ class ClusterModels:
       health["device_memory_pct"] = _finite_number(getattr(device, 'memoryUsagePercent', None))
       thermal = getattr(device, 'thermalStatus', None)
       health["thermal_status"] = str(thermal) if thermal is not None else None
+
+  def _update_panda_tx_diagnostics(self, now):
+    # Compare the C4 Panda's existing health messages; no additional hardware
+    # transactions or change to driving/display decisions is needed.
+    states = self.sm['pandaStates'] if self.sm.valid['pandaStates'] else ()
+    if len(states) != 1 or not _enum_value(states[0].pandaType):
+      self._panda_tx_latest = self._panda_tx_start = None
+      return
+
+    panda = states[0]
+    can_states = (panda.canState0, panda.canState1, panda.canState2)
+    current = {
+      'mono': now,
+      'identity': (_enum_value(panda.pandaType), _enum_value(panda.harnessStatus)),
+      'uptime': int(panda.uptime),
+      'overflow': int(panda.txBufferOverflow),
+      'controllers': [{name: int(getattr(controller, field)) for name, field in PANDA_CAN_COUNTER_FIELDS}
+                      for controller in can_states],
+    }
+    previous, self._panda_tx_latest = self._panda_tx_latest, current
+    if (previous is None or previous['identity'] != current['identity'] or previous['uptime'] > current['uptime']
+        or previous['overflow'] > current['overflow'] or previous['mono'] >= now
+        or any(value < before[name] for before, after in zip(previous['controllers'], current['controllers'], strict=True)
+               for name, value in after.items())):
+      self._panda_tx_start = None
+      return
+
+    if current['overflow'] > previous['overflow'] and self._panda_tx_start is None:
+      self._panda_tx_start = previous
+    start = self._panda_tx_start
+    if start is None or now - self._panda_tx_reported_at < PANDA_TX_DIAG_INTERVAL_S:
+      return
+
+    # Panda publishes counts per FDCAN controller. Orientation can swap bus
+    # 0 and 2, so keep the controller index and harness status explicit.
+    controllers = []
+    for index, (before, after) in enumerate(zip(start['controllers'], current['controllers'], strict=True)):
+      controllers.append({'controller': index, 'bus_off': bool(can_states[index].busOff),
+                          **{name: value - before[name] for name, value in after.items()}})
+    panda_type, harness = current['identity']
+    interrupt_load = _finite_number(panda.interruptLoad)
+    self._diagnostic_events.append({
+      'event': 'pandaTxPressure', 'mono': now, 'interval_ms': round((now - start['mono']) * 1000, 1),
+      'panda_type': panda_type, 'harness': harness, 'tx_buffer_overflow': current['overflow'],
+      'tx_buffer_overflow_delta': current['overflow'] - start['overflow'], 'controllers': controllers,
+      'interrupt_load_pct': round(interrupt_load * 100, 1) if interrupt_load is not None else None,
+    })
+    self._panda_tx_reported_at = now
+    self._panda_tx_start = None
 
   def get_health_data(self):
     """Snapshot health and consume latched diagnostics without changing inputs."""
