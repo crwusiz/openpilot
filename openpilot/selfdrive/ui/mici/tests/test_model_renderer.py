@@ -60,11 +60,14 @@ class TestModelRendererUpdates(unittest.TestCase):
       renderer._lead_vehicles = leads
     else:
       renderer._lead_bars = leads
+      renderer._status = Mock(weight=Mock(return_value=0.0))
+      renderer._available_filter = model_renderer.FirstOrderFilter(0.0, 0.1, 1 / model_renderer.gui_app.target_fps)
     renderer._lead_info = [renderer_module.LeadInfo(), renderer_module.LeadInfo()]
     renderer._stop_point = renderer_module.StopPoint()
     renderer._rect = rl.Rectangle(20, 30, 100, 100)
     renderer._path = SimpleNamespace(raw_points=np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32))
     renderer._get_lead_bar = Mock(return_value=np.array([[0, 0], [0, 5], [5, 5], [5, 0]], dtype=np.float32))
+    renderer._transform_dirty = False
     return renderer
 
   def make_sm(self, lead_present=False):
@@ -78,17 +81,19 @@ class TestModelRendererUpdates(unittest.TestCase):
     }
     return type('SubMaster', (dict,), {'updated': {'modelV2': True}})(sm)
 
-  def test_cluster_connection_hides_lane_lines_path_and_lead_indicator_until_disconnected(self):
-    renderer = self.make_renderer(longitudinal_control=True)
-    renderer._transform_dirty = False
+  def make_render_state(self):
     sm = self.make_sm(lead_present=True)
     sm['extrinsicsCalibration'] = SimpleNamespace(height=[1.22])
     sm.updated.update(modelV2=False, radarState=False, carParams=False)
     sm.valid = {'radarState': True}
-    state = SimpleNamespace(sm=sm, cluster_connected=False, received_since_started=lambda _: True)
+    return SimpleNamespace(sm=sm, cluster_connected=False, received_since_started=lambda _: True)
+
+  def test_cluster_connection_hides_lane_lines_path_and_lead_indicator_until_disconnected(self):
+    renderer = self.make_renderer(longitudinal_control=True)
+    state = self.make_render_state()
 
     with (patch.object(model_renderer, 'ui_state', state),
-          patch.object(model_renderer.status_fade, 'weight', return_value=0.0),
+          patch.object(model_renderer, 'openpilot_available', return_value=True),
           patch.multiple(renderer, _draw_lane_lines=DEFAULT, _draw_path=DEFAULT,
                          _update_lead_bars=DEFAULT, _draw_lead_indicator=DEFAULT) as calls):
       for connected, draws in ((False, 1), (True, 1), (False, 2)):
@@ -99,14 +104,40 @@ class TestModelRendererUpdates(unittest.TestCase):
         self.assertEqual(calls['_update_lead_bars'].call_count, draws)
         self.assertEqual(calls['_draw_lead_indicator'].call_count, draws)
 
+  def test_path_and_leads_fade_with_availability_while_disengaged(self):
+    renderer = self.make_renderer(longitudinal_control=True)
+    renderer._status.weight.return_value = 1.0
+    with (patch.object(model_renderer, 'ui_state', self.make_render_state()),
+          patch.object(model_renderer, 'openpilot_available', return_value=False) as available,
+          patch.object(renderer, '_draw_path') as draw_path,
+          patch.object(renderer, '_draw_lead_indicator')):
+      renderer._render(renderer._rect)
+      draw_path.assert_not_called()
+      self.assertEqual(renderer._lead_bars[0].fade_filter.x, 0.0)
+
+      available.return_value = True
+      renderer._render(renderer._rect)
+      draw_path.assert_called_once()
+      self.assertGreater(renderer._lead_bars[0].fade_filter.x, 0.0)
+
+      available.return_value = False
+      for _ in range(120):
+        renderer._render(renderer._rect)
+      draw_path.reset_mock()
+      renderer._render(renderer._rect)
+      draw_path.assert_not_called()
+      self.assertLess(renderer._lead_bars[0].fade_filter.x, 1e-2)
+
   def test_planned_stop_is_updated_and_projected_without_lane_lines(self):
-    for renderer_module, update_method in ((big_renderer, '_update_leads'), (model_renderer, '_update_lead_bars')):
+    for renderer_module in (big_renderer, model_renderer):
       with self.subTest(renderer=renderer_module.__name__):
         renderer = self.make_renderer(longitudinal_control=True, renderer_module=renderer_module)
-        with (patch.object(big_renderer, 'ui_state', SimpleNamespace(status=UIStatus.ACTIVE)),
-              patch.object(model_renderer.status_fade, 'weight', return_value=0.0)):
+        with patch.object(big_renderer, 'ui_state', SimpleNamespace(status=UIStatus.ACTIVE)):
           for _ in range(120):
-            getattr(renderer, update_method)(self.make_sm())
+            if renderer_module is big_renderer:
+              renderer._update_leads(self.make_sm())
+            else:
+              renderer._update_lead_bars(self.make_sm(), available=True)
         self.assertAlmostEqual(renderer._stop_point.fade_filter.x, 0.8 if renderer_module is big_renderer else 1.0, places=2)
         self.assertEqual(renderer._stop_point.bar.shape, (4, 2))
         lane, distance, lateral_offset, *edges = renderer._get_lead_bar.call_args.args
@@ -148,9 +179,8 @@ class TestModelRendererUpdates(unittest.TestCase):
 
   def test_stock_longitudinal_keeps_radar_lead_labels_without_stop_bar(self):
     renderer = self.make_renderer(longitudinal_control=False)
-    with patch.object(model_renderer.status_fade, 'weight', return_value=0.0):
-      for _ in range(120):
-        renderer._update_lead_bars(self.make_sm(lead_present=True))
+    for _ in range(120):
+      renderer._update_lead_bars(self.make_sm(lead_present=True), available=True)
     self.assertGreater(renderer._lead_bars[0].fade_filter.x, 0.5)
     self.assertEqual(renderer._lead_info[0].d_rel, 30.0)
     self.assertEqual(renderer._lead_info[0].v_rel, -2.0)
@@ -159,6 +189,7 @@ class TestModelRendererUpdates(unittest.TestCase):
   def test_lane_and_road_edge_colors_match_big_ui_with_visibility_fade(self):
     renderer = model_renderer.ModelRenderer.__new__(model_renderer.ModelRenderer)
     renderer._rect = rl.Rectangle(20, 30, 100, 100)
+    renderer._status = Mock(weight=Mock(return_value=0.0))
     renderer._visible = 0.5
     points = np.array([[0, 0], [0, 5], [5, 5]], dtype=np.float32)
     renderer._lane_lines = [SimpleNamespace(projected_points=points) for _ in range(4)]
@@ -182,7 +213,7 @@ class TestModelRendererUpdates(unittest.TestCase):
     acceleration = Gradient((0, 1), (0, 0), [rl.Color(255, 0, 0, 80), rl.Color(0, 255, 0, 20)], [0.0, 1.0])
     empty = Gradient((0, 1), (0, 0), [], [])
     cases = (
-      (UIStatus.DISENGAGED, False, True, acceleration, False, (0, 0, 0, 90)),
+      (UIStatus.DISENGAGED, False, True, acceleration, False, (255, 255, 255, 90)),
       (UIStatus.STEERING, True, True, acceleration, True, (0, 100, 255, 200)),
       (UIStatus.READY, False, True, acceleration, True, (0, 100, 255, 200)),
       (UIStatus.READY, False, False, acceleration, True, (13, 248, 122, 102)),

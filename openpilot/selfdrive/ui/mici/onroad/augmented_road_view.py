@@ -7,7 +7,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import LEFT_COLUMN_SIZES, left_column_rect
 from openpilot.selfdrive.ui.mici.onroad.alert_renderer import AlertRenderer
 from openpilot.selfdrive.ui.mici.onroad.driver_state import DriverStateRenderer
-from openpilot.selfdrive.ui.mici.onroad.status import status_fade
+from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
@@ -184,6 +184,7 @@ class AugmentedRoadView(CameraView):
     self._long_indicator = LongIndicator()
     self._alert_renderer = AlertRenderer()
     self._driver_state_renderer = DriverStateRenderer(size=LEFT_COLUMN_SIZES[2], always_visible=True)
+    self._status = StatusFade(0.1)
     #self._confidence_ball = ConfidenceBall()
     self._offroad_label = UnifiedLabel("start the car", 46, FontWeight.DISPLAY,
                                        text_color=rl.WHITE,
@@ -304,7 +305,7 @@ class AugmentedRoadView(CameraView):
   def _render_side_icons(self):
     # DM shares the bottom left row with the wheel; longitudinal status sits in the right column.
     self._driver_state_renderer.set_should_draw(True)
-    self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else status_fade.weight(UIStatus.DISENGAGED))
+    self._driver_state_renderer.set_dimmed(1.0 if not ui_state.started else 0.0 if ui_state.always_on_dm else self._status.weight(UIStatus.DISENGAGED))
     self._driver_state_renderer.set_show_under_alerts(True)
     self._driver_state_renderer.render(left_column_rect(self._content_rect, 2))
     self._long_indicator.set_should_draw(ui_state.sm['selfdriveState'].alertSize == log.SelfdriveState.AlertSize.none)

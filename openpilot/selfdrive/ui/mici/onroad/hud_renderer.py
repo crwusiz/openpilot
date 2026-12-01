@@ -3,7 +3,7 @@ import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
 from openpilot.selfdrive import hud_render_support
-from openpilot.selfdrive.ui.mici.onroad.status import status_fade
+from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -75,7 +75,8 @@ class HudRenderer(Widget):
     self._traffic_green = gui_app.texture("icons/traffic_green.png", 77, 154)
     self._traffic_red = gui_app.texture("icons/traffic_red.png", 77, 154)
 
-    self._wheel_alpha_filter = FirstOrderFilter(0, 0.05, 1 / gui_app.target_fps)
+    self._wheel_alpha_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
+    self._status = StatusFade(0.1)
 
     self._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._set_speed_alpha = 0.0
@@ -320,7 +321,7 @@ class HudRenderer(Widget):
     cluster_connected = ui_state.cluster_connected
     visible = self._can_draw_top_icons and ui_state.status != UIStatus.DISENGAGED and not cluster_connected
     alpha = self._set_speed_alpha_filter.update(visible)
-    alpha = self._set_speed_alpha = 0.0 if cluster_connected else alpha * (1 - status_fade.weight(UIStatus.DISENGAGED))
+    alpha = self._set_speed_alpha = 0.0 if cluster_connected else alpha * (1 - self._status.weight(UIStatus.DISENGAGED))
     if alpha < 1e-2:
       return
 

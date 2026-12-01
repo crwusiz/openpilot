@@ -3,7 +3,7 @@ from openpilot.cereal import log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import RIGHT_ICON_CENTER_OFFSET
-from openpilot.selfdrive.ui.mici.onroad.status import status_fade
+from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
@@ -14,6 +14,7 @@ class LongIndicator(Widget):
     self._icons = [(self._texture(name, round(width * scale), round(height * scale)), y * scale)
                    for name, (width, height), y in hud_render_support.LONG_INDICATOR_ICONS]
     self._indicator_state = hud_render_support.LongIndicatorState(1 / gui_app.target_fps, FirstOrderFilter)
+    self._status = StatusFade(0.1)
     self._should_draw = False
 
   @staticmethod
@@ -32,7 +33,7 @@ class LongIndicator(Widget):
 
     personality = ui_state.sm['selfdriveState'].personality.raw if ui_state.started else ui_state.personality_param
     self.draw(rect.x + rect.width - RIGHT_ICON_CENTER_OFFSET, rect.y + rect.height / 2, personality + 1,
-              disengaged=status_fade.weight(UIStatus.DISENGAGED), visible=self._should_draw)
+              disengaged=self._status.weight(UIStatus.DISENGAGED), visible=self._should_draw)
 
   def draw(self, center_x: float, center_y: float, distance_level: int, *, disengaged: float, visible: bool = True) -> None:
     sm = ui_state.sm

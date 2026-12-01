@@ -6,7 +6,7 @@ from openpilot.selfdrive import model_render_support
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.selfdrive.ui.mici.onroad.status import status_fade
+from openpilot.selfdrive.ui.mici.onroad.status import StatusFade, openpilot_available
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, StopPoint as BaseStopPoint
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import draw_polygon
@@ -43,6 +43,8 @@ class ModelRenderer(BaseModelRenderer):
     super().__init__()
     self._lead_bars = [LeadVehicle(), LeadVehicle()]
     self._lead_info = [LeadInfo(), LeadInfo()]
+    self._status = StatusFade(0.1)
+    self._available_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
     self._visible = 0.0
 
   def _draw_offset(self) -> np.ndarray:
@@ -87,21 +89,21 @@ class ModelRenderer(BaseModelRenderer):
       self._update_model(lead_one, path_x_array)
       self._transform_dirty = False
 
-    # lane lines and path fade out while disengaged
-    self._visible = 1 - status_fade.weight(UIStatus.DISENGAGED)
+    available = openpilot_available()
+    self._visible = self._available_filter.update(available)
     if not ui_state.cluster_connected and self._visible > 1e-2:
       self._draw_lane_lines()
       self._draw_path()
 
     if render_lead_indicator and not ui_state.cluster_connected:
-      self._update_lead_bars(sm)
+      self._update_lead_bars(sm, available)
       self._draw_lead_indicator()
     else:
       self._lead_bars = [LeadVehicle(), LeadVehicle()]
       self._lead_info = [LeadInfo(), LeadInfo()]
       self._stop_point = self._STOP_POINT_TYPE()
 
-  def _update_lead_bars(self, sm):
+  def _update_lead_bars(self, sm, available: bool):
     plan = sm['longitudinalPlan']
     model_leads = plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e and len(sm['modelV2'].leadsV3) > 1
     if model_leads:
@@ -116,11 +118,8 @@ class ModelRenderer(BaseModelRenderer):
     if leads[0][0] and abs(leads[1][1] - leads[0][1]) < 3.0:
       leads[1] = (False, 0.0, 0.0)
 
-    ss, cs = sm['selfdriveState'], sm['carState']
-    # braking disengages without making openpilot unavailable
-    available = ss.enabled or ss.engageable or cs.brakePressed
     lane = self._path.raw_points
-    opacity = 0.8 - 0.4 * status_fade.weight(UIStatus.DISENGAGED)
+    opacity = 0.8 - 0.4 * self._status.weight(UIStatus.DISENGAGED)
     for i, (lead, (present, d_rel, y_rel)) in enumerate(zip(self._lead_bars, leads, strict=True)):
       visible = (available and present and 0.0 < d_rel < model_render_support.MAX_DRAW_DISTANCE
                  and len(lane) > 0 and len(self._path.raw_points) > 0)
@@ -148,13 +147,16 @@ class ModelRenderer(BaseModelRenderer):
 
   def _draw_lane_lines(self):
     """Draw white lane lines and red road edges, matching the big UI."""
+    alpha_scale = self._visible * (1 - self._status.weight(UIStatus.DISENGAGED))
+    if alpha_scale <= 1e-2:
+      return
     offset = self._draw_offset()
 
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
 
-      alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7) * self._visible
+      alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7) * alpha_scale
       color = colors_alpha(rl.WHITE, int(alpha * 255))
       draw_polygon(self._rect, lane_line.projected_points + offset, color)
 
@@ -162,7 +164,7 @@ class ModelRenderer(BaseModelRenderer):
       if road_edge.projected_points.size == 0:
         continue
 
-      alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0) * self._visible
+      alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0) * alpha_scale
       color = colors_alpha(Colors.RED, int(alpha * 255))
       draw_polygon(self._rect, road_edge.projected_points + offset, color)
 

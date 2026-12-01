@@ -2,6 +2,7 @@ import math
 import numpy as np
 import raylib_nb as rl
 
+SIDE_PANEL_WIDTH = 72
 RIGHT_ICON_CENTER_OFFSET = 46
 DIMMED_ICON_ALPHA = 0.32  # side panel icons while disengaged
 LEFT_ICON_SIZE = 50
