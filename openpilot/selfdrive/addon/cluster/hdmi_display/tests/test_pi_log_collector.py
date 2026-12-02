@@ -190,7 +190,36 @@ def test_transport_error_only_retries_port_22(state, error):
 
   assert collector.collect_pi_log(log, output, {}, runner)
   assert calls == ["9122", "22"]
-  assert "retrying port 22" in output.read_text(encoding="utf-8")
+  report = output.read_text(encoding="utf-8")
+  assert report.index(error.strip()) < report.index("retrying port 22") < report.index("Pi journal")
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_fallback_keeps_redacted_primary_error_if_second_attempt_is_interrupted_or_fails(state, interrupted):
+  log, output = state
+  password = "private-value"
+  primary = f"Connection reset by {password} port 9122"
+
+  def runner(command, _env, _timeout):
+    if command[command.index("-p") + 1] == "9122":
+      return collector.SSHResult(255, "", f"{primary}\nunrelated stderr\n")
+    if interrupted:
+      raise KeyboardInterrupt
+    return collector.SSHResult(255, "", f"ssh: connect to host {password} port 22: Connection timed out")
+
+  env = {"CLUSTER_PI_PASSWORD": password}
+  if interrupted:
+    with pytest.raises(KeyboardInterrupt):
+      collector.collect_pi_log(log, output, env, runner)
+  else:
+    assert not collector.collect_pi_log(log, output, env, runner)
+  report = output.read_text(encoding="utf-8")
+  assert password not in report and "unrelated stderr" not in report
+  assert report.count("Connection reset by <redacted> port 9122") == 1
+  if interrupted:
+    assert "retrying port 22" in report and "Collection status: collecting" in report
+  else:
+    assert "host <redacted> port 22: Connection timed out" in report and "Collection status: failed" in report
 
 
 @pytest.mark.parametrize("result", [

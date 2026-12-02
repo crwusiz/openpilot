@@ -31,8 +31,8 @@ def isolated_environment(monkeypatch):
   monkeypatch.setattr(budget, "flog", Mock())
 
 
-def report(sequence, fraction=0, ssrc=1):
-  return SimpleNamespace(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction)
+def report(sequence, fraction=0, ssrc=1, *, lost=0):
+  return SimpleNamespace(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction, packets_lost=lost)
 
 
 def test_five_second_tcp_stall_reduces_hardware_budget_before_reconnect_deadline():
@@ -101,6 +101,87 @@ def test_high_loss_reduces_immediately_and_cannot_repeat_on_one_cached_report():
     controller.sample(second, bad, 0)
   assert params.writes == [3_750_000]
   assert controller.healthy_since is None
+
+
+@pytest.mark.parametrize("loss_first", [True, False])
+def test_close_decoder_errors_and_low_fraction_rtcp_loss_reduce_once_in_either_order(loss_first):
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=30), 0)
+  controller.note_decoder_error(0.5, 21)
+  second_at = 2.5 if loss_first else 1.0
+  if loss_first:
+    controller.sample(1, report(400, lost=31), 0)
+  controller.note_decoder_error(second_at, 22)
+  controller.sample(3, report(400, lost=31), 0)
+  assert params.writes == [3_750_000]
+  assert controller.recovery_blocked == "decoder_rtcp_loss"
+
+  controller.sample(3.5, report(500, lost=32), 0)
+  controller.note_decoder_error(4, 22)  # Replay the previous counter at the new rate.
+  controller.note_decoder_error(5, 40)  # A jump is one observation.
+  controller.sample(5, report(800, lost=37), 0)
+  assert params.writes == [3_750_000]
+  assert controller.recovery_blocked == "decoder_error"
+  controller.note_decoder_error(6, 41)
+  controller.sample(6, report(900, lost=38), 0)
+  assert params.writes == [3_750_000, 2_812_500]
+
+
+@pytest.mark.parametrize("second", [2, 1, 0, -1, True, None, "3", 3.0, 1_000_000_001])
+def test_invalid_duplicate_or_regressed_decoder_total_cannot_make_an_error_pair(second):
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100), 0)
+  controller.note_decoder_error(0.5, 2)
+  controller.note_decoder_error(1, second)
+  controller.sample(1, report(200, lost=4), 0)
+  assert params.writes == [] and controller.decoder_error_total == 2
+
+
+@pytest.mark.parametrize("event", ["cached", "backwards", "flat", "decrease", "fraction_only", "invalid_loss",
+                                   "different_source", "stale_baseline", "stale_loss", "stale_errors", "errors_apart", "buffered"])
+def test_decoder_pair_requires_contemporaneous_forward_loss_on_its_own_media_source(event):
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=5), 0)
+  controller.note_decoder_error(0.1, 1)
+  if event == "stale_loss":
+    controller.sample(0.5, report(200, lost=6), 0)
+  second_at = {"errors_apart": 5.2, "stale_loss": 3.1, "stale_baseline": 3.1, "buffered": 0.11}.get(event, 1)
+  if event == "errors_apart":
+    controller.sample(4.5, report(150, lost=5), 0)
+  controller.note_decoder_error(second_at, 2)
+  timestamp = 3.2 if event == "stale_errors" else second_at
+  new_report = report({"cached": 100, "backwards": 90}.get(event, 300), ssrc=2 if event == "different_source" else 1,
+                      lost={"flat": 5, "decrease": 4, "stale_loss": 6, "invalid_loss": 1 << 23}.get(event, 7))
+  if event == "fraction_only":
+    del new_report.packets_lost
+  if event == "stale_errors":
+    controller.sample(2, report(200, lost=5), 0)
+  controller.sample(timestamp, new_report, 0)
+  assert not params.writes and not controller.disabled
+
+
+def test_other_pressure_consumes_decoder_pair_and_reconnect_resets_peer_counter():
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=5), 0)
+  controller.note_decoder_error(1.0, 10)
+  controller.note_decoder_error(1.5, 11)
+  controller.sample(1.5, report(200, lost=10), 1000, drain_age_s=1.2)
+  assert controller.recovery_blocked == "tcp_backpressure"
+  controller.sample(2, report(300, lost=11), 0)
+  controller.sample(3.5, report(400, lost=12), 0)
+  assert params.writes == [3_750_000]
+  controller.reset_connection()
+  controller.sample(10, report(100, lost=8), 0)
+  controller.note_decoder_error(10.5, 1)
+  controller.sample(11, report(200, lost=9), 0)
+  assert params.writes == [3_750_000]
+  controller.note_decoder_error(11.5, 2)
+  controller.sample(12, report(300, lost=10), 0)
+  assert params.writes == [3_750_000, 2_812_500]
 
 
 def test_moderate_loss_requires_two_new_reports_and_recovery_respects_ceiling():
@@ -502,10 +583,36 @@ def test_backoff_relaxes_only_after_the_raised_probe_has_thirty_healthy_seconds(
   controller.sample(96, report(96 * 400), 0)
   assert controller.recovery_wait_s == 20 and controller.probe_failures == 1
   assert controller.current == 4_187_500 and controller.probe_at == 96
-  _healthy(controller, 97, 117)
-  assert controller.current == 4_687_500  # Normal twenty-second increases have resumed.
-  _healthy(controller, 118, 138)
+  _healthy(controller, 97, 126)
+  assert controller.current == 4_187_500  # The new probe still needs its own validation.
+  _healthy(controller, 127, 158)
   assert controller.current == controller.ceiling == 5_000_000
+
+
+def test_single_decoder_error_interrupts_probe_validation_without_reducing_rate():
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(0, 40), 0)
+  _healthy(controller, 1, 41)
+  assert params.writes == [3_750_000, 4_250_000]  # No second increase after just 20s.
+  controller.note_decoder_error(42, 5)
+  _healthy(controller, 42, 74)
+  assert params.writes == [3_750_000, 4_250_000]
+  controller.note_decoder_error(75, 5)  # A duplicate cannot block validation.
+  _healthy(controller, 75, 75)
+  assert params.writes == [3_750_000, 4_250_000, 4_750_000]
+
+
+def test_missing_polls_cannot_count_as_healthy_time_at_the_raised_rate():
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(0, 40), 0)
+  _healthy(controller, 1, 28)
+  controller.sample(65, report(65 * 400), 0)
+  assert controller.healthy_since == 65
+  assert params.writes == [3_750_000, 4_250_000]
+  _healthy(controller, 66, 95)
+  assert params.writes == [3_750_000, 4_250_000, 4_750_000]
 
 
 @pytest.mark.parametrize("interrupt", ["loss", "degraded", "slow_drain", "no_report", "cached_report"])

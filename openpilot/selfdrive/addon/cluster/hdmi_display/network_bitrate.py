@@ -1,6 +1,7 @@
 """Reduce the existing livestream's load when the cluster link stays congested."""
 
 import os
+from collections import deque
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
@@ -16,6 +17,9 @@ REPORT_MAX_AGE = 3.0
 TCP_PRESSURE_SECONDS = 1.0
 VIDEO_TCP_PRESSURE_SECONDS = 0.25
 RECOVERY_DRAIN_LIMIT = 0.25
+DECODER_ERROR_MIN_INTERVAL = 0.25
+DECODER_ERROR_PAIR_SECONDS = 5.0
+DECODER_LOSS_OVERLAP_SECONDS = 2.0
 
 
 def default_bitrate():
@@ -60,6 +64,9 @@ class ClusterBitrateController:
 
   def reset_connection(self):
     self.last_report = self.report_at = self.healthy_since = None
+    self.decoder_error_total = 0
+    self.decoder_error_times = deque(maxlen=2)
+    self.last_packets_lost = self.loss_increased_at = None
     self.probe_at = None
     self.loss_samples = 0
     self.report_sequence_bits = None
@@ -67,6 +74,21 @@ class ClusterBitrateController:
     self.drain_age_s = 0.0
     self.send_pressure_age_s = 0.0
     self.recovery_blocked = "no_report"
+
+  def note_decoder_error(self, now, total):
+    # Pi sends a cumulative count. A jump counts as one observed event, and
+    # replaying a recovery request cannot manufacture a burst or delay probes.
+    if self.disabled or type(total) is not int or not self.decoder_error_total < total <= 1_000_000_000:
+      return
+    self.decoder_error_total = total
+    self.decoder_error_times.append(now)
+    self.healthy_since = None
+
+  def _clear_decoder_evidence(self):
+    # Keep the peer counter high-water mark. A delayed duplicate from the
+    # previous rate or media source must not be counted at the new one.
+    self.decoder_error_times.clear()
+    self.last_packets_lost = self.loss_increased_at = None
 
   def _disable(self, reason):
     self.disabled = True
@@ -92,13 +114,14 @@ class ClusterBitrateController:
     before, self.current = self.current, value
     if reason == "link_recovered":
       self.probe_at = now
-    elif reason in ("rtcp_loss", "tcp_backpressure", "video_tcp_backpressure", "receiver_tcp_backpressure") and value < before:
+    elif value < before:
       if self.probe_at is not None and 0 <= now - self.probe_at <= RECOVERY_PROBE_SECONDS:
         self.recovery_wait_s = min(MAX_RECOVERY_SECONDS, self.recovery_wait_s * 2)
         self.probe_failures += 1
       # Additional reductions repair this congestion episode, rather than
       # charging the same failed higher-rate probe more than once.
       self.probe_at = None
+    self._clear_decoder_evidence()
     self.pending, self.pending_at = value, now
     self.changed, self.last_change = True, now
     self.healthy_since = None
@@ -142,10 +165,27 @@ class ClusterBitrateController:
           bits = 16 if signature[1] <= 0xFFFF and (previous is None or previous <= 0xFFFF) else 32
           advancing = previous is None or 0 < (signature[1] - previous) % (1 << bits) < (1 << (bits - 1))
           if advancing:
-            if self.last_report is not None and not same_source:
+            if not same_source:
+              self._clear_decoder_evidence()
               self.healthy_since = None
               self.probe_at = None
               self.loss_samples = 0
+            elif now - self.report_at > REPORT_MAX_AGE:
+              # A delayed owner loop can miss every poll during an outage.
+              # Its first fresh report starts a new observation interval.
+              self.healthy_since = None
+              self.loss_samples = 0
+            # A cumulative loss increase only describes this interval when
+            # both endpoints are fresh observations of the same media source.
+            total_lost = getattr(report, "packets_lost", None)
+            if type(total_lost) is not int or not -(1 << 23) <= total_lost < (1 << 23):
+              total_lost = None
+            if (total_lost is None or self.last_packets_lost is None or self.report_at is None
+                or now - self.report_at > REPORT_MAX_AGE or total_lost < self.last_packets_lost):
+              self.loss_increased_at = None
+            elif total_lost > self.last_packets_lost:
+              self.loss_increased_at = now
+            self.last_packets_lost = total_lost
             fresh, loss = True, fraction / 256
             self.report_wraps += int(previous is not None and signature[1] < previous)
             self.report_samples += 1
@@ -153,9 +193,17 @@ class ClusterBitrateController:
             self.last_report, self.report_at = signature, now
             self.loss_samples = self.loss_samples + 1 if loss >= 0.05 else 0
 
+      errors = self.decoder_error_times
+      recent_error = bool(errors) and 0 <= now - errors[-1] <= DECODER_LOSS_OVERLAP_SECONDS
+      # Pi rate-limits its requests to one per 0.5s. Back-to-back reads on
+      # the control stream can be buffered feedback from an older incident.
+      decoder_loss = (recent_error and len(errors) == 2
+                      and DECODER_ERROR_MIN_INTERVAL <= errors[-1] - errors[0] <= DECODER_ERROR_PAIR_SECONDS
+                      and self.loss_increased_at is not None and 0 <= now - self.loss_increased_at <= DECODER_LOSS_OVERLAP_SECONDS)
       reason = ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
                 else "receiver_tcp_backpressure" if receiver_tcp_pressure
-                else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2) else None)
+                else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2)
+                else "decoder_rtcp_loss" if decoder_loss else None)
       if reason is not None:
         self.healthy_since = None
         self.recovery_blocked = reason
@@ -169,6 +217,7 @@ class ClusterBitrateController:
       # before this sample. Reductions still require current corroboration.
       blocked = ("driving_guard" if degraded else "tcp_drain" if self.drain_age_s >= RECOVERY_DRAIN_LIMIT
                  else "video_send_pressure" if video_pressure
+                 else "decoder_error" if recent_error
                  else "receiver_video_stale" if receiver_stalled or receiver_stall_observed
                  else "no_report" if self.report_at is None or now - self.report_at > REPORT_MAX_AGE
                  else "rtcp_loss" if fresh and loss > 0.01 else None)
@@ -186,7 +235,7 @@ class ClusterBitrateController:
             # Waiting safely at its previous lower rate cannot erase backoff.
             self.recovery_wait_s = RECOVERY_SECONDS
             self.probe_at = None
-          if healthy_for >= self.recovery_wait_s and self.current < self.ceiling:
+          if self.probe_at is None and healthy_for >= self.recovery_wait_s and self.current < self.ceiling:
             self._publish(min(self.ceiling, self.current + 500_000), now, "link_recovered")
       elif queued_bytes > 0:
         # Do not raise while a write is pending, but a brief normal write must

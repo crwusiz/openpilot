@@ -882,8 +882,11 @@ def collect_pi_log(c4_log, output, environ=None, runner=None):
           save_progress()
           continue
         if (port == 9122 and not remote_started and result.returncode == 255 and not result.timed_out
-            and not AUTH_ERRORS.search(result.stderr) and TRANSPORT_ERRORS.search(result.stderr)):
+            and not AUTH_ERRORS.search(result.stderr) and (transport_error := TRANSPORT_ERRORS.search(result.stderr))):
+          report.append("SSH transport error (port 9122): " + _interrupted_output(transport_error[0], password, MAX_STDERR_BYTES))
           report.append("Port 9122 unavailable; retrying port 22")
+          save_progress()
+          result = None
           port = 22
           continue
         success = result.returncode == 0 and not result.timed_out

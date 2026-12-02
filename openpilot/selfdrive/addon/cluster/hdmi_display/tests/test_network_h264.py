@@ -526,7 +526,40 @@ async def test_recovery_timing_telemetry_requires_a_known_request_and_bounded_ag
   assert len(messages) == 1
   assert "decode_age_ms=" not in messages[0] and "latest_rtp_age_ms=" not in messages[0]
   assert "unknown" not in messages[0]
-  assert server.receiver_stall_at is None  # Diagnostic ages never feed bitrate adaptation.
+  assert server.receiver_stall_at is None
+
+
+@pytest.mark.parametrize("track_at,changes,accepted", [
+  (9.96, {}, True),
+  (9.96, {"latest_rtp_age_ms": 100}, True),
+  (9.89, {"video_track_age_ms": 0}, False),  # The Pi cannot supply the C4 clock.
+  (None, {}, False),
+  (10.1, {}, False),
+  (9.96, {"latest_rtp_age_ms": 101}, False),
+  (9.96, {"latest_rtp_age_ms": None}, False),
+  (9.96, {"latest_rtp_age_ms": True}, False),
+  (9.96, {"screen_off": True}, False),
+  (9.96, {"screen_off": None}, False),
+  (9.96, {"keyframe_request": False}, False),
+  (9.96, {"recovery_reason": "video_stale"}, False),
+])
+@asyncio_test
+async def test_bitrate_decoder_feedback_requires_recent_media_at_both_ends(monkeypatch, track_at, changes, accepted):
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  payload = {"keyframe_request": True, "recovery_reason": "decoder_error", "decoder_errors": 5,
+             "screen_off": False, "latest_rtp_age_ms": 1.0, **changes}
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, payload), EOFError()]))
+  server = network.H264NetworkServer(config(), models())
+  note = Mock()
+  monkeypatch.setattr(server.bitrate, "note_decoder_error", note)
+  track = SimpleNamespace(last_video_at=track_at, request_recovery=Mock())
+  with pytest.raises(EOFError):
+    await server._feedback(None, track)
+  if accepted:
+    note.assert_called_once_with(10.0, 5)
+  else:
+    note.assert_not_called()
+  assert track.request_recovery.call_count == int(payload["keyframe_request"])
 
 
 @pytest.mark.parametrize("changes,following,accepted", [

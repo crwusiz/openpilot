@@ -35,6 +35,9 @@ KEYFRAME_REQUEST_INTERVAL = 1.0
 RECEIVER_STALL_MIN_MS = 350
 RECEIVER_STALL_MAX_MS = 2000
 RECEIVER_STALL_FEEDBACK_TTL_S = 0.75
+# Two camera periods at 20 Hz. An older source or RTP packet leaves the
+# decoder warning ambiguous when deciding whether to lower the shared bitrate.
+DECODER_ERROR_MEDIA_MAX_AGE_MS = 100
 INITIAL_OFFER_TIMEOUT_S = 30.0
 SCENE_PREPARATION_TIMEOUT_S = 90.0
 
@@ -542,11 +545,16 @@ class H264NetworkServer:
           value = payload.get(key)
           if type(value) in (float, int) and 0 <= value <= maximum:
             fields.append(f"{key}={value:.2f}")
-        # CameraTrack marks usable frames passed to WebRTC on the C4 clock.
-        # Compare the elapsed age with the Pi ages reported above.
+        # Read the last usable frame time from our track, on the C4 clock.
         track_at = getattr(track, "last_video_at", None)
         if type(track_at) in (float, int) and 0 <= track_at <= now:
-          fields.append(f"video_track_age_ms={(now - track_at) * 1000:.2f}")
+          track_age_ms = (now - track_at) * 1000
+          fields.append(f"video_track_age_ms={track_age_ms:.2f}")
+          rtp_age_ms = payload.get("latest_rtp_age_ms")
+          if (recovery_reason == "decoder_error" and payload.get("screen_off") is False
+              and track_age_ms <= DECODER_ERROR_MEDIA_MAX_AGE_MS
+              and type(rtp_age_ms) in (int, float) and 0 <= rtp_age_ms <= DECODER_ERROR_MEDIA_MAX_AGE_MS):
+            self.bitrate.note_decoder_error(now, payload.get("decoder_errors"))
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
@@ -698,8 +706,8 @@ class H264NetworkServer:
       flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only")
       flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes=65536")
       workers = [asyncio.create_task(self._states(writer, track, stream, compression=compression), name="scene_state"),
-                 asyncio.create_task(self._feedback(reader, track), name="receiver_feedback"),
                  asyncio.create_task(self._network_budget(writer, stream), name="network_budget"),
+                 asyncio.create_task(self._feedback(reader, track), name="receiver_feedback"),
                  asyncio.create_task(stream.wait_for_disconnection(), name="video_transport")]
       done, _pending = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
       for completed in done:
