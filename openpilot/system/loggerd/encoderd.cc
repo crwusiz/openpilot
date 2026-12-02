@@ -231,6 +231,21 @@ int main(int argc, char* argv[]) {
     }
   }
 #endif
+  if (argc > 1) {
+    const std::string arg1(argv[1]);
+    if (arg1 == "--stream") {
+      // This auxiliary encoder can run on the cluster's background cores.
+      // Keep it off pandad's core, where SPI backpressure can starve video.
+      if (!Hardware::PC() && util::set_core_affinity({0, 1, 2}) != 0) {
+        LOGW("Could not set livestream encoder affinity");
+      }
+      encoderd_thread(stream_cameras_logged);
+    } else {
+      LOGE("Argument '%s' is not supported", arg1.c_str());
+    }
+    return 0;
+  }
+
   if (!Hardware::PC()) {
     int ret;
     ret = util::set_realtime_priority(52);
@@ -238,15 +253,6 @@ int main(int argc, char* argv[]) {
     ret = util::set_core_affinity({3});
     assert(ret == 0);
   }
-  if (argc > 1) {
-    std::string arg1(argv[1]);
-    if (arg1 == "--stream") {
-      encoderd_thread(stream_cameras_logged);
-    } else {
-      LOGE("Argument '%s' is not supported", arg1.c_str());
-    }
-  } else {
-    encoderd_thread(cameras_logged);
-  }
+  encoderd_thread(cameras_logged);
   return 0;
 }

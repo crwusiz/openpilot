@@ -132,11 +132,13 @@ bash scripts/pi_update.sh
 | C4 `[CLUSTER_H264_SEND_BACKPRESSURE]`, `[CLUSTER_H264_SEND_RECOVERED]`, `[CLUSTER_H264_ERROR]`; Pi `[CLUSTER_H264_STOP]` | 일시적 송신 실패·회복, 종료한 제어/영상 단계, 수신 종료 이유와 마지막 영상·상태 age |
 | C4 `[CLUSTER_H264_BITRATE]` | 비트레이트 조정 이유. TCP 상태 전송이 250ms 이상 밀렸을 때 C4 영상 송신 실패가 250ms 이상 지속되면 `video_tcp_backpressure`, Pi 영상 정체 보고가 최근에 들어왔으면 `receiver_tcp_backpressure`로 하향을 판단합니다. Pi 정체 보고와 TCP 쓰기 대기가 겹치면 500ms 정기 점검을 기다리지 않고 평가합니다. Pi가 영상 정체를 보고하면 비트레이트 상향에 필요한 연속 정상 구간을 다시 집계합니다. |
 | Pi `[CLUSTER_H264_RX_PERF]`, C4 `[CLUSTER_H264_PI_PERF]` | `display_fps`, RGB 변환·합성·출력 시간, 큐 대기·최대 표시 간격, 영상·상태 stale. `rgb_catchup_dequeued`는 GPU가 바로 그릴 수 있어 추가로 꺼낸 디코딩 후 30ms 이내 RGB 프레임 수입니다. 카메라 표시 간격 집계는 주차 화면과 화면 끄기 구간에서 끊습니다. |
-| Pi `[CLUSTER_H264_RECOVERY_REQUEST]`, C4 `[CLUSTER_H264_PI_PERF]`의 복구 보고 | 요청 이유와 마지막 디코딩·RGB 준비 후 경과 시간. `latest_rtp_age_ms`는 Pi가 복구를 요청할 때 WebRTC 영상 수신기에 마지막 RTP 패킷이 들어온 지 얼마나 지났는지 나타냅니다. 재전송 패킷도 반영될 수 있으므로 디코딩 공백과 함께 봅니다. 값은 수신기에서 관측할 수 있을 때 기록합니다. Pi는 마지막 디코딩 후 350ms가 되는 시각에 IDR 조건을 확인하고, 상태 수신도 2초 이상 중단되면 요청을 보류합니다. |
+| Pi `[CLUSTER_H264_RECOVERY_REQUEST]`, C4 `[CLUSTER_H264_PI_PERF]`의 복구 보고 | 요청 이유와 마지막 디코딩·RGB 준비 후 경과 시간. `latest_rtp_age_ms`는 Pi가 복구를 요청할 때 WebRTC 영상 수신기에 마지막 RTP 패킷이 들어온 지 얼마나 지났는지 나타냅니다. 재전송 패킷도 반영될 수 있으므로 디코딩 공백과 함께 봅니다. C4의 `video_track_age_ms`는 송신 트랙이 마지막 유효 인코딩 프레임을 WebRTC에 넘긴 뒤의 경과 시간입니다. Pi는 마지막 디코딩 후 350ms가 되는 시각에 IDR 조건을 확인하고, 상태 수신도 2초 이상 중단되면 요청을 보류합니다. |
 | C4 `[CLUSTER_RESOURCE_PERF]`, `[CLUSTER_LOAD_GUARD]`, `[CLUSTER_INPUT_DIAG]` | CPU·RSS, 모델·위치 입력 age, 통신 경고, 부하 보호와 복구. `pandaTxPressure`에는 Panda CAN 송신 버퍼 초과 증가량, 컨트롤러별 수신·포워딩 시도·송신 FIFO 제출량, 인터럽트 부하가 기록됩니다. 컨트롤러 번호는 하네스 방향에 따라 논리 버스 번호와 달라질 수 있습니다. |
 | Pi `[CLUSTER_PI_RESOURCE_PERF]` | CPU·RSS·스레드·온도·주파수·팬 PWM |
 
 각 단계는 겹쳐 실행되므로 소요 시간을 단순 합산해 FPS를 계산하지 않습니다. C4 소스 age와 Pi 수신 후 age는 각 기기의 로컬 시계 기준이며 촬영부터 HDMI 표시까지의 종단 지연 측정값이 아닙니다.
+
+C4의 `stream_encoderd`는 코어 0–2에서 일반 스케줄링으로 실행합니다. 12/2 14:14에는 CAN 정체로 코어 3 사용률이 95–100%에 이르는 동안 라이브 영상 소스가 밀렸습니다. `video_track_age_ms`와 송신 FPS로 후속 로그에서 영상 소스 공급을 확인할 수 있습니다.
 
 Pi는 영상 트랙마다 PyAV RGB 변환기를 재사용합니다. 변환 작업은 한 번에 한 장을 처리하며 대기 슬롯에는 최신 디코딩 프레임 한 장만 둡니다. 전체 변환 시간 `rgb_convert_avg_ms`를 작업 시작 대기 `rgb_dispatch_wait_avg_ms`, 작업 실행 `rgb_worker_avg_ms`, 완료 후 수신 루프 복귀 대기 `rgb_resume_wait_avg_ms`로 나눠 볼 수 있습니다. Pi의 `[CLUSTER_H264_RGB_BACKEND]`에는 사용한 변환 방식과 확인 가능한 PyAV 버전이 기록됩니다.
 

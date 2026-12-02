@@ -477,19 +477,20 @@ async def test_valid_scene_hot_path_keeps_one_pack_and_does_not_enter_fallback(m
   fallback.assert_not_called()
 
 
+@pytest.mark.parametrize("track_at,track_age", [(9.65, "450.00"), (None, None), (float("nan"), None), (10.2, None)])
 @asyncio_test
-async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_are_logged(monkeypatch):
+async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_are_logged(monkeypatch, track_at, track_age):
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
     (wire.FEEDBACK, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
     (wire.FEEDBACK, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
-                        "video_age_ms": 352, "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5}),
+                        "video_age_ms": 352, "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5, "video_track_age_ms": 1234}),
     (wire.FEEDBACK, 2, {"keyframe_request": True}),
     (wire.FEEDBACK, 3, {"keyframe_request": True}), EOFError(),
   ]))
-  track = SimpleNamespace(request_recovery=Mock())
+  track = SimpleNamespace(request_recovery=Mock(), last_video_at=track_at)
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, track)
@@ -497,7 +498,13 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
   assert sum("[CLUSTER_H264_RECOVERY]" in message for message in messages) == 2
   assert any("decoder_errors=2.00" in message for message in messages)
   assert any("camera_display_fps=14.75" in message for message in messages)
-  assert any("recovery_reason=video_stale | decode_age_ms=351.50 | latest_rtp_age_ms=11.50" in message for message in messages)
+  recovery = next(message for message in messages if "recovery_reason=video_stale" in message)
+  assert "decode_age_ms=351.50 | latest_rtp_age_ms=11.50" in recovery
+  assert "video_track_age_ms=1234" not in recovery
+  if track_age is None:
+    assert "video_track_age_ms=" not in recovery
+  else:
+    assert f"video_track_age_ms={track_age}" in recovery
 
 
 @pytest.mark.parametrize("changes", [

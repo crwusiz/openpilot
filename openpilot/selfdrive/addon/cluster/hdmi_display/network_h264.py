@@ -542,6 +542,11 @@ class H264NetworkServer:
           value = payload.get(key)
           if type(value) in (float, int) and 0 <= value <= maximum:
             fields.append(f"{key}={value:.2f}")
+        # CameraTrack marks usable frames passed to WebRTC on the C4 clock.
+        # Compare the elapsed age with the Pi ages reported above.
+        track_at = getattr(track, "last_video_at", None)
+        if type(track_at) in (float, int) and 0 <= track_at <= now:
+          fields.append(f"video_track_age_ms={(now - track_at) * 1000:.2f}")
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",

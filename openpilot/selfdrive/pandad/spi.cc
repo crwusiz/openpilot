@@ -249,6 +249,12 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
       // a new id, since the panda would answer the same id with the same NACK
       id = random_id();
       nack_count += 1;
+      // The SPI bus lock has been released. Log the start of the stall once
+      // instead of formatting every NACK and payload prefix under that lock.
+      if (nack_count == 1) {
+        LOGD("SPI: got NACK | endpoint=0x%x | tx_len=%u | max_rx_len=%u", (unsigned int)endpoint,
+             (unsigned int)tx_len, (unsigned int)max_rx_len);
+      }
       if (nack_count > 3) {
         usleep(std::clamp(nack_count*10, 200, 2000));
       }
@@ -266,8 +272,13 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
 
   if (ret == SpiError::SENDCAN_EXPIRED) {
     LOGW("SPI: CAN send expired before admission | nacks=%d", nack_count);
-  } else if (ret < 0) {
-    SPILOG(LOGE, "SPI: transfer failed with %d", ret);
+  } else {
+    if (nack_count > 1) {
+      LOGD("SPI: NACK summary | endpoint=0x%x | nacks=%d | result=%d", (unsigned int)endpoint, nack_count, ret);
+    }
+    if (ret < 0) {
+      SPILOG(LOGE, "SPI: transfer failed with %d", ret);
+    }
   }
   return ret;
 }
@@ -373,7 +384,6 @@ int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data
           // otherwise it's the response to an old request, and we send ours again
           if (resp.id == header.id) {
             if (resp.status == SPI_NACK) {
-              SPILOG(LOGD, "SPI: got NACK");
               return SpiError::NACK;
             }
             if (rx_data != NULL) {
