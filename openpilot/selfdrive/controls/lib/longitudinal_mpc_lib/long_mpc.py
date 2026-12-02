@@ -62,7 +62,7 @@ COMFORT_BRAKE = 1.5
 STOP_DISTANCE = 6.5
 MIN_X_LEAD_FACTOR = 0.5
 
-# Model/radar fusion
+# model/radar fusion
 RADAR_RESIDUAL_DECAY_T = 2.0
 RADAR_RESIDUAL_W = np.exp(-T_IDXS / RADAR_RESIDUAL_DECAY_T)
 CLIP_MODEL_LEAD_ACCEL = 2.0
@@ -336,7 +336,7 @@ class LongitudinalMpc:
     lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
 
     # Fall back toward the more conservative radar trajectory when it requires hard braking.
-    x_obs_radar = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1], brake=-ACCEL_MIN)
+    x_obs_radar = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1], brake=max(-ACCEL_MIN, -a_lead))
     a_req = v_ego**2 / (2. * max(np.min(x_obs_radar) - STOP_DISTANCE, 0.5))
     radar_weight = np.interp(a_req, LEAD_FALLBACK_RANGE, [0.0, 1.0])
     if radar_weight > 0.0:
