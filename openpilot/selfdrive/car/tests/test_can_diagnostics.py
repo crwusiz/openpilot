@@ -2,6 +2,8 @@ from collections import deque
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from openpilot.selfdrive.car import can_diagnostics as diag
 from opendbc.can.parser import MessageState
 
@@ -82,3 +84,39 @@ def test_radar_fault_continues_between_radar_publications(monkeypatch):
   assert [sample['phase'] for sample in samples] == ['fault', 'fault', 'recovered']
   assert samples[1]['radar_can_error'] and samples[1]['parsers'][0]['role'] == 'radar'
   assert not samples[-1]['radar_can_error']
+
+
+@pytest.mark.parametrize('repeat,parser_fault,expected', [
+  (False, False, []),
+  (True, False, ['fault', 'recovered']),
+  (False, True, ['fault', 'recovered']),
+])
+def test_receive_gap_needs_confirmation_only_for_an_isolated_short_timeout(monkeypatch, repeat, parser_fault, expected):
+  log = Mock()
+  clock = Mock()
+  monkeypatch.setattr(diag, 'cloudlog', log)
+  monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
+  monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
+  fault = diag.CanFaultDiagnostics()
+  cs = SimpleNamespace(canValid=True, canTimeout=False)
+
+  def observe(now_ms, received, timeout_count):
+    clock.return_value = now_ms * 1_000_000
+    can_list = [((now_ms - 6) * 1_000_000, [])] if received else []
+    fault.observe(can_list, cs, None, timeout_count, (), None, initialized=True)
+
+  observe(1000, True, 0)
+  cs.canValid = not parser_fault
+  observe(1023, False, 1)  # Last batch age 29ms, like the short gaps on 12/3.
+  cs.canValid = True
+  observe(1038, True, 1)
+  if repeat:
+    observe(1062, False, 2)  # Second pause before sustained recovery.
+  observe(1075, True, 1 + repeat)
+  observe(1330, True, 1 + repeat)
+
+  samples = [call.kwargs for call in log.event.call_args_list]
+  assert [sample['phase'] for sample in samples] == expected
+  if expected:
+    assert samples[0]['duration_ms'] == (39 if repeat else 0)
+    assert samples[-1]['duration_ms'] == (52 if repeat else 15)

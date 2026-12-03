@@ -1226,7 +1226,8 @@ async def test_source_window_distinguishes_starvation_and_input_rejection(camera
   assert bytes(await track.recv()) == b"sps-ppsencoded"
   assert window() == {"source_input_frames": "1", "source_seq_gaps": "0", "source_stale_frames": "0",
                       "source_idr_wait_frames": "0", "source_input_gap_max_ms": "n/a", "source_capture_gap_max_ms": "n/a",
-                      "source_input_age_ms": "0.0"}
+                      "source_input_age_ms": "0.0", "source_publish_gap_max_ms": "n/a",
+                      "source_publish_to_track_max_ms": "n/a", "source_capture_to_publish_max_ms": "n/a"}
 
   clock[0] = 14.0
   report = window()
@@ -1241,8 +1242,70 @@ async def test_source_window_distinguishes_starvation_and_input_rejection(camera
   assert track.video_frames == 2 and track.resyncs == 1
   assert window() == {"source_input_frames": "3", "source_seq_gaps": "1", "source_stale_frames": "1",
                       "source_idr_wait_frames": "1", "source_input_gap_max_ms": "4000.0",
-                      "source_capture_gap_max_ms": "3000.0", "source_input_age_ms": "0.0"}
+                      "source_capture_gap_max_ms": "3000.0", "source_input_age_ms": "0.0",
+                      "source_publish_gap_max_ms": "n/a", "source_publish_to_track_max_ms": "n/a", "source_capture_to_publish_max_ms": "n/a"}
   assert window()["source_stale_frames"] == "0"
+
+
+@pytest.mark.parametrize("index,published_ns,publish_gap_ms,encode_ms,delivery_ms", [
+  (2, 10_030_000_000, "50.0", "20.0", "70.0"),
+  (2, 10_080_000_000, "100.0", "70.0", "20.0"),
+  (3, 10_080_000_000, "n/a", "70.0", "20.0"),  # Skipped encoded frame makes publication cadence unknown
+])
+@asyncio_test
+async def test_source_timing_distinguishes_encoder_and_track_delivery(camera_backend, monkeypatch,
+                                                                     index, published_ns, publish_gap_ms, encode_ms, delivery_ms):
+  clock = [10_000_000_000]
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: clock[0])
+  _stream, track = network.create_camera_stream("v=0")
+
+  def packet(index, eof_ns, publish_ns, *, key=False):
+    msg = camera_backend.packet(index, key=key, header=b"sps-pps" if key else b"")
+    msg.frame.idx.timestampEof = eof_ns
+    msg.logMonoTime = publish_ns
+    return msg
+
+  camera_backend.packets.append(packet(1, 9_960_000_000, 9_980_000_000, key=True))
+  await track.recv()
+  assert "source_publish_to_track_max_ms=20.0" in track.take_source_status_fields(10.0)
+
+  clock[0] = 10_100_000_000
+  camera_backend.packets.append(packet(index, 10_010_000_000, published_ns, key=True))
+  assert bytes(await track.recv()) == b"sps-ppsencoded"
+  report = track.take_source_status_fields(10.1)
+  assert "source_input_gap_max_ms=100.0" in report and "source_capture_gap_max_ms=50.0" in report
+  assert f"source_publish_gap_max_ms={publish_gap_ms}" in report
+  assert f"source_capture_to_publish_max_ms={encode_ms}" in report
+  assert f"source_publish_to_track_max_ms={delivery_ms}" in report
+
+
+@pytest.mark.parametrize("eof_ns,published_ns", [
+  (0, 10_030_000_000),              # No camera clock
+  (10_010_000_000, None),           # No encoder stamp
+  (10_010_000_000, True),           # Not an integer timestamp
+  (10_010_000_000, 10_000_000_000),  # Published before capture
+  (10_010_000_000, 10_400_000_000),  # Clock is ahead of reception
+  (9_950_000_000, 10_030_000_000),   # Capture clock regression
+  (9_965_000_000, 9_970_000_000),    # Publisher clock regression
+])
+@asyncio_test
+async def test_invalid_source_stamps_cannot_create_false_gaps_or_delays(camera_backend, monkeypatch, eof_ns, published_ns):
+  clock = [10_000_000_000]
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: clock[0])
+  _stream, track = network.create_camera_stream("v=0")
+  for index, capture, publish in ((1, 9_960_000_000, 9_980_000_000), (2, eof_ns, published_ns), (3, 10_050_000_000, 10_080_000_000)):
+    msg = camera_backend.packet(index, key=index == 1, header=b"sps-pps" if index == 1 else b"")
+    msg.frame.idx.timestampEof = capture
+    msg.logMonoTime = publish
+    camera_backend.packets.append(msg)
+    await track.recv()
+    report = track.take_source_status_fields(clock[0] / 1e9)
+    assert "source_publish_gap_max_ms=n/a" in report
+    assert ("source_capture_to_publish_max_ms=n/a" in report) == (index == 2)
+    assert ("source_publish_to_track_max_ms=n/a" in report) == (index == 2)
+    clock[0] = 10_100_000_000
 
 
 @asyncio_test

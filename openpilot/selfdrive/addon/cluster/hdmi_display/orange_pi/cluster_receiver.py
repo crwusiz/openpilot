@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import errno
 import ipaddress
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import selectors
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -35,6 +38,7 @@ KNOWN_CONNECT_TIMEOUT = 1.0
 KNOWN_CONNECT_ATTEMPTS = 2
 KNOWN_CONNECT_RETRY_DELAY = 0.15
 KNOWN_CONNECT_BUDGET = 2.0
+WIFI_READY_POLL_SECONDS = 0.25
 FRAME_TIMEOUT_SECONDS = 2.0
 MAX_SCAN_HOSTS = 512
 
@@ -99,7 +103,9 @@ def _run_ip_json(*args):
 
 
 def get_interface_network(interface: str) -> tuple[ipaddress.IPv4Address, ipaddress.IPv4Network]:
-  entries = _run_ip_json("-4", "addr", "show", "dev", interface)
+  # Include the link entry while DHCP is still pending. Filtering the command
+  # to IPv4 can omit the interface entirely during that window.
+  entries = _run_ip_json("addr", "show", "dev", interface)
   if not entries:
     raise RuntimeError(f"Wi-Fi interface not found: {interface}")
 
@@ -116,6 +122,35 @@ def get_interface_network(interface: str) -> tuple[ipaddress.IPv4Address, ipaddr
     LOG.warning("Wi-Fi subnet %s is too large; limiting discovery to %s", network, limited)
     network = limited
   return local_ip, network
+
+
+def wifi_unavailable_reason(interface: str) -> str | None:
+  # Treat observations that fail or are unsupported as unknown so automatic
+  # discovery can still use its normal connection path.
+  if sys.platform != "linux":
+    return None
+  name = os.fsencode(interface)
+  if not 0 < len(name) < 16 or interface in (".", "..") or b"/" in name or b"\\" in name or b"\x00" in name:
+    return None
+  try:
+    carrier = (Path("/sys/class/net") / interface / "carrier").read_bytes().strip()
+  except OSError:
+    carrier = None
+  if carrier == b"0":
+    return "carrier_down"
+
+  try:
+    import fcntl
+  except ImportError:
+    return None
+  try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+      # Linux SIOCGIFADDR is a local address lookup. The first 16 bytes
+      # are ifr_name and the IPv4 sockaddr_in address starts at byte 20.
+      address = fcntl.ioctl(sock, 0x8915, name.ljust(40, b"\x00"))[20:24]
+  except OSError as error:
+    return "ipv4_unavailable" if error.errno == errno.EADDRNOTAVAIL else None
+  return "ipv4_unavailable" if address == b"\x00" * 4 else None
 
 
 def _connect_cancellable(sock, endpoint, timeout, stop):
@@ -284,6 +319,19 @@ def wait_for_reconnect(display, delay):
     time.sleep(min(remaining, 0.05))
 
 
+def wait_for_wifi_ready(display, interface) -> bool:
+  reason = wifi_unavailable_reason(interface)
+  if reason is None:
+    return False
+  started = time.monotonic()
+  LOG.info("[CLUSTER_RX_WIFI_WAIT] interface=%s | reason=%s", interface, reason)
+  while reason is not None:
+    wait_for_reconnect(display, WIFI_READY_POLL_SECONDS)
+    reason = wifi_unavailable_reason(interface)
+  LOG.info("[CLUSTER_RX_WIFI_WAIT_END] interface=%s | elapsed_s=%.2f", interface, time.monotonic() - started)
+  return True
+
+
 def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=FRAME_TIMEOUT_SECONDS) -> int:
   """Validate the H.264 hello before starting WebRTC and local composition."""
   if max_frames == 0:
@@ -404,10 +452,15 @@ def main():
         if args.host is not None:
           sock = connect_known_c4(str(args.host), args.port, lambda: _poll_display(display))
         else:
+          wait_for_wifi_ready(display, args.interface)
           if last_c4_address is not None:
             sock = connect_known_c4(last_c4_address, args.port, lambda: _poll_display(display))
             if sock is not None:
               LOG.info("[CLUSTER_RX_RECONNECT] Connected to last C4 at %s:%d", last_c4_address, args.port)
+            elif wait_for_wifi_ready(display, args.interface):
+              # The cached probes overlapped a Wi-Fi outage. Try the cached
+              # peer on the recovered link before scanning the subnet.
+              continue
           if sock is None:
             sock = discover_c4(args.interface, args.port, args.scan_timeout, args.scan_workers, lambda: _poll_display(display),
                                preferred_address=last_c4_address)

@@ -9,6 +9,7 @@ from openpilot.common.swaglog import cloudlog
 EVENT = 'card.can_fault'
 REPORT_INTERVAL_NS = 1_000_000_000
 RECOVERY_CONFIRM_NS = 250_000_000
+RECEIVE_GAP_NS = 50_000_000
 MAX_MESSAGE_DETAILS = 8
 BOOTTIME_CLOCK = getattr(time, 'CLOCK_BOOTTIME', None)
 
@@ -54,16 +55,23 @@ class CanFaultDiagnostics:
       return
 
     receive_timeout = not can_list
-    faulty = receive_timeout or cs.canTimeout or not cs.canValid or self.radar_can_error
+    parser_fault = cs.canTimeout or not cs.canValid or self.radar_can_error
+    faulty = receive_timeout or parser_fault
     if not faulty and self.fault_started_ns is None:
       return
 
     # pandad timestamps CAN events with CLOCK_BOOTTIME, which includes suspend.
     now = time.monotonic_ns() if BOOTTIME_CLOCK is None else time.clock_gettime_ns(BOOTTIME_CLOCK)
+    last_can_age_ns = now - self.last_can_ns if self.last_can_ns is not None and self.last_can_ns <= now else None
     if faulty:
       self.good_since_ns = None
       if self.fault_started_ns is None:
         self.fault_started_ns = now
+        # A single 20ms card socket timeout can recover on the next cycle
+        # with valid parser state. Keep its onset for a repeat within the
+        # recovery window, or report immediately if CAN is already stale.
+        if not parser_fault and (last_can_age_ns is None or last_can_age_ns < RECEIVE_GAP_NS):
+          return
       if self.last_report_ns is not None and now - self.last_report_ns < REPORT_INTERVAL_NS:
         return
       self.last_report_ns = now
@@ -87,11 +95,13 @@ class CanFaultDiagnostics:
       phase = 'recovered'
       duration_ns = self.good_since_ns - self.fault_started_ns
       parsers = []
+      reported_fault = self.last_report_ns is not None
       self.fault_started_ns = self.last_report_ns = self.good_since_ns = None
+      if not reported_fault:
+        return
 
     cloudlog.event(EVENT, error=True, phase=phase, boot_ns=now, duration_ms=round(duration_ns / 1e6, 1),
                    can_valid=bool(cs.canValid), can_bus_timeout=bool(cs.canTimeout), radar_can_error=self.radar_can_error,
                    receive_timeout=receive_timeout, receive_timeout_count=timeout_count, can_batches=len(can_list),
-                   last_can_age_ms=(round((now - self.last_can_ns) / 1e6, 1)
-                                    if self.last_can_ns is not None and self.last_can_ns <= now else None),
+                   last_can_age_ms=round(last_can_age_ns / 1e6, 1) if last_can_age_ns is not None else None,
                    parsers=parsers)

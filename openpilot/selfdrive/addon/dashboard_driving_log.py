@@ -15,6 +15,7 @@ MAX_SWAGLOG_BYTES = 12 * 1024**2
 MAX_ENTRIES = 3000
 MAX_PRIORITIZED_LAG_ENTRIES = 32
 MAX_PRIORITIZED_CAN_ENTRIES = 32
+MAX_PRIORITIZED_PANDA_ENTRIES = 32
 MAX_OUTPUT_BYTES = 1024**2
 
 _TEXT_SOURCES = {
@@ -37,6 +38,21 @@ _CAN_FIELDS = frozenset({
   'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
   'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
 })
+_PANDA_EVENT = 'pandad.can_diagnostic'
+_BOOT_SECONDS = r'[0-9]{1,11}\.[0-9]{3}'
+_ELAPSED_MS = r'[0-9]{1,14}\.[0-9]'
+_COUNT = r'[0-9]{1,10}'
+_PANDA_SUMMARIES = {
+  'spi.cc': re.compile(
+    rf'SPI: CAN TX diagnostic \| mono={_BOOT_SECONDS} \| first_mono={_BOOT_SECONDS} \| first_nack_mono={_BOOT_SECONDS}'
+    + rf' \| acknowledged={_COUNT} \| expired={_COUNT} \| failed={_COUNT} \| nacks={_COUNT} \| silent={_COUNT}'
+    + rf' \| uncertain={_COUNT} \| max_elapsed_ms={_ELAPSED_MS} \| max_lock_wait_ms={_ELAPSED_MS}'
+  ),
+  'pandad.cc': re.compile(
+    rf'sendcan queue diagnostic \| mono={_BOOT_SECONDS} \| stale={_COUNT} \| future={_COUNT}'
+    + rf' \| max_stale_age_ms={_ELAPSED_MS} \| max_future_ms={_ELAPSED_MS}'
+  ),
+}
 _SWAGLOG_EVENTS = {
   _LAG_EVENT: ('[SELFDRIVED] [INFO]', _LAG_FIELDS),
   _CAN_EVENT: ('[CARD] [ERROR]', _CAN_FIELDS),
@@ -126,7 +142,8 @@ def _swaglog_paths(path: Path) -> list[Path]:
 
 def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
   for raw in BytesIO(data):
-    if b'selfdrived.lagging' not in raw and b'card.can_fault' not in raw:
+    if not (b'selfdrived.lagging' in raw or b'card.can_fault' in raw
+            or b'SPI: CAN TX diagnostic' in raw or b'sendcan queue diagnostic' in raw):
       continue
     try:
       record = json.loads(raw)
@@ -134,11 +151,23 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
       continue
     if not isinstance(record, dict):
       continue
-    msg = record.get('msg')
-    if not isinstance(msg, dict):
-      continue
-    event = msg.get('event$s', msg.get('event'))
-    if not isinstance(event, str) or event not in _SWAGLOG_EVENTS:
+    msg = record.get('msg', record.get('msg$s'))
+    if isinstance(msg, dict):
+      event = msg.get('event$s', msg.get('event'))
+      if not isinstance(event, str) or event not in _SWAGLOG_EVENTS:
+        continue
+      label, allowed_fields = _SWAGLOG_EVENTS[event]
+      fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
+      message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
+    elif isinstance(msg, str) and record.get('levelnum') == 40:
+      filename = record.get('filename')
+      pattern = _PANDA_SUMMARIES.get(Path(filename).name) if isinstance(filename, str) else None
+      # Match the complete native summary so raw CAN payloads and unrelated
+      # errors from the same source files cannot pass into the driving export.
+      if pattern is None or pattern.fullmatch(msg) is None:
+        continue
+      event, label, message = _PANDA_EVENT, '[PANDAD] [ERROR]', msg
+    else:
       continue
     created = record.get('created')
     if type(created) not in (int, float):
@@ -148,19 +177,17 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
     except (OverflowError, OSError, ValueError):
       continue
 
-    label, allowed_fields = _SWAGLOG_EVENTS[event]
-    fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
-    payload = json.dumps(fields, separators=(',', ':'))
-    yield event, timestamp, f'{timestamp} {label} {event} {payload}'
+    yield event, timestamp, f'{timestamp} {label} {message}'
 
 
 def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes selfdrived.lagging and card.can_fault.',
+    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes lag, CAN faults and Panda TX summaries.',
     f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
-    f'# Priority: latest {MAX_PRIORITIZED_LAG_ENTRIES} scanned lag and {MAX_PRIORITIZED_CAN_ENTRIES} CAN events, including earlier events.',
+    (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault and '
+     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda TX entries.'),
   ]
 
   def text_entries():
@@ -190,7 +217,11 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
 
     # Keep independent priority slots for each event so a burst of one
     # diagnostic cannot crowd out the other when the debug export fills.
-    priority_limits = {_LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES, _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES}
+    priority_limits = {
+      _LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES,
+      _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES,
+      _PANDA_EVENT: MAX_PRIORITIZED_PANDA_ENTRIES,
+    }
     recent = {event: [] for event in priority_limits}
     for i, (event, stamp, text) in enumerate(swaglog_entries()):
       entries = recent[event]

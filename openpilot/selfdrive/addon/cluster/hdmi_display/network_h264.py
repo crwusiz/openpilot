@@ -235,6 +235,7 @@ def create_camera_stream(offer_sdp):
       self.video_frame_id = self.video_timestamp_eof = None
       self.last_video_at = None
       self._source_last_input_at = None
+      self._source_last_publish_ns = None
       self._source_window = self._new_source_window()
       self._encode_id = None
       self._ready = False
@@ -255,6 +256,8 @@ def create_camera_stream(offer_sdp):
       return {
         "source_input_frames": 0, "source_seq_gaps": 0, "source_stale_frames": 0, "source_idr_wait_frames": 0,
         "source_input_gap_max_ms": None, "source_capture_gap_max_ms": None,
+        "source_publish_gap_max_ms": None, "source_publish_to_track_max_ms": None,
+        "source_capture_to_publish_max_ms": None,
       }
 
     def take_source_status_fields(self, now):
@@ -336,11 +339,32 @@ def create_camera_stream(offer_sdp):
       data = getattr(msg, msg.which())
       self.video_frame_id = int(data.idx.frameId)
       self.video_timestamp_eof = int(data.idx.timestampEof)
+      # VideoEncoder's native MessageBuilder stamps this event with BOOTTIME.
+      self._current_publish_ns = getattr(msg, "logMonoTime", None)
       self._current_encode_id = int(data.idx.encodeId)
       self._current_keyframe = bool(data.idx.flags & 0x8)
       if data.header:
         self._header = bytes(data.header)
       return (self._header if self._current_keyframe else b"") + bytes(data.data)
+
+    def _record_source_publish_timing(self, received_ns, previous_eof, encode_gap):
+      published_ns = self._current_publish_ns
+      captured_ns = self.video_timestamp_eof
+      last_publish_ns = self._source_last_publish_ns
+      if (type(published_ns) is not int or not 0 < captured_ns <= published_ns <= received_ns
+          or (previous_eof and captured_ns < previous_eof)
+          or (last_publish_ns is not None and published_ns < last_publish_ns)):
+        self._source_last_publish_ns = None
+        return
+      self._source_last_publish_ns = published_ns
+      window = self._source_window
+      capture_to_publish_ms = (published_ns - captured_ns) / 1e6
+      publish_to_track_ms = (received_ns - published_ns) / 1e6
+      window["source_capture_to_publish_max_ms"] = max(window["source_capture_to_publish_max_ms"] or 0.0, capture_to_publish_ms)
+      window["source_publish_to_track_max_ms"] = max(window["source_publish_to_track_max_ms"] or 0.0, publish_to_track_ms)
+      if last_publish_ns is not None and not encode_gap:
+        publish_gap_ms = (published_ns - last_publish_ns) / 1e6
+        window["source_publish_gap_max_ms"] = max(window["source_publish_gap_max_ms"] or 0.0, publish_gap_ms)
 
     async def recv(self):
       while True:
@@ -350,7 +374,10 @@ def create_camera_stream(offer_sdp):
         now = time.monotonic()
         gap = self._encode_id is not None and self._current_encode_id != self._encode_id + 1
         self._encode_id = self._current_encode_id
-        stale = self.video_timestamp_eof and camera_clock_ns() - self.video_timestamp_eof > 250_000_000
+        captured_ns = self.video_timestamp_eof
+        received_ns = camera_clock_ns() if captured_ns else 0
+        stale = captured_ns and received_ns - captured_ns > 250_000_000
+        self._record_source_publish_timing(received_ns, previous_eof, gap)
         window = self._source_window
         window["source_input_frames"] += 1
         window["source_seq_gaps"] += gap

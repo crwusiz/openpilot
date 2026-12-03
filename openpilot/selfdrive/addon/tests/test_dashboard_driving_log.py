@@ -16,6 +16,63 @@ def swag_record(created, message):
   return SwagLogFileFormatter(None).format(json.dumps({'created': created, 'level': 'INFO', 'msg': message}))
 
 
+def native_record(created, filename, message, levelnum=40):
+  return SwagLogFileFormatter(None).format(json.dumps({
+    'created': created, 'filename': f'selfdrive/pandad/{filename}', 'levelnum': levelnum, 'msg': message,
+  }))
+
+
+SPI_SUMMARY = ('SPI: CAN TX diagnostic | mono=805.513 | first_mono=804.500 | first_nack_mono=804.502'
+               + ' | acknowledged=3 | expired=1 | failed=0 | nacks=20 | silent=0 | uncertain=0'
+               + ' | max_elapsed_ms=120.0 | max_lock_wait_ms=5.1')
+QUEUE_SUMMARY = ('sendcan queue diagnostic | mono=805.551 | stale=20 | future=0'
+                 + ' | max_stale_age_ms=1520.1 | max_future_ms=0.0')
+
+
+def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
+  created = datetime.fromisoformat('2026-12-03 19:35:17.501').timestamp()
+  entries = [
+    native_record(created, 'spi.cc', SPI_SUMMARY),
+    native_record(created + 0.1, 'pandad.cc', QUEUE_SUMMARY),
+    native_record(created, 'spi.cc', SPI_SUMMARY + ' | payload=abcdef'),
+    native_record(created, 'spi.cc', SPI_SUMMARY + '\nrogue line'),
+    native_record(created, 'spi.cc', SPI_SUMMARY.replace('nacks=20', 'nacks=' + '9' * 11)),
+    native_record(created, 'spi.cc', SPI_SUMMARY.replace('first_nack_mono=804.502', 'first_nack_mono=inf')),
+    native_record(created, 'spi.cc', QUEUE_SUMMARY),
+    native_record(created, 'unrelated.cc', SPI_SUMMARY),
+    native_record(created, 'spi.cc', SPI_SUMMARY, levelnum=20),
+    native_record(created, 'spi.cc', 'SPI: transfer failed | payload=abcdef'),
+  ]
+  write_log(tmp_path, 'swaglog.0000000000', '\n'.join(entries) + '\n')
+
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 2
+  assert [line for line in snapshot.text.splitlines() if ' [PANDAD] ' in line] == [
+    f'2026-12-03 19:35:17.501 [PANDAD] [ERROR] {SPI_SUMMARY}',
+    f'2026-12-03 19:35:17.601 [PANDAD] [ERROR] {QUEUE_SUMMARY}',
+  ]
+  assert 'abcdef' not in snapshot.text and 'rogue line' not in snapshot.text
+
+
+def test_native_panda_summaries_keep_independent_priority(tmp_path, monkeypatch):
+  created = datetime.fromisoformat('2026-12-03 19:35:17').timestamp()
+  write_log(tmp_path, 'navi_debug.log', '2026-12-03 19:35:17.750 [DEBUG] latest debug\n')
+  write_log(tmp_path, 'swaglog.0000000000', '\n'.join((
+    native_record(created - 1, 'spi.cc', SPI_SUMMARY),
+    native_record(created - 2, 'pandad.cc', QUEUE_SUMMARY),
+    swag_record(created - 3, {'event': 'card.can_fault', 'boot_ns': 301}),
+    swag_record(created - 4, {'event': 'selfdrived.lagging', 'loop_avg_ms': 12.5}),
+  )) + '\n')
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_PANDA_ENTRIES', 1)
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 3)
+
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 3
+  assert snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('[CARD]') < snapshot.text.index('[PANDAD]')
+  assert SPI_SUMMARY in snapshot.text
+  assert QUEUE_SUMMARY not in snapshot.text and 'latest debug' not in snapshot.text
+
+
 def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
   second = '2026-11-25 15:17:25'
   local_time = datetime.fromisoformat(second).timestamp()

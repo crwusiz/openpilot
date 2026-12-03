@@ -1,5 +1,7 @@
+import errno
 import ipaddress
 import os
+from pathlib import Path
 import socket
 import sys
 import threading
@@ -34,6 +36,70 @@ def test_interface_network_uses_wifi_prefix(monkeypatch):
   local_ip, network = cluster_receiver.get_interface_network("wlan0")
   assert local_ip == ipaddress.ip_address("192.168.43.27")
   assert network == ipaddress.ip_network("192.168.43.0/24")
+
+
+def test_interface_without_ipv4_is_not_reported_as_missing(monkeypatch):
+  read_addresses = Mock(return_value=[{"ifname": "wlan0", "addr_info": [{"family": "inet6", "scope": "link"}]}])
+  monkeypatch.setattr(cluster_receiver, "_run_ip_json", read_addresses)
+  with pytest.raises(RuntimeError, match="No IPv4 address assigned to wlan0"):
+    cluster_receiver.get_interface_network("wlan0")
+  read_addresses.assert_called_once_with("addr", "show", "dev", "wlan0")
+
+
+@pytest.mark.parametrize("carrier,address,error,expected", [
+  (b"0\n", None, None, "carrier_down"),
+  (b"1\n", None, errno.EADDRNOTAVAIL, "ipv4_unavailable"),
+  (b"1\n", bytes(4), None, "ipv4_unavailable"),
+  (b"1\n", socket.inet_aton("192.168.77.118"), None, None),
+  (None, socket.inet_aton("192.168.77.118"), None, None),
+  (None, None, errno.ENODEV, None),
+  (None, None, errno.EPERM, None),
+])
+def test_wifi_readiness_uses_carrier_and_ipv4_without_spawning_commands(monkeypatch, carrier, address, error, expected):
+  monkeypatch.setattr(cluster_receiver, "sys", SimpleNamespace(platform="linux"))
+
+  def read_bytes(path):
+    assert path == Path("/sys/class/net/wlan0/carrier")
+    if carrier is None:
+      raise OSError("carrier unavailable")
+    return carrier
+
+  def ioctl(_sock, command, argument):
+    assert command == 0x8915 and argument == b"wlan0".ljust(40, b"\x00")
+    if error is not None:
+      raise OSError(error, "IPv4 query failed")
+    return argument[:20] + address + argument[24:]
+
+  observed = Mock(side_effect=ioctl)
+  monkeypatch.setattr(Path, "read_bytes", read_bytes)
+  monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=observed))
+  monkeypatch.setattr(cluster_receiver, "_run_ip_json", lambda *_args: pytest.fail("Readiness check spawned ip"))
+
+  assert cluster_receiver.wifi_unavailable_reason("wlan0") == expected
+  assert observed.call_count == (carrier != b"0\n")
+
+
+def test_wifi_ready_wait_stops_on_ipv4_and_keeps_pumping_sdl(monkeypatch, caplog):
+  display = FakeDisplay()
+  clock = [0.0]
+  statuses = iter(("carrier_down", "carrier_down", "ipv4_unavailable", None))
+  visited = []
+
+  def unavailable(interface):
+    assert interface == "wlan0"
+    visited.append(clock[0])
+    return next(statuses)
+
+  monkeypatch.setattr(cluster_receiver, "wifi_unavailable_reason", unavailable)
+  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(
+    monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay),
+  ))
+  with caplog.at_level("INFO"):
+    assert cluster_receiver.wait_for_wifi_ready(display, "wlan0")
+  assert visited == pytest.approx([0.0, 0.25, 0.50, 0.75])
+  assert display.poll_count >= 15
+  assert caplog.text.count("[CLUSTER_RX_WIFI_WAIT]") == 1
+  assert "elapsed_s=0.75" in caplog.text
 
 
 def test_receiver_defaults_match_purchased_panel():
@@ -602,6 +668,7 @@ def test_main_explicit_host_does_not_scan_after_known_peer_retries_fail(monkeypa
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
   monkeypatch.setattr(cluster_receiver, "discover_c4", lambda *_args: pytest.fail("explicit host must never scan"))
+  monkeypatch.setattr(cluster_receiver, "wait_for_wifi_ready", lambda *_args: pytest.fail("explicit host uses its own route"))
   monkeypatch.setattr(cluster_receiver, "connect_known_c4", lambda address, port, _poll: events.append((address, port)))
 
   def retry(*_args):
@@ -612,9 +679,11 @@ def test_main_explicit_host_does_not_scan_after_known_peer_retries_fail(monkeypa
   assert events == [("192.168.77.40", 9200), "close"]
 
 
-@pytest.mark.parametrize("cached_available", [False, True])
-@pytest.mark.parametrize("connection_duration", [0.1, 3.0])
-def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(monkeypatch, cached_available, connection_duration):
+@pytest.mark.parametrize("cached_available,connection_duration,outage", [
+  (False, 0.1, None), (True, 0.1, None), (False, 3.0, None), (True, 3.0, None),
+  (True, 3.0, "before_probe"), (True, 3.0, "during_probe"),
+])
+def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(monkeypatch, cached_available, connection_duration, outage):
   events = []
   now = [0.0]
   display = FakeDisplay()
@@ -629,6 +698,11 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
     monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay),
   ))
   monkeypatch.setattr(cluster_receiver, "wait_for_reconnect", lambda _display, delay: events.append(("retry", delay)))
+  readiness = [None, None] if outage == "during_probe" else [None]
+  if outage:
+    readiness.extend(["carrier_down", "ipv4_unavailable", None])
+  states = iter(readiness)
+  monkeypatch.setattr(cluster_receiver, "wifi_unavailable_reason", lambda _interface: next(states, None))
 
   class Connection:
     def __init__(self, address):
@@ -653,6 +727,8 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   def probe(address, *_args):
     events.append(("probe", address))
     assert address == "192.168.77.40"
+    if outage == "during_probe" and events.count(("probe", address)) <= cluster_receiver.KNOWN_CONNECT_ATTEMPTS:
+      return None
     return Connection(address) if cached_available else None
 
   def receive(sock, *_args, **_kwargs):
@@ -670,6 +746,10 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   expected = [("discover", "192.168.77.40", None), ("receive", "192.168.77.40"), ("disconnect", "192.168.77.40")]
   if connection_duration < args.reconnect_delay:
     expected.append(("retry", args.reconnect_delay))
+  if outage == "during_probe":
+    expected += [("probe", "192.168.77.40")] * cluster_receiver.KNOWN_CONNECT_ATTEMPTS
+  if outage:
+    expected += [("retry", cluster_receiver.WIFI_READY_POLL_SECONDS)] * 2
   expected.append(("probe", "192.168.77.40"))
   if not cached_available:
     expected.append(("probe", "192.168.77.40"))
