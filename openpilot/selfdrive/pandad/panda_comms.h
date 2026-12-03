@@ -44,7 +44,7 @@ private:
   };
 
   int spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
-                   double deadline, uint64_t send_deadline_ns);
+                   double deadline, uint64_t send_deadline_ns, uint64_t *lock_wait_ns);
   int spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
                          unsigned int timeout, uint64_t send_deadline_ns=0);
   int lltransfer(struct spi_ioc_transfer &t);

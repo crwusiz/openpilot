@@ -1,5 +1,6 @@
 #include "selfdrive/pandad/pandad.h"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cassert>
@@ -56,10 +57,28 @@ void can_send_thread(Panda *panda, bool fake_send) {
   assert(subscriber != NULL);
   subscriber->setTimeout(100);
 
+  uint64_t dropped_report_ns = 0;
+  uint64_t max_stale_age_ns = 0;
+  uint64_t furthest_future_ns = 0;
+  unsigned int stale = 0;
+  unsigned int future = 0;
+  const auto report_drops = [&](uint64_t now_ns) {
+    if ((stale > 0 || future > 0) && (dropped_report_ns == 0 || now_ns - dropped_report_ns >= 1'000'000'000)) {
+      LOGE("sendcan queue diagnostic | mono=%.3f | stale=%u | future=%u | max_stale_age_ms=%.1f | max_future_ms=%.1f",
+           now_ns / 1e9, stale, future, max_stale_age_ns / 1e6, furthest_future_ns / 1e6);
+      dropped_report_ns = now_ns;
+      max_stale_age_ns = furthest_future_ns = 0;
+      stale = future = 0;
+    }
+  };
+
   // run as fast as messages come in
   while (!do_exit) {
     std::unique_ptr<Message> msg(subscriber->receive());
     if (!msg) {
+      if (stale > 0 || future > 0) {
+        report_drops(nanos_since_boot());
+      }
       continue;
     }
 
@@ -71,8 +90,18 @@ void can_send_thread(Panda *panda, bool fake_send) {
     // Use the same absolute deadline for every SPI chunk of this event.
     if (!fake_send && published_ns <= now_ns && now_ns - published_ns < sendcan_max_age_ns) {
       panda->can_send(event.getSendcan(), published_ns + sendcan_max_age_ns);
-    } else {
-      LOGE("sendcan too old to send: %" PRIu64 ", %" PRIu64, now_ns, published_ns);
+      if (stale > 0 || future > 0) {
+        report_drops(nanos_since_boot());
+      }
+    } else if (!fake_send) {
+      if (published_ns > now_ns) {
+        future++;
+        furthest_future_ns = std::max(furthest_future_ns, published_ns - now_ns);
+      } else {
+        stale++;
+        max_stale_age_ns = std::max(max_stale_age_ns, now_ns - published_ns);
+      }
+      report_drops(now_ns);
     }
   }
 }

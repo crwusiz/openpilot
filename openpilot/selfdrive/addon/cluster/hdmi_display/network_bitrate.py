@@ -12,6 +12,9 @@ SAMPLE_INTERVAL = 0.5
 DOWN_INTERVAL = 2.0
 RECOVERY_SECONDS = 20.0
 RECOVERY_PROBE_SECONDS = 30.0
+# Interruptions can reset the healthy streak while a raised rate is under
+# observation. Bound how long a subsequent cut can count against that raise.
+RECOVERY_PROBE_FAILURE_SECONDS = 60.0
 MAX_RECOVERY_SECONDS = 120.0
 REPORT_MAX_AGE = 3.0
 TCP_PRESSURE_SECONDS = 1.0
@@ -112,12 +115,14 @@ class ClusterBitrateController:
   def _publish(self, value, now, reason):
     self.params.put(BITRATE_PARAM, value, block=False)
     before, self.current = self.current, value
+    failed_probe = ""
     if reason == "link_recovered":
       self.probe_at = now
     elif value < before:
-      if self.probe_at is not None and 0 <= now - self.probe_at <= RECOVERY_PROBE_SECONDS:
+      if self.probe_at is not None and 0 <= now - self.probe_at <= RECOVERY_PROBE_FAILURE_SECONDS:
         self.recovery_wait_s = min(MAX_RECOVERY_SECONDS, self.recovery_wait_s * 2)
         self.probe_failures += 1
+        failed_probe = f" | failed_probe_age_s={now - self.probe_at:.1f}"
       # Additional reductions repair this congestion episode, rather than
       # charging the same failed higher-rate probe more than once.
       self.probe_at = None
@@ -128,7 +133,7 @@ class ClusterBitrateController:
     self.loss_samples = 0
     flog(f"[CLUSTER_H264_BITRATE] action=adapt | from_bps={before} | to_bps={value} | "
          + f"ceiling_bps={self.ceiling} | reason={reason} | recovery_wait_s={self.recovery_wait_s:.1f}"
-         + f" | probe_failures={self.probe_failures}")
+         + f" | probe_failures={self.probe_failures}" + failed_probe)
 
   def sample(self, now, report, queued_bytes, *, drain_age_s=None, send_pressure_age_s=None,
              receiver_stalled=False, receiver_stall_observed=False, degraded=False):

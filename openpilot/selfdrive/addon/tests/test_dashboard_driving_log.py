@@ -88,6 +88,7 @@ def test_driving_log_skips_unrelated_and_malformed_messages(tmp_path):
     'bad JSON mentioning selfdrived.lagging',
     swag_record(created, 'string mentions selfdrived.lagging'),
     swag_record(created, {'event': 'selfdrived.lagging_extra', 'unexpected': 'wrong event name'}),
+    swag_record(created, {'event': 'card.can_fault_extra', 'unexpected': 'wrong CAN event name'}),
     swag_record(created, {'event': 'commIssue', 'unexpected': 'other fault'}),
     swag_record(float('nan'), {'event': 'selfdrived.lagging', 'unexpected': 'non-finite date'}),
     swag_record(float('inf'), {'event': 'selfdrived.lagging', 'unexpected': 'infinite date'}),
@@ -157,6 +158,65 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
   assert 'sample 500' not in snapshot.text
   assert snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('sample 750')
   assert '12.5' in snapshot.text
+
+
+def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
+  created = datetime.fromisoformat('2026-12-03 12:34:56.750').timestamp()
+  fields = {
+    'phase': 'fault',
+    'boot_ns': 2_000_000,
+    'duration_ms': 250.0,
+    'can_valid': False,
+    'can_bus_timeout': True,
+    'radar_can_error': False,
+    'receive_timeout': True,
+    'receive_timeout_count': 5,
+    'can_batches': 0,
+    'last_can_age_ms': 275.0,
+    'parsers': [{'role': 'car', 'bus': 0, 'messages': [{'address': '0x123', 'timed_out': True}]}],
+  }
+  typed = swag_record(created, {'event': 'card.can_fault', 'unrelated': 'ignored CAN field', **fields})
+  untyped = json.dumps({'created': created + 1, 'msg': {'event': 'card.can_fault', 'phase': 'recovered'}})
+  write_log(tmp_path, 'swaglog.0000000000', '\n'.join(
+    (typed, untyped, ''),
+  ))
+
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  lines = [line for line in snapshot.text.splitlines() if ' [CARD] [ERROR] card.can_fault ' in line]
+  assert snapshot.entry_count == 2
+  assert lines[0].startswith('2026-12-03 12:34:56.750 [CARD] [ERROR]')
+  assert [json.loads(line.split('card.can_fault ', 1)[1]) for line in lines] == [fields, {'phase': 'recovered'}]
+
+
+@pytest.mark.parametrize('limit', ['entries', 'bytes'])
+def test_driving_log_keeps_latest_can_and_lag_entries_when_debug_records_fill_export(tmp_path, monkeypatch, limit):
+  now = '2026-12-03 12:34:56'
+  created = datetime.fromisoformat(now).timestamp()
+  write_log(tmp_path, 'navi_debug.log', f'{now}.750 [DEBUG] latest sample {"x" * 410}\n')
+  # Reverse the record order so scanning direction alone cannot determine priority.
+  write_log(tmp_path, 'swaglog.0000000000', '\n'.join(
+    swag_record(created - seconds, fields) for seconds, fields in (
+      (1, {'event': 'card.can_fault', 'boot_ns': 301}),
+      (2, {'event': 'selfdrived.lagging', 'loop_avg_ms': 12.5}),
+      (3, {'event': 'card.can_fault', 'boot_ns': 303}),
+      (4, {'event': 'selfdrived.lagging', 'loop_avg_ms': 11.5}),
+      (5, {'event': 'card.can_fault', 'boot_ns': 305}),
+    )
+  ) + '\n')
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_LAG_ENTRIES', 1)
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_CAN_ENTRIES', 2)
+  if limit == 'entries':
+    monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 3)
+  else:
+    monkeypatch.setattr(dashboard_driving_log, 'MAX_OUTPUT_BYTES', 1000)
+
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 3
+  assert len(snapshot.text.encode('utf-8')) <= dashboard_driving_log.MAX_OUTPUT_BYTES
+  assert snapshot.text.index('"boot_ns":303') < snapshot.text.index('"loop_avg_ms":12.5') < snapshot.text.index('"boot_ns":301')
+  assert '"boot_ns":305' not in snapshot.text
+  assert '"loop_avg_ms":11.5' not in snapshot.text
+  assert 'latest sample' not in snapshot.text
 
 
 @pytest.mark.parametrize('create_dirs', [False, True])

@@ -547,8 +547,8 @@ def test_one_probe_is_penalized_once_and_cached_bad_reports_cannot_repeat_reduct
   assert controller.recovery_wait_s == 40
 
 
-@pytest.mark.parametrize("delay,failures", [(30.0, 1), (30.001, 0)])
-def test_only_congestion_within_the_probe_window_increases_recovery_wait(delay, failures):
+@pytest.mark.parametrize("delay,failures", [(30.001, 1), (60.0, 1), (60.001, 0)])
+def test_unvalidated_probe_increases_recovery_wait_only_within_failure_window(delay, failures):
   params = Params()
   controller = budget.ClusterBitrateController(params)
   controller.sample(0, report(0, 40), 0)
@@ -560,6 +560,21 @@ def test_only_congestion_within_the_probe_window_increases_recovery_wait(delay, 
   assert controller.probe_failures == failures
   assert controller.recovery_wait_s == (40 if failures else 20)
   assert controller.probe_at is None
+  assert ("failed_probe_age_s=" in budget.flog.call_args.args[0]) is bool(failures)
+
+
+def test_validated_probe_does_not_increase_recovery_wait_within_failure_window():
+  params = Params(2_000_000)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(0, 40), 0)
+  _healthy(controller, 1, 21)
+  assert controller.current == 2_000_000 and controller.probe_at == 21
+  _healthy(controller, 22, 60)
+  assert controller.probe_at is None
+  controller.sample(61, report(61 * 400, 40), 0)
+  assert controller.current == 1_500_000
+  assert controller.probe_failures == 0 and controller.recovery_wait_s == 20
+  assert "failed_probe_age_s=" not in budget.flog.call_args.args[0]
 
 
 def test_replaced_media_source_does_not_charge_its_loss_to_the_previous_probe():

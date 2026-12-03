@@ -2,6 +2,7 @@
 #include <sys/ioctl.h>
 #include <linux/spi/spidev.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -223,8 +224,57 @@ static bool check_crc(const uint8_t *data, uint32_t len) {
 }
 
 
+struct CanSendSpiDiagnostics {
+  uint64_t reported_at_ns = 0;
+  uint64_t first_at_ns = 0;
+  uint64_t first_nack_ns = 0;
+  uint64_t max_elapsed_ns = 0;
+  uint64_t max_lock_wait_ns = 0;
+  unsigned int acknowledged = 0;
+  unsigned int expired = 0;
+  unsigned int failed = 0;
+  unsigned int nacks = 0;
+  unsigned int silent = 0;
+  unsigned int uncertain = 0;
+
+  void record(uint64_t started_ns, uint64_t completed_ns, uint64_t lock_wait_ns, uint64_t nack_at_ns,
+              int result, int nack_count, unsigned int silent_count, unsigned int uncertain_count) {
+    constexpr uint64_t slow_ns = 25'000'000;
+    const uint64_t elapsed_ns = completed_ns - started_ns;
+    if (result < 0 || nack_count > 0 || silent_count > 0 || uncertain_count > 0 || elapsed_ns >= slow_ns) {
+      if (first_at_ns == 0) {
+        first_at_ns = started_ns;
+      }
+      if (first_nack_ns == 0) {
+        first_nack_ns = nack_at_ns;
+      }
+      acknowledged += result >= 0;
+      expired += result == SpiError::SENDCAN_EXPIRED;
+      failed += result < 0 && result != SpiError::SENDCAN_EXPIRED;
+      nacks += nack_count;
+      silent += silent_count;
+      uncertain += uncertain_count;
+      max_elapsed_ns = std::max(max_elapsed_ns, elapsed_ns);
+      max_lock_wait_ns = std::max(max_lock_wait_ns, lock_wait_ns);
+    }
+
+    if (first_at_ns != 0 && (reported_at_ns == 0 || completed_ns - reported_at_ns >= 1'000'000'000)) {
+      // loggerd includes errorLogMessage in qlog. Report outside the SPI lock
+      // and group subsequent slow or failed chunks into one record per second.
+      LOGE("SPI: CAN TX diagnostic | mono=%.3f | first_mono=%.3f | first_nack_mono=%.3f | acknowledged=%u | expired=%u | failed=%u | "
+           "nacks=%u | silent=%u | uncertain=%u | max_elapsed_ms=%.1f | max_lock_wait_ms=%.1f",
+           completed_ns / 1e9, first_at_ns / 1e9, first_nack_ns / 1e9, acknowledged, expired, failed, nacks, silent, uncertain,
+           max_elapsed_ns / 1e6, max_lock_wait_ns / 1e6);
+      *this = {};
+      reported_at_ns = completed_ns;
+    }
+  }
+};
+
 int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
                                       unsigned int timeout, uint64_t send_deadline_ns) {
+  const bool can_tx = endpoint == 3;
+  const uint64_t started_ns = can_tx ? nanos_since_boot() : 0;
   // timeout of 0 means forever
   const double deadline = (timeout == 0) ? INFINITY : millis_since_boot() + std::max(timeout, SPI_MIN_TIMEOUT);
 
@@ -232,11 +282,16 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
   uint32_t id = random_id();
   int ret;
   int nack_count = 0;
+  uint64_t first_nack_ns = 0;
+  uint64_t lock_wait_ns = 0;
+  unsigned int silent_count = 0;
+  unsigned int uncertain_count = 0;
   // After an uncertain response, retry the same ID so Panda can return its
   // cached result. A valid matching NACK means this ID was not admitted.
   bool new_request = true;
   while (true) {
-    ret = spi_transfer(endpoint, id, tx_data, tx_len, rx_data, max_rx_len, deadline, new_request ? send_deadline_ns : 0);
+    ret = spi_transfer(endpoint, id, tx_data, tx_len, rx_data, max_rx_len, deadline, new_request ? send_deadline_ns : 0,
+                       can_tx ? &lock_wait_ns : nullptr);
     if (ret >= 0 || ret == SpiError::SENDCAN_EXPIRED) {
       break;
     }
@@ -252,25 +307,36 @@ int PandaSpiHandle::spi_transfer_retry(uint8_t endpoint, uint8_t *tx_data, uint1
       // The SPI bus lock has been released. Log the start of the stall once
       // instead of formatting every NACK and payload prefix under that lock.
       if (nack_count == 1) {
-        LOGD("SPI: got NACK | endpoint=0x%x | tx_len=%u | max_rx_len=%u", (unsigned int)endpoint,
-             (unsigned int)tx_len, (unsigned int)max_rx_len);
+        if (can_tx) {
+          first_nack_ns = nanos_since_boot();
+        } else {
+          LOGD("SPI: got NACK | endpoint=0x%x | tx_len=%u | max_rx_len=%u", (unsigned int)endpoint,
+               (unsigned int)tx_len, (unsigned int)max_rx_len);
+        }
       }
       if (nack_count > 3) {
         usleep(std::clamp(nack_count*10, 200, 2000));
       }
     } else if (ret == SpiError::SILENT) {
+      silent_count++;
       // the panda went quiet. let go of the bus for a bit, someone else might need it
       LOGW("SPI: panda isn't responding");
       usleep(10000);
-    } else if (millis_since_boot() > deadline) {
-      break;
+    } else {
+      uncertain_count++;
+      if (millis_since_boot() > deadline) {
+        break;
+      }
     }
 
     // give other threads a chance to run
     std::this_thread::yield();
   }
 
-  if (ret == SpiError::SENDCAN_EXPIRED) {
+  if (can_tx) {
+    static thread_local CanSendSpiDiagnostics diagnostics;
+    diagnostics.record(started_ns, nanos_since_boot(), lock_wait_ns, first_nack_ns, ret, nack_count, silent_count, uncertain_count);
+  } else if (ret == SpiError::SENDCAN_EXPIRED) {
     LOGW("SPI: CAN send expired before admission | nacks=%d", nack_count);
   } else {
     if (nack_count > 1) {
@@ -318,16 +384,21 @@ int PandaSpiHandle::lltransfer(spi_ioc_transfer &t) {
 // or the deadline. Every transfer either sees all of what the panda queued from its first byte, or
 // nothing it can mistake for a response. Returns the response length, or a negative SpiError
 int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data, uint16_t tx_len, uint8_t *rx_data, uint16_t max_rx_len,
-                                double deadline, uint64_t send_deadline_ns) {
+                                double deadline, uint64_t send_deadline_ns, uint64_t *lock_wait_ns) {
   static const auto poll = [] {
     std::array<uint8_t, SPI_BUF_SIZE> p;
     p.fill(SPI_POLL);
     return p;
   }();
 
+  const uint64_t before_lock_ns = lock_wait_ns != nullptr ? nanos_since_boot() : 0;
   LockEx lock(spi_fd, hw_lock);
+  const uint64_t acquired_ns = (lock_wait_ns != nullptr || send_deadline_ns != 0) ? nanos_since_boot() : 0;
+  if (lock_wait_ns != nullptr) {
+    *lock_wait_ns += acquired_ns - before_lock_ns;
+  }
   // Lock and NACK backoff can consume the remaining lifetime of a CAN event.
-  if (send_deadline_ns != 0 && nanos_since_boot() >= send_deadline_ns) {
+  if (send_deadline_ns != 0 && acquired_ns >= send_deadline_ns) {
     return SpiError::SENDCAN_EXPIRED;
   }
 

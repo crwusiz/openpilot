@@ -23,6 +23,7 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.addon.cruise_controller import CruiseController, cruise_debug_logging
 from openpilot.selfdrive.addon.navi_can_diagnostics import NaviCanDiagnostics
 from openpilot.selfdrive.addon.navi_controller import log as navi_log, navi_debug_logging
+from openpilot.selfdrive.car.can_diagnostics import CanFaultDiagnostics
 
 REPLAY = "REPLAY" in os.environ
 
@@ -72,6 +73,7 @@ class Car:
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
 
     self.can_rcv_cum_timeout_counter = 0
+    self.can_diagnostics = None if REPLAY else CanFaultDiagnostics()
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -192,6 +194,11 @@ class Car:
     self.cruise_controller.update_v_cruise(CS, self.sm, self.sm['carControl'].enabled)
     CS.vCruise = float(self.cruise_controller.v_cruise_kph)
     CS.vCruiseCluster = float(self.cruise_controller.v_cruise_cluster_kph)
+
+    if self.can_diagnostics is not None:
+      radar_parser = self.RI.rcp if self.RI.rcp is not None else getattr(self.RI, 'rcp_scc', None)
+      self.can_diagnostics.observe(can_list, CS, RD, self.can_rcv_cum_timeout_counter, self.CI.can_parsers.values(),
+                                   radar_parser, initialized=self.initialized_prev)
 
     return CS, RD
 

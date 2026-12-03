@@ -1,7 +1,7 @@
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from heapq import nlargest
+from heapq import heappush, heappushpop, nlargest
 from io import BytesIO
 import json
 import os
@@ -14,6 +14,7 @@ MAX_SWAGLOG_FILES = 180
 MAX_SWAGLOG_BYTES = 12 * 1024**2
 MAX_ENTRIES = 3000
 MAX_PRIORITIZED_LAG_ENTRIES = 32
+MAX_PRIORITIZED_CAN_ENTRIES = 32
 MAX_OUTPUT_BYTES = 1024**2
 
 _TEXT_SOURCES = {
@@ -31,6 +32,15 @@ _LAG_FIELDS = frozenset({
   'brake_pressed_at_receive_max', 'gas_pressed_at_receive_max', 'longitudinal_accel_at_receive_max',
   'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
 })
+_CAN_EVENT = 'card.can_fault'
+_CAN_FIELDS = frozenset({
+  'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
+  'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
+})
+_SWAGLOG_EVENTS = {
+  _LAG_EVENT: ('[SELFDRIVED] [INFO]', _LAG_FIELDS),
+  _CAN_EVENT: ('[CARD] [ERROR]', _CAN_FIELDS),
+}
 
 
 @dataclass(frozen=True)
@@ -114,9 +124,9 @@ def _swaglog_paths(path: Path) -> list[Path]:
   return [file for _, file in indexed[:MAX_SWAGLOG_FILES]]
 
 
-def _selfdrived_entries(data: bytes) -> Iterator[tuple[str, str]]:
+def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
   for raw in BytesIO(data):
-    if b'selfdrived.lagging' not in raw:
+    if b'selfdrived.lagging' not in raw and b'card.can_fault' not in raw:
       continue
     try:
       record = json.loads(raw)
@@ -125,7 +135,10 @@ def _selfdrived_entries(data: bytes) -> Iterator[tuple[str, str]]:
     if not isinstance(record, dict):
       continue
     msg = record.get('msg')
-    if not isinstance(msg, dict) or msg.get('event$s', msg.get('event')) != _LAG_EVENT:
+    if not isinstance(msg, dict):
+      continue
+    event = msg.get('event$s', msg.get('event'))
+    if not isinstance(event, str) or event not in _SWAGLOG_EVENTS:
       continue
     created = record.get('created')
     if type(created) not in (int, float):
@@ -135,18 +148,19 @@ def _selfdrived_entries(data: bytes) -> Iterator[tuple[str, str]]:
     except (OverflowError, OSError, ValueError):
       continue
 
-    fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in _LAG_FIELDS}
+    label, allowed_fields = _SWAGLOG_EVENTS[event]
+    fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
     payload = json.dumps(fields, separators=(',', ':'))
-    yield timestamp, f'{timestamp} [SELFDRIVED] [INFO] {_LAG_EVENT} {payload}'
+    yield event, timestamp, f'{timestamp} {label} {event} {payload}'
 
 
 def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes selfdrived.lagging only.',
+    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes selfdrived.lagging and card.can_fault.',
     f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
-    f'# Latest {MAX_PRIORITIZED_LAG_ENTRIES} scanned lag events take priority and may predate the text log window.',
+    f'# Priority: latest {MAX_PRIORITIZED_LAG_ENTRIES} scanned lag and {MAX_PRIORITIZED_CAN_ENTRIES} CAN events, including earlier events.',
   ]
 
   def text_entries():
@@ -160,38 +174,49 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
       if not found:
         notes.append(f'# {source}: ' + ('no complete entries' if chunks else 'missing or unreadable'))
 
-  def lag_entries():
+  def swaglog_entries():
     chunks = _read_chunks(_swaglog_paths(swaglog_dir), MAX_SWAGLOG_BYTES)
-    found = False
+    found_lag = False
     for data in reversed(chunks):
-      for entry in _selfdrived_entries(data):
-        found = True
+      for entry in _swaglog_entries(data):
+        found_lag |= entry[0] == _LAG_EVENT
         yield entry
-    if not found:
+    if not found_lag:
       notes.append('# SELFDRIVED: ' + ('no lag entries in scanned files' if chunks else 'swaglog missing or unreadable'))
 
   def ranked_entries():
     for i, (stamp, text) in enumerate(text_entries()):
       yield False, stamp, False, i, text
 
-    # Give recent lag events room even when debug samples fill the merged log.
-    recent_lags = nlargest(MAX_ENTRIES, ((stamp, i, text) for i, (stamp, text) in enumerate(lag_entries())))
-    for rank, (stamp, i, text) in enumerate(recent_lags):
-      yield rank < MAX_PRIORITIZED_LAG_ENTRIES, stamp, True, i, text
+    # Keep independent priority slots for each event so a burst of one
+    # diagnostic cannot crowd out the other when the debug export fills.
+    priority_limits = {_LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES, _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES}
+    recent = {event: [] for event in priority_limits}
+    for i, (event, stamp, text) in enumerate(swaglog_entries()):
+      entries = recent[event]
+      entry = (stamp, i, text)
+      if len(entries) < priority_limits[event]:
+        heappush(entries, entry)
+      else:
+        older_stamp, older_i, older_text = heappushpop(entries, entry)
+        yield False, older_stamp, True, older_i, older_text
+    for entries in recent.values():
+      for stamp, i, text in entries:
+        yield True, stamp, True, i, text
 
   newest = nlargest(MAX_ENTRIES, ranked_entries())
   header = '\n'.join(notes) + '\n\n'
   body_budget = MAX_OUTPUT_BYTES - len(header.encode('utf-8'))
   available = body_budget
   selected = []
-  for _, stamp, is_lag, i, text in newest:
+  for _, stamp, from_swaglog, i, text in newest:
     size = len(text.encode('utf-8')) + 1
     if size > body_budget:
       continue
     if size > available:
       break
     available -= size
-    selected.append((stamp, is_lag, i, text))
+    selected.append((stamp, from_swaglog, i, text))
 
   return DrivingLogSnapshot(header + ''.join(text + '\n' for _, _, _, text in sorted(selected)), len(selected))
 
