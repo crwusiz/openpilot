@@ -24,8 +24,10 @@ from openpilot.selfdrive.addon.cruise_controller import CruiseController, cruise
 from openpilot.selfdrive.addon.navi_can_diagnostics import NaviCanDiagnostics
 from openpilot.selfdrive.addon.navi_controller import log as navi_log, navi_debug_logging
 from openpilot.selfdrive.car.can_diagnostics import CanFaultDiagnostics
+from openpilot.selfdrive.car.hyundai_spas import SpasSignals
 
 REPLAY = "REPLAY" in os.environ
+CAN_CLOCK = getattr(time, "CLOCK_BOOTTIME", None)
 
 EventName = log.OnroadEvent.EventName
 
@@ -159,6 +161,7 @@ class Car:
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     self.cruise_controller = CruiseController(self.CP, self.CI)
+    self.spas_signals = SpasSignals(self.CP, replay=REPLAY)
     self.navi_can_diagnostics = None
     if not REPLAY and self.CP.brand == "hyundai" and self.CP.flags & HyundaiFlags.CANFD:
       self.navi_can_diagnostics = NaviCanDiagnostics()
@@ -168,6 +171,11 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    if self.spas_signals.session is not None:
+      # CAN messages use CLOCK_BOOTTIME; SubMaster uses monotonic time.
+      now = time.monotonic()
+      can_clock_nanos = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else int(now * 1e9)
+      self.spas_signals.observe(can_list, now, can_clock_nanos)
     if self.navi_can_diagnostics is not None and can_list:
       received_ns = time.monotonic_ns()
       for _, frames in can_list:
@@ -233,7 +241,12 @@ class Car:
       tracks_msg.radarTracks = RD
       self.pm.send('radarTracks', tracks_msg)
 
-  def controls_update(self, CS: car.CarState, CC: car.CarControl):
+  def send_can(self, CS, can_sends, now_nanos):
+    self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
+    if self.navi_can_diagnostics is not None:
+      self.navi_can_diagnostics.observe(can_sends, now_nanos, outgoing=True)
+
+  def controls_update(self, CS: car.CarState, CC: car.CarControl, spas_sends=()):
     """control update loop, driven by carControl"""
 
     if not self.initialized_prev:
@@ -247,13 +260,16 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       MD = self.sm['modelV2'] if self.sm.valid['modelV2'] else None
+      if self.spas_signals.owns_blinker:
+        CC = CC.as_builder()
+        CC.hudControl.suppressBlinkerHold = True
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, MD)
       self.cruise_controller.spam_message(CS, can_sends)
-      self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
-      if self.navi_can_diagnostics is not None:
-        self.navi_can_diagnostics.observe(can_sends, now_nanos, outgoing=True)
-
+      can_sends.extend(spas_sends)
+      self.send_can(CS, can_sends, now_nanos)
       self.CC_prev = CC
+    elif spas_sends:
+      self.send_can(CS, spas_sends, time.monotonic_ns())
 
   def step(self):
     CS, RD = self.state_update()
@@ -262,8 +278,12 @@ class Car:
 
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
-    if not self.CP.passive and initialized:
-      self.controls_update(CS, self.sm['carControl'])
+    ready = not self.CP.passive and initialized
+    spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), ready and self.initialized_prev)
+    if ready:
+      self.controls_update(CS, self.sm['carControl'], spas_sends)
+    elif spas_sends:
+      self.send_can(CS, spas_sends, time.monotonic_ns())
 
     if self.navi_can_diagnostics is not None:
       frames = self.navi_can_diagnostics.report(time.monotonic_ns())

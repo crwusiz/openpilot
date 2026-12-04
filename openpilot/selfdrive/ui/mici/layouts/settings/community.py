@@ -22,6 +22,7 @@ class CommunityLayoutMici(NavScroller):
     cruise_state_control = BigParamControl("Cruise State Controls", "CruiseStateControl", toggle_callback=restart_needed_callback)
     is_hda2 = BigParamControl("CANFD Car HDA2", "IsHda2", toggle_callback=restart_needed_callback)
     camera_scc = BigParamControl("CameraSCC (LongControl)", "CameraSccEnable", toggle_callback=restart_needed_callback)
+    canfd_blinkers = BigParamControl("CAN-FD SPAS Blinkers", "CanfdBlinkerControl", toggle_callback=restart_needed_callback)
     radar_track = BigParamControl("Radar Track", "RadarTrackEnable", toggle_callback=restart_needed_callback)
     driver_cam_missing = BigParamControl("Driver Camera Hardware Missing", "CabinCameraHardwareMissing", toggle_callback=restart_needed_callback)
     prebuilt_enable = BigParamControl("Prebuilt Enable", "PrebuiltEnable", toggle_callback=restart_needed_callback)
@@ -31,6 +32,7 @@ class CommunityLayoutMici(NavScroller):
       cruise_state_control,
       is_hda2,
       camera_scc,
+      canfd_blinkers,
       radar_track,
       driver_cam_missing,
       prebuilt_enable,
@@ -42,6 +44,7 @@ class CommunityLayoutMici(NavScroller):
       ("CruiseStateControl", cruise_state_control),
       ("IsHda2", is_hda2),
       ("CameraSccEnable", camera_scc),
+      ("CanfdBlinkerControl", canfd_blinkers),
       ("RadarTrackEnable", radar_track),
       ("CabinCameraHardwareMissing", driver_cam_missing),
       ("PrebuiltEnable", prebuilt_enable),

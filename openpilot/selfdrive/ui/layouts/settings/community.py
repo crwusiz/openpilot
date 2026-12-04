@@ -35,6 +35,9 @@ DESCRIPTIONS = {
   'camera_scc': tr_noop(
     "Enable Camera SCC. (For CANFD HDA1 (Connect Camera) or HDA2 (Connect ADAS Module))"
   ),
+  'canfd_blinkers': tr_noop(
+    "Use APRK/SPAS for confirmed lane changes on compatible Hyundai CAN-FD vehicles. Takes effect on the next vehicle start."
+  ),
   'radar_track': tr_noop(
     "Enable the use of Radar Tracks (Note: This disables AEB)."
   ),
@@ -375,6 +378,12 @@ class CommunityLayout(Widget):
         description=lambda: DESCRIPTIONS["camera_scc"],
         initial_state=self._params.get_bool("CameraSccEnable"),
         callback=lambda state: self._params.put_bool("CameraSccEnable", state, block=True),
+      ),
+      toggle_item(
+        lambda: tr("CAN-FD SPAS Blinkers"),
+        description=lambda: DESCRIPTIONS["canfd_blinkers"],
+        initial_state=self._params.get_bool("CanfdBlinkerControl"),
+        callback=lambda state: self._params.put_bool("CanfdBlinkerControl", state, block=True),
       ),
       toggle_item(
         lambda: tr("Enable Radar Track"),

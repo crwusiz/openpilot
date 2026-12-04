@@ -153,6 +153,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsHda2", {PERSISTENT, BOOL}},
     {"CabinCameraHardwareMissing", {PERSISTENT, BOOL}},
     {"CameraSccEnable", {PERSISTENT, BOOL}},
+    {"CanfdBlinkerControl", {PERSISTENT, BOOL}},
     {"CameraPreview", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BOOL}},
     {"CruiseStateControl", {PERSISTENT, BOOL}},
     {"PcmCruiseEnable", {PERSISTENT, BOOL}},
