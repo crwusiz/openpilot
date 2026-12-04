@@ -6,7 +6,8 @@ except ImportError:
   from color_support import ClusterColors as Colors, RGBColor, RGBAColor, colors_alpha
 
 
-__all__ = ["Colors", "FirstOrderFilter", "RGBColor", "RGBAColor", "colors_alpha", "park_layout", "park_upload_button_bounds"]
+__all__ = ["Colors", "FirstOrderFilter", "RGBAColor", "RGBColor", "colors_alpha",
+           "park_layout", "park_segment_upload_button_bounds", "park_upload_button_bounds"]
 
 
 def park_layout(size):
@@ -15,11 +16,19 @@ def park_layout(size):
   return scale, (width - 1920 * scale) / 2, (height - 480 * scale) / 2
 
 
-def park_upload_button_bounds(size):
-  """Inclusive edges in the unrotated logical frame."""
+def _park_button_bounds(size, y_top, y_bottom):
   scale, left, top = park_layout(size)
-  return (round(left + 1434 * scale), round(top + 321 * scale),
-          round(left + 1808 * scale), round(top + 401 * scale))
+  return (round(left + 1434 * scale), round(top + y_top * scale),
+          round(left + 1808 * scale), round(top + y_bottom * scale))
+
+
+def park_upload_button_bounds(size, *, paired=False):
+  """Inclusive edges in the unrotated logical frame."""
+  return _park_button_bounds(size, 313, 363) if paired else _park_button_bounds(size, 321, 401)
+
+
+def park_segment_upload_button_bounds(size):
+  return _park_button_bounds(size, 373, 423)
 
 
 class FirstOrderFilter:

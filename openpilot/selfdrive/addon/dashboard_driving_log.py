@@ -37,20 +37,30 @@ _CAN_EVENT = 'card.can_fault'
 _CAN_FIELDS = frozenset({
   'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
   'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
+  'fault_start_boot_ns', 'steer_fault_temporary', 'steer_fault_boot_ns', 'motion_before_fault', 'motion_at_report',
+})
+_MOTION_AT_REPORT_FIELDS = frozenset({
+  'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
+  'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
 })
 _PANDA_EVENT = 'pandad.can_diagnostic'
 _BOOT_SECONDS = r'[0-9]{1,11}\.[0-9]{3}'
 _ELAPSED_MS = r'[0-9]{1,14}\.[0-9]'
 _COUNT = r'[0-9]{1,10}'
 _PANDA_SUMMARIES = {
-  'spi.cc': re.compile(
+  ('spi.cc', 'SPI: CAN TX diagnostic'): re.compile(
     rf'SPI: CAN TX diagnostic \| mono={_BOOT_SECONDS} \| first_mono={_BOOT_SECONDS} \| first_nack_mono={_BOOT_SECONDS}'
     + rf' \| acknowledged={_COUNT} \| expired={_COUNT} \| failed={_COUNT} \| nacks={_COUNT} \| silent={_COUNT}'
     + rf' \| uncertain={_COUNT} \| max_elapsed_ms={_ELAPSED_MS} \| max_lock_wait_ms={_ELAPSED_MS}'
   ),
-  'pandad.cc': re.compile(
+  ('pandad.cc', 'sendcan queue diagnostic'): re.compile(
     rf'sendcan queue diagnostic \| mono={_BOOT_SECONDS} \| stale={_COUNT} \| future={_COUNT}'
     + rf' \| max_stale_age_ms={_ELAPSED_MS} \| max_future_ms={_ELAPSED_MS}'
+  ),
+  ('pandad.cc', 'CAN RX publish gap'): re.compile(
+    rf'CAN RX publish gap \| mono={_BOOT_SECONDS} \| count={_COUNT} \| max_gap_ms={_ELAPSED_MS}'
+    + rf' \| rx_ms={_ELAPSED_MS} \| publish_ms={_ELAPSED_MS} \| work_ms={_ELAPSED_MS} \| wait_ms={_ELAPSED_MS}'
+    + rf' \| frames={_COUNT} \| valid=[01]'
   ),
 }
 _SWAGLOG_EVENTS = {
@@ -143,7 +153,7 @@ def _swaglog_paths(path: Path) -> list[Path]:
 def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
   for raw in BytesIO(data):
     if not (b'selfdrived.lagging' in raw or b'card.can_fault' in raw
-            or b'SPI: CAN TX diagnostic' in raw or b'sendcan queue diagnostic' in raw):
+            or b'SPI: CAN TX diagnostic' in raw or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw):
       continue
     try:
       record = json.loads(raw)
@@ -158,10 +168,13 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
         continue
       label, allowed_fields = _SWAGLOG_EVENTS[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
+      if isinstance(motion := fields.get('motion_at_report'), dict):
+        fields['motion_at_report'] = {name: value for key, value in motion.items()
+                                      if (name := key.split('$', 1)[0]) in _MOTION_AT_REPORT_FIELDS}
       message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
     elif isinstance(msg, str) and record.get('levelnum') == 40:
       filename = record.get('filename')
-      pattern = _PANDA_SUMMARIES.get(Path(filename).name) if isinstance(filename, str) else None
+      pattern = _PANDA_SUMMARIES.get((Path(filename).name, msg.partition(' | ')[0])) if isinstance(filename, str) else None
       # Match the complete native summary so raw CAN payloads and unrelated
       # errors from the same source files cannot pass into the driving export.
       if pattern is None or pattern.fullmatch(msg) is None:
@@ -184,10 +197,10 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes lag, CAN faults and Panda TX summaries.',
+    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes lag, CAN faults and Panda RX/TX summaries.',
     f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
     (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault and '
-     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda TX entries.'),
+     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX entries.'),
   ]
 
   def text_entries():

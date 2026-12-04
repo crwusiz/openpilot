@@ -21,15 +21,21 @@ try:
   from openpilot.common.filter_simple import FirstOrderFilter
   from openpilot.common.swaglog import cloudlog
   from openpilot.selfdrive.addon.cluster.cluster_config import Colors, colors_alpha
-  from openpilot.selfdrive.addon.cluster.cluster_render_support import park_layout, park_upload_button_bounds
+  from openpilot.selfdrive.addon.cluster.cluster_render_support import (
+    park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+  )
 except ImportError:
   # deploy.sh copies this exact renderer alongside the portable support file.
   # The Pi does not need Params, cereal or an openpilot installation.
   import logging
   try:
-    from .cluster_render_support import Colors, FirstOrderFilter, colors_alpha, park_layout, park_upload_button_bounds
+    from .cluster_render_support import (
+      Colors, FirstOrderFilter, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+    )
   except ImportError:
-    from cluster_render_support import Colors, FirstOrderFilter, colors_alpha, park_layout, park_upload_button_bounds
+    from cluster_render_support import (
+      Colors, FirstOrderFilter, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+    )
   cloudlog = logging.getLogger("cluster_renderer")
 
 
@@ -269,18 +275,28 @@ class ParkScreen:
     "warning": "일부 전송 완료 · 재시도",
     "failed": "전송 실패 · 다시 시도",
   }
+  SEGMENT_UPLOAD_LABELS = {
+    "park_required": "P에서 다시 시도",
+    "no_current_route": "전송할 주행 없음",
+    "no_closed_segments": "완료된 주행구간 없음",
+    "open_segment_skipped": "기록 중 구간 제외",
+    "partial_upload": "일부 전송 완료 · 재시도",
+    "upload_failed": "전송 실패 · 다시 시도",
+    "update_c4": "C4 업데이트 필요",
+  }
 
   def __init__(self, size, font_path, asset_path):
     width, height = size
     self.scale, self.left, self.top = park_layout(size)
     self.upload_bounds = park_upload_button_bounds(size)
+    self.paired_upload_bounds = park_upload_button_bounds(size, paired=True)
+    self.segment_upload_bounds = park_segment_upload_button_bounds(size)
     self.fonts = {size: self._font(font_path, size) for size in (24, 26, self.TRIP_LABEL_SIZE, 30, 54, 124)}
     x = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
     y = np.linspace(-1, 1, height, dtype=np.float32)[:, None]
     glow = np.exp(-2.8 * x**2 - 1.15 * (y + 0.35)**2)
     background = np.array((10, 17, 33), dtype=np.float32) + glow[:, :, None] * np.array((21, 35, 64), dtype=np.float32)
     self.base = Image.fromarray(background.astype(np.uint8))
-    self._draw_fixed_labels(ImageDraw.Draw(self.base))
     try:
       with Image.open(asset_path) as image:
         car = image.convert("RGBA")
@@ -307,11 +323,11 @@ class ParkScreen:
   def _text_width(self, draw, value, size):
     return draw.textlength(value, font=self.fonts[size]) / self.scale
 
-  def _draw_fixed_labels(self, draw):
+  def _draw_fixed_labels(self, draw, show_segments):
     border = (43, 63, 94)
-    draw.rounded_rectangle((self._point(1400, 48), self._point(1842, 416)), radius=max(1, round(22 * self.scale)),
+    draw.rounded_rectangle((self._point(1400, 48), self._point(1842, 440 if show_segments else 416)), radius=max(1, round(22 * self.scale)),
                            fill=(15, 26, 47), outline=border, width=max(1, round(2 * self.scale)))
-    for y in (136, 225, 310):
+    for y in (136, 225, 302 if show_segments else 310):
       draw.line((self._point(1434, y), self._point(1808, y)), fill=border, width=max(1, round(self.scale)))
     for name, label, y, color in (
       ("trip", "주행 정보", self.TRIP_TITLE_Y, self.TEXT),
@@ -357,17 +373,20 @@ class ParkScreen:
       line((-5, -3), (0, -8), (5, -3))
       line((-9, 3), (-9, 8), (9, 8), (9, 3))
 
-  def _draw_upload_button(self, draw, enabled, state):
+  def _draw_upload_button(self, draw, bounds, enabled, label):
     fill, border, text = ((24, 56, 94), (76, 145, 210), self.TEXT) if enabled else ((30, 44, 64), (53, 72, 99), self.MUTED)
-    draw.rounded_rectangle(self.upload_bounds, radius=max(1, round(11 * self.scale)),
+    draw.rounded_rectangle(bounds, radius=max(1, round(11 * self.scale)),
                            fill=fill, outline=border, width=max(1, round(2 * self.scale)))
-    _, top, _, bottom = self.upload_bounds
+    _, top, right, bottom = bounds
     center_y = (top + bottom) // 2
     icon_x = self._point(self.TRIP_ICON_X, 0)[0]
     label_x = self._point(self.TRIP_LABEL_X, 0)[0]
     self._draw_trip_icon(draw, "upload", (icon_x, center_y), text, border)
-    label = self.UPLOAD_LABELS.get(state, "로그 전송")
-    draw.text((label_x, center_y), label, font=self.fonts[self.TRIP_LABEL_SIZE], fill=text, anchor="lm")
+    available = right - label_x - round(12 * self.scale)
+    font = self.fonts[self.TRIP_LABEL_SIZE]
+    if draw.textlength(label, font=font) > available:
+      font = self.fonts[24]
+    draw.text((label_x, center_y), label, font=font, fill=text, anchor="lm")
 
   def _draw_weather_icon(self, draw, kind, left, top):
     def point(x, y):
@@ -442,13 +461,23 @@ class ParkScreen:
     duration = self._duration(data.get("trip_duration_s"))
     upload_enabled = data.get("park_log_upload_enabled") is True
     upload_state = data.get("park_log_upload_state")
-    key = (clock, date, kind, description, current, high, low, dust, distance, duration, upload_enabled, upload_state)
+    show_segments = data.get("park_show_segment_upload") is True
+    segment_state = data.get("park_segment_upload_state")
+    segment_reason = data.get("park_segment_upload_reason")
+    key = (clock, date, kind, description, current, high, low, dust, distance, duration,
+           upload_enabled, upload_state, show_segments, segment_state, segment_reason)
     if key == self._last_key:
       return self._last_image
 
     image = self.base.copy()
     draw = ImageDraw.Draw(image)
-    self._draw_upload_button(draw, upload_enabled, upload_state)
+    self._draw_fixed_labels(draw, show_segments)
+    drive_label = self.UPLOAD_LABELS.get(upload_state, "주행 로그 전송" if show_segments else "로그 전송")
+    self._draw_upload_button(draw, self.paired_upload_bounds if show_segments else self.upload_bounds, upload_enabled, drive_label)
+    if show_segments:
+      segment_label = self.SEGMENT_UPLOAD_LABELS.get(segment_reason) if segment_state in ("warning", "failed") else None
+      segment_label = segment_label or self.UPLOAD_LABELS.get(segment_state, "주행구간 로그 전송")
+      self._draw_upload_button(draw, self.segment_upload_bounds, upload_enabled, segment_label)
     temperatures = f"최고 {high}  최저 {low}"
     grade, grade_color = self.DUST_GRADES[dust] if type(dust) is int and 0 <= dust < len(self.DUST_GRADES) else ("--", self.MUTED)
     dust_label = f"미세먼지 {grade}"

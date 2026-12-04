@@ -1,0 +1,106 @@
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
+
+
+ROUTE = "00000105--83a6ca921e"
+SCRIPTS = Path(__file__).resolve().parents[6] / "scripts"
+GIT_BASH = Path("C:/Program Files/Git/bin/bash.exe")
+BASH = str(GIT_BASH) if os.name == "nt" and GIT_BASH.exists() else shutil.which("bash")
+
+
+def segment(root, name, files=("rlog.zst", "qlog.zst")):
+  folder = root / name
+  folder.mkdir()
+  for filename in files:
+    (folder / filename).write_bytes(b"recorded")
+  return folder
+
+
+def test_c4_selector_uses_only_the_current_route_and_tracks_active_segments(tmp_path, monkeypatch):
+  second = segment(tmp_path, ROUTE + "--2", ("rlog.bz2", "qlog.bz2"))
+  tenth = segment(tmp_path, ROUTE + "--10")
+  segment(tmp_path, ROUTE + "--11", ("rlog.zst", "qlog.zst", "rlog.lock"))
+  segment(tmp_path, "00000104--b325846736--3")  # A newer directory is still irrelevant.
+  partial = segment(tmp_path, ROUTE + "--15", ("rlog.zst", "qcamera.ts", "qlog.zst.partial"))
+  empty = segment(tmp_path, ROUTE + "--16")
+  (empty / "rlog.zst").write_bytes(b"")
+  (empty / "qlog.zst").write_bytes(b"")
+  segment(tmp_path, ROUTE + "--０")
+  get = Mock(return_value=ROUTE)
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: SimpleNamespace(get=get)))
+
+  assert current_route_log_targets(root=tmp_path) == ((second, tenth, partial), 1)
+  get.assert_called_once_with("CurrentRoute")
+
+
+@pytest.mark.parametrize("name", ["", "00000105", "../" + ROUTE, ROUTE + "--0", f"{ROUTE}/*"])
+def test_missing_or_invalid_route_does_not_fall_back(tmp_path, name):
+  segment(tmp_path, ROUTE + "--0")
+  with pytest.raises(ValueError, match="Current drive route"):
+    current_route_log_targets(root=tmp_path, route=name)
+  assert current_route_log_targets(root=tmp_path / "missing", route=ROUTE) == ((), 0)
+
+
+@pytest.fixture
+def upload_command(tmp_path):
+  if BASH is None:
+    pytest.skip("Bash required for the route upload script")
+  script = tmp_path / "realdata_upload.sh"
+  script.write_bytes((SCRIPTS / script.name).read_text(encoding="utf-8").encode("utf-8"))
+  (tmp_path / "ftp_upload_utils.sh").write_bytes(rb"""
+readonly FTP_DEFAULT_DIR="tmux_log"
+log() { printf '%s %s\n' "$1" "$2"; }
+check_network() { return 0; }
+get_param() { printf '%s\n' "$1"; }
+ftp_upload_file() {
+  printf 'UPLOAD %s\n' "$2"
+  [[ ${1##*/} != "${TEST_FAIL_FILE:-}" ]]
+}
+""")
+
+  def run(*paths, logs_only=True, fail_file=""):
+    args = ["--logs-only"] if logs_only else []
+    return subprocess.run([BASH, script.as_posix(), *args, *(path.as_posix() for path in paths)],
+                          capture_output=True, text=True, timeout=15,
+                          env={**os.environ, "TEST_FAIL_FILE": fail_file})
+  return run
+
+
+def test_logs_only_upload_keeps_nas_layout_and_legacy_dashboard_mode(tmp_path, upload_command):
+  folder = segment(tmp_path, ROUTE + "--0", ("rlog.zst", "qlog.zst", "qcamera.ts", "rlog.zst.tmp", "dcamera.hevc"))
+  output = upload_command(folder)
+  assert output.returncode == 0, output.stderr
+  assert "ROUTE_LOG_UPLOAD_RESULT uploaded=2 failed=0 skipped=0" in output.stdout
+  uploads = [line for line in output.stdout.splitlines() if line.startswith("UPLOAD ")]
+  assert all(line.startswith("UPLOAD /tmux_log/") and f"_CarName_DongleId/{folder.name}/" in line for line in uploads)
+  assert [line.rsplit("/", 1)[-1] for line in uploads] == ["rlog.zst", "qlog.zst"]
+
+  dashboard = upload_command(folder, logs_only=False)
+  assert dashboard.returncode == 0, dashboard.stderr
+  assert f"/{folder.name}/qcamera.ts" in dashboard.stdout
+
+
+def test_logs_only_reports_partial_or_total_failure_and_checks_pairs_again(tmp_path, upload_command):
+  complete = segment(tmp_path, ROUTE + "--0", ("rlog.bz2", "qlog.bz2"))
+  active = segment(tmp_path, ROUTE + "--1", ("rlog.zst", "qlog.zst", "rlog.lock"))
+  incomplete = segment(tmp_path, ROUTE + "--2", ("rlog.zst", "qcamera.ts"))
+  no_logs = segment(tmp_path, ROUTE + "--3", ("qcamera.ts",))
+
+  partial = upload_command(complete, active, incomplete, no_logs, fail_file="qlog.bz2")
+  assert partial.returncode == 2, partial.stderr
+  assert "ROUTE_LOG_UPLOAD_RESULT uploaded=2 failed=2 skipped=2" in partial.stdout
+  uploads = [line for line in partial.stdout.splitlines() if line.startswith("UPLOAD ")]
+  assert len(uploads) == 3 and all(f"/{complete.name}/" in line for line in uploads[:2])
+  assert uploads[-1].endswith(f"/{incomplete.name}/rlog.zst")
+  failed = upload_command(active, no_logs)
+  assert failed.returncode == 1
+  assert "ROUTE_LOG_UPLOAD_RESULT uploaded=0 failed=0 skipped=2" in failed.stdout

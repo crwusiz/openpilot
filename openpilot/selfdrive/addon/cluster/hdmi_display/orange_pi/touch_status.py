@@ -19,6 +19,7 @@ except ImportError:
   from receiver_build import ReceiverVersion
 
 ACTION_PATH = "/api/cluster/actions"
+PARK_UPLOAD_ACTIONS = ("park_upload_logs", "upload_segments")
 DASHBOARD_PORT = 7000
 MAX_SENSOR_BYTES = 4096
 GPU_PERMISSION_RETRY_SECONDS = 60
@@ -202,7 +203,7 @@ def request_action(host, payload=None):
     result = json.loads(data)
     if not isinstance(result, dict) or result.get("state") not in ("idle", "running", "succeeded", "warning", "failed"):
       raise ValueError("Invalid C4 action response")
-    if result["state"] != "idle" and (result.get("action") not in ("pi_update", "park_upload_logs", "upload_logs", "commit_check", "git_pull")
+    if result["state"] != "idle" and (result.get("action") not in ("pi_update", "upload_logs", "commit_check", "git_pull", *PARK_UPLOAD_ACTIONS)
                                        or not isinstance(result.get("request_id"), str)):
       raise ValueError("Invalid C4 action identity")
     if payload is not None and (result.get("request_id") != payload["request_id"] or result.get("action") != payload["action"]):
@@ -237,7 +238,7 @@ class TouchWorker:
 
   def exchange(self, host, action=None, *, park_allowed=False, check_updates=True):
     """One serialized worker call; no pygame objects cross this boundary."""
-    if action not in (None, "pi_update", "git_pull", "park_upload_logs"):
+    if action not in (None, "pi_update", "git_pull", *PARK_UPLOAD_ACTIONS):
       raise ValueError("Unsupported touch action")
     stats = self.sampler.sample()
     version = self.versions.sample()
@@ -245,11 +246,11 @@ class TouchWorker:
       self.host, self.pending, self.job = host, None, None
       self._next_check = 0.0
     if not park_allowed:
-      if self.pending is not None and self.pending["action"] == "park_upload_logs":
+      if self.pending is not None and self.pending["action"] in PARK_UPLOAD_ACTIONS:
         # A reply may have been lost. Poll the server without repeating the
         # POST after P is no longer confirmed.
         self.pending = None
-      if action == "park_upload_logs":
+      if action in PARK_UPLOAD_ACTIONS:
         return stats, self._version_status({"action": action, "state": "failed", "reason": "park_required"}, version)
     if action is not None:
       self.pending = {"action": action, "request_id": uuid.uuid4().hex}
@@ -276,8 +277,11 @@ class TouchWorker:
         self.job = job
     except ActionHTTPError as error:
       if self.pending is not None:
+        reason = {403: "not_connected", 404: "update_c4", 409: "busy"}.get(error.status, "connection")
+        if error.status == 400 and self.pending["action"] == "upload_segments":
+          reason = "update_c4"
         self.job = {**self.pending, "state": "failed",
-                    "reason": {403: "not_connected", 404: "update_c4", 409: "busy"}.get(error.status, "connection")}
+                    "reason": reason}
         self.pending = None
       elif self.job is None:
         self.job = {"state": "unavailable", "reason": "update_c4" if error.status == 404 else "connection"}

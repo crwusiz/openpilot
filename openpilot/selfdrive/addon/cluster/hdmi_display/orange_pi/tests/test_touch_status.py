@@ -234,7 +234,8 @@ def test_lost_post_reply_retries_the_same_id_and_then_polls_instead_of_redeployi
 
 
 @pytest.mark.parametrize("stays_in_park", [True, False])
-def test_park_upload_retries_a_lost_post_only_if_still_parked(stays_in_park):
+@pytest.mark.parametrize("action", touch_status.PARK_UPLOAD_ACTIONS)
+def test_park_upload_retries_a_lost_post_only_if_still_parked(stays_in_park, action):
   calls = []
 
   def request(_host, payload):
@@ -246,21 +247,28 @@ def test_park_upload_retries_a_lost_post_only_if_still_parked(stays_in_park):
   worker = _worker(request)
   worker.check_interval = 60.0
   host = "192.168.0.82"
-  assert worker.exchange(host, "park_upload_logs", park_allowed=True, check_updates=False)[1]["state"] == "checking"
+  assert worker.exchange(host, action, park_allowed=True, check_updates=False)[1]["state"] == "checking"
   job = worker.exchange(host, park_allowed=stays_in_park, check_updates=False)[1]
-  assert job["action"] == "park_upload_logs"
+  assert job["action"] == action
   assert job["state"] == ("running" if stays_in_park else "succeeded")
   assert calls[1] == (calls[0] if stays_in_park else None)
   assert worker.exchange(host, park_allowed=False, check_updates=False)[1]["state"] == "succeeded"
   assert calls[2] is None
 
 
-def test_park_upload_never_posts_without_fresh_park():
+@pytest.mark.parametrize("action", touch_status.PARK_UPLOAD_ACTIONS)
+def test_park_upload_never_posts_without_fresh_park(action):
   request = Mock()
   worker = _worker(request)
-  result = worker.exchange("192.168.0.82", "park_upload_logs")[1]
+  result = worker.exchange("192.168.0.82", action)[1]
   assert result["state"] == "failed" and result["reason"] == "park_required"
   request.assert_not_called()
+
+
+def test_c4_without_segment_upload_action_gives_an_update_instruction():
+  worker = _worker(Mock(side_effect=ActionHTTPError(400)))
+  result = worker.exchange("192.168.0.82", "upload_segments", park_allowed=True)[1]
+  assert result["state"] == "failed" and result["reason"] == "update_c4"
 
 
 def test_a_rejected_action_is_not_replaced_by_an_older_success_and_a_new_retry_can_start():

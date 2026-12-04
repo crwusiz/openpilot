@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from pathlib import Path
+from queue import SimpleQueue
 import selectors
 import signal
 import socket
@@ -33,6 +34,7 @@ DEFAULT_PORT = 9200
 DEFAULT_INTERFACE = "wlan0"
 DEFAULT_SCAN_TIMEOUT = 0.12
 DEFAULT_SCAN_WORKERS = 32
+SCAN_FAILURE_LOG_INTERVAL = 30.0
 DEFAULT_RECONNECT_DELAY = 2.0
 KNOWN_CONNECT_TIMEOUT = 1.0
 KNOWN_CONNECT_ATTEMPTS = 2
@@ -174,7 +176,7 @@ def _connect_cancellable(sock, endpoint, timeout, stop):
         return
 
 
-def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False) -> socket.socket | None:
+def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False, record_error=None) -> socket.socket | None:
   if stop.is_set():
     return None
   sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -191,8 +193,10 @@ def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False) 
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     sock.settimeout(FRAME_TIMEOUT_SECONDS)
     return sock
-  except OSError:
+  except OSError as error:
     sock.close()
+    if record_error is not None:
+      record_error(errno.ETIMEDOUT if isinstance(error, TimeoutError) else error.errno)
     return None
 
 
@@ -254,10 +258,38 @@ def connect_known_c4(address: str, port: int, poll_events=None):
   return winner
 
 
-def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_events=None, *, preferred_address=None):
+class DiscoveryFailures:
+  def __init__(self):
+    self.last_report = None
+    self.passes = 0
+
+  def report(self, ended, elapsed, probes, errors):
+    self.passes += 1
+    if self.last_report is not None and ended - self.last_report < SCAN_FAILURE_LOG_INTERVAL:
+      return
+    counts = dict.fromkeys(("refused", "timeout", "unreachable", "other"), 0)
+    while not errors.empty():
+      error = errors.get_nowait()
+      if error == errno.ECONNREFUSED:
+        counts["refused"] += 1
+      elif error == errno.ETIMEDOUT:
+        counts["timeout"] += 1
+      elif error in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN, errno.ENETDOWN):
+        counts["unreachable"] += 1
+      else:
+        counts["other"] += 1
+    LOG.info("[CLUSTER_RX_DISCOVERY_FAILURE] elapsed_ms=%.0f | probes=%d | refused=%d | timeout=%d | unreachable=%d | other=%d | passes=%d",
+             elapsed * 1000.0, probes, counts["refused"], counts["timeout"], counts["unreachable"], counts["other"], self.passes)
+    self.last_report, self.passes = ended, 0
+
+
+def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_events=None, *, preferred_address=None,
+                failures=None):
   local_ip, network = get_interface_network(interface)
   candidates = [str(address) for address in network.hosts() if address != local_ip]
-  LOG.info("Scanning %s on TCP port %d via %s", network, port, interface)
+  LOG.debug("Scanning %s on TCP port %d via %s", network, port, interface)
+  started = time.monotonic()
+  errors = SimpleQueue()
   stop = threading.Event()
   winner = None
   futures = []
@@ -270,9 +302,10 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
         # The initial cached-peer attempts can overlap DHCP recovery. Give it
         # the normal known-peer deadline during fallback without probing twice.
         candidates.remove(preferred_address)
-        preferred = executor.submit(_probe, preferred_address, port, max(timeout, KNOWN_CONNECT_TIMEOUT), stop, cancellable=True)
+        preferred = executor.submit(_probe, preferred_address, port, max(timeout, KNOWN_CONNECT_TIMEOUT), stop, cancellable=True,
+                                    record_error=errors.put)
         futures.append(preferred)
-      futures.extend(executor.submit(_probe, address, port, timeout, stop) for address in candidates)
+      futures.extend(executor.submit(_probe, address, port, timeout, stop, record_error=errors.put) for address in candidates)
       pending = set(futures)
       try:
         while pending:
@@ -301,6 +334,9 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
 
   if winner is not None:
     LOG.info("Connected to C4 at %s:%d", winner.getpeername()[0], port)
+  else:
+    ended = time.monotonic()
+    (failures or DiscoveryFailures()).report(ended, ended - started, len(futures), errors)
   return winner
 
 
@@ -443,6 +479,7 @@ def main():
     log_runtime_versions(getattr(display, "_pygame", None))
     LOG.info("Cluster receiver ready")
     last_c4_address = None
+    discovery_failures = DiscoveryFailures()
     while True:
       sock = None
       connected_at = None
@@ -463,10 +500,11 @@ def main():
               continue
           if sock is None:
             sock = discover_c4(args.interface, args.port, args.scan_timeout, args.scan_workers, lambda: _poll_display(display),
-                               preferred_address=last_c4_address)
+                               preferred_address=last_c4_address, failures=discovery_failures)
           if sock is not None:
             last_c4_address = sock.getpeername()[0]
         if sock is not None:
+          discovery_failures = DiscoveryFailures()
           sock.settimeout(args.frame_timeout)
           if hasattr(display, "set_c4_peer"):
             display.set_c4_peer(str(args.host) if args.host is not None else last_c4_address)

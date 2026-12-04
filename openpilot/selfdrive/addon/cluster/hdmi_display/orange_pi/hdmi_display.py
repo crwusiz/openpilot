@@ -158,8 +158,8 @@ class HdmiDisplay:
   def park_visible(self):
     return self.controls is not None and self.controls.park_visible
 
-  def park_log_upload_status(self):
-    return (False, None) if self.controls is None else self.controls.park_log_upload_status()
+  def park_upload_status(self):
+    return (False, None, None, None) if self.controls is None else self.controls.park_upload_status()
 
   def _display_fps(self, now):
     while self._frame_times and self._frame_times[0] < now - 2.0:

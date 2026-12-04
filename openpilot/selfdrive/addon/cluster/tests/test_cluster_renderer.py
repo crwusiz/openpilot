@@ -454,6 +454,35 @@ def test_park_replaces_the_camera_and_restores_the_previous_driving_view(rendere
   camera.get_frame.assert_called_once_with()
 
 
+@pytest.mark.parametrize("size", [(1920, 480), (1920, 720)])
+def test_park_draws_two_upload_buttons_and_segment_status_inside_their_bounds(renderer_module, monkeypatch, size):
+  assets = Path(__file__).parents[3] / "assets"
+  park = renderer_module.ParkScreen(size, str(assets / "fonts" / "NotoSansKR-Bold.ttf"), assets / "icons" / "ioniq5_park.png")
+  labels = {}
+  original_text = ImageDraw.ImageDraw.text
+
+  def draw_text(draw, position, label, **kwargs):
+    labels[label] = draw.textbbox(position, label, font=kwargs["font"], anchor=kwargs["anchor"])
+    return original_text(draw, position, label, **kwargs)
+
+  monkeypatch.setattr(ImageDraw.ImageDraw, "text", draw_text)
+  data = {"park_show_segment_upload": True, "park_log_upload_enabled": True}
+  enabled = park.render(data, metric=True)
+  for bounds, label in ((park.paired_upload_bounds, "주행 로그 전송"), (park.segment_upload_bounds, "주행구간 로그 전송")):
+    x1, y1, x2, y2 = labels[label]
+    left, top, right, bottom = bounds
+    assert left < x1 < x2 < right and top < y1 < y2 < bottom
+    assert enabled.getpixel((left + 90, top + 5)) == (24, 56, 94)
+  assert park.paired_upload_bounds[3] < park.segment_upload_bounds[1]
+
+  labels.clear()
+  warning = park.render({**data, "park_segment_upload_state": "warning",
+                         "park_segment_upload_reason": "open_segment_skipped"}, metric=True)
+  assert {"주행 로그 전송", "기록 중 구간 제외"} <= labels.keys()
+  assert warning.crop(park.segment_upload_bounds).tobytes() != enabled.crop(park.segment_upload_bounds).tobytes()
+  assert warning.crop(park.paired_upload_bounds).tobytes() == enabled.crop(park.paired_upload_bounds).tobytes()
+
+
 @pytest.mark.parametrize("x", [-30, 4, 80, 156, 195])
 @pytest.mark.parametrize("opacity", [0.1, 0.5, 1.0])
 @pytest.mark.parametrize("metric", [False, True])

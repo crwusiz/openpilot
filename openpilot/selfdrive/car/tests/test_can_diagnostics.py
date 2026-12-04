@@ -12,6 +12,13 @@ def message(address, **status):
   return MessageState(address, f'MSG_{address}', 8, [], timeout_threshold=100_000_000, **status)
 
 
+def car_state():
+  return SimpleNamespace(canValid=True, canTimeout=False, steerFaultTemporary=False,
+                         vEgo=10.0, aEgo=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringTorque=0.0,
+                         brakePressed=False, gasPressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
+                         cruiseState=SimpleNamespace(enabled=False), gearShifter='drive')
+
+
 def test_parser_snapshot_uses_parser_clock_and_caps_message_details():
   first = message(1)
   second = message(2, timestamps=deque([800_000_000]))
@@ -38,7 +45,7 @@ def test_fault_records_no_batch_and_recovery_with_rate_limit(monkeypatch):
   monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
   monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
   fault = diag.CanFaultDiagnostics()
-  cs = SimpleNamespace(canValid=True, canTimeout=False)
+  cs = car_state()
 
   def observe(seconds, batches, initialized=True):
     clock.return_value = int(seconds * 1e9)
@@ -71,7 +78,7 @@ def test_radar_fault_continues_between_radar_publications(monkeypatch):
   monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
   monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
   fault = diag.CanFaultDiagnostics()
-  cs = SimpleNamespace(canValid=True, canTimeout=False)
+  cs = car_state()
   radar = SimpleNamespace(bus=1, bus_timeout=True, _last_update_nanos=1_000_000_000, message_states={})
   batches = [(1_000_000_000, [])]
 
@@ -98,7 +105,7 @@ def test_receive_gap_needs_confirmation_only_for_an_isolated_short_timeout(monke
   monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
   monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
   fault = diag.CanFaultDiagnostics()
-  cs = SimpleNamespace(canValid=True, canTimeout=False)
+  cs = car_state()
 
   def observe(now_ms, received, timeout_count):
     clock.return_value = now_ms * 1_000_000
@@ -119,4 +126,56 @@ def test_receive_gap_needs_confirmation_only_for_an_isolated_short_timeout(monke
   assert [sample['phase'] for sample in samples] == expected
   if expected:
     assert samples[0]['duration_ms'] == (39 if repeat else 0)
+    assert samples[0]['motion_before_fault'][0]['before_ms'] == 29
     assert samples[-1]['duration_ms'] == (52 if repeat else 15)
+
+
+def test_valid_can_temporary_steering_fault_preserves_only_recent_received_motion(monkeypatch):
+  log = Mock()
+  clock = Mock()
+  monkeypatch.setattr(diag, 'cloudlog', log)
+  monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
+  monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
+  fault = diag.CanFaultDiagnostics()
+  cs = car_state()
+
+  def observe(ms, *, received=True):
+    clock.return_value = ms * 1_000_000
+    batches = [((ms - 5) * 1_000_000, [])] if received else []
+    fault.observe(batches, cs, None, int(not received), (), None, initialized=True)
+
+  for ms in range(100, 6200, 20):
+    cs.steeringAngleDeg = float(ms) / 100
+    cs.steeringRateDeg = float('nan')
+    cs.gasPressed = ms >= 3000
+    cs.rightBlinker = ms >= 4100
+    observe(ms)
+  clock.assert_not_called()
+  assert not log.event.called
+
+  cs.steerFaultTemporary = True
+  cs.steeringRateDeg = 248.0
+  cs.gearShifter = 'reverse'
+  observe(6200)
+  first = log.event.call_args.kwargs
+  assert first['steer_fault_temporary'] and first['can_valid'] and not first['receive_timeout']
+  assert first['steer_fault_boot_ns'] == 6_195_000_000
+  assert first['fault_start_boot_ns'] == 6_200_000_000
+  assert first['motion_at_report']['steering_rate_dps'] == 248.0
+  assert first['motion_at_report']['gear'] == 'reverse'
+  assert first['motion_at_report']['can_boot_ns'] == first['steer_fault_boot_ns']
+  context = first['motion_before_fault']
+  assert len(context) == 25 and all(0 < s['before_ms'] <= 5000 for s in context)
+  assert context[-1]['before_ms'] == 105 and context[-1]['steering_deg'] == 61
+  assert context[-1]['steering_rate_dps'] is None and context[-1]['speed_kph'] == 36
+  assert context[-1]['gear'] == 'drive'
+  assert not context[0]['gas'] and context[-1]['gas'] and context[-1]['right_blinker']
+
+  observe(6300)
+  log.event.assert_called_once()
+  cs.steerFaultTemporary = False
+  observe(6380)
+  observe(6640)
+  recovered = log.event.call_args.kwargs
+  assert recovered['phase'] == 'recovered' and recovered['steer_fault_boot_ns'] == first['steer_fault_boot_ns']
+  assert 'motion_before_fault' not in recovered

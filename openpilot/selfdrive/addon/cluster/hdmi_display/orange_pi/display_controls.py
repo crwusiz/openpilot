@@ -4,9 +4,9 @@ import time
 from pathlib import Path
 
 try:
-  from openpilot.selfdrive.addon.cluster.cluster_render_support import park_upload_button_bounds
+  from openpilot.selfdrive.addon.cluster.cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
 except ImportError:
-  from cluster_render_support import park_upload_button_bounds
+  from cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
 
 
 DEFAULT_BRIGHTNESS = 80
@@ -28,6 +28,7 @@ USAGE_COLOR = (97, 179, 255)
 FAN_COLOR = (87, 219, 195)
 BRIGHTNESS_COLOR = (255, 205, 113)
 UPDATE_ACTIONS = {"pull": ("commit_check", "git_pull"), "update": ("pi_update",)}
+PARK_UPLOAD_ACTIONS = ("park_upload_logs", "upload_segments")
 
 
 def cluster_font_path():
@@ -67,8 +68,8 @@ class DisplayControls:
     self._active_finger = None
     self._touch_start = None
     self._tap_moved = False
-    self._park_upload_target = None
-    self._park_upload_pressed = False
+    self._park_upload_targets = {}
+    self._park_upload_pressed = None
     self._menu_surface = None
     self._menu_revision = None
     self._fonts = {}
@@ -161,16 +162,17 @@ class DisplayControls:
       self._panel_changed()
 
   def set_park_touch(self, frame_size=None, rotate_180=False):
-    target = None
+    targets = {}
     if frame_size is not None:
       width, height = frame_size
-      left, top, right, bottom = park_upload_button_bounds(frame_size)
-      button_width, button_height = right - left, bottom - top
-      if rotate_180:
-        left, top = width - right, height - bottom
-      target = left / width, top / height, button_width / width, button_height / height
-    if target != self._park_upload_target:
-      self._park_upload_target = target
+      bounds = (park_upload_button_bounds(frame_size, paired=True), park_segment_upload_button_bounds(frame_size))
+      for action, (left, top, right, bottom) in zip(PARK_UPLOAD_ACTIONS, bounds, strict=True):
+        button_width, button_height = right - left, bottom - top
+        if rotate_180:
+          left, top = width - right, height - bottom
+        targets[action] = left / width, top / height, button_width / width, button_height / height
+    if targets != self._park_upload_targets:
+      self._park_upload_targets = targets
       self._cancel_park_press()
 
   def set_park_available(self, available):
@@ -192,18 +194,18 @@ class DisplayControls:
     self._close_menu()
 
   def _cancel_park_press(self):
-    self._park_upload_pressed = False
-    if self._pending_action == "park_upload_logs":
+    self._park_upload_pressed = None
+    if self._pending_action in PARK_UPLOAD_ACTIONS:
       self._pending_action = None
       self.set_action_status({**self.action_status, "action": None, "state": "idle"})
 
   @property
   def park_touch_active(self):
-    return self.park_visible and self._park_upload_target is not None and self.actions_available and not self.screen_off
+    return self.park_visible and bool(self._park_upload_targets) and self.actions_available and not self.screen_off
 
-  def park_log_upload_status(self):
-    state = self.action_status.get("state") if self.action_status.get("action") == "park_upload_logs" else None
-    return self.actions_available and not self.action_busy, state
+  def park_upload_status(self):
+    action = self.action_status.get("action")
+    return self.actions_available and not self.action_busy, action, self.action_status.get("state"), self.action_status.get("reason")
 
   def set_action_status(self, status):
     if status is None or status == self.action_status:
@@ -224,9 +226,9 @@ class DisplayControls:
     return action
 
   def _request_action(self, action):
-    if action not in ("pi_update", "git_pull", "park_upload_logs") or self.action_busy or not self.actions_available:
+    if action not in ("pi_update", "git_pull", *PARK_UPLOAD_ACTIONS) or self.action_busy or not self.actions_available:
       return False
-    if action == "park_upload_logs" and not self.park_touch_active:
+    if action in PARK_UPLOAD_ACTIONS and not self.park_touch_active:
       return False
     if action == "git_pull" and not self.action_status.get("update_available"):
       return False
@@ -303,8 +305,10 @@ class DisplayControls:
       self._touch_start = point
       self._tap_moved = False
       self._last_interaction = now
-      self._park_upload_pressed = (self.park_touch_active and self.park_log_upload_status()[0]
-                                   and self._contains(self._park_upload_target, point))
+      self._park_upload_pressed = None
+      if self.park_touch_active and not self.action_busy:
+        self._park_upload_pressed = next((action for action, target in self._park_upload_targets.items()
+                                          if self._contains(target, point)), None)
       return False
     if finger != self._active_finger:
       return False
@@ -323,23 +327,24 @@ class DisplayControls:
         # Consume this contact once. Some controllers report the original
         # position on UP or lose the release altogether.
         self._touch_start = None
-        self._park_upload_pressed = False
+        self._park_upload_pressed = None
         if event_type == self.pygame.FINGERUP:
           self._active_finger = None
         return self._swipe_park(dx > 0)
     if event_type == self.pygame.FINGERMOTION:
-      if self._park_upload_pressed and (not finite or not self._contains(self._park_upload_target, point)):
-        self._park_upload_pressed = False
+      pressed = self._park_upload_pressed
+      if pressed is not None and (not finite or not self._contains(self._park_upload_targets[pressed], point)):
+        self._park_upload_pressed = None
       return False
     self._active_finger = self._touch_start = None
-    park_pressed, self._park_upload_pressed = self._park_upload_pressed, False
+    park_pressed, self._park_upload_pressed = self._park_upload_pressed, None
     if start is None or not finite or not view_available or self._tap_moved:
       return False
     if self.menu_visible:
       return self._tap_menu((start[0] * width, start[1] * height), (point[0] * width, point[1] * height))
     if self.park_visible:
-      if park_pressed and self.park_touch_active and self._contains(self._park_upload_target, point):
-        return self._request_action("park_upload_logs")
+      if park_pressed is not None and self.park_touch_active and self._contains(self._park_upload_targets[park_pressed], point):
+        return self._request_action(park_pressed)
       return False
     self.menu_visible = True
     return self._changed()

@@ -198,7 +198,7 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   state["hud"].update(parked=True, trip_distance_km=8.2, trip_duration_s=310, park_utc_offset_s=32400,
                       park_weather_code=2, park_weather_temperature_c=16, park_weather_dust_grade=1)
   scene.update(state)
-  scene.set_park_log_upload_status(True, "succeeded")
+  scene.set_park_upload_status(True, "park_upload_logs", "succeeded", None)
   expected = dark_background.transpose(Image.Transpose.ROTATE_180)
   assert scene.parked_at(10.0)
   assert scene.render(now=10.0).tobytes() != expected.tobytes()
@@ -207,10 +207,18 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   scene.set_park_visible(True)
   assert scene.render(now=10.0).tobytes() == expected.tobytes()
   received_hud = parked_renderer.call_args.args[0]
+  assert received_hud["park_show_segment_upload"] and received_hud["park_segment_upload_state"] is None
   assert received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] == "succeeded"
   assert received_hud["trip_distance_km"] == 8.2 and received_hud["trip_duration_s"] == 310
   assert received_hud["park_utc_offset_s"] == 32400
   assert received_hud["park_weather"] == {"code": 2, "temperature_c": 16, "max_c": None, "min_c": None, "dust_grade": 1}
+
+  scene.set_park_upload_status(False, "upload_segments", "warning", "open_segment_skipped")
+  scene.render(now=10.0)
+  received_hud = parked_renderer.call_args.args[0]
+  assert not received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] is None
+  assert received_hud["park_segment_upload_state"] == "warning"
+  assert received_hud["park_segment_upload_reason"] == "open_segment_skipped"
 
   scene.set_video(np.zeros((720, 1280, 3), np.uint8))
   layers = scene.render_layers(now=10.05)

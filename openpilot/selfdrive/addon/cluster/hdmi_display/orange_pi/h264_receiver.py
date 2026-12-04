@@ -995,8 +995,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   set_park_touch = getattr(display, "set_park_touch", None)
   set_park_presented = getattr(display, "set_park_presented", None)
   set_park_visible = getattr(scene, "set_park_visible", None)
-  park_log_upload_status = getattr(display, "park_log_upload_status", None)
-  set_park_log_upload_status = getattr(scene, "set_park_log_upload_status", None)
+  park_upload_status = getattr(display, "park_upload_status", None)
+  set_park_upload_status = getattr(scene, "set_park_upload_status", None)
   park_presented = park_rotate_180 = False
   frame_size = hello["width"], hello["height"]
   gpu_policy_logged = False
@@ -1103,8 +1103,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         configure_gpu = getattr(scene, "set_gpu_camera", None)
         if callable(configure_gpu):
           configure_gpu(layered and receiver.gpu_camera)
-        if park_log_upload_status is not None and set_park_log_upload_status is not None:
-          set_park_log_upload_status(*park_log_upload_status())
+        if park_upload_status is not None and set_park_upload_status is not None:
+          set_park_upload_status(*park_upload_status())
         if set_park_visible is not None:
           set_park_visible(park_visible)
         image = scene.render_layers() if layered else scene.render()

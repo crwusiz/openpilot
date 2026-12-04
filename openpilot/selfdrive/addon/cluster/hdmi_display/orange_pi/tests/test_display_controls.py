@@ -64,8 +64,10 @@ def test_action_requires_peer_and_a_complete_button_tap(controls):
 
 
 @pytest.mark.parametrize("height,rotate_180", [(480, False), (480, True), (720, False), (720, True)])
-@pytest.mark.parametrize("tap_y", [325, 361, 397])
-def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls, height, rotate_180, tap_y):
+@pytest.mark.parametrize(("action", "tap_y"), [
+  ("park_upload_logs", 318), ("park_upload_logs", 358), ("upload_segments", 378), ("upload_segments", 418),
+])
+def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls, height, rotate_180, action, tap_y):
   state, pygame, _ = controls
   state.set_actions_available(True)
   state.set_size((1920, height))
@@ -74,16 +76,16 @@ def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls
   state.set_park_touch((1920, height), rotate_180)
   x, y = 1621 / 1920, (tap_y + (height - 480) / 2) / height
   point = (1 - x, 1 - y) if rotate_180 else (x, y)
-  assert state.park_log_upload_status() == (True, None)
+  assert state.park_upload_status() == (True, None, "idle", None)
 
   assert not _touch(state, pygame.FINGERDOWN, point)
   assert state.pending_action is None and not state.menu_visible
   state.set_park_touch((1920, height), rotate_180)
   assert not _touch(state, pygame.FINGERUP, point, finger_id=8)
   assert _touch(state, pygame.FINGERUP, point)
-  assert state.pending_action == "park_upload_logs" and not state.menu_visible
-  assert state.park_log_upload_status() == (False, "checking")
-  assert state.take_action() == "park_upload_logs"
+  assert state.pending_action == action and not state.menu_visible
+  assert state.park_upload_status() == (False, action, "checking", None)
+  assert state.take_action() == action
   assert not _touch(state, pygame.FINGERDOWN, point)
   assert not _touch(state, pygame.FINGERUP, point)
   assert state.take_action() is None
@@ -94,13 +96,14 @@ def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls
   assert state.park_visible and state.take_action() is None
 
 
-@pytest.mark.parametrize("interrupt", ["left_park", "disconnect", "drag", "screen_off"])
-def test_park_button_discards_interrupted_gestures(controls, interrupt):
+@pytest.mark.parametrize("interrupt", ["left_park", "disconnect", "drag", "screen_off", "other_button"])
+@pytest.mark.parametrize("tap_y", [338, 398])
+def test_park_button_discards_interrupted_gestures(controls, interrupt, tap_y):
   state, pygame, _ = controls
   state.set_actions_available(True)
   state.set_park_available(True)
   state.set_park_touch((1920, 480))
-  point = 1621 / 1920, 361 / 480
+  point = 1621 / 1920, tap_y / 480
   assert not _touch(state, pygame.FINGERDOWN, point)
   if interrupt == "left_park":
     state.set_park_available(False)
@@ -111,19 +114,22 @@ def test_park_button_discards_interrupted_gestures(controls, interrupt):
     state.set_actions_available(True)
   elif interrupt == "drag":
     _touch(state, pygame.FINGERMOTION, (0.1, 0.5))
-  else:
+  elif interrupt == "screen_off":
     state.turn_off()
+  elif interrupt == "other_button":
+    point = point[0], (736 - tap_y) / 480
   assert not _touch(state, pygame.FINGERUP, point)
   assert state.take_action() is None
 
 
 @pytest.mark.parametrize("leave_park", ["gear_change", "swipe", "hidden_frame"])
-def test_park_button_clears_an_unsent_upload_on_leaving_park(controls, leave_park):
+@pytest.mark.parametrize("tap_y", [338, 398])
+def test_park_button_clears_an_unsent_upload_on_leaving_park(controls, leave_park, tap_y):
   state, pygame, _ = controls
   state.set_actions_available(True)
   state.set_park_available(True)
   state.set_park_touch((1920, 480))
-  point = 1621 / 1920, 361 / 480
+  point = 1621 / 1920, tap_y / 480
   _touch(state, pygame.FINGERDOWN, point)
   assert _touch(state, pygame.FINGERUP, point)
   if leave_park == "gear_change":

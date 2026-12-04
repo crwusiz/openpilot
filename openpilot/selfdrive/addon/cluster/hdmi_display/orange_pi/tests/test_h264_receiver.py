@@ -1836,7 +1836,7 @@ def test_park_touch_target_requires_a_presented_park_screen_and_latest_gear(monk
     return True
 
   display = SimpleNamespace(pump_events=pump_events, can_present_layers=False, send_rgb=sent,
-                            show_waiting=Mock(), set_park_touch=touch, park_log_upload_status=lambda: (True, None),
+                            show_waiting=Mock(), set_park_touch=touch, park_upload_status=lambda: (True, None, "idle", None),
                             park_visible=True, set_park_available=Mock())
   assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == 0
   assert sent.call_count == (1 if gear_change == "while_rendering" else 2)

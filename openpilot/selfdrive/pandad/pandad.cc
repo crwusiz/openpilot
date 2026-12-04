@@ -106,11 +106,62 @@ void can_send_thread(Panda *panda, bool fake_send) {
   }
 }
 
-void can_recv(Panda *panda, PubMaster *pm) {
+struct CanRxTiming {
+  uint64_t started_ns;
+  uint64_t read_finished_ns;
+  uint64_t published_ns;
+  size_t frames;
+  bool valid;
+};
+
+struct CanRxGapDiagnostics {
+  static constexpr uint64_t gap_threshold_ns = 30'000'000;
+  static constexpr uint64_t report_interval_ns = 1'000'000'000;
+
+  uint64_t previous_published_ns = 0;
+  uint64_t reported_at_ns = 0;
+  uint64_t max_gap_ns = 0;
+  uint64_t work_ns = 0;
+  uint64_t wait_ns = 0;
+  unsigned int count = 0;
+  CanRxTiming slowest{};
+
+  void record(const CanRxTiming &rx, uint64_t work_finished_ns) {
+    if (previous_published_ns != 0) {
+      const uint64_t gap_ns = rx.published_ns - previous_published_ns;
+      if (gap_ns >= gap_threshold_ns) {
+        count++;
+        if (gap_ns > max_gap_ns) {
+          max_gap_ns = gap_ns;
+          slowest = rx;
+          work_ns = work_finished_ns - previous_published_ns;
+          wait_ns = rx.started_ns - work_finished_ns;
+        }
+      }
+    }
+    previous_published_ns = rx.published_ns;
+
+    if (count > 0 && (reported_at_ns == 0 || rx.published_ns - reported_at_ns >= report_interval_ns)) {
+      // Every phase belongs to the same longest gap. Wait includes the normal
+      // RateKeeper sleep and any additional delay before the next receive call.
+      LOGE("CAN RX publish gap | mono=%.3f | count=%u | max_gap_ms=%.1f | rx_ms=%.1f | publish_ms=%.1f | "
+           "work_ms=%.1f | wait_ms=%.1f | frames=%zu | valid=%d",
+           slowest.published_ns / 1e9, count, max_gap_ns / 1e6, (slowest.read_finished_ns - slowest.started_ns) / 1e6,
+           (slowest.published_ns - slowest.read_finished_ns) / 1e6, work_ns / 1e6, wait_ns / 1e6, slowest.frames, slowest.valid);
+      reported_at_ns = rx.published_ns;
+      max_gap_ns = 0;
+      count = 0;
+    }
+  }
+};
+
+CanRxTiming can_recv(Panda *panda, PubMaster *pm) {
   static std::vector<can_frame> raw_can_data;
   {
     raw_can_data.clear();
+    const uint64_t started_ns = nanos_since_boot();
     bool valid = panda->can_receive(raw_can_data);
+    const uint64_t read_finished_ns = nanos_since_boot();
 
     MessageBuilder msg;
     auto evt = msg.initEvent();
@@ -122,6 +173,7 @@ void can_recv(Panda *panda, PubMaster *pm) {
       canData[i].setSrc(raw_can_data[i].src);
     }
     pm->send("can", msg);
+    return {started_ns, read_finished_ns, nanos_since_boot(), raw_can_data.size(), valid};
   }
 }
 
@@ -381,10 +433,13 @@ void pandad_run(Panda *panda) {
   PandaSafety panda_safety(panda);
   bool engaged = false;
   bool is_onroad = false;
+  CanRxGapDiagnostics rx_diagnostics;
+  uint64_t work_finished_ns = 0;
 
   // Main loop: receive CAN first, then process lower priority panda and peripheral state.
   while (!do_exit) {
-    can_recv(panda, &pm);
+    const CanRxTiming rx = can_recv(panda, &pm);
+    rx_diagnostics.record(rx, work_finished_ns);
 
     // Process peripheral state at 20 Hz
     if (rk.frame() % 5 == 0) {
@@ -418,6 +473,7 @@ void pandad_run(Panda *panda) {
       }
     }
 
+    work_finished_ns = nanos_since_boot();
     rk.keepTime();
   }
 

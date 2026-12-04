@@ -117,7 +117,7 @@ class H264Scene:
     self._layer_key = self._layer_pixels = self._layer_uv = None
     self._park_image = self._park_overlay = None
     self._park_visible = False
-    self._park_log_upload_status = (False, None)
+    self._park_upload_status = (False, None, None, None)
     self._camera_executor = None
     self._gpu_camera = False
     self._contrast = self._contrast_lut = None
@@ -146,8 +146,8 @@ class H264Scene:
     # for acceleration or an untested SDL renderer setting.
     self._gpu_camera = bool(enabled)
 
-  def set_park_log_upload_status(self, enabled, state):
-    self._park_log_upload_status = enabled, state
+  def set_park_upload_status(self, enabled, action, state, reason):
+    self._park_upload_status = enabled, action, state, reason
 
   def set_park_visible(self, visible):
     self._park_visible = bool(visible)
@@ -353,9 +353,12 @@ class H264Scene:
     if self._park_image is None:
       self.renderer.reset_path_for_park()
     weather = {key: hud.get(f"park_weather_{key}") for key in PARK_WEATHER_FIELDS}
-    upload_enabled, upload_state = self._park_log_upload_status
+    upload_enabled, action, state, reason = self._park_upload_status
     image = self.renderer.render_park({**hud, "park_weather": weather if any(v is not None for v in weather.values()) else None,
-                                       "park_log_upload_enabled": upload_enabled, "park_log_upload_state": upload_state})
+                                       "park_show_segment_upload": True, "park_log_upload_enabled": upload_enabled,
+                                       "park_log_upload_state": state if action == "park_upload_logs" else None,
+                                       "park_segment_upload_state": state if action == "upload_segments" else None,
+                                       "park_segment_upload_reason": reason if action == "upload_segments" else None})
     if image is not self._park_image:
       self._park_image, self._park_overlay = image, None
     self.last_frame_timings = {"hud": time.monotonic() - started}

@@ -27,6 +27,8 @@ SPI_SUMMARY = ('SPI: CAN TX diagnostic | mono=805.513 | first_mono=804.500 | fir
                + ' | max_elapsed_ms=120.0 | max_lock_wait_ms=5.1')
 QUEUE_SUMMARY = ('sendcan queue diagnostic | mono=805.551 | stale=20 | future=0'
                  + ' | max_stale_age_ms=1520.1 | max_future_ms=0.0')
+RX_SUMMARY = ('CAN RX publish gap | mono=806.112 | count=2 | max_gap_ms=72.4'
+              + ' | rx_ms=61.0 | publish_ms=0.3 | work_ms=0.1 | wait_ms=11.0 | frames=43 | valid=1')
 
 
 def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
@@ -34,11 +36,14 @@ def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
   entries = [
     native_record(created, 'spi.cc', SPI_SUMMARY),
     native_record(created + 0.1, 'pandad.cc', QUEUE_SUMMARY),
+    native_record(created + 0.2, 'pandad.cc', RX_SUMMARY),
     native_record(created, 'spi.cc', SPI_SUMMARY + ' | payload=abcdef'),
     native_record(created, 'spi.cc', SPI_SUMMARY + '\nrogue line'),
     native_record(created, 'spi.cc', SPI_SUMMARY.replace('nacks=20', 'nacks=' + '9' * 11)),
     native_record(created, 'spi.cc', SPI_SUMMARY.replace('first_nack_mono=804.502', 'first_nack_mono=inf')),
     native_record(created, 'spi.cc', QUEUE_SUMMARY),
+    native_record(created, 'spi.cc', RX_SUMMARY),
+    native_record(created, 'pandad.cc', RX_SUMMARY.replace('valid=1', 'valid=2')),
     native_record(created, 'unrelated.cc', SPI_SUMMARY),
     native_record(created, 'spi.cc', SPI_SUMMARY, levelnum=20),
     native_record(created, 'spi.cc', 'SPI: transfer failed | payload=abcdef'),
@@ -46,10 +51,11 @@ def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
   write_log(tmp_path, 'swaglog.0000000000', '\n'.join(entries) + '\n')
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
-  assert snapshot.entry_count == 2
+  assert snapshot.entry_count == 3
   assert [line for line in snapshot.text.splitlines() if ' [PANDAD] ' in line] == [
     f'2026-12-03 19:35:17.501 [PANDAD] [ERROR] {SPI_SUMMARY}',
     f'2026-12-03 19:35:17.601 [PANDAD] [ERROR] {QUEUE_SUMMARY}',
+    f'2026-12-03 19:35:17.701 [PANDAD] [ERROR] {RX_SUMMARY}',
   ]
   assert 'abcdef' not in snapshot.text and 'rogue line' not in snapshot.text
 
@@ -222,6 +228,9 @@ def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
   fields = {
     'phase': 'fault',
     'boot_ns': 2_000_000,
+    'fault_start_boot_ns': 1_750_000,
+    'steer_fault_temporary': True,
+    'steer_fault_boot_ns': 1_980_000,
     'duration_ms': 250.0,
     'can_valid': False,
     'can_bus_timeout': True,
@@ -231,8 +240,11 @@ def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
     'can_batches': 0,
     'last_can_age_ms': 275.0,
     'parsers': [{'role': 'car', 'bus': 0, 'messages': [{'address': '0x123', 'timed_out': True}]}],
+    'motion_before_fault': [{'before_ms': 150.0, 'speed_kph': 19.8, 'right_blinker': True, 'steering_rate_dps': 94.0}],
+    'motion_at_report': {'can_boot_ns': 1_980_000, 'steering_rate_dps': 248.0, 'gear': 'reverse'},
   }
-  typed = swag_record(created, {'event': 'card.can_fault', 'unrelated': 'ignored CAN field', **fields})
+  typed = swag_record(created, {'event': 'card.can_fault', 'unrelated': 'ignored CAN field', **fields,
+                                'motion_at_report': {**fields['motion_at_report'], 'unrelated': 'ignored motion field'}})
   untyped = json.dumps({'created': created + 1, 'msg': {'event': 'card.can_fault', 'phase': 'recovered'}})
   write_log(tmp_path, 'swaglog.0000000000', '\n'.join(
     (typed, untyped, ''),

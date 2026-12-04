@@ -407,7 +407,7 @@ def test_discovery_quit_closes_probe_sockets(monkeypatch):
     ipaddress.ip_address("192.168.1.1"), ipaddress.ip_network("192.168.1.0/29"),
   ))
 
-  def probe(*_args):
+  def probe(*_args, **_kwargs):
     sock = socket.socket()
     sockets.append(sock)
     return sock
@@ -432,7 +432,7 @@ def test_discovery_gives_only_a_same_subnet_cached_peer_a_longer_probe(monkeypat
     ipaddress.ip_address("192.168.1.1"), ipaddress.ip_network("192.168.1.0/29"),
   ))
 
-  def probe(address, _port, timeout, _stop, *, cancellable=False):
+  def probe(address, _port, timeout, _stop, *, cancellable=False, **_kwargs):
     attempts.append((address, timeout, cancellable))
     if address == cached_address and timeout >= 0.3:
       assert ordinary_probes_done.wait(1.0)
@@ -458,7 +458,7 @@ def test_discovery_cancels_the_preferred_probe_when_a_different_peer_wins(monkey
     ipaddress.ip_address("192.168.1.1"), ipaddress.ip_network("192.168.1.0/29"),
   ))
 
-  def probe(address, _port, _timeout, stop, *, cancellable=False):
+  def probe(address, _port, _timeout, stop, *, cancellable=False, **_kwargs):
     if cancellable:
       preferred_started.set()
       assert stop.wait(1.0)
@@ -469,6 +469,43 @@ def test_discovery_cancels_the_preferred_probe_when_a_different_peer_wins(monkey
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
   assert cluster_receiver.discover_c4("wlan0", 9200, 0.12, 2, preferred_address="192.168.1.6") is winner
   assert closed == ["192.168.1.6"]
+
+
+def test_discovery_reports_bounded_failure_counts_without_addresses(monkeypatch, caplog):
+  monkeypatch.setattr(cluster_receiver, "get_interface_network", lambda _interface: (
+    ipaddress.ip_address("192.168.77.1"), ipaddress.ip_network("192.168.77.0/29"),
+  ))
+  outcomes = {
+    "192.168.77.2": ConnectionRefusedError(errno.ECONNREFUSED, "hidden"),
+    "192.168.77.3": TimeoutError("hidden"),
+    "192.168.77.4": OSError(errno.EHOSTUNREACH, "hidden"),
+    "192.168.77.5": OSError(errno.ENETUNREACH, "hidden"),
+    "192.168.77.6": OSError(errno.EINVAL, "hidden"),
+  }
+  sockets = []
+
+  def socket_factory(*_args):
+    sock = Mock()
+    def connect(endpoint):
+      raise outcomes[endpoint[0]]
+    sock.connect.side_effect = connect
+    sockets.append(sock)
+    return sock
+
+  monkeypatch.setattr(cluster_receiver.socket, "socket", socket_factory)
+  moments = iter((0.0, 0.25, 3.0, 3.25, 30.0, 30.25))
+  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: next(moments)))
+  failures = cluster_receiver.DiscoveryFailures()
+  with caplog.at_level("INFO", logger="cluster_receiver"):
+    for _ in range(3):
+      assert cluster_receiver.discover_c4("wlan0", 9200, 0.12, 2, failures=failures) is None
+  reports = [record.getMessage() for record in caplog.records if "CLUSTER_RX_DISCOVERY_FAILURE" in record.getMessage()]
+  fields = "elapsed_ms=250 | probes=5 | refused=1 | timeout=1 | unreachable=2 | other=1"
+  assert reports == [f"[CLUSTER_RX_DISCOVERY_FAILURE] {fields} | passes=1", f"[CLUSTER_RX_DISCOVERY_FAILURE] {fields} | passes=2"]
+  assert "192.168.77" not in caplog.text and "hidden" not in caplog.text
+  assert len(sockets) == 15
+  for sock in sockets:
+    sock.close.assert_called_once()
 
 
 def test_cancellable_probe_connects_and_returns_a_bounded_socket():
@@ -640,7 +677,7 @@ def test_main_keeps_waiting_when_wifi_or_c4_is_unavailable(monkeypatch, wifi_ava
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
 
-  def discover(*_args, preferred_address):
+  def discover(*_args, preferred_address, failures):
     assert preferred_address is None
     events.append("discover")
     if not wifi_available:
@@ -719,7 +756,7 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
 
   discoveries = iter(["192.168.77.40", "192.168.77.41"])
 
-  def discover(*_args, preferred_address):
+  def discover(*_args, preferred_address, failures):
     address = next(discoveries)
     events.append(("discover", address, preferred_address))
     return Connection(address)

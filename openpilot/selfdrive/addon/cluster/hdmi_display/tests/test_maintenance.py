@@ -16,11 +16,12 @@ PEER = "192.168.0.84"
 
 @pytest.fixture
 def actions(tmp_path):
-  for name in ("pi_update.sh", "commit_compare.sh", "gitpull.sh", "log_upload.sh", "cluster_debug.log"):
+  for name in ("pi_update.sh", "commit_compare.sh", "gitpull.sh", "log_upload.sh", "realdata_upload.sh", "cluster_debug.log"):
     (tmp_path / name).touch()
   return ClusterActions(tmp_path, runner=AsyncMock(return_value=(0, "done")),
                         commit_file=tmp_path / "CommitCompare", package_reader=lambda: "a" * 64,
-                        log_file=tmp_path / "cluster_debug.log", park_check=Mock(return_value=True))
+                        log_file=tmp_path / "cluster_debug.log", park_check=Mock(return_value=True),
+                        segment_targets=Mock(return_value=((tmp_path / "00000001--0123456789--0",), 0)))
 
 
 def test_update_targets_only_the_connected_pi_and_retries_do_not_deploy_twice(actions):
@@ -72,9 +73,9 @@ def test_car_is_parked_requires_latest_valid_car_state(monkeypatch, valid, servi
   messaging.recv_one.assert_called_once_with(socket)
 
 
-def test_park_upload_cannot_run_without_fresh_gear_or_connected_pi(actions):
+@pytest.mark.parametrize("action", maintenance.PARK_ACTIONS)
+def test_park_upload_cannot_run_without_fresh_gear_or_connected_pi(actions, action):
   async def run():
-    action = maintenance.PARK_UPLOAD_ACTION
     with pytest.raises(PermissionError, match="Connected Orange Pi required"):
       actions.submit(action, "192.168.0.99", "a" * 32, PEER)
     actions.park_check.assert_not_called()
@@ -85,8 +86,47 @@ def test_park_upload_cannot_run_without_fresh_gear_or_connected_pi(actions):
     assert result["job_id"] == job["job_id"]
     assert result["state"] == "failed" and result["reason"] == "park_required"
     actions.park_check.assert_called_once_with()
+    actions.segment_targets.assert_not_called()
     actions.runner.assert_not_called()
 
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize(("exit_code", "skipped", "state", "reason"), [
+  (0, 0, "succeeded", None),
+  (0, 1, "warning", "open_segment_skipped"),
+  (2, 0, "warning", "partial_upload"),
+  (1, 0, "failed", "upload_failed"),
+])
+def test_segment_upload_uses_current_route_targets_logs_only_and_reports_result(actions, exit_code, skipped, state, reason):
+  async def run():
+    paths, _ = actions.segment_targets.return_value
+    actions.segment_targets.return_value = paths, skipped
+    actions.runner.return_value = exit_code, "command output"
+    action = maintenance.SEGMENT_UPLOAD_ACTION
+    first = actions.submit(action, PEER, "a" * 32, PEER)
+    assert actions.submit(action, PEER, "a" * 32, None) == first
+    await asyncio.gather(*actions.tasks)
+
+    actions.runner.assert_awaited_once_with(["bash", str(actions.scripts / "realdata_upload.sh"), "--logs-only", str(paths[0])], 3600.0)
+    result = actions.status(PEER, PEER)
+    assert result["state"] == state and result.get("reason") == reason
+    assert "command output" not in str(result)
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("route_known", [False, True])
+def test_segment_upload_requires_current_route_and_closed_segments(actions, route_known):
+  async def run():
+    if route_known:
+      actions.segment_targets.return_value = (), 1
+    else:
+      actions.segment_targets.side_effect = ValueError("Invalid current route")
+    actions.submit(maintenance.SEGMENT_UPLOAD_ACTION, PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    result = actions.status(PEER, PEER)
+    assert result["state"] == "failed" and result["reason"] == ("no_closed_segments" if route_known else "no_current_route")
+    actions.runner.assert_not_called()
   asyncio.run(run())
 
 
