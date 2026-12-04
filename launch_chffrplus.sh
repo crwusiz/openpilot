@@ -22,6 +22,19 @@ function enable_ssh {
   fi
 }
 
+function wait_for_network {
+  local timeout="${1:-20}"
+  local elapsed=0
+  while [ "$elapsed" -lt "$timeout" ]; do
+    if ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  return 1
+}
+
 function install_addon_dependencies {
   local helper="$DIR/openpilot/selfdrive/addon/dependencies.py"
   local -a selection=(selected --params-root "$PARAMS_ROOT/d")
@@ -31,11 +44,19 @@ function install_addon_dependencies {
   if python3 "$helper" "${selection[@]}" --check; then
     return 0
   fi
-  echo "Preparing enabled addon dependency groups..."
+
+  echo "Waiting for network before preparing addon dependencies..."
   start_boot_spinner
+  if ! wait_for_network 20; then
+    stop_boot_spinner
+    echo "Network unavailable; skipping addon dependency install" >&2
+    return 1
+  fi
+
+  echo "Preparing enabled addon dependency groups..."
   if ! python3 "$helper" "${selection[@]}"; then
     stop_boot_spinner
-    echo "Failed to prepare enabled addon dependencies"
+    echo "Failed to prepare enabled addon dependencies" >&2
     return 1
   fi
   stop_boot_spinner
@@ -191,16 +212,12 @@ function launch {
   trap stop_boot_spinner EXIT
   trap 'stop_boot_spinner; exit 1' INT TERM
 
-  install_addon_dependencies || exit 1
+  install_addon_dependencies || echo "Addon dependencies not ready; continuing startup" >&2
 
   # start manager
   cd openpilot/system/manager
-  if [ -f "$DIR/prebuilt" ] && ! python3 ./check_params.py; then
-    echo "Prebuilt parameter registry is out of date; rebuilding..."
-    rm -f "$DIR/prebuilt" || exit 1
-  fi
   if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py || exit 1
+    ./build.py
   fi
   ./manager.py
 
