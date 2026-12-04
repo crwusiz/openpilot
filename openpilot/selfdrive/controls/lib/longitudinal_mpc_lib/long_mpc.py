@@ -335,10 +335,12 @@ class LongitudinalMpc:
     a_lead_traj = np.clip(a_model + (a_lead - a_model[0]) * RADAR_RESIDUAL_W, -10., np.maximum(a_radar, CLIP_MODEL_LEAD_ACCEL))
     lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
 
-    # Fall back toward the more conservative radar trajectory when it requires hard braking.
-    x_obs_radar = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1], brake=max(-ACCEL_MIN, -a_lead))
-    a_req = v_ego**2 / (2. * max(np.min(x_obs_radar) - STOP_DISTANCE, 0.5))
-    radar_weight = np.interp(a_req, LEAD_FALLBACK_RANGE, [0.0, 1.0])
+    # Blend toward the more conservative radar trajectory, including at standstill.
+    x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
+    fallback_start, fallback_full = (
+      STOP_DISTANCE + get_stopped_equivalence_factor(v_ego, brake=brake) for brake in LEAD_FALLBACK_RANGE
+    )
+    radar_weight = np.interp(x_obs_radar, [fallback_full, fallback_start + 0.5], [1.0, 0.0])
     if radar_weight > 0.0:
       x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor(lead_xv[:, 1])
       x_obs_radar_comfort = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1])

@@ -113,6 +113,21 @@ class TestLongitudinalMpc(unittest.TestCase):
 
     np.testing.assert_allclose(self.mpc.process_lead(model_lead, radar_lead), self.mpc.process_lead(None, radar_lead))
 
+  def test_standstill_radar_fallback_blends_over_half_a_meter(self):
+    model_lead = log.ModelDataV2.new_message().init('leadsV3', 1)[0]
+    model_lead.a = [2.0] * len(ModelConstants.LEAD_T_IDXS)
+    reference_lead = make_radar_lead(distance=long_mpc.STOP_DISTANCE + 1.0, speed=0.0)
+    fused_reference = self.mpc.process_lead(model_lead, reference_lead)
+    self.assertGreater(fused_reference[-1, 1], 0.0)
+
+    for gap, radar_weight in ((0.0, 1.0), (0.25, 0.5), (0.5, 0.0)):
+      with self.subTest(gap=gap):
+        radar_lead = make_radar_lead(distance=long_mpc.STOP_DISTANCE + gap, speed=0.0)
+        radar_trajectory = self.mpc.process_lead(None, radar_lead)
+        fused_trajectory = fused_reference - [reference_lead.dRel - radar_lead.dRel, 0.0]
+        expected = radar_weight * radar_trajectory + (1.0 - radar_weight) * fused_trajectory
+        np.testing.assert_allclose(self.mpc.process_lead(model_lead, radar_lead), expected)
+
   def test_second_radar_lead_uses_the_second_model_slot(self):
     radar_lead = make_radar_lead(speed=2.0)
     radar_state = SimpleNamespace(leadOne=self.no_lead, leadTwo=radar_lead)
@@ -150,7 +165,7 @@ class TestLongitudinalMpc(unittest.TestCase):
 
     self.assertGreater(obstacles[1], obstacles[0])
 
-  def test_planner_can_use_second_radar_lead_without_a_primary_lead_indicator(self):
+  def test_planner_publishes_second_radar_lead_without_a_primary_lead(self):
     planner = LongitudinalPlanner(car.CarParams(openpilotLongitudinalControl=True), init_v=10.0)
     model = log.ModelDataV2.new_message()
     model.action.desiredAcceleration = 0.5
@@ -174,7 +189,7 @@ class TestLongitudinalMpc(unittest.TestCase):
     pm.send.assert_called_once()
     service, message = pm.send.call_args.args
     self.assertEqual(service, 'longitudinalPlan')
-    self.assertFalse(message.longitudinalPlan.hasLead)
+    self.assertTrue(message.longitudinalPlan.hasLead)
     self.assertEqual(message.longitudinalPlan.longitudinalPlanSource, long_mpc.LongitudinalPlanSource.lead1)
 
   def test_planner_scales_accel_boost_by_personality(self):
