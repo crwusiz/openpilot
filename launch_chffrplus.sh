@@ -23,16 +23,9 @@ function enable_ssh {
 }
 
 function wait_for_network {
-  local timeout="${1:-20}"
-  local elapsed=0
-  while [ "$elapsed" -lt "$timeout" ]; do
-    if ping -c 1 -W 1 1.1.1.1 >/dev/null 2>&1; then
-      return 0
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-  done
-  return 1
+  if [ -f /AGNOS ] && command -v nm-online >/dev/null 2>&1; then
+    nm-online --quiet --timeout "${1:-20}"
+  fi
 }
 
 function install_addon_dependencies {
@@ -215,9 +208,13 @@ function launch {
   install_addon_dependencies || echo "Addon dependencies not ready; continuing startup" >&2
 
   # start manager
-  cd openpilot/system/manager
+  cd "$DIR/openpilot/system/manager" || exit 1
+  if [ -f "$DIR/prebuilt" ] && ! python3 ./check_params.py; then
+    echo "Prebuilt parameter registry is out of date; rebuilding..."
+    rm -f "$DIR/prebuilt" || exit 1
+  fi
   if [ ! -f "$DIR/prebuilt" ]; then
-    ./build.py
+    ./build.py || exit 1
   fi
   ./manager.py
 
