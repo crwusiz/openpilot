@@ -17,7 +17,7 @@ from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealth
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog, record_shutdown_stage
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import (
-  ClusterBitrateController, SAMPLE_INTERVAL, VIDEO_TCP_PRESSURE_SECONDS,
+  ClusterBitrateController, MIN_BITRATE, SAMPLE_INTERVAL, VIDEO_TCP_PRESSURE_SECONDS,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
@@ -30,6 +30,8 @@ STATE_DRAIN_WARN_S = VIDEO_TCP_PRESSURE_SECONDS
 STATE_DRAIN_TIMEOUT_S = 5.0
 STATE_SEND_BUFFER_BYTES = 16 * 1024
 STATE_INVALID_LOG_INTERVAL_S = 5.0
+STATE_CONGESTION_HZ = 10
+STATE_CONGESTION_HOLD_S = 4.0
 KEYFRAME_REQUEST_INTERVAL = 1.0
 # Pi requests video_stale recovery after 350ms without a decoded picture.
 RECEIVER_STALL_MIN_MS = 350
@@ -440,6 +442,7 @@ class H264NetworkServer:
     self.status_updated = 0.0
     self.bitrate = ClusterBitrateController(getattr(config, "params", None))
     self.state_drain_started = None
+    self.state_congestion_until = 0.0
     self.receiver_stall_at = None
     self.receiver_stall_pending = False
     self._bitrate_sample_requested = asyncio.Event()
@@ -472,6 +475,11 @@ class H264NetworkServer:
 
   def _receiver_stalled(self, now):
     return self.receiver_stall_at is not None and 0 <= now - self.receiver_stall_at <= RECEIVER_STALL_FEEDBACK_TTL_S
+
+  def _state_hz(self, now):
+    if self.degraded or self.screen_off:
+      return 5
+    return min(self.config.fps, STATE_CONGESTION_HZ if now < self.state_congestion_until else 20)
 
   def _request_bitrate_sample(self, now):
     # Notify once either the TCP drain threshold or stale Pi feedback arrives
@@ -507,14 +515,23 @@ class H264NetworkServer:
         drain_age = None if self.state_drain_started is None else max(0.0, now - self.state_drain_started)
         receiver_stalled = self._receiver_stalled(now)
         queued_bytes = writer.transport.get_write_buffer_size()
-        if not regular_sample and not (receiver_stalled and queued_bytes > 0 and drain_age is not None
-                                       and drain_age >= VIDEO_TCP_PRESSURE_SECONDS):
+        shared_pressure = (receiver_stalled and queued_bytes > 0 and drain_age is not None
+                           and drain_age >= VIDEO_TCP_PRESSURE_SECONDS)
+        if not regular_sample and not shared_pressure:
           continue
         get_send_pressure = getattr(stream, "get_send_pressure_age", None)
         send_pressure_age = get_send_pressure(now) if callable(get_send_pressure) else None
         self.bitrate.sample(now, report, queued_bytes,
                             drain_age_s=drain_age, send_pressure_age_s=send_pressure_age, receiver_stalled=receiver_stalled,
                             receiver_stall_observed=self.receiver_stall_pending, degraded=self.degraded)
+        # At the video bitrate floor, scene traffic still competes with RTP.
+        # Slow only snapshot production when both paths show pressure.
+        if (shared_pressure and not self.degraded and not self.screen_off and not self.bitrate.disabled
+            and self.bitrate.current <= min(MIN_BITRATE, self.bitrate.ceiling)):
+          already_limited = now < self.state_congestion_until
+          self.state_congestion_until = now + STATE_CONGESTION_HOLD_S
+          if not already_limited:
+            flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason=receiver_tcp_at_bitrate_floor")
         self.receiver_stall_pending = False
     except Exception as error:
       # An auxiliary tuning failure cannot end FIRST_COMPLETED and tear down
@@ -644,6 +661,7 @@ class H264NetworkServer:
       total_bytes += len(packet)
       state_wall += time.monotonic() - before
       now = time.monotonic()
+      hz = self._state_hz(now)
       if self.peer_ip is not None and now - self.status_updated >= 1.0:
         publish_status(self.peer_ip)
         self.status_updated = now
@@ -676,7 +694,7 @@ class H264NetworkServer:
           bitrate = "unknown"
         flog(f"[CLUSTER_H264_PERF] codec=h264 | transport=webrtc | video_fps={(track.video_frames - last_frames) / elapsed:.2f}"
              + f" | video_payload_kbps={(track.video_bytes - last_video_bytes) * 8 / (1000 * elapsed):.1f}"
-             + f" | state_fps={state_frames / elapsed:.2f} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
+             + f" | state_fps={state_frames / elapsed:.2f} | state_target_hz={hz} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
              + f" | state_avg={state_wall * 1000 / state_frames:.1f}ms | state_cpu_avg={state_cpu * 1000 / state_frames:.1f}ms"
              + f" | video_source_age_ms={video_age} | resyncs={track.resyncs} | guard={int(self.degraded)}"
              + f" | state_encoding={compression or 'json'}" + source_details
@@ -685,7 +703,6 @@ class H264NetworkServer:
         started, last_frames, last_video_bytes = now, track.video_frames, track.video_bytes
         total_bytes = state_frames = 0
         state_cpu = state_wall = 0.0
-      hz = 5 if self.degraded or self.screen_off else min(self.config.fps, 20)
       await asyncio.sleep(max(0.0, 1.0 / max(hz, 1) - (time.monotonic() - before)))
 
   async def _client(self, reader, writer):
@@ -780,6 +797,7 @@ class H264NetworkServer:
             self.active = None
             self.peer_ip = None
             self.screen_off = False
+            self.state_congestion_until = 0.0
             self.receiver_stall_at = None
             self.receiver_stall_pending = False
             self._bitrate_sample_requested.clear()

@@ -126,6 +126,7 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
     assert (await network.read_control(reader))[0] == wire.STATE
     server.receiver_stall_at = time.monotonic()
     server.receiver_stall_pending = True
+    server.state_congestion_until = time.monotonic() + network.STATE_CONGESTION_HOLD_S
     server._bitrate_sample_requested.set()
     await server.close()
   finally:
@@ -137,6 +138,7 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
   assert events == expected + ["producer_stop", "network_close_end"]
   assert not server.clients and server.active is None and server.receiver_stall_at is None
   assert not server.receiver_stall_pending
+  assert server.state_congestion_until == 0.0
   assert not server._bitrate_sample_requested.is_set()
 
 
@@ -656,6 +658,7 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
   assert len(reports) == stream.get_cluster_rtcp_stats.call_count == 2
   assert track.take_source_status_fields.call_args_list == [call(10.0), call(20.0)]
   assert all("source_input_frames=0" in report for report in reports)
+  assert all("state_target_hz=20" in report for report in reports)
   assert "rtcp_nack_requested=18" in reports[0] and "rtcp_nack_distance_max=130" in reports[0]
   assert "rtcp_nack_distance_ge100=2" in reports[0] and "rtcp_nack_distance_unavailable=1" in reports[0]
   assert "rtcp_invalid=0" in reports[0] and "rtcp_limited=0" in reports[0]
@@ -992,6 +995,68 @@ async def test_network_budget_runs_while_state_drain_is_pending_and_survives_rec
   # Closing the server (not each failed ICE session) restores the encoder.
   await server.close()
   assert writes == [3_750_000, 5_000_000]
+
+
+@pytest.mark.parametrize("condition", ["overlap", "above_floor", "tcp_only", "receiver_only", "short_drain",
+                                       "expired_feedback", "unqueued", "guard", "screen_off"])
+@asyncio_test
+async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bitrate_floor(monkeypatch, condition):
+  clock = [10.0]
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 0.005)
+  log = Mock()
+  monkeypatch.setattr(network, "flog", log)
+  bitrate = 3_000_000 if condition == "above_floor" else network.MIN_BITRATE
+  settings = config()
+  settings.params = SimpleNamespace(get=Mock(return_value=bitrate), put=Mock())
+  server = network.H264NetworkServer(settings, models())
+  server.degraded = condition == "guard"
+  server.screen_off = condition == "screen_off"
+  server.receiver_stall_at = None if condition == "tcp_only" else 9.0 if condition == "expired_feedback" else 10.0
+  server.state_drain_started = None if condition == "receiver_only" else 9.9 if condition == "short_drain" else 9.75
+  queued = 0 if condition == "unqueued" else 1600
+  sampled = asyncio.Event()
+
+  def buffer_size():
+    sampled.set()
+    return queued
+
+  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=buffer_size))
+  monitor = asyncio.create_task(server._network_budget(writer, Stream()))
+  try:
+    await asyncio.wait_for(sampled.wait(), 1)
+    if condition != "overlap":
+      assert server.state_congestion_until == 0.0
+      assert server._state_hz(clock[0]) == (5 if condition in ("guard", "screen_off") else 20)
+      log.assert_not_called()
+      return
+
+    assert server.state_congestion_until == 14.0
+    assert server._state_hz(clock[0]) == 10
+    log.assert_called_once_with("[CLUSTER_H264_STATE_RATE] hz=10 | reason=receiver_tcp_at_bitrate_floor")
+
+    # New stall feedback without a queued drain must not extend the hold.
+    sampled.clear()
+    clock[0] = 12.0
+    server.receiver_stall_at = 12.0
+    server.state_drain_started = None
+    await asyncio.wait_for(sampled.wait(), 1)
+    assert server.state_congestion_until == 14.0
+
+    # Renewed overlap extends the hold, but expiry restores the regular rate.
+    sampled.clear()
+    clock[0] = 13.0
+    server.receiver_stall_at = 13.0
+    server.state_drain_started = 12.75
+    await asyncio.wait_for(sampled.wait(), 1)
+    assert server.state_congestion_until == 17.0
+    assert server._state_hz(16.99) == 10
+    assert server._state_hz(17.0) == 20
+    assert log.call_count == 1
+  finally:
+    monitor.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await monitor
 
 
 @pytest.mark.parametrize("feedback_first", [False, True])
