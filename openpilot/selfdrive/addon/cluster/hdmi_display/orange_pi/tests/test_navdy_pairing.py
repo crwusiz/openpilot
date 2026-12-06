@@ -33,7 +33,7 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   endpoints = {
     "/org/bluez": manager,
     "/": SimpleNamespace(GetManagedObjects=lambda: objects),
-    adapter_path: SimpleNamespace(Get=lambda _interface, key: settings[key], Set=set_adapter),
+    adapter_path: SimpleNamespace(Get=lambda _interface, key: settings[key], Set=set_adapter, GetAll=lambda _interface: settings.copy()),
     phone: SimpleNamespace(Get=lambda interface, key: objects[phone][interface][key]),
   }
   bus = SimpleNamespace(get_object=lambda _owner, path: endpoints[path])
@@ -49,7 +49,8 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   assert settings["Powered"] and settings["Discoverable"] and settings["Pairable"]
   assert settings["Alias"] == "Navdy Display"
   assert settings["PairableTimeout"] == settings["DiscoverableTimeout"] == PAIRING.window_s
-  glib.timeout_add_seconds.assert_called_once_with(PAIRING.window_s, agent.close_window)
+  glib.timeout_add_seconds.assert_called_once_with(1, agent.poll_window)
+  assert confirmation.read_pairing_window_status() == "open"
   with pytest.raises(DBusError):
     agent.RequestAuthorization(phone, ":1.3")
   with pytest.raises(DBusError):
@@ -86,7 +87,12 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   agent.AuthorizeService(phone, WIRE.uuid, owner)
   with pytest.raises(DBusError):
     agent.AuthorizeService(phone, "other", owner)
-  agent.remember(phone)
+  agent.RequestConfirmation(phone, 123456, reply, error, owner)
+  bonded_token, _ = confirmation.read_pairing_prompt()
+  assert confirmation.answer_pairing_prompt(bonded_token, True)
+  assert not agent.poll_confirmation(bonded_token)
+  assert agent.poll_window()
+  assert confirmation.read_pairing_window_status() == "paired"
   assert (tmp_path / "phone").read_text(encoding="ascii").strip() == phone
   assert not settings["Discoverable"] and not settings["Pairable"]
   assert (settings["PairableTimeout"], settings["DiscoverableTimeout"]) == (0, 180)
@@ -98,6 +104,28 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   restarted.AuthorizeService(phone, WIRE.uuid, owner)
   with pytest.raises(DBusError):
     restarted.RequestAuthorization(phone, owner)
+  settings["Powered"] = False
+  rfkill = Mock()
+  monkeypatch.setattr("openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_pairing.subprocess.run", rfkill)
+  assert confirmation.request_pairing_window()
+  assert confirmation.read_pairing_window_status() == "pending"
+  assert restarted.poll_window()
+  rfkill.assert_called_once_with(["/usr/sbin/rfkill", "unblock", "bluetooth"], check=True, timeout=2)
+  assert settings["Powered"] and settings["Discoverable"] and settings["Pairable"]
+  assert confirmation.read_pairing_window_status() == "open"
+  first_until = restarted.window_until
+  assert confirmation.request_pairing_window() and restarted.poll_window()
+  assert restarted.window_until >= first_until
+  assert confirmation.read_pairing_window_status() == "open"
+  settings["Discoverable"] = False
+  restarted.next_window_check = 0
+  assert restarted.poll_window()
+  assert confirmation.read_pairing_window_status() == "error"
+  assert confirmation.request_pairing_window() and restarted.poll_window()
+  restarted.window_until = 0
+  assert restarted.poll_window()
+  assert not settings["Discoverable"] and not settings["Pairable"]
+  assert confirmation.read_pairing_window_status() == ""
   restarted.close()
 
 
@@ -111,3 +139,15 @@ def test_expired_touch_confirmation_is_hidden_and_cannot_be_answered(monkeypatch
   assert confirmation.read_pairing_prompt() is None
   assert not confirmation.answer_pairing_prompt(token, True)
   assert confirmation.read_pairing_answer(token) is None
+
+
+def test_unanswered_window_request_reports_service_unavailable(monkeypatch, tmp_path):
+  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  now = 123.
+  monkeypatch.setattr(confirmation.time, "monotonic", lambda: now)
+  assert confirmation.request_pairing_window()
+  assert confirmation.read_pairing_window_status() == "pending"
+  now += confirmation.CONFIRMATION.timeout_s
+  assert confirmation.read_pairing_window_status() == "error"
+  now += confirmation.CONFIRMATION.timeout_s
+  assert confirmation.read_pairing_window_status() == ""

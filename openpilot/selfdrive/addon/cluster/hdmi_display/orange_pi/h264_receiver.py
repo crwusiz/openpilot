@@ -1097,9 +1097,10 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
       # Another packet may arrive after take_updates(). Only data already
       # applied to the scene can make the waiting screen safe to dismiss.
       video_age = None if scene_video_at is None else now - scene_video_at
+      pairing_status = getattr(display, "park_pairing_status", "") if park_visible else ""
       current_freshness = (video_age is not None and video_age < PRESENTATION.video_stale_s,
                            scene_state_at is not None and now - scene_state_at < 0.5,
-                           park_visible)
+                           park_visible, pairing_status)
       if current_freshness != freshness:
         # Clear expired HUD/path even if both incoming streams stop together.
         pending_render = True
@@ -1145,6 +1146,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
           set_park_upload_status(*park_upload_status())
         if set_park_visible is not None:
           set_park_visible(park_visible)
+        if park_visible:
+          scene.park_pairing_status = pairing_status
         image = scene.render_layers() if layered else scene.render()
         rendered_at = time.monotonic()
         if park_visible and not refresh_park_controls(rendered_at):

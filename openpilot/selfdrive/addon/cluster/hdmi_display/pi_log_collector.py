@@ -511,6 +511,25 @@ done
 printf '\n--- Receiver service state ---\n'
 systemctl show cluster-hdmi.service \
   --property=ActiveState,SubState,MainPID,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic,ExecMainStatus,NRestarts,User,Group
+printf '\n--- Navdy Bluetooth services and adapter ---\n'
+systemctl show cluster-navdy.service bluetooth.service orangepi-hardware-optimize.service \
+  --property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts
+for radio in /sys/class/rfkill/rfkill*; do
+  [ -r "$radio/type" ] && [ "$(cat "$radio/type")" = bluetooth ] || continue
+  printf 'bluetooth_rfkill=%s soft=%s hard=%s\n' "${radio##*/}" "$(cat "$radio/soft")" "$(cat "$radio/hard")"
+done
+for adapter in /sys/class/bluetooth/hci*; do
+  if [ ! -d "$adapter" ]; then printf 'bluetooth_adapter=none\n'; break; fi
+  printf 'bluetooth_adapter=%s\n' "${adapter##*/}"
+done
+if systemctl is-active --quiet bluetooth.service && command -v bluetoothctl >/dev/null 2>&1; then
+  timeout 2s bluetoothctl show </dev/null | sed -n -E \
+    '/^[[:space:]]*(Alias:|Powered:|Discoverable:|Pairable:|No default controller)/p'
+fi
+printf '\n--- Recent Navdy service journal (current boot, UTC) ---\n'
+journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=short-iso -n 40 \
+  | sed -E 's/([[:xdigit:]]{2}[:-]){5}[[:xdigit:]]{2}/[address]/g; s/dev_([[:xdigit:]]{2}_){5}[[:xdigit:]]{2}/dev_[address]/g' \
+  | cut -c1-512
 printf '\n--- Installed receiver source (compare with CLUSTER_RX_BUILD startup snapshot) ---\n'
 if [ -r /opt/cluster-receiver/receiver_build.py ] && command -v python3 >/dev/null 2>&1; then
   python3 /opt/cluster-receiver/receiver_build.py

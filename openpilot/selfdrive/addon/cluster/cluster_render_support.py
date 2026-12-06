@@ -9,7 +9,7 @@ except ImportError:
 
 
 __all__ = ["CALIBRATION", "IMAGE", "LAYOUT", "PARK_LAYOUT", "Colors", "FirstOrderFilter", "RGBAColor", "RGBColor", "colors_alpha",
-           "park_layout", "park_segment_upload_button_bounds", "park_upload_button_bounds"]
+           "park_layout", "park_pairing_button_bounds", "park_segment_upload_button_bounds", "park_upload_button_bounds"]
 
 
 CALIBRATION = SimpleNamespace(default_camera_height_m=1.22)
@@ -33,10 +33,10 @@ def park_layout(size):
   return scale, (width - PARK_LAYOUT.width * scale) / 2, (height - PARK_LAYOUT.height * scale) / 2
 
 
-def _park_button_bounds(size, y_top, y_bottom):
+def _park_button_bounds(size, y_top, y_bottom, *, x_left=PARK_LAYOUT.button_left, x_right=PARK_LAYOUT.button_right):
   scale, left, top = park_layout(size)
-  return (round(left + PARK_LAYOUT.button_left * scale), round(top + y_top * scale),
-          round(left + PARK_LAYOUT.button_right * scale), round(top + y_bottom * scale))
+  return (round(left + x_left * scale), round(top + y_top * scale),
+          round(left + x_right * scale), round(top + y_bottom * scale))
 
 
 def park_upload_button_bounds(size, *, paired=False):
@@ -46,6 +46,10 @@ def park_upload_button_bounds(size, *, paired=False):
 
 def park_segment_upload_button_bounds(size):
   return _park_button_bounds(size, *PARK_LAYOUT.segment_button_y)
+
+
+def park_pairing_button_bounds(size):
+  return _park_button_bounds(size, 401, 468, x_left=86, x_right=510)
 
 
 class FirstOrderFilter:

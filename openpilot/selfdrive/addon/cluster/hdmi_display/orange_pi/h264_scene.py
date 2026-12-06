@@ -116,6 +116,7 @@ class H264Scene:
     self._park_image = self._park_overlay = None
     self._park_visible = False
     self._park_upload_status = (False, None, None, None)
+    self.park_pairing_status = ""
     self._camera_executor = None
     self._gpu_camera = False
     self._contrast = self._contrast_lut = None
@@ -353,6 +354,7 @@ class H264Scene:
     weather = {key: hud.get(f"park_weather_{key}") for key in SCENE.park_weather_fields}
     upload_enabled, action, state, reason = self._park_upload_status
     image = self.renderer.render_park({**hud, "park_weather": weather if any(v is not None for v in weather.values()) else None,
+                                       "park_pairing_status": self.park_pairing_status,
                                        "park_show_segment_upload": True, "park_log_upload_enabled": upload_enabled,
                                        "park_log_upload_state": state if action == "park_upload_logs" else None,
                                        "park_log_upload_reason": reason if action == "park_upload_logs" else None,

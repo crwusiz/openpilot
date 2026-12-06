@@ -1,9 +1,11 @@
 import math
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import display_controls
 
 
 @pytest.fixture
@@ -160,6 +162,43 @@ def test_running_action_can_be_hidden_and_completion_remains_visible_for_the_tim
   assert not state.update()
   now[0] += 0.02
   assert state.update() and not state.menu_visible
+
+
+@pytest.mark.parametrize("height,rotate", [(480, False), (720, True)])
+def test_park_pairing_button_uses_the_displayed_geometry_and_local_service(controls, monkeypatch, height, rotate):
+  state, pygame, now = controls
+  request = Mock(side_effect=[True, False])
+  monkeypatch.setattr(display_controls, "request_pairing_window", request)
+  monkeypatch.setattr(display_controls, "read_pairing_window_status", lambda: "open")
+  state.set_size((1920, height))
+  state.set_park_available(True)
+  state.set_park_touch((1920, height), rotate)
+  x, y = 300 / 1920, (434 + (height - 480) / 2) / height
+  point = (1 - x, 1 - y) if rotate else (x, y)
+  assert not state.actions_available
+  state.turn_off()
+  assert _tap(state, point)
+  request.assert_not_called()
+  _touch(state, pygame.FINGERDOWN, point)
+  state.set_park_touch()
+  assert not _touch(state, pygame.FINGERUP, point)
+  request.assert_not_called()
+  state.set_park_touch((1920, height), rotate)
+  assert _tap(state, point)
+  assert state.park_pairing_status == "pending" and not state.action_busy and state.take_action() is None
+  assert not _tap(state, point)
+  request.assert_called_once_with()
+  state.refresh_pairing_window()
+  assert state.park_pairing_status == "open"
+  assert _tap(state, point)
+  state.refresh_pairing_window()
+  assert state.park_pairing_status == "error"
+  now[0] += 6
+  state.refresh_pairing_window()
+  assert state.park_pairing_status == "open"
+  state.set_park_available(False)
+  _tap(state, point)
+  assert request.call_count == 2
 
 
 def test_status_updates_only_redraw_when_menu_is_visible(controls):

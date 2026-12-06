@@ -674,6 +674,7 @@ def test_main_shows_waiting_at_startup_and_disconnect_before_retry(monkeypatch, 
   assert display_options["touch_rotation"] == 0
   assert display_options["log_touch"]
   assert display_options["network_interface"] == "wlan1"
+  assert display_options["c4_host"] == "127.0.0.1"
   assert display_options["brightness"] == 65
   assert display_options["renderer_mode"] == "surface"
 
@@ -735,12 +736,14 @@ def test_main_explicit_host_does_not_scan_after_known_peer_retries_fail(monkeypa
 ])
 def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(monkeypatch, cached_available, connection_duration, outage):
   events = []
+  display_peers = []
   now = [0.0]
   display = FakeDisplay()
   monkeypatch.setattr(hdmi_display, "HdmiDisplay", lambda **kwargs: display)
   monkeypatch.setattr(display, "open", lambda: True, raising=False)
   monkeypatch.setattr(display, "show_waiting", lambda: True, raising=False)
   monkeypatch.setattr(display, "close", lambda: events.append("close"), raising=False)
+  monkeypatch.setattr(display, "set_c4_peer", display_peers.append, raising=False)
   args = cluster_receiver.parse_args([])
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
@@ -793,6 +796,8 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   monkeypatch.setattr(cluster_receiver, "receive_frames", receive)
   cluster_receiver.main()
   recovered_address = "192.168.77.40" if cached_available else "192.168.77.41"
+  assert [peer for peer in display_peers if peer is not None] == ["192.168.77.40", recovered_address]
+  assert display_peers[-1] is None
   expected = [("discover", "192.168.77.40", None), ("receive", "192.168.77.40"), ("disconnect", "192.168.77.40")]
   if connection_duration < args.reconnect_delay:
     expected.append(("retry", args.reconnect_delay))

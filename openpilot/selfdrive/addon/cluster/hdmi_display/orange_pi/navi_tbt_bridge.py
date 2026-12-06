@@ -277,6 +277,7 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
 
   try:
     bus = dbus.SystemBus()
+    bus.start_service_by_name(BLUEZ_PROFILE.service)
     owner = bus.get_name_owner(BLUEZ_PROFILE.service)
     profile = NavdyProfile(bus, owner)
     manager = dbus.Interface(bus.get_object(BLUEZ_PROFILE.service, "/org/bluez"), "org.bluez.ProfileManager1")
@@ -303,6 +304,14 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
       with suppress(dbus.DBusException):
         manager.UnregisterProfile(BLUEZ_PROFILE.path)
       return 1
+
+    def interfaces_removed(path, interfaces):
+      if path == pairing.adapter_path and "org.bluez.Adapter1" in interfaces:
+        LOG.warning("Navdy Bluetooth adapter was removed: %s", path)
+        profile.bluez_released()
+
+    bus.add_signal_receiver(interfaces_removed, signal_name="InterfacesRemoved", dbus_interface="org.freedesktop.DBus.ObjectManager",
+                            bus_name=owner)
 
   def bluez_owner_changed(_name, old_owner, new_owner):
     if old_owner == owner and new_owner != owner:

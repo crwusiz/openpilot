@@ -5,15 +5,17 @@ from pathlib import Path
 from types import SimpleNamespace
 
 try:
-  from openpilot.selfdrive.addon.cluster.cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
+  from openpilot.selfdrive.addon.cluster.cluster_render_support import (
+    park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
+  )
 except ImportError:
-  from cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
+  from cluster_render_support import park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds
 
 if __package__:
-  from .navdy_confirmation import answer_pairing_prompt
+  from .navdy_confirmation import answer_pairing_prompt, read_pairing_window_status, request_pairing_window
   from .touch_status import DASHBOARD
 else:
-  from navdy_confirmation import answer_pairing_prompt
+  from navdy_confirmation import answer_pairing_prompt, read_pairing_window_status, request_pairing_window
   from touch_status import DASHBOARD
 
 
@@ -76,6 +78,8 @@ class DisplayControls:
     self.screen_off = False
     self.menu_visible = False
     self.pairing_prompt = None
+    self.park_pairing_status = ""
+    self._pairing_write_error_until = 0.0
     self._answered_pairing_token = None
     self.park_visible = False
     self._park_available = False
@@ -84,8 +88,8 @@ class DisplayControls:
     self._active_finger = None
     self._touch_start = None
     self._tap_moved = False
-    self._park_upload_targets = {}
-    self._park_upload_pressed = None
+    self._park_targets = {}
+    self._park_pressed = None
     self._menu_surface = None
     self._menu_revision = None
     self._fonts = {}
@@ -168,8 +172,23 @@ class DisplayControls:
     if self.pairing_prompt != prompt:
       self.pairing_prompt = prompt
       # A touch that started on the previous view must never approve a new request.
-      self._active_finger = self._touch_start = self._park_upload_pressed = None
+      self._active_finger = self._touch_start = self._park_pressed = None
       self._changed()
+
+  def refresh_pairing_window(self):
+    if self.clock() >= self._pairing_write_error_until:
+      self.park_pairing_status = read_pairing_window_status()
+
+  def _start_pairing(self):
+    if self.park_pairing_status == "pending":
+      return False
+    if request_pairing_window():
+      self._pairing_write_error_until = 0.0
+      self.park_pairing_status = "pending"
+    else:
+      self._pairing_write_error_until = self.clock() + 5.0
+      self.park_pairing_status = "error"
+    return True
 
   def _panel_changed(self):
     # Telemetry updates must not redraw live video while controls are hidden.
@@ -192,14 +211,15 @@ class DisplayControls:
     targets = {}
     if frame_size is not None:
       width, height = frame_size
-      bounds = (park_upload_button_bounds(frame_size, paired=True), park_segment_upload_button_bounds(frame_size))
-      for action, (left, top, right, bottom) in zip(DASHBOARD.park_upload_actions, bounds, strict=True):
+      bounds = (park_upload_button_bounds(frame_size, paired=True), park_segment_upload_button_bounds(frame_size),
+                park_pairing_button_bounds(frame_size))
+      for action, (left, top, right, bottom) in zip((*DASHBOARD.park_upload_actions, "pair"), bounds, strict=True):
         button_width, button_height = right - left, bottom - top
         if rotate_180:
           left, top = width - right, height - bottom
         targets[action] = left / width, top / height, button_width / width, button_height / height
-    if targets != self._park_upload_targets:
-      self._park_upload_targets = targets
+    if targets != self._park_targets:
+      self._park_targets = targets
       self._cancel_park_press()
 
   def set_park_available(self, available):
@@ -221,14 +241,14 @@ class DisplayControls:
     self._close_menu()
 
   def _cancel_park_press(self):
-    self._park_upload_pressed = None
+    self._park_pressed = None
     if self._pending_action in DASHBOARD.park_upload_actions:
       self._pending_action = None
       self.set_action_status({**self.action_status, "action": None, "state": "idle"})
 
   @property
   def park_touch_active(self):
-    return self.park_visible and bool(self._park_upload_targets) and self.actions_available and not self.screen_off
+    return self.park_visible and bool(self._park_targets) and self.actions_available and not self.screen_off
 
   def park_upload_status(self):
     action = self.action_status.get("action")
@@ -332,10 +352,10 @@ class DisplayControls:
       self._touch_start = point
       self._tap_moved = False
       self._last_interaction = now
-      self._park_upload_pressed = None
-      if self.pairing_prompt is None and self.park_touch_active and not self.action_busy:
-        self._park_upload_pressed = next((action for action, target in self._park_upload_targets.items()
-                                          if self._contains(target, point)), None)
+      self._park_pressed = None
+      if self.pairing_prompt is None and self.park_visible:
+        self._park_pressed = next((action for action, target in self._park_targets.items() if self._contains(target, point)
+                                   and (action == "pair" or (self.actions_available and not self.action_busy))), None)
       return False
     if finger != self._active_finger:
       return False
@@ -354,17 +374,17 @@ class DisplayControls:
         # Consume this contact once. Some controllers report the original
         # position on UP or lose the release altogether.
         self._touch_start = None
-        self._park_upload_pressed = None
+        self._park_pressed = None
         if event_type == self.pygame.FINGERUP:
           self._active_finger = None
         return self._swipe_park(dx > 0)
     if event_type == self.pygame.FINGERMOTION:
-      pressed = self._park_upload_pressed
-      if pressed is not None and (not finite or not self._contains(self._park_upload_targets[pressed], point)):
-        self._park_upload_pressed = None
+      pressed = self._park_pressed
+      if pressed is not None and (not finite or not self._contains(self._park_targets[pressed], point)):
+        self._park_pressed = None
       return False
     self._active_finger = self._touch_start = None
-    park_pressed, self._park_upload_pressed = self._park_upload_pressed, None
+    park_pressed, self._park_pressed = self._park_pressed, None
     if start is None or not finite or not view_available or self._tap_moved:
       return False
     if self.pairing_prompt is not None:
@@ -380,8 +400,8 @@ class DisplayControls:
     if self.menu_visible:
       return self._tap_menu((start[0] * width, start[1] * height), (point[0] * width, point[1] * height))
     if self.park_visible:
-      if park_pressed is not None and self.park_touch_active and self._contains(self._park_upload_targets[park_pressed], point):
-        return self._request_action(park_pressed)
+      if park_pressed is not None and self._contains(self._park_targets[park_pressed], point):
+        return self._start_pairing() if park_pressed == "pair" else self._request_action(park_pressed)
       return False
     self.menu_visible = True
     return self._changed()
@@ -527,6 +547,39 @@ class DisplayControls:
     draw.rect(surface, fill, rect, border_radius=radius)
     draw.rect(surface, border, rect, width=max(1, round(scale)), border_radius=radius)
 
+  def render_network_panel(self, ssid, local_ip, interface, comma_ip):
+    scale = self._layout["scale"]
+    width = max(1, round(736 * scale))
+    row_height = max(1, round(64 * scale))
+    inset = round(24 * scale)
+    top = round(6 * scale)
+    panel = self.pygame.Surface((width, 3 * row_height + 2 * top))
+    panel.fill((0, 0, 0))
+    self._draw_box(panel, panel.get_rect())
+
+    is_wifi = ssid is not None or interface.startswith("wl")
+    network_label = "SSID" if ssid is not None or (is_wifi and not local_ip) else "네트워크"
+    rows = [
+      ("wifi" if is_wifi else "ethernet", network_label, (ssid or interface) if local_ip else "오프라인"),
+      ("cpu", "Pi IP", local_ip or "확인 중"),
+      ("comma", "COMMA IP", comma_ip),
+    ]
+    tile_size = max(1, round(42 * scale))
+    label_left = inset + tile_size + round(17 * scale)
+    value_left = round(242 * scale)
+    right = width - inset
+    for index, (icon, label, value) in enumerate(rows):
+      y = top + row_height * index
+      if index:
+        self.pygame.draw.line(panel, PALETTE.card_border, (inset, y), (right, y), max(1, round(scale)))
+      center_y = y + row_height // 2
+      tile = self.pygame.Rect(inset, center_y - tile_size // 2, tile_size, tile_size)
+      self._draw_box(panel, tile, fill=PALETTE.menu_background, radius=10)
+      self._draw_icon(panel, icon, tile.center, PALETTE.usage, size=28)
+      self._bounded_label(panel, label, 28 * scale, (label_left, center_y), value_left - label_left, "midleft", PALETTE.muted_text)
+      self._bounded_label(panel, value, 30 * scale, (right, center_y), right - value_left, "midright", PALETTE.text)
+    return panel
+
   def _draw_icon_button(self, surface, name, color, *, enabled=True):
     x, y, width, height = self._layout[name]
     self._draw_box(surface, (x, y, width, height), radius=16)
@@ -654,6 +707,21 @@ class DisplayControls:
         dx, dy = math.cos(angle), math.sin(angle)
         line((0, 0), (4 * dx - 2 * dy, 4 * dy + 2 * dx), (6 * dx, 6 * dy))
       circle(2, 0)
+    elif name == "wifi":
+      for radius in (9, 15):
+        bounds = pygame.Rect(0, 0, max(1, round(2 * radius * unit)), max(1, round(2 * radius * unit)))
+        bounds.center = point(0, 8)
+        pygame.draw.arc(surface, color, bounds, math.pi / 4, 3 * math.pi / 4, stroke)
+      pygame.draw.circle(surface, color, point(0, 8), max(1, round(2 * unit)))
+    elif name == "ethernet":
+      line((-10, -7), (10, -7), (10, 4), (5, 4), (5, 8), (-5, 8), (-5, 4), (-10, 4), (-10, -7))
+      for dx in (-5, 0, 5):
+        line((dx, -6), (dx, -2))
+    elif name == "comma":
+      bounds = pygame.Rect(0, 0, max(1, round(22 * unit)), max(1, round(14 * unit)))
+      bounds.center = center
+      pygame.draw.rect(surface, color, bounds, width=stroke, border_radius=max(1, round(3 * unit)))
+      line((-4, 4), (4, 4))
     elif name == "pull":
       line((0, -10), (0, 5))
       line((-5, 0), (0, 5), (5, 0))
@@ -725,11 +793,11 @@ class DisplayControls:
     label = self._font(size).render(text, True, color)
     surface.blit(label, label.get_rect(center=center))
 
-  def _bounded_label(self, surface, text, size, position, max_width, align="center"):
+  def _bounded_label(self, surface, text, size, position, max_width, align="center", color=(175, 195, 210)):
     font = self._font(size)
     if font.size(text)[0] > max_width:
       while text and font.size(text + "…")[0] > max_width:
         text = text[:-1]
       text += "…"
-    label = font.render(text, True, (175, 195, 210))
+    label = font.render(text, True, color)
     surface.blit(label, label.get_rect(**{align: position}))

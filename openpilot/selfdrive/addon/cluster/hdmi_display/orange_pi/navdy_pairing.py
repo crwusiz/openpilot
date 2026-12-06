@@ -1,5 +1,6 @@
 import logging
 import os
+import subprocess
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -48,6 +49,12 @@ def start_navdy_pairing(bus, owner, dbus, glib):
       self.previous = {}
       self.phone = known_phone
       self.pending = None
+      self.window_until = 0.
+      self.request = "-"
+      self.poll_source = None
+      self.confirmed_device = None
+      self.next_window_check = 0.
+      self.adapter_path = adapter_path
 
     def require_bluez(self, sender):
       if sender != owner:
@@ -73,33 +80,91 @@ def start_navdy_pairing(bus, owner, dbus, glib):
           LOG.warning("Could not save the Navdy pairing state: %s", exc)
         self.phone = device
       self.close_window()
+      confirmation.report_pairing_window(self.request, "paired", time.monotonic() + confirmation.CONFIRMATION.timeout_s)
 
     def open_window(self):
+      if self.previous:
+        self.close_window()
       self.previous = {key: properties.Get(PAIRING.adapter, key) for key in
                        ("Pairable", "PairableTimeout", "Discoverable", "DiscoverableTimeout")}
       properties.Set(PAIRING.adapter, "PairableTimeout", dbus.UInt32(PAIRING.window_s))
       properties.Set(PAIRING.adapter, "DiscoverableTimeout", dbus.UInt32(PAIRING.window_s))
       properties.Set(PAIRING.adapter, "Pairable", dbus.Boolean(True))
       properties.Set(PAIRING.adapter, "Discoverable", dbus.Boolean(True))
-      glib.timeout_add_seconds(PAIRING.window_s, self.close_window)
+      self.window_until = time.monotonic() + PAIRING.window_s
+      self.verify_window()
       LOG.info("Navdy Display is available for Bluetooth pairing for %d seconds", PAIRING.window_s)
+
+    def verify_window(self):
+      settings = properties.GetAll(PAIRING.adapter)
+      if not (settings.get("Powered") and settings.get("Discoverable") and settings.get("Pairable") and settings.get("Alias") == "Navdy Display"):
+        raise RuntimeError("The adapter is not advertising Navdy Display for pairing")
+      now = time.monotonic()
+      # A terminated bridge can no longer renew the notice on the P screen.
+      confirmation.report_pairing_window(self.request, "open", min(now + 7, self.window_until))
+      self.next_window_check = now + 3
+
+    def power_on(self):
+      if not properties.Get(PAIRING.adapter, "Powered"):
+        properties.Set(PAIRING.adapter, "Powered", dbus.Boolean(True))
+      properties.Set(PAIRING.adapter, "Alias", "Navdy Display")
+      settings = properties.GetAll(PAIRING.adapter)
+      if not settings.get("Powered") or settings.get("Alias") != "Navdy Display":
+        raise RuntimeError("BlueZ did not power on the adapter with the Navdy Display alias")
+      LOG.info("Bluetooth adapter %s address=%s powered on with alias Navdy Display", adapter_path, settings.get("Address", "?"))
+
+    def window_failed(self, exc):
+      self.close_window()
+      confirmation.report_pairing_window(self.request, "error", time.monotonic() + confirmation.CONFIRMATION.timeout_s)
+      LOG.error("Navdy pairing unavailable on %s: %s", adapter_path, exc)
+
+    def poll_window(self):
+      request, requested_at = confirmation.read_window_request()
+      if request != "-" and request != self.request:
+        self.request = request
+        age = time.monotonic() - requested_at
+        if 0 <= age < confirmation.CONFIRMATION.timeout_s:
+          LOG.info("Pairing requested from the HDMI display")
+          try:
+            if not properties.Get(PAIRING.adapter, "Powered"):
+              subprocess.run(["/usr/sbin/rfkill", "unblock", "bluetooth"], check=True, timeout=2)
+            self.power_on()
+            self.open_window()
+          except (OSError, subprocess.SubprocessError, dbus.DBusException, RuntimeError) as exc:
+            self.window_failed(exc)
+      if self.previous and time.monotonic() >= self.window_until:
+        self.close_window()
+      elif self.previous:
+        try:
+          if self.confirmed_device:
+            peer = dbus.Interface(bus.get_object(owner, self.confirmed_device), PAIRING.properties)
+            if peer.Get(PAIRING.device, "Paired"):
+              self.remember(self.confirmed_device)
+          if self.previous and time.monotonic() >= self.next_window_check:
+            self.verify_window()
+        except (dbus.DBusException, RuntimeError) as exc:
+          self.window_failed(exc)
+      return True
 
     def close_window(self):
       self.finish_confirmation(False)
+      self.confirmed_device = None
       if self.previous:
         previous, self.previous = self.previous, {}
         for key, value in previous.items():
           with suppress(dbus.DBusException):
             properties.Set(PAIRING.adapter, key, value)
+        confirmation.report_pairing_window(self.request, "closed", 0)
         LOG.info("Navdy pairing window closed")
       return False
 
     def finish_confirmation(self, accepted):
       if self.pending is not None:
-        _, _, reply, error = self.pending
+        _, _, device, reply, error = self.pending
         self.pending = None
         confirmation.clear_pairing_prompt()
         if accepted:
+          self.confirmed_device = device
           reply()
         else:
           error(Rejected("Pairing confirmation dismissed"))
@@ -116,6 +181,9 @@ def start_navdy_pairing(bus, owner, dbus, glib):
       return False
 
     def close(self):
+      if self.poll_source is not None:
+        glib.source_remove(self.poll_source)
+        self.poll_source = None
       self.close_window()
       with suppress(dbus.DBusException):
         manager.UnregisterAgent(PAIRING.agent_path)
@@ -139,7 +207,8 @@ def start_navdy_pairing(bus, owner, dbus, glib):
         token, deadline = confirmation.new_pairing_prompt(passkey)
       except OSError as exc:
         raise Rejected("The cluster display is unavailable") from exc
-      self.pending = token, deadline, reply, error
+      self.confirmed_device = None
+      self.pending = token, deadline, device, reply, error
       glib.timeout_add(250, self.poll_confirmation, token)
 
     @dbus.service.method(PAIRING.agent, in_signature="os", out_signature="", sender_keyword="sender")
@@ -153,17 +222,18 @@ def start_navdy_pairing(bus, owner, dbus, glib):
     def Cancel(self, sender):
       self.require_bluez(sender)
       self.finish_confirmation(False)
+      self.confirmed_device = None
 
   agent = NavdyAgent()
   confirmation.clear_pairing_prompt()
   manager.RegisterAgent(PAIRING.agent_path, "DisplayYesNo")
   try:
     manager.RequestDefaultAgent(PAIRING.agent_path)
-    properties.Set(PAIRING.adapter, "Powered", dbus.Boolean(True))
-    properties.Set(PAIRING.adapter, "Alias", "Navdy Display")
+    agent.power_on()
     if not objects.get(known_phone, {}).get(PAIRING.device, {}).get("Paired"):
       agent.open_window()
-  except dbus.DBusException:
+    agent.poll_source = glib.timeout_add_seconds(1, agent.poll_window)
+  except (dbus.DBusException, RuntimeError):
     agent.close()
     raise
   return agent

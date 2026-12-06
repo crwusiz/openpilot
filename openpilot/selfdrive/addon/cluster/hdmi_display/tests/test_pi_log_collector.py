@@ -385,6 +385,11 @@ def test_readonly_command_collects_journal_clock_renderer_and_filtered_wifi():
   assert "cat /proc/sys/kernel/random/boot_id" in command
   assert " -b " not in command and "--since" not in command
   assert "date -u" in command and "cat /proc/uptime" in command
+  assert "systemctl show cluster-navdy.service bluetooth.service" in command
+  assert 'cat "$radio/soft"' in command and 'cat "$radio/hard"' in command
+  assert "bluetoothctl show" in command and "Discoverable:" in command
+  assert "journalctl --boot=0 -u cluster-navdy.service" in command
+  assert "bluetoothctl devices" not in command
   assert "^SDL_(VIDEODRIVER|RENDER_DRIVER)=" in command
   assert "iw dev wlan0 get power_save" in command
   assert "signal:" in command and "tx bitrate:" in command

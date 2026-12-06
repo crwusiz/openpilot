@@ -42,8 +42,8 @@ VIDEO = SimpleNamespace(
   receiver_stall_max_ms=2000,
   receiver_stall_feedback_ttl_s=0.75,
   # Two camera periods at 20 Hz. An older source or RTP packet leaves the
-  # decoder warning ambiguous when deciding whether to lower the shared bitrate.
-  decoder_error_media_max_age_ms=100,
+  # decoder feedback ambiguous when deciding whether to lower the shared bitrate.
+  decoder_media_max_age_ms=100,
 )
 
 SESSION = SimpleNamespace(
@@ -553,6 +553,7 @@ class H264NetworkServer:
 
   async def _feedback(self, reader, track):
     last_keyframe_request = None
+    visible_decode_at = None
     while True:
       kind, _sequence, payload = await read_control(reader)
       if kind != KIND.feedback:
@@ -560,9 +561,18 @@ class H264NetworkServer:
       self.screen_off = payload.get("screen_off") is True
       video_age_ms = payload.get("video_age_ms")
       decoded_fps = payload.get("decoded_fps")
-      if self.screen_off or (type(decoded_fps) in (int, float) and 0 < decoded_fps <= 1e9
-                             and type(video_age_ms) in (int, float) and 0 <= video_age_ms < VIDEO.receiver_stall_min_ms):
+      decode_progress = (type(decoded_fps) in (int, float) and 0 < decoded_fps <= 1e9
+                         and type(video_age_ms) in (int, float) and 0 <= video_age_ms < VIDEO.receiver_stall_min_ms)
+      if self.screen_off or decode_progress:
         self.receiver_stall_at = None
+      hidden_fps = payload.get("hidden_camera_fps")
+      camera_fps = payload.get("camera_display_fps")
+      if self.screen_off or self.degraded or (type(hidden_fps) in (int, float) and hidden_fps > 0):
+        visible_decode_at = None
+        self.bitrate.clear_decode_stalls()
+      elif (decode_progress and payload.get("screen_off") is False and type(hidden_fps) in (int, float) and hidden_fps == 0
+            and type(camera_fps) in (int, float) and 0 < camera_fps <= 1e9):
+        visible_decode_at = time.monotonic()
       # Transport negotiation alone does not confirm the Pi is showing its HUD.
       # Recovery requests can arrive between regular display reports.
       if "display_fps" in payload or self.screen_off:
@@ -572,16 +582,19 @@ class H264NetworkServer:
         publish_cluster_connection("network", connected)
       recovery_requested = payload.get("keyframe_request") is True
       recovery_reason = payload.get("recovery_reason")
+      fresh_stall = False
       if recovery_requested:
         now = time.monotonic()
-        # Native sends can still succeed while the Pi is missing video.
-        # A fast good report clears active pressure, but recovery must still
-        # account for the stall even if both reports arrived between samples.
-        if (not self.screen_off and recovery_reason == "video_stale"
-            and type(video_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= video_age_ms <= VIDEO.receiver_stall_max_ms):
-          self.receiver_stall_at = now
-          self.receiver_stall_pending = True
-          self._request_bitrate_sample(now)
+        if recovery_reason == "video_stale":
+          # One outage can ask for an IDR every half second. Count a new stall
+          # only after the Pi has displayed a fresh camera frame in between.
+          if (not self.screen_off and type(video_age_ms) in (int, float)
+              and VIDEO.receiver_stall_min_ms <= video_age_ms <= VIDEO.receiver_stall_max_ms):
+            self.receiver_stall_at = now
+            self.receiver_stall_pending = True
+            self._request_bitrate_sample(now)
+            fresh_stall = visible_decode_at is not None and 0 <= now - visible_decode_at <= BITRATE.report_max_age_s
+          visible_decode_at = None
         if last_keyframe_request is None or now - last_keyframe_request >= 0.5:
           resync = getattr(track, "request_recovery", None)
           if callable(resync):
@@ -603,10 +616,14 @@ class H264NetworkServer:
           track_age_ms = (now - track_at) * 1000
           fields.append(f"video_track_age_ms={track_age_ms:.2f}")
           rtp_age_ms = payload.get("latest_rtp_age_ms")
-          if (recovery_reason == "decoder_error" and payload.get("screen_off") is False
-              and track_age_ms <= VIDEO.decoder_error_media_max_age_ms
-              and type(rtp_age_ms) in (int, float) and 0 <= rtp_age_ms <= VIDEO.decoder_error_media_max_age_ms):
-            self.bitrate.note_decoder_error(now, payload.get("decoder_errors"))
+          if (payload.get("screen_off") is False and track_age_ms <= VIDEO.decoder_media_max_age_ms
+              and type(rtp_age_ms) in (int, float) and 0 <= rtp_age_ms <= VIDEO.decoder_media_max_age_ms):
+            if recovery_reason == "decoder_error":
+              self.bitrate.note_decoder_error(now, payload.get("decoder_errors"))
+            elif fresh_stall:
+              decode_age_ms = payload.get("decode_age_ms")
+              if type(decode_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= decode_age_ms <= VIDEO.receiver_stall_max_ms:
+                self.bitrate.note_decode_stall(now)
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",

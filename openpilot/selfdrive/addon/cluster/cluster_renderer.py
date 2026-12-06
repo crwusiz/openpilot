@@ -22,7 +22,8 @@ try:
   from openpilot.common.filter_simple import FirstOrderFilter
   from openpilot.common.swaglog import cloudlog
   from openpilot.selfdrive.addon.cluster.cluster_render_support import (
-    CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+    CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, colors_alpha, park_layout, park_pairing_button_bounds, park_segment_upload_button_bounds,
+    park_upload_button_bounds,
   )
 except ImportError:
   # deploy.sh copies this exact renderer alongside the portable support file.
@@ -31,12 +32,12 @@ except ImportError:
   try:
     from .cluster_render_support import (
       CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
-      park_segment_upload_button_bounds, park_upload_button_bounds,
+      park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
     )
   except ImportError:
     from cluster_render_support import (
       CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
-      park_segment_upload_button_bounds, park_upload_button_bounds,
+      park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
     )
   cloudlog = logging.getLogger("cluster_renderer")
 
@@ -96,6 +97,12 @@ PARK = SimpleNamespace(
   trip_distance_y=181,
   trip_duration_y=268,
   trip_label_size=28,
+  pairing_labels={
+    "pending": "검색 준비 중…",
+    "open": "Navdy Display · 검색 가능",
+    "paired": "Navdy Display · 페어링됨",
+    "error": "시작 실패 · 눌러서 다시 시도",
+  },
   dust_grades=(
     ("좋음", (117, 211, 158)), ("보통", (255, 197, 101)),
     ("나쁨", (255, 145, 133)), ("매우 나쁨", (210, 157, 255)),
@@ -310,6 +317,7 @@ class ParkScreen:
     self.upload_bounds = park_upload_button_bounds(size)
     self.paired_upload_bounds = park_upload_button_bounds(size, paired=True)
     self.segment_upload_bounds = park_segment_upload_button_bounds(size)
+    self.pairing_bounds = park_pairing_button_bounds(size)
     self.fonts = {size: self._font(font_path, size) for size in (24, 26, PARK.trip_label_size, 30, 54, 124)}
     x = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
     y = np.linspace(-1, 1, height, dtype=np.float32)[:, None]
@@ -391,6 +399,16 @@ class ParkScreen:
       line((0, 4), (0, -8))
       line((-5, -3), (0, -8), (5, -3))
       line((-9, 3), (-9, 8), (9, 8), (9, 3))
+    elif name == "bluetooth":
+      line((-6, -6), (6, 6), (0, 12), (0, -12), (6, -6), (-6, 6))
+
+  def _draw_pairing_button(self, draw, status):
+    border = (76, 145, 210)
+    draw.rounded_rectangle(self.pairing_bounds, radius=max(1, round(11 * self.scale)),
+                           fill=(24, 56, 94), outline=border, width=max(1, round(2 * self.scale)))
+    self._draw_trip_icon(draw, "bluetooth", self._point(122, 434), PARK.accent, border)
+    self._text(draw, 163, 420, "블루투스 페어링", PARK.trip_label_size, anchor="lm")
+    self._text(draw, 163, 449, PARK.pairing_labels.get(status, "Navdy Display"), 24, PARK.muted, "lm")
 
   def _draw_upload_button(self, draw, bounds, enabled, label):
     fill, border, text = ((24, 56, 94), (76, 145, 210), PARK.text) if enabled else ((30, 44, 64), (53, 72, 99), PARK.muted)
@@ -490,8 +508,9 @@ class ParkScreen:
     show_segments = data.get("park_show_segment_upload") is True
     segment_state = data.get("park_segment_upload_state")
     segment_reason = data.get("park_segment_upload_reason")
+    pairing_status = data.get("park_pairing_status")
     key = (clock, date, kind, description, current, high, low, dust, distance, duration,
-           upload_enabled, upload_state, upload_reason, show_segments, segment_state, segment_reason)
+           upload_enabled, upload_state, upload_reason, show_segments, segment_state, segment_reason, pairing_status)
     if key == self._last_key:
       return self._last_image
 
@@ -503,6 +522,8 @@ class ParkScreen:
     if show_segments:
       segment_label = self._upload_label(segment_state, segment_reason, "주행구간 로그 전송")
       self._draw_upload_button(draw, self.segment_upload_bounds, upload_enabled, segment_label)
+    if pairing_status is not None:
+      self._draw_pairing_button(draw, pairing_status)
     temperatures = f"최고 {high}  최저 {low}"
     grade, grade_color = PARK.dust_grades[dust] if type(dust) is int and 0 <= dust < len(PARK.dust_grades) else ("--", PARK.muted)
     dust_label = f"미세먼지 {grade}"

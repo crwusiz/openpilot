@@ -139,19 +139,27 @@ def test_invalid_duplicate_or_regressed_decoder_total_cannot_make_an_error_pair(
   assert params.writes == [] and controller.decoder_error_total == 2
 
 
+@pytest.mark.parametrize("evidence", ["decoder_error", "decode_stall"])
 @pytest.mark.parametrize("event", ["cached", "backwards", "flat", "decrease", "fraction_only", "invalid_loss",
                                    "different_source", "stale_baseline", "stale_loss", "stale_errors", "errors_apart", "buffered"])
-def test_decoder_pair_requires_contemporaneous_forward_loss_on_its_own_media_source(event):
+def test_decoder_pair_requires_contemporaneous_forward_loss_on_its_own_media_source(event, evidence):
   params = Params()
   controller = budget.ClusterBitrateController(params)
+
+  def observe(now, total):
+    if evidence == "decoder_error":
+      controller.note_decoder_error(now, total)
+    else:
+      controller.note_decode_stall(now)
+
   controller.sample(0, report(100, lost=5), 0)
-  controller.note_decoder_error(0.1, 1)
+  observe(0.1, 1)
   if event == "stale_loss":
     controller.sample(0.5, report(200, lost=6), 0)
   second_at = {"errors_apart": 5.2, "stale_loss": 3.1, "stale_baseline": 3.1, "buffered": 0.11}.get(event, 1)
   if event == "errors_apart":
     controller.sample(4.5, report(150, lost=5), 0)
-  controller.note_decoder_error(second_at, 2)
+  observe(second_at, 2)
   timestamp = 3.2 if event == "stale_errors" else second_at
   new_report = report({"cached": 100, "backwards": 90}.get(event, 300), ssrc=2 if event == "different_source" else 1,
                       lost={"flat": 5, "decrease": 4, "stale_loss": 6, "invalid_loss": 1 << 23}.get(event, 7))
@@ -161,6 +169,56 @@ def test_decoder_pair_requires_contemporaneous_forward_loss_on_its_own_media_sou
     controller.sample(2, report(200, lost=5), 0)
   controller.sample(timestamp, new_report, 0)
   assert not params.writes and not controller.disabled
+
+
+def test_two_decode_stalls_with_low_fraction_loss_reduce_without_a_decoder_warning():
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=73), 0)
+  controller.note_decode_stall(0.5)
+  controller.sample(1, report(400, lost=75), 0)
+  assert params.writes == []
+  controller.note_decode_stall(2.0)
+  controller.sample(2.5, report(600, fraction=4, lost=77), 0)
+  assert params.writes == [3_750_000]
+  assert "reason=decode_stall_rtcp_loss" in budget.flog.call_args.args[0]
+  controller.sample(3, report(900, lost=79), 0)
+  controller.sample(4.5, report(1200, lost=84), 0)
+  assert params.writes == [3_750_000]
+
+
+def test_decode_stall_loss_respects_the_cooldown_and_existing_encoder_floor():
+  params = Params(2_400_000)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, 40, lost=10), 0)
+  controller.sample(0.4, report(200, lost=11), 0)
+  controller.note_decode_stall(0.5)
+  controller.note_decode_stall(0.9)
+  controller.sample(1, report(300, lost=13), 0)
+  assert params.writes == [1_800_000]
+  controller.sample(2, report(400, lost=14), 0)
+  assert params.writes == [1_800_000, budget.BITRATE.minimum_bps]
+  controller.sample(3, report(500, lost=15), 0)
+  controller.note_decode_stall(3.5)
+  controller.note_decode_stall(4.0)
+  controller.sample(4.0, report(600, lost=16), 0)
+  assert params.writes == [1_800_000, budget.BITRATE.minimum_bps]
+
+
+@pytest.mark.parametrize("interruption", ["new_source", "gapped_baseline", "reconnect", "driving_guard"])
+def test_decode_stalls_do_not_survive_media_discontinuities_or_reduce_in_the_driving_guard(interruption):
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=10), 0)
+  controller.note_decode_stall(2.5)
+  now = 3.2 if interruption == "gapped_baseline" else 2.6
+  source = 2 if interruption == "new_source" else 1
+  if interruption == "reconnect":
+    controller.reset_connection()
+  controller.sample(now, report(200, ssrc=source, lost=11), 0)
+  controller.note_decode_stall(now + 0.5)
+  controller.sample(now + 0.6, report(300, ssrc=source, lost=12), 0, degraded=interruption == "driving_guard")
+  assert params.writes == []
 
 
 def test_other_pressure_consumes_decoder_pair_and_reconnect_resets_peer_counter():

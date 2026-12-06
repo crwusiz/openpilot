@@ -9,9 +9,10 @@ from unittest.mock import Mock
 import cv2
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageChops
 
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
+from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 
 
@@ -247,6 +248,27 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   assert not scene.parked_at(10.12)
   assert scene.render_layers(now=10.12).camera is not None
   assert scene.last_status["model_valid"]
+
+
+def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
+  scene.update(snapshot(hud={"parked": True, "trip_distance_km": 11.7, "trip_duration_s": 900}))
+  scene.set_park_visible(True)
+  idle = scene.render_layers().overlay
+  assert scene.render_layers().overlay is idle
+  bounds = park_pairing_button_bounds(idle.size)
+  button_images = {idle.crop(bounds).tobytes()}
+  for status in ("pending", "open", "error", "paired"):
+    scene.park_pairing_status = status
+    updated = scene.render_layers().overlay
+    difference = ImageChops.difference(idle.convert("RGB"), updated.convert("RGB")).getbbox()
+    assert difference and bounds[0] <= difference[0] < difference[2] <= bounds[2]
+    assert bounds[1] <= difference[1] < difference[3] <= bounds[3]
+    button_images.add(updated.crop(bounds).tobytes())
+  assert len(button_images) == 5
+  scene.set_park_visible(False)
+  driving = scene.render_layers().overlay
+  scene.park_pairing_status = "open"
+  assert scene.render_layers().overlay.tobytes() == driving.tobytes()
 
 
 def test_navdy_status_updates_at_bottom_of_drive_view(scene, monkeypatch):

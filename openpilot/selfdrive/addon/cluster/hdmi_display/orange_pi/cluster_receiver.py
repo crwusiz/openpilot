@@ -491,6 +491,7 @@ def main():
     touch_rotation=args.touch_rotation,
     log_touch=args.log_touch,
     network_interface=args.interface,
+    c4_host=str(args.host) if args.host is not None else None,
     brightness=args.brightness,
     renderer_mode=args.renderer,
   )

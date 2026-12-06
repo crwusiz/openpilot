@@ -1,4 +1,4 @@
-"""Exchange one BlueZ pairing confirmation with the local HDMI touchscreen."""
+"""Exchange Bluetooth pairing requests and confirmations with the local HDMI touchscreen."""
 
 import os
 import secrets
@@ -15,6 +15,8 @@ CONFIRMATION = SimpleNamespace(
   timeout_s=30,
   prompt="navdy-pairing",
   answer="navdy-answer",
+  window_request="navdy-window-request",
+  window_status="navdy-window-status",
 )
 
 
@@ -41,6 +43,46 @@ def _read(name):
   except (OSError, UnicodeError):
     pass
   return []
+
+
+def request_pairing_window():
+  try:
+    _write(CONFIRMATION.window_request, f"{secrets.token_hex(8)} {time.monotonic()}\n", 0o600)
+  except OSError:
+    return False
+  return True
+
+
+def read_window_request():
+  fields = _read(CONFIRMATION.window_request)
+  if len(fields) == 2 and len(fields[0]) == 16:
+    with suppress(ValueError):
+      return fields[0], float(fields[1])
+  return "-", 0.
+
+
+def report_pairing_window(request, state, until):
+  with suppress(OSError):
+    _write(CONFIRMATION.window_status, f"{request} {state} {until}\n", 0o644)
+
+
+def read_pairing_window_status():
+  request, requested_at = read_window_request()
+  fields = _read(CONFIRMATION.window_status)
+  if len(fields) == 3 and fields[0] == request:
+    try:
+      if time.monotonic() < float(fields[2]) and fields[1] in ("open", "paired", "error"):
+        return fields[1]
+    except ValueError:
+      pass
+    return ""
+  if request != "-":
+    age = time.monotonic() - requested_at
+    if 0 <= age < CONFIRMATION.timeout_s:
+      return "pending"
+    if CONFIRMATION.timeout_s <= age < 2 * CONFIRMATION.timeout_s:
+      return "error"
+  return ""
 
 
 def new_pairing_prompt(passkey):

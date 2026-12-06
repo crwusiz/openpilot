@@ -165,7 +165,11 @@ def test_service_enable_preserves_target_and_desktop_restores_it(script_sandbox)
     assert "ExecStart=/usr/bin/python3.14 " in (units / name).read_text()
   assert "ExecStartPre=-+" in (units / "cluster-hdmi.service.d" / "wifi.conf").read_text()
   assert "Wants=cluster-navdy.service" in (units / "cluster-hdmi.service.d" / "navdy.conf").read_text()
-  assert "PartOf=cluster-hdmi.service" in (units / "cluster-navdy.service").read_text()
+  navdy = (units / "cluster-navdy.service").read_text()
+  assert "PartOf=cluster-hdmi.service" in navdy
+  assert "Wants=bluetooth.service orangepi-hardware-optimize.service" in navdy
+  assert "orangepi-hardware-optimize.service" in next(line for line in navdy.splitlines() if line.startswith("After="))
+  assert "ExecStartPre=-/usr/sbin/rfkill unblock bluetooth" in navdy
   actions = log.read_text().splitlines()
   assert actions.count("get-default") == 1
   assert actions.index("stop display-manager.service") < actions.index("enable --now cluster-hdmi.service")
@@ -557,6 +561,7 @@ else printf 'Cluster receiver ready\\nOrange Pi HDMI display ready\\n'; fi''',
 if [[ ${MOCK_NAVDY_DEPS_ERROR:-} == 1 && "$*" == *dbus.service* ]]; then exit 1; fi
 if [[ ${MOCK_PREFLIGHT_ERROR:-} == 1 ]]; then printf 'Python preflight failed\\n' >&2; exit 1; fi''',
     "bluetoothctl": "exit 0",
+    "rfkill": "exit 0",
     "apt-get": "printf 'optional apt %s\\n' \"$*\" >> \"$SYSTEMCTL_CALL_LOG\"; exit 1",
     "sleep": "exit 0",
     "flock": "[[ ${MOCK_LOCK_ERROR:-} != 1 ]]",
@@ -1002,7 +1007,7 @@ def test_missing_navdy_dependencies_leave_previous_receiver_running_and_update_r
   assert (target / "cluster_receiver.py").read_text() == "# old\n"
   root = sandbox[1].parent
   calls = (root / "systemctl.log").read_text().splitlines()
-  assert "optional apt install -y --no-install-recommends bluez python3-dbus python3-gi" in calls
+  assert "optional apt install -y --no-install-recommends bluez python3-dbus python3-gi rfkill" in calls
   assert "stop cluster-hdmi.service" not in calls
   assert not (root / environment["TEST_UPDATE_STATE_DIR"] / "version").exists()
 

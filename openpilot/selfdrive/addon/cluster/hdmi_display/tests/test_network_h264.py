@@ -564,6 +564,82 @@ async def test_bitrate_decoder_feedback_requires_recent_media_at_both_ends(monke
   assert track.request_recovery.call_count == int(payload["keyframe_request"])
 
 
+def visible_camera_report(**changes):
+  return {"decoded_fps": 19, "camera_display_fps": 15, "hidden_camera_fps": 0, "video_age_ms": 42,
+          "screen_off": False, "display_fps": 16, "state_stale": False, **changes}
+
+
+def stalled_camera_report(**changes):
+  return {"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 364,
+          "decode_age_ms": 364, "latest_rtp_age_ms": 0.28, "decoder_errors": 3, "screen_off": False, **changes}
+
+
+async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
+  settings = config()
+  writes = []
+  settings.params = SimpleNamespace(get=lambda _key: None, put=lambda _key, value, **_kwargs: writes.append(value))
+  server = network.H264NetworkServer(settings, models())
+  note = Mock(wraps=server.bitrate.note_decode_stall)
+  monkeypatch.setattr(server.bitrate, "note_decode_stall", note)
+  now = 10.0
+  track = SimpleNamespace(last_video_at=None, request_recovery=Mock())
+  messages = iter(reports)
+
+  async def read(_reader):
+    nonlocal now
+    payload = next(messages, None)
+    if payload is None:
+      raise EOFError
+    now += 0.3
+    track.last_video_at = now - track_age_ms / 1000
+    return wire.KIND.feedback, 0, payload
+
+  def receiver_report(sequence, lost):
+    return SimpleNamespace(ssrc=1, highest_seq_no=sequence, packets_lost=lost, fraction_lost=0)
+
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "read_control", read)
+  server.bitrate.sample(now, receiver_report(100, 73), 0)
+  with pytest.raises(EOFError):
+    await server._feedback(None, track)
+  server.bitrate.sample(now, receiver_report(200, 77), 0)
+  return note.call_count, writes
+
+
+@pytest.mark.parametrize("interruption,expected_writes", [
+  ([], [3_750_000]),
+  ([{"screen_off": True}], []),
+  ([visible_camera_report(camera_display_fps=0, hidden_camera_fps=19)], []),
+])
+@asyncio_test
+async def test_distinct_visible_camera_stalls_with_rtcp_loss_and_unchanged_decoder_count(monkeypatch, interruption, expected_writes):
+  # One quiet decoder can request several keyframes during a gap. Only resumed
+  # visible camera frames separate that gap from the next eligible observation.
+  reports = [stalled_camera_report(), visible_camera_report(), stalled_camera_report(), stalled_camera_report(),
+             *interruption, visible_camera_report(), stalled_camera_report()]
+  notes, writes = await replay_decode_stall_feedback(monkeypatch, reports)
+  assert notes == 2 and writes == expected_writes
+
+
+@pytest.mark.parametrize("healthy,stalled,track_age_ms", [
+  ({"camera_display_fps": 0}, {}, 40),
+  ({"hidden_camera_fps": 1}, {}, 40),
+  ({"decoded_fps": False}, {}, 40),
+  ({"video_age_ms": 350}, {}, 40),
+  ({"screen_off": None}, {}, 40),
+  ({}, {"screen_off": None}, 40),
+  ({}, {"decode_age_ms": True}, 40),
+  ({}, {"decode_age_ms": 349}, 40),
+  ({}, {"video_age_ms": 2001}, 40),
+  ({}, {"latest_rtp_age_ms": 101}, 40),
+  ({}, {"video_track_age_ms": 1}, 120),
+])
+@asyncio_test
+async def test_decode_stall_requires_visible_recovery_and_fresh_media_at_both_ends(monkeypatch, healthy, stalled, track_age_ms):
+  reports = [visible_camera_report(**healthy), stalled_camera_report(**stalled), stalled_camera_report()]
+  assert await replay_decode_stall_feedback(monkeypatch, reports, track_age_ms) == (0, [])
+
+
 @pytest.mark.parametrize("changes,following,accepted", [
   ({}, None, True),
   ({"recovery_reason": "decoder_error"}, None, False),

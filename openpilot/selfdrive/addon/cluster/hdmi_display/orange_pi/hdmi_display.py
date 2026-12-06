@@ -57,14 +57,18 @@ def get_network_status(interface):
       return None
     if fields.get("GENERAL.TYPE") != "wifi":
       return None, local_ip
+  except (OSError, subprocess.SubprocessError, ValueError):
+    LOG.debug("Unable to read network status for %s", interface, exc_info=True)
+    return None
+
+  try:
     access_points = _run_nmcli("--fields", "IN-USE,SSID", "device", "wifi", "list", "ifname", interface, "--rescan", "no")
     for line in access_points.splitlines():
       if line.startswith("*:"):
-        # Split only the IN-USE field so colons and backslashes in SSIDs survive.
-        return line[2:] or "Wi-Fi", local_ip
-  except (OSError, subprocess.SubprocessError, ValueError):
-    LOG.debug("Unable to read network status for %s", interface, exc_info=True)
-  return None
+        return line[2:] or None, local_ip
+  except (OSError, subprocess.SubprocessError):
+    LOG.debug("Unable to read the SSID for %s", interface, exc_info=True)
+  return None, local_ip
 
 
 def get_sdl_video_drivers(pygame_module):
@@ -93,7 +97,7 @@ class HdmiDisplay:
   def __init__(self, width=1920, height=480, display_index=0, fullscreen=True,
                show_cursor=False, touch_handler=None, pygame_module=None,
                rotation=0, touch_rotation=None, log_touch=False, network_interface="wlan0",
-               brightness=BRIGHTNESS.default, renderer_mode="auto"):
+               brightness=BRIGHTNESS.default, renderer_mode="auto", c4_host=None):
     self.size = (max(1, int(width)), max(1, int(height)))
     self.rotation = int(rotation)
     self._touch_rotation_override = touch_rotation
@@ -133,7 +137,8 @@ class HdmiDisplay:
     self._showing_waiting = False
     self.network_interface = network_interface
     self._network_status = None
-    self._waiting_network_status = None
+    self._waiting_status_key = None
+    self._waiting_c4_ip = "검색 중" if c4_host is None else f"{ipaddress.IPv4Address(c4_host)} (설정)"
     self._network_executor = None
     self._network_future = None
     self._network_next_check = 0.0
@@ -149,6 +154,9 @@ class HdmiDisplay:
   def set_c4_peer(self, host):
     if host is not None:
       self._c4_host = str(ipaddress.IPv4Address(host))
+      self._waiting_c4_ip = self._c4_host
+    elif self._c4_host is not None:
+      self._waiting_c4_ip = f"{self._c4_host} (마지막 연결)"
     if self.controls is not None:
       self.controls.set_actions_available(host is not None)
 
@@ -169,6 +177,10 @@ class HdmiDisplay:
 
   def park_upload_status(self):
     return (False, None, None, None) if self.controls is None else self.controls.park_upload_status()
+
+  @property
+  def park_pairing_status(self):
+    return self.controls.park_pairing_status if self.controls is not None else ""
 
   def _display_fps(self, now):
     while self._frame_times and self._frame_times[0] < now - REFRESH.fps_window_s:
@@ -415,6 +427,8 @@ class HdmiDisplay:
       now = time.monotonic()
       if now >= self._pairing_next_check:
         self.controls.set_pairing_prompt(read_pairing_prompt())
+        if self.park_visible:
+          self.controls.refresh_pairing_window()
         self._pairing_next_check = now + 0.25
 
   def _handle_touch(self, event_type, finger_id, raw_x, raw_y):
@@ -638,30 +652,25 @@ class HdmiDisplay:
     pygame = self._pygame
     pygame.font.init()
     font_path = cluster_font_path()
-    title = "COMMA 연결 대기 중"
-    subtitle = "네트워크와 클러스터 옵션을 확인하세요"
     width, height = self.screen.get_size()
     if self.rotation in (90, 270):
       width, height = height, width
     frame = pygame.Surface((width, height))
     frame.fill((0, 0, 0))
     scale = min(width / 1920, height / 480)
-    labels = [
-      (title, 64, (240, 240, 240), -30),
-      (subtitle, 32, (150, 160, 170), 55),
-    ]
-    if self._network_status is None:
-      labels.append(("Network Offline", 32, (220, 130, 100), 130))
-    else:
-      network, local_ip = self._network_status
-      labels.extend([
-        (f"SSID: {network}" if network is not None else f"Network: {self.network_interface}", 32, (120, 200, 160), 115),
-        (f"IP: {local_ip}", 32, (120, 200, 160), 160),
-      ])
-    for text, size, color, offset in labels:
-      font = pygame.font.Font(font_path, max(1, round(size * scale)))
-      label = font.render(text, True, color)
-      frame.blit(label, label.get_rect(center=(width // 2, height // 2 + round(offset * scale))))
+    network, local_ip = self._network_status or (None, None)
+    title_font = pygame.font.Font(font_path, max(1, round(64 * scale)))
+    info_font = pygame.font.Font(font_path, max(1, round(32 * scale)))
+    title = title_font.render("COMMA 연결 대기 중", True, (240, 240, 240))
+    subtitle = info_font.render("네트워크와 클러스터 옵션을 확인하세요", True, (150, 160, 170))
+    panel = self.controls.render_network_panel(network, local_ip, self.network_interface, self._waiting_c4_ip)
+    blocks = ((title.subsurface(title.get_bounding_rect()), 0), (subtitle.subsurface(subtitle.get_bounding_rect()), round(16 * scale)),
+              (panel, round(26 * scale)))
+    y = (height - sum(block.get_height() + gap for block, gap in blocks)) // 2
+    for block, gap in blocks:
+      y += gap
+      frame.blit(block, ((width - block.get_width()) // 2, y))
+      y += block.get_height()
     return frame
 
   def _refresh_network_status(self):
@@ -695,9 +704,10 @@ class HdmiDisplay:
       return True
     self._refresh_network_status()
     self._refresh_pairing_prompt()
-    if self._waiting_frame is None or self._waiting_network_status != self._network_status:
+    status_key = (self._network_status, self._waiting_c4_ip)
+    if self._waiting_frame is None or self._waiting_status_key != status_key:
       self._waiting_frame = self._make_waiting_frame()
-      self._waiting_network_status = self._network_status
+      self._waiting_status_key = status_key
       self._showing_waiting = False
     if not self._showing_waiting or self._controls_revision != self.controls.revision:
       self._present_frame(self._waiting_frame)
@@ -754,7 +764,7 @@ class HdmiDisplay:
   def close(self):
     self._close_output()
     self._network_status = None
-    self._waiting_network_status = None
+    self._waiting_status_key = None
     self._network_future = None
     self._network_next_check = 0.0
     self._panel_future = None

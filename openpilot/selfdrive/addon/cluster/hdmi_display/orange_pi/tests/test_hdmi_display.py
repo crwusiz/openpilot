@@ -13,7 +13,7 @@ import numpy as np
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import hdmi_display, navdy_confirmation
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_display import HdmiDisplay
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls, PALETTE
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import SceneLayers
 
 
@@ -542,6 +542,19 @@ def test_network_query_failure_keeps_offline_status(monkeypatch, error):
   assert hdmi_display.get_network_status("wlan0") is None
 
 
+@pytest.mark.parametrize("timeout", [False, True])
+def test_missing_ssid_keeps_the_assigned_pi_ip(monkeypatch, timeout):
+  def nmcli(*args):
+    if "show" in args:
+      return "GENERAL.STATE:100 (connected)\nGENERAL.TYPE:wifi\nIP4.ADDRESS[1]:192.168.77.118/24\n"
+    if timeout:
+      raise subprocess.TimeoutExpired("nmcli", 1)
+    return ":Other hotspot\n"
+
+  monkeypatch.setattr(hdmi_display, "_run_nmcli", nmcli)
+  assert hdmi_display.get_network_status("wlan0") == (None, "192.168.77.118")
+
+
 def test_wired_network_status_uses_the_selected_interface(monkeypatch):
   monkeypatch.setattr(hdmi_display, "_run_nmcli", lambda *_args: (
     "GENERAL.STATE:100 (connected)\nGENERAL.TYPE:ethernet\nIP4.ADDRESS[1]:192.168.0.27/24\n"
@@ -569,7 +582,7 @@ def test_waiting_screen_refreshes_network_without_blocking_or_redrawing_unchange
       rendered.append(text)
       return actual_font.render(text, antialias, color)
 
-    return SimpleNamespace(render=render)
+    return SimpleNamespace(render=render, size=actual_font.size)
 
   def get_status(interface):
     assert interface == "wlan1"
@@ -580,36 +593,96 @@ def test_waiting_screen_refreshes_network_without_blocking_or_redrawing_unchange
   monkeypatch.setattr(pygame.font, "Font", font)
   monkeypatch.setattr(pygame.display, "flip", lambda: flips.append(True))
   monkeypatch.setattr(hdmi_display, "get_network_status", get_status)
-  display = HdmiDisplay(384, 96, pygame_module=pygame, fullscreen=False, network_interface="wlan1")
+  display = HdmiDisplay(960, 240, pygame_module=pygame, fullscreen=False, network_interface="wlan1")
   try:
     assert display.open()
     assert display.show_waiting()
     assert query_started.wait(timeout=1.0)
     # The waiting screen is already visible while the network query is blocked.
-    assert rendered[-1] == "Network Offline"
+    assert {"SSID", "오프라인", "Pi IP", "확인 중", "COMMA IP", "검색 중"}.issubset(rendered)
     assert display.pump_events()
+    rendered.clear()
     query_release.set()
     display._network_future.result(timeout=1.0)
     assert display.pump_events()
-    assert rendered[-2:] == ["SSID: Android", "IP: 192.168.43.27"]
+    assert {"SSID", "Android", "Pi IP", "192.168.43.27", "COMMA IP", "검색 중"}.issubset(rendered)
     flip_count = len(flips)
     assert display.pump_events()
     assert len(flips) == flip_count
 
-    for status in [("New hotspot", "192.168.0.28"), None, ("Android", "192.168.43.29")]:
+    display.set_c4_peer("192.168.43.40")
+    assert display.pump_events()
+    assert "192.168.43.40" in rendered
+    display.set_c4_peer(None)
+    assert display.pump_events()
+    assert "192.168.43.40 (마지막 연결)" in rendered
+    assert len(flips) == flip_count + 2
+    flip_count = len(flips)
+
+    for status, expected in [
+      (("New hotspot", "192.168.0.28"), ("SSID", "New hotspot", "192.168.0.28")),
+      (None, ("SSID", "오프라인", "확인 중")),
+      ((None, "192.168.43.29"), ("네트워크", "wlan1", "192.168.43.29")),
+    ]:
+      rendered.clear()
       network[0] = status
       now[0] += hdmi_display.REFRESH.network_s
       assert display.pump_events()
       display._network_future.result(timeout=1.0)
       assert display.pump_events()
-      if status is None:
-        assert rendered[-1] == "Network Offline"
-      else:
-        assert rendered[-2:] == [f"SSID: {status[0]}", f"IP: {status[1]}"]
+      assert {*expected, "Pi IP", "COMMA IP", "192.168.43.40 (마지막 연결)"}.issubset(rendered)
       assert len(flips) == flip_count + 1
       flip_count = len(flips)
   finally:
     query_release.set()
+    display.close()
+
+
+@pytest.mark.parametrize("logical_size", [(1920, 480), (960, 240)])
+def test_waiting_network_panel_aligns_icons_labels_and_values_with_long_ssid(raster_pygame, logical_size):
+  controls = DisplayControls(raster_pygame, logical_size=logical_size)
+
+  def render(ssid):
+    panel = controls.render_network_panel(ssid, "192.168.77.118", "wlan0", "192.168.77.40 (마지막 연결)")
+    return raster_pygame.surfarray.array3d(panel)
+
+  pixels = render("W" * 32)
+  # Both 32-byte SSIDs extend beyond the value column.
+  np.testing.assert_array_equal(pixels, render("W" * 31 + "X"))
+
+  label_starts = []
+  value_ends = []
+  for row in np.array_split(pixels, 3, axis=1):
+    icon_x, _ = np.where((row == PALETTE.usage).all(axis=2))
+    label_x, label_y = np.where((row == PALETTE.muted_text).all(axis=2))
+    value_x, value_y = np.where((row == PALETTE.text).all(axis=2))
+    assert icon_x.size and label_x.size and value_x.size
+    assert icon_x.max() < label_x.min() and label_x.max() < value_x.min()
+    assert label_y.min() <= value_y.max() and value_y.min() <= label_y.max()
+    label_starts.append(label_x.min())
+    value_ends.append(value_x.max())
+  # The outer ink edges of different glyphs can vary by a few pixels.
+  assert np.ptp(label_starts) <= 4
+  assert np.ptp(value_ends) <= 4
+
+
+@pytest.mark.parametrize("physical_size, rotation", [((480, 1920), 90), ((1920, 720), 0)])
+@pytest.mark.parametrize("network", [None, ("차량 핫스팟", "192.168.77.118")])
+def test_waiting_text_block_is_centered_in_the_mounted_screen(raster_pygame, monkeypatch, physical_size, rotation, network):
+  display = HdmiDisplay(*physical_size, rotation=rotation, renderer_mode="surface", pygame_module=raster_pygame, fullscreen=False,
+                        c4_host="192.168.77.40")
+  try:
+    assert display.open()
+    display._network_status = network
+    monkeypatch.setattr(display, "_refresh_network_status", lambda: None)
+    assert display.show_waiting()
+    assert display._waiting_c4_ip == "192.168.77.40 (설정)"
+    view = raster_pygame.transform.rotate(display.screen, rotation)
+    pixels = raster_pygame.surfarray.array3d(view).any(axis=2)
+    xs, ys = np.where(pixels)
+    assert abs(xs.min() - (view.get_width() - 1 - xs.max())) <= 1
+    assert abs(ys.min() - (view.get_height() - 1 - ys.max())) <= 1
+  finally:
     display.close()
 
 
@@ -974,6 +1047,30 @@ def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch
     now[0] += 0.3
     assert display.pump_events()
     assert display.controls.render_menu() is None
+  finally:
+    display.close()
+
+
+def test_park_pairing_button_reports_discoverability_and_confirms_displayed_number(raster_pygame, monkeypatch, tmp_path):
+  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  display = _layered_display(raster_pygame, monkeypatch, rotation=90)
+  try:
+    assert display.send_layers(_layers())
+    display.set_park_available(True)
+    display.set_park_presented(True)
+    display.set_park_touch((1920, 480))
+    _tap_display(display, (300 / 1920, 434 / 480))
+    request, _ = navdy_confirmation.read_window_request()
+    assert request != "-" and display.park_pairing_status == "pending"
+    navdy_confirmation.report_pairing_window(request, "open", navdy_confirmation.time.monotonic() + 180.0)
+    display._pairing_next_check = 0
+    assert display.pump_events()
+    assert display.park_pairing_status == "open"
+    token, _ = navdy_confirmation.new_pairing_prompt(51)
+    display._pairing_next_check = 0
+    assert display.pump_events() and display.controls.pairing_prompt == (token, "000051")
+    _tap_display(display, _control_target(display, "pair_accept"))
+    assert navdy_confirmation.read_pairing_answer(token) is True
   finally:
     display.close()
 

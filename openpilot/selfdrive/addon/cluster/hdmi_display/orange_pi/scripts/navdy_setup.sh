@@ -9,7 +9,8 @@ UNIT_NAME=cluster-navdy.service
 fail() { printf '[CLUSTER_NAVDY] ERROR: %s\n' "$*" >&2; exit 1; }
 
 dependencies_ready() {
-  command -v bluetoothctl >/dev/null && "${CLUSTER_OS_PYTHON:-/usr/bin/python3.14}" -c 'import dbus.service; from gi.repository import GLib' >/dev/null 2>&1
+  command -v bluetoothctl >/dev/null && command -v rfkill >/dev/null &&
+    "${CLUSTER_OS_PYTHON:-/usr/bin/python3.14}" -c 'import dbus.service; from gi.repository import GLib' >/dev/null 2>&1
 }
 
 ensure_safe() {
@@ -39,7 +40,7 @@ case ${1:-} in
     if ! dependencies_ready; then
       printf '[CLUSTER_NAVDY] Preparing Bluetooth dependencies.\n'
       timeout --kill-after=2s 90s apt-get update || true
-      timeout --kill-after=2s 90s apt-get install -y --no-install-recommends bluez python3-dbus python3-gi || true
+      timeout --kill-after=2s 90s apt-get install -y --no-install-recommends bluez python3-dbus python3-gi rfkill || true
       dependencies_ready || fail 'Required Bluetooth dependencies are unavailable. Connect the Pi to the network and retry the receiver update.'
     fi
     ;;

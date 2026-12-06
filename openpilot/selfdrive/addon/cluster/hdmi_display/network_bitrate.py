@@ -24,8 +24,8 @@ BITRATE = SimpleNamespace(
   tcp_pressure_s=1.0,
   video_tcp_pressure_s=0.25,
   recovery_drain_limit_s=0.25,
-  decoder_error_min_interval_s=0.25,
-  decoder_error_pair_s=5.0,
+  decode_event_min_interval_s=0.25,
+  decode_event_pair_s=5.0,
   decoder_loss_overlap_s=2.0,
 )
 
@@ -74,6 +74,7 @@ class ClusterBitrateController:
     self.last_report = self.report_at = self.healthy_since = None
     self.decoder_error_total = 0
     self.decoder_error_times = deque(maxlen=2)
+    self.decode_stall_times = deque(maxlen=2)
     self.last_packets_lost = self.loss_increased_at = None
     self.probe_at = None
     self.loss_samples = 0
@@ -92,11 +93,26 @@ class ClusterBitrateController:
     self.decoder_error_times.append(now)
     self.healthy_since = None
 
+  def note_decode_stall(self, now):
+    if not self.disabled:
+      self.decode_stall_times.append(now)
+      self.healthy_since = None
+
+  def clear_decode_stalls(self):
+    self.decode_stall_times.clear()
+
   def _clear_decoder_evidence(self):
     # Keep the peer counter high-water mark. A delayed duplicate from the
     # previous rate or media source must not be counted at the new one.
     self.decoder_error_times.clear()
+    self.clear_decode_stalls()
     self.last_packets_lost = self.loss_increased_at = None
+
+  def _paired_with_packet_loss(self, now, events):
+    # Feedback arriving together over TCP can describe an older incident.
+    return (self.loss_increased_at is not None and 0 <= now - self.loss_increased_at <= BITRATE.decoder_loss_overlap_s
+            and len(events) == 2 and 0 <= now - events[-1] <= BITRATE.decoder_loss_overlap_s
+            and BITRATE.decode_event_min_interval_s <= events[-1] - events[0] <= BITRATE.decode_event_pair_s)
 
   def _disable(self, reason):
     self.disabled = True
@@ -147,6 +163,8 @@ class ClusterBitrateController:
     try:
       if not self._owns_parameter(now):
         return
+      if degraded:
+        self.clear_decode_stalls()
       # A 0.5s poll can hit a different short 20Hz write on every sample.
       # Only the age of this exact pending drain proves sustained pressure.
       self.drain_age_s = drain_age_s if type(drain_age_s) in (int, float) and 0 <= drain_age_s <= 60 else 0.0
@@ -185,6 +203,7 @@ class ClusterBitrateController:
               # Its first fresh report starts a new observation interval.
               self.healthy_since = None
               self.loss_samples = 0
+              self.clear_decode_stalls()
             # A cumulative loss increase only describes this interval when
             # both endpoints are fresh observations of the same media source.
             total_lost = getattr(report, "packets_lost", None)
@@ -205,15 +224,11 @@ class ClusterBitrateController:
 
       errors = self.decoder_error_times
       recent_error = bool(errors) and 0 <= now - errors[-1] <= BITRATE.decoder_loss_overlap_s
-      # Pi rate-limits its requests to one per 0.5s. Back-to-back reads on
-      # the control stream can be buffered feedback from an older incident.
-      decoder_loss = (recent_error and len(errors) == 2
-                      and BITRATE.decoder_error_min_interval_s <= errors[-1] - errors[0] <= BITRATE.decoder_error_pair_s
-                      and self.loss_increased_at is not None and 0 <= now - self.loss_increased_at <= BITRATE.decoder_loss_overlap_s)
       reason = ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
                 else "receiver_tcp_backpressure" if receiver_tcp_pressure
                 else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2)
-                else "decoder_rtcp_loss" if decoder_loss else None)
+                else "decoder_rtcp_loss" if self._paired_with_packet_loss(now, errors)
+                else "decode_stall_rtcp_loss" if self._paired_with_packet_loss(now, self.decode_stall_times) else None)
       if reason is not None:
         self.healthy_since = None
         self.recovery_blocked = reason
