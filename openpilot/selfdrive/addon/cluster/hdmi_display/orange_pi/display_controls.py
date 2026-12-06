@@ -8,6 +8,11 @@ try:
 except ImportError:
   from cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
 
+if __package__:
+  from .navdy_confirmation import answer_pairing_prompt
+else:
+  from navdy_confirmation import answer_pairing_prompt
+
 
 DEFAULT_BRIGHTNESS = 80
 MIN_BRIGHTNESS = 10
@@ -61,6 +66,8 @@ class DisplayControls:
     self.brightness = _quantize_brightness(brightness)
     self.screen_off = False
     self.menu_visible = False
+    self.pairing_prompt = None
+    self._answered_pairing_token = None
     self.park_visible = False
     self._park_available = False
     self.revision = 0
@@ -132,6 +139,8 @@ class DisplayControls:
       "brightness_up": rect(1176, 281, 64, 60),
       "pull": rect(1371, 123, 500, 109),
       "update": rect(1371, 252, 500, 109),
+      "pair_reject": rect(575, 332, 362, 94),
+      "pair_accept": rect(983, 332, 362, 94),
       "scale": scale,
     }
 
@@ -143,6 +152,15 @@ class DisplayControls:
   def _changed(self):
     self.revision += 1
     return True
+
+  def set_pairing_prompt(self, prompt):
+    if prompt is not None and prompt[0] == self._answered_pairing_token:
+      prompt = None
+    if self.pairing_prompt != prompt:
+      self.pairing_prompt = prompt
+      # A touch that started on the previous view must never approve a new request.
+      self._active_finger = self._touch_start = self._park_upload_pressed = None
+      self._changed()
 
   def _panel_changed(self):
     # Telemetry updates must not redraw live video while controls are hidden.
@@ -306,7 +324,7 @@ class DisplayControls:
       self._tap_moved = False
       self._last_interaction = now
       self._park_upload_pressed = None
-      if self.park_touch_active and not self.action_busy:
+      if self.pairing_prompt is None and self.park_touch_active and not self.action_busy:
         self._park_upload_pressed = next((action for action, target in self._park_upload_targets.items()
                                           if self._contains(target, point)), None)
       return False
@@ -321,7 +339,7 @@ class DisplayControls:
     if start is not None and finite:
       dx, dy = point[0] - start[0], point[1] - start[1]
       self._tap_moved |= math.hypot(dx * width, dy * height) > TAP_SLOP * self._layout["scale"]
-      if (view_available and self._park_available and not self.menu_visible
+      if (view_available and self.pairing_prompt is None and self._park_available and not self.menu_visible
           and (event_type == self.pygame.FINGERMOTION or recent_contact)
           and abs(dx) >= SWIPE_WIDTH_FRACTION and abs(dx * width) >= SWIPE_HORIZONTAL_RATIO * abs(dy * height)):
         # Consume this contact once. Some controllers report the original
@@ -339,6 +357,16 @@ class DisplayControls:
     self._active_finger = self._touch_start = None
     park_pressed, self._park_upload_pressed = self._park_upload_pressed, None
     if start is None or not finite or not view_available or self._tap_moved:
+      return False
+    if self.pairing_prompt is not None:
+      for button, accept in (("pair_reject", False), ("pair_accept", True)):
+        rect = self._layout[button]
+        if self._contains(rect, (start[0] * width, start[1] * height)) and self._contains(rect, (point[0] * width, point[1] * height)):
+          token = self.pairing_prompt[0]
+          if answer_pairing_prompt(token, accept):
+            self._answered_pairing_token = token
+            self.set_pairing_prompt(None)
+            return True
       return False
     if self.menu_visible:
       return self._tap_menu((start[0] * width, start[1] * height), (point[0] * width, point[1] * height))
@@ -406,8 +434,8 @@ class DisplayControls:
     return self._fonts[size]
 
   def render_menu(self):
-    """Return the cached, dimmed full-screen menu, or None when hidden."""
-    if not self.menu_visible or self.screen_off:
+    """Return the active local panel, shared by the SDL texture and surface outputs."""
+    if self.screen_off or (self.pairing_prompt is None and not self.menu_visible):
       return None
     if self._menu_surface is not None and self._menu_revision == self.revision:
       return self._menu_surface, (0, 0)
@@ -415,6 +443,17 @@ class DisplayControls:
     surface = self.pygame.Surface(self.logical_size)
     surface.fill(MENU_BACKGROUND)
     scale = self._layout["scale"]
+    if self.pairing_prompt is not None:
+      self._label(surface, "Navdy 블루투스 페어링", 38 * scale, (width // 2, height // 2 - round(157 * scale)), TEXT_COLOR)
+      self._label(surface, self.pairing_prompt[1], 84 * scale, (width // 2, height // 2 - round(44 * scale)), TEXT_COLOR)
+      self._label(surface, "휴대폰에 표시된 번호와 같으면 승인하세요", 29 * scale, (width // 2, height // 2 + round(41 * scale)), MUTED_TEXT)
+      for button, label, color in (("pair_reject", "거절", CARD_BACKGROUND), ("pair_accept", "승인", (32, 100, 78))):
+        x, y, w, h = self._layout[button]
+        self._draw_box(surface, (x, y, w, h), fill=color)
+        self._label(surface, label, 34 * scale, (x + w // 2, y + h // 2), TEXT_COLOR)
+      self.apply_dimming(surface)
+      self._menu_surface, self._menu_revision = surface, self.revision
+      return surface, (0, 0)
     self._font(28 * scale)
     korean = self._font_path is not None
 

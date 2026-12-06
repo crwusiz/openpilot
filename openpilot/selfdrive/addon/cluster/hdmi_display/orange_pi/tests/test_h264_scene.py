@@ -243,6 +243,39 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   assert scene.last_status["model_valid"]
 
 
+def test_navdy_status_updates_at_bottom_of_drive_view(scene, monkeypatch):
+  state = snapshot()
+  state["hud"].update(parked=True)
+  scene.update(state)
+  scene.set_park_visible(True)
+  parked = scene.render_layers().overlay
+
+  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_guidance_seen=True,
+                      navdy_turn_type=13, navdy_distance=0, navdy_route_points=1234)
+  scene.update(state)
+  assert scene.render_layers().overlay is parked
+
+  renderer = scene.renderer
+  centered = Mock(wraps=renderer._centered)
+  monkeypatch.setattr(renderer, "_centered", centered)
+  state["hud"]["parked"] = False
+  scene.update(state)
+  scene.set_video(np.zeros((720, 1280, 3), np.uint8))
+  fresh = scene.render_layers().overlay
+  (x, y, _), = (call.args[1:4] for call in centered.call_args_list
+                if call.args[3] == "Navdy TBT  |  Type 13  0 m  |  Route 1,234 pts")
+  assert x == renderer.camera_x + renderer.camera_w / 2
+  assert renderer.camera_y + renderer.camera_h - 40 < y < renderer.camera_y + renderer.camera_h
+
+  centered.reset_mock()
+  state["hud"]["navdy_guidance_valid"] = False
+  scene.update(state)
+  expired = scene.render_layers().overlay
+  assert expired is not fresh
+  assert (x, y, "Navdy TBT  |  Stale  |  Route 1,234 pts") in [call.args[1:4] for call in centered.call_args_list]
+  assert scene.render_layers().overlay is expired
+
+
 def test_source_model_staleness_hides_path_while_hud_keeps_updating(scene):
   scene.update(snapshot(health={"model_age_ms": 501.0}))
   scene.set_video(np.zeros((720, 1280, 3), np.uint8))

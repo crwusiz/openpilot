@@ -1,0 +1,16 @@
+[Unit]
+Description=nMirror2 Navdy receiver for the C4 cluster
+PartOf=cluster-hdmi.service
+Wants=bluetooth.service
+After=bluetooth.service
+ConditionPathExists=/opt/cluster-receiver/navdy_pairing.py
+
+[Service]
+Type=simple
+StateDirectory=cluster-navdy
+StateDirectoryMode=0700
+ExecStartPre=-/sbin/modprobe rfcomm
+ExecStart=/usr/bin/python3 /opt/cluster-receiver/navi_tbt_bridge.py --comma-host-file /run/cluster-receiver/c4-address --pair-on-first-boot
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=15

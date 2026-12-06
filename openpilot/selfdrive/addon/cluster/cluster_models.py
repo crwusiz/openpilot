@@ -86,6 +86,7 @@ class ClusterModels:
     self.sm = messaging.SubMaster([
       'modelV2', 'carState', 'selfdriveState', 'controlsState', 'carControl',
       'carParams', 'deviceState', 'gpsLocationExternal', 'gpsLocation', 'naviData',
+      'naviTbt',
       'longitudinalPlan', 'vehicleParameters', 'extrinsicsCalibration',
       'narrowRoadCameraState', 'radarState', 'deviceMotion',
       'managerState', 'errorLogMessage', 'pandaStates',
@@ -696,7 +697,7 @@ class ClusterModels:
     plan = self.sm['longitudinalPlan'] if self.sm.alive['longitudinalPlan'] and self.sm.valid['longitudinalPlan'] else None
     lead_present = bool(getattr(plan, 'hasLead', False))
     lead_e2e = lead_present and plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e
-    return {
+    hud = {
       "v_ego": self.v_ego,
       "accel": self.accel,
       "enabled": self.enabled,
@@ -749,6 +750,18 @@ class ClusterModels:
       "speed_bump": self.speed_bump,
       "ignore_limit_timer": self.ignore_limit_timer,
     }
+    if self.sm.logMonoTime['naviTbt']:
+      navi_tbt = self.sm['naviTbt']
+      hud.update(
+        navdy_connected=self.sm.alive['naviTbt'] and self.sm.valid['naviTbt'] and navi_tbt.connected,
+        navdy_active=navi_tbt.active,
+        navdy_guidance_valid=navi_tbt.guidanceValid,
+        navdy_guidance_seen=navi_tbt.guidanceAge >= 0,
+        navdy_turn_type=navi_tbt.turnType,
+        navdy_distance=navi_tbt.distance,
+        navdy_route_points=navi_tbt.routePoints,
+      )
+    return hud
 
   def get_path_data(self):
     with self._state_lock:

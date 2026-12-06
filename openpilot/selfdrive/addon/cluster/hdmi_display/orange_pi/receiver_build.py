@@ -33,7 +33,7 @@ def _runtime_source(directory, name):
 def package_digest(directory=None):
   """Hash the same normalized package bytes as deploy.sh, including shared files."""
   directory = Path(__file__).resolve().parent if directory is None else Path(directory)
-  sources = {name: directory / name for name in ("README.md", "requirements.txt", "receiver_assets.txt", "cluster-hdmi.service")}
+  sources = {name: directory / name for name in ("README.md", "requirements.txt", "receiver_assets.txt", "cluster-hdmi.service", "cluster-navdy.service")}
   for pattern in ("*.py", "scripts/*.sh"):
     for path in directory.glob(pattern):
       if path.name not in RETIRED_FILES:

@@ -34,7 +34,9 @@ def deploy_sandbox(tmp_path):
                         "hud_render_support.py": "# base UI HUD rendering support\n",
                         "color_support.py": "# shared display colors\n",
                         "README.md": "연결 대기\r\n수신기\r\n", "requirements.txt": "pygame\n",
-                        "cluster-hdmi.service": "[Service]\n"}.items():
+                        "cluster-hdmi.service": "[Service]\n", "cluster-navdy.service": "[Service]\n",
+                        "navi_tbt_bridge.py": "# bridge\n", "navdy_protocol.py": "# protocol\n", "navdy_pairing.py": "# pairing\n",
+                        "navdy_confirmation.py": "# confirmation\n"}.items():
     (package / name).write_bytes(content.encode("utf-8"))
   shutil.copyfile(PACKAGE / "receiver_assets.txt", package / "receiver_assets.txt")
   for name in (package / "receiver_assets.txt").read_text().splitlines():
@@ -182,12 +184,12 @@ def test_c4_update_packages_receiver_only_with_checksums_and_cleans_staging(depl
     if not relative.startswith("assets/"):
       assert b"\r\n" not in data
     assert not data.startswith(b"\xef\xbb\xbf")
-  assert files == {"README.md", "requirements.txt", "cluster-hdmi.service", "cluster_receiver.py", "hdmi_display.py",
+  assert files == {"README.md", "requirements.txt", "cluster-hdmi.service", "cluster-navdy.service", "cluster_receiver.py", "hdmi_display.py",
                    "display_controls.py", "texture_presenter.py", "touch_status.py",  "receiver_build.py", "receiver_resources.py",
                    "control_socket.py", "hdmi_profiles.py",
                    "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
                    "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
-                   "receiver_assets.txt",
+                   "receiver_assets.txt", "navi_tbt_bridge.py", "navdy_protocol.py", "navdy_pairing.py", "navdy_confirmation.py",
                    *(deploy_sandbox / "receiver_assets.txt").read_text().splitlines(),
                    *("scripts/" + path.name for path in (deploy_sandbox / "scripts").glob("*.sh"))}
   assert (captured / "README.md").read_text(encoding="utf-8") == "연결 대기\n수신기\n"
@@ -215,6 +217,7 @@ def test_standalone_installer_repairs_asset_permissions_in_place(deploy_sandbox)
   (package / "scripts/prepare_h264.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
   (package / "scripts/fan_setup.sh").write_text('printf "%s\\n" "$*" > fan-install.log\n', encoding="utf-8", newline="\n")
   (package / "scripts/udp_buffer_setup.sh").write_text('printf "%s\\n" "$*" > udp-install.log\n', encoding="utf-8", newline="\n")
+  (package / "scripts/navdy_setup.sh").write_text('printf "%s\\n" "$*" > navdy-install.log\n', encoding="utf-8", newline="\n")
   for name, body in {
     "id": "printf '0\\n'",
     "apt-get": "exit 0",
@@ -230,6 +233,7 @@ def test_standalone_installer_repairs_asset_permissions_in_place(deploy_sandbox)
   assert result.returncode == 0, result.stdout + result.stderr
   assert (root / "fan-install.log").read_text() == "install\n"
   assert (root / "udp-install.log").read_text() == "install\n"
+  assert (root / "navdy-install.log").read_text() == "prepare\n"
   calls = (root / "install.log").read_text().splitlines()
   for relative, directory in zip(("assets", "assets/fonts", "assets/icons"), directories, strict=True):
     assert any(call.startswith("-d -m 755 -- ") and call.endswith("/" + relative) for call in calls)

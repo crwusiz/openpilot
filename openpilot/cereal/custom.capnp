@@ -41,7 +41,14 @@ struct NaviData @0x81c2f05a394cf4af {
   }
 }
 
-struct CustomReserved1 @0xaedffd8f31e7b55d {
+struct NaviTbt @0xaedffd8f31e7b55d {
+  connected @0 :Bool;
+  active @1 :Bool;
+  guidanceValid @2 :Bool;
+  turnType @3 :Int32;
+  distance @4 :Int32 = -1;
+  routePoints @5 :UInt32;
+  guidanceAge @6 :Float32 = -1;
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

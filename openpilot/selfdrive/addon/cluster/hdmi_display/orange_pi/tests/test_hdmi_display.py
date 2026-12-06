@@ -11,7 +11,7 @@ from unittest.mock import Mock
 import pytest
 import numpy as np
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import hdmi_display
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import hdmi_display, navdy_confirmation
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_display import HdmiDisplay
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import SceneLayers
@@ -938,6 +938,70 @@ def test_waiting_screen_controls_wake_without_any_network_frame(raster_pygame):
     assert not display.controls.menu_visible
     assert display._showing_waiting
     assert any(pygame.image.tobytes(display.screen, "RGB"))
+  finally:
+    display.close()
+
+
+@pytest.mark.parametrize("parked,accept", [(False, True), (True, False)])
+def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch, tmp_path, parked, accept):
+  monkeypatch.setattr(navdy_confirmation, "RUNTIME_DIR", tmp_path)
+  read = Mock(wraps=navdy_confirmation.read_pairing_prompt)
+  monkeypatch.setattr(hdmi_display, "read_pairing_prompt", read)
+  now = [1.0]
+  monkeypatch.setattr(hdmi_display, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  token, _ = navdy_confirmation.new_pairing_prompt(742)
+  display = (_layered_display(raster_pygame, monkeypatch, rotation=90) if parked else _raster_display(raster_pygame, rotation=90))
+  try:
+    if parked:
+      assert display.send_layers(_layers())
+      assert display.controls.render_menu() is None
+      read.assert_not_called()
+      display.set_park_available(True)
+      display.set_park_presented(True)
+    else:
+      assert display.show_waiting()
+    assert display.pump_events()
+    assert display.controls.pairing_prompt == (token, "000742")
+    _assert_full_screen_menu(display)
+    read.assert_called_once()
+    target = _control_target(display, "pair_accept" if accept else "pair_reject")
+    display.controls.turn_off()
+    assert display.pump_events()
+    _tap_display(display, target)
+    assert not display.screen_off and navdy_confirmation.read_pairing_answer(token) is None
+    _tap_display(display, target)
+    assert navdy_confirmation.read_pairing_answer(token) is accept
+    now[0] += 0.3
+    assert display.pump_events()
+    assert display.controls.render_menu() is None
+  finally:
+    display.close()
+
+
+def test_navdy_confirmation_cannot_carry_a_waiting_touch_into_driving_or_another_request(raster_pygame, monkeypatch, tmp_path):
+  monkeypatch.setattr(navdy_confirmation, "RUNTIME_DIR", tmp_path)
+  display = _layered_display(raster_pygame, monkeypatch)
+  try:
+    first, _ = navdy_confirmation.new_pairing_prompt(123456)
+    assert display.show_waiting()
+    point = _control_target(display, "pair_accept")
+    _post_touch(display, raster_pygame.FINGERDOWN, point)
+    assert display.pump_events()
+    second, _ = navdy_confirmation.new_pairing_prompt(654321)
+    display._pairing_next_check = 0
+    assert display.pump_events()
+    _post_touch(display, raster_pygame.FINGERUP, point)
+    assert display.pump_events()
+    assert display.controls.pairing_prompt == (second, "654321")
+    assert navdy_confirmation.read_pairing_answer(first) is None
+    assert navdy_confirmation.read_pairing_answer(second) is None
+    _post_touch(display, raster_pygame.FINGERDOWN, point)
+    assert display.pump_events()
+    assert display.send_layers(_layers())
+    _post_touch(display, raster_pygame.FINGERUP, point)
+    assert display.pump_events()
+    assert display.controls.render_menu() is None
+    assert navdy_confirmation.read_pairing_answer(second) is None
   finally:
     display.close()
 

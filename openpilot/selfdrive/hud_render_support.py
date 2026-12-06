@@ -154,6 +154,21 @@ def format_speed_limit_distance(distance: float) -> str:
   return f"{distance / 1000:.1f} km" if distance >= 1000 else f"{int(distance)} m"
 
 
+def navi_tbt_status_text(*, connected: bool, active: bool, guidance_valid: bool, guidance_seen: bool,
+                         turn_type: int, distance: int, route_points: int) -> str:
+  if not connected:
+    return "Navdy TBT  |  Disconnected"
+  if not active:
+    status = "Idle"
+  elif guidance_valid:
+    status = f"Type {turn_type}  {distance} m"
+  elif guidance_seen:
+    status = "Stale"
+  else:
+    status = "Waiting"
+  return f"Navdy TBT  |  {status}  |  Route {route_points:,} pts"
+
+
 def tpms_reading(pressure: float) -> tuple[str, bool]:
   if not 5 <= pressure <= 60:
     return "--", False

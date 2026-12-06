@@ -76,6 +76,7 @@ class UIState:
         "testJoystick",
         "rawAudioData",
         "naviData",
+        "naviTbt",
         "ubloxGnss",
       ]
     )

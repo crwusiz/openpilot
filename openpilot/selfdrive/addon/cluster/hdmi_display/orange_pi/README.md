@@ -1255,6 +1255,19 @@ C4 대시보드의 **Toggles → Cluster Enable** 아래에 `Orange Pi 연결됨
 
 일부 핫스팟은 접속 장치 간 통신을 차단합니다. 같은 SSID에서도 연결되지 않으면 AP/client isolation을 확인합니다. TCP 접속 협상·상태 채널에는 별도 인증·암호화가 없으므로 차량 내부의 신뢰할 수 있는 핫스팟에서 사용합니다.
 
+### nMirror2 Navdy 안내 확인
+
+콤마에 새 코드를 적용한 뒤 클러스터 터치 메뉴에서 **PI UPDATE**를 한 번 실행합니다. Pi에서 클러스터가 시작되면 `cluster-navdy.service`도 자동으로 시작하고, 클러스터가 연결한 콤마 주소의 TCP 3848로 데이터를 보냅니다. 주소가 바뀌면 클러스터 재연결 후 새 주소로 전환합니다. 필요한 블루투스 패키지가 Pi에 없으면 업데이트 중에 설치합니다. 다운로드에 실패하면 기존 클러스터가 계속 실행되며, Pi의 인터넷 연결을 확인한 뒤 같은 버튼으로 다시 시도할 수 있습니다.
+
+1. 최초 한 번, 주차한 상태에서 Pi 부팅 후 3분 안에 미러링 폰의 Android 블루투스 설정에서 **Navdy Display**를 선택합니다. 폰과 HDMI에 표시된 6자리 숫자가 같으면 양쪽에서 페어링을 승인합니다. HDMI에서는 콤마 연결 대기 화면이나 P 화면에서 승인할 수 있습니다. 첫 Navdy 연결을 완료하기 전에 페어링 창을 놓쳤다면 Pi를 재부팅해 다시 엽니다.
+2. nMirror2 0.2.8의 **Navdy Display → 길 안내 보내기**를 켜고 **Navdy 블루투스 기기 선택**에서 페어링한 Pi를 지정합니다. Android가 **근처 기기** 권한을 요청하면 허용합니다. 앱 알림에 **Navdy Display 연결됨**이 뜨면 TMAP 또는 네이버 지도에서 경로 안내를 시작합니다. 이후 부팅에서는 저장된 페어링을 사용합니다.
+
+유효한 안내가 들어오면 HDMI 주행 화면 하단에 `Navdy TBT`와 방향 코드, 남은 거리, 경로 좌표 개수가 표시됩니다. 콤마 Home 화면에서도 수신을 확인할 수 있습니다. HDMI의 **주행 로그 전송**에는 콤마의 `/data/log/navi_tbt_debug.log`가 함께 올라갑니다.
+
+Pi의 서비스 로그는 `journalctl -u cluster-navdy.service -b`로, 콤마의 수신 로그는 `tail -F /data/log/navi_tbt_debug.log`로 확인할 수 있습니다. `[NAVDY TBT] type=13 distance_m=3`은 현재 안내 수신을, `[NAVDY ROUTE] points=1234`는 좌표 1,234개의 검증을 뜻합니다. 유효한 TBT가 5초 동안 들어오지 않으면 화면에 `Stale`이 표시됩니다.
+
+주행 중 같은 거리에서 멈춘 경우, 수신 로그에 같은 `distance_m=3`이 약 5초 간격으로 반복되면 폰이 계속 보낸 값입니다. `guidance stale`은 유효한 안내 갱신이 끊긴 시점이고, `[NAVDY LINK] disconnected`는 브리지와 콤마의 연결이 끝난 시점입니다.
+
 ## 스크립트 목록
 
 명령은 `scripts/`의 Bash 파일로 제공합니다. `bash`로 실행하므로 실행 권한 설정은 필요하지 않습니다. 파일은 LF 줄바꿈을 사용합니다. **`deploy.sh`는 C4에서**, 나머지 스크립트는 Orange Pi에서 실행합니다. PC에서는 MobaXterm 등 SSH 클라이언트로 접속하면 됩니다.
@@ -1275,6 +1288,7 @@ C4 대시보드의 **Toggles → Cluster Enable** 아래에 `Orange Pi 연결됨
 | [service.sh](scripts/service.sh) | 자동 실행 설치·차량 Wi-Fi 부팅 설정·재시작·중지·상태 확인·로그 보기·데스크톱 복구 |
 | [deploy.sh](scripts/deploy.sh) | C4에서 연결된 Pi IP 자동 확인, SSH/SCP로 파일 전송·적용 또는 이전 버전 복구 |
 | [update.sh](scripts/update.sh) | Pi에서 전송 파일 검증·백업·교체·실행 확인·실패 시 복구 |
+| [navdy_setup.sh](scripts/navdy_setup.sh) | 클러스터와 함께 시작하는 Navdy 브리지의 설치·업데이트 처리 |
 | [ssh_port.sh](scripts/ssh_port.sh) | Pi SSH의 22번 포트를 9122번으로 변경·검증, 실패 시 SSH 설정 복구 |
 
 ## 설치 및 Wi-Fi
@@ -1588,7 +1602,7 @@ Git 커밋 여부와 관계없이 C4에 저장된 수정 사항이 포함됩니�
 
 전체 파일 전송이 필요하면 `bash scripts/pi_update.sh --full`을 사용합니다. `--full`은 증분 전송만 해제하며 동일 버전의 재시작 생략 규칙은 유지합니다. 별도 Pi 저장소/submodule 없이 현재 C4 checkout과 공유 렌더러·필수 에셋을 함께 배포합니다.
 
-**실행 계정, 해상도·회전·인터페이스 옵션, 부팅 대상, 서비스 enable 상태는 유지합니다.** `/opt/cluster-receiver/cluster-hdmi.service` 템플릿만 새 파일이 되며 설치된 unit은 덮어쓰지 않습니다. 업데이트가 기존 `wifi.conf`를 보존하면서 절전 확인 명령을 추가하고 재연결용 dispatcher를 설치합니다. 현재 활성 Wi-Fi의 절전 속성만 적용하며 SSH 연결을 재시작하지 않습니다. 두 실행 설정 파일의 이전 내용·존재 여부도 백업하고 실패 복구·수동 rollback에서 복원합니다. 다른 systemd 설정 변경이 필요한 업데이트에서는 해당 설정을 검토한 뒤 `service.sh enable <계정>`으로 별도 적용합니다. 일반 파일 업데이트에는 `install.sh`나 apt를 다시 실행하지 않습니다.
+**실행 계정, 해상도·회전·인터페이스 옵션, 부팅 대상, 서비스 enable 상태는 유지합니다.** `/opt/cluster-receiver/cluster-hdmi.service` 템플릿은 갱신하고, 설치된 클러스터 unit에는 Navdy 시작을 위한 drop-in을 추가합니다. 업데이트가 기존 `wifi.conf`를 보존하면서 절전 확인 명령을 추가하고 재연결용 dispatcher를 설치합니다. 현재 활성 Wi-Fi의 절전 속성만 적용하며 SSH 연결을 재시작하지 않습니다. Wi-Fi와 Navdy 실행 설정의 이전 내용·존재 여부를 백업해 실패 복구·수동 rollback에서 복원합니다. Navdy의 BlueZ 의존성이 누락된 경우에만 업데이트에서 패키지 설치를 시도합니다.
 
 업데이트 중에는 HDMI 화면과 C4 연결이 잠시 끊겼다가 복구됩니다. 백업은 자동 삭제하지 않으며 실행 결과에 백업 위치를 표시합니다. 파일 교체 전에 복구할 백업과 기존 서비스 실행 상태를 기록합니다. SSH나 전원이 끊겨 최종 결과를 받지 못했다면 Pi에 재접속해 `service.sh status`와 `service.sh logs`로 확인합니다. 미완료 업데이트가 남아 있으면 다음 `pi_update.sh` 실행에서 해당 백업으로 자동 rollback한 뒤 새 업데이트를 이어갑니다. 수신기가 중지되어 IP 자동 확인이 안 되면 Pi 주소를 직접 지정합니다. 중단 과정에서 서비스가 멈췄어도 원래 실행 중이었다면 복구 후 다시 시작합니다.
 

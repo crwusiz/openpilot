@@ -8,7 +8,9 @@ source "${SCRIPT_DIR}/ftp_upload_utils.sh"
 readonly LOG_BASE_DIR="/data/log"
 readonly PI_OUTBOX_MAX_KIB=65536
 readonly PI_OUTBOX_MAX_JOBS=16
-readonly -a C4_COMPANION_LOGS=(cluster_crash.log cluster_crash.log.1 driving_debug.log)
+readonly -a C4_CRASH_LOGS=(cluster_crash.log cluster_crash.log.1)
+readonly -a C4_RAW_LOGS=("${C4_CRASH_LOGS[@]}" navi_tbt_debug.log)
+readonly -a C4_COMPANION_LOGS=("${C4_RAW_LOGS[@]}" driving_debug.log)
 
 resolve_log_path() {
   if [[ "$1" == /* ]]; then printf '%s\n' "$1"
@@ -44,23 +46,28 @@ crash_log_has_diagnostics() {
 has_crash_logs() {
   local directory filename
   directory=$(dirname "$1")
-  for filename in cluster_crash.log cluster_crash.log.1; do
+  for filename in "${C4_CRASH_LOGS[@]}"; do
     if crash_log_has_diagnostics "$directory/$filename"; then return 0; fi
   done
   return 1
 }
 
-snapshot_crash_logs() {
+c4_raw_log_available() {
+  [[ -f $1 ]] || return 1
+  [[ ${1##*/} != navi_tbt_debug.log || ( -s $1 && ! -L $1 ) ]]
+}
+
+snapshot_c4_raw_logs() {
   local log_path="$1" directory="$2" source filename temporary status=0
-  for filename in cluster_crash.log cluster_crash.log.1; do
+  for filename in "${C4_RAW_LOGS[@]}"; do
     source="$(dirname "$log_path")/$filename"
-    [[ -f $source ]] || continue
+    c4_raw_log_available "$source" || continue
     # Publish only complete copies. A cancelled copy must never look like an
     # uploadable raw traceback on the next invocation.
     temporary="$directory/.$filename.snapshot"
     if cp -- "$source" "$temporary" && chmod 400 "$temporary"; then
       # Inspect the stable copy, never edit or truncate the live descriptor.
-      if crash_log_has_diagnostics "$temporary"; then
+      if [[ $filename != cluster_crash.log* ]] || crash_log_has_diagnostics "$temporary"; then
         if mv -- "$temporary" "$directory/$filename"; then continue; fi
       else
         rm -f -- "$temporary"
@@ -158,7 +165,8 @@ trace_upload() {
 }
 
 remove_job() {
-  local outbox="$1" job="$2" temporary
+  local outbox="$1" job="$2" temporary filename
+  local -a companion_paths=()
   # Only remove known files in a directory created under this upload outbox.
   [[ $job == "$outbox"/pending.* && -d $job && ! -L $job ]] || return 1
   # SIGKILL can leave the collector's atomic-write temporary behind. Remove
@@ -167,11 +175,10 @@ remove_job() {
     [[ -f $temporary || -L $temporary ]] || continue
     rm -f -- "$temporary" || return 1
   done
-  rm -f -- "$job/prefix" "$job/cluster_debug.log" "$job/cluster_pi_debug.log" \
-    "$job/cluster_crash.log" "$job/cluster_crash.log.1" "$job/driving_debug.log" \
-    "$job/.cluster_debug.log.snapshot" "$job/.driving_debug.log.snapshot" \
-    "$job/.cluster_crash.log.snapshot" "$job/.cluster_crash.log.1.snapshot" \
-    "$job/cluster_crash.log.uploaded" "$job/cluster_crash.log.1.uploaded" "$job/driving_debug.log.uploaded" \
+  for filename in "${C4_COMPANION_LOGS[@]}"; do
+    companion_paths+=("$job/$filename" "$job/.$filename.snapshot" "$job/$filename.uploaded")
+  done
+  rm -f -- "${companion_paths[@]}" "$job/prefix" "$job/cluster_debug.log" "$job/cluster_pi_debug.log" "$job/.cluster_debug.log.snapshot" \
     "$job/c4_uploaded" "$job/pi_uploaded" "$job/collection_done" "$job/collection_status" "$job/lock"
   rmdir -- "$job"
 }
@@ -190,7 +197,7 @@ upload_c4_companions() {
   local filename remaining phase status=0
   for filename in "${C4_COMPANION_LOGS[@]}"; do
     [[ -f $directory/$filename && ! -f $directory/$filename.uploaded ]] || continue
-    if [[ $filename != driving_debug.log ]] && ! crash_log_has_diagnostics "$directory/$filename"; then
+    if [[ $filename == cluster_crash.log* ]] && ! crash_log_has_diagnostics "$directory/$filename"; then
       touch "$directory/$filename.uploaded"
       continue
     fi
@@ -218,7 +225,7 @@ upload_c4_companions() {
 }
 
 upload_cluster_fallback() (
-  local log_path="$1" prefix="$2" warning="$3" directory filename
+  local log_path="$1" prefix="$2" warning="$3" directory filename source
   directory=$(mktemp -d "${TMPDIR:-/tmp}/cluster-log-upload.XXXXXXXX") || directory=""
   prefix="$(date +%y-%m-%d-%H:%M:%S)-${directory##*.}-${BASHPID}_${prefix#*_}"
   if [[ -n $directory ]]; then
@@ -228,7 +235,7 @@ upload_cluster_fallback() (
       done
       rmdir -- "$directory"
     ' EXIT
-    snapshot_crash_logs "$log_path" "$directory" || true
+    snapshot_c4_raw_logs "$log_path" "$directory" || true
     snapshot_driving_log "$(dirname "$log_path")" "$directory"
   fi
   upload_live_log "$log_path" "$prefix" || return 1
@@ -237,9 +244,11 @@ upload_cluster_fallback() (
       printf '%s\n' 'CLUSTER_LOG_WARNING: 보관 공간을 사용할 수 없어 전송에 실패한 추가 로그의 자동 재전송 사본은 남기지 못했습니다.'
     fi
   else
-    for filename in cluster_crash.log cluster_crash.log.1; do
-      crash_log_has_diagnostics "$(dirname "$log_path")/$filename" || continue
-      upload_live_log "$(dirname "$log_path")/$filename" "$prefix" pi || \
+    for filename in "${C4_RAW_LOGS[@]}"; do
+      source="$(dirname "$log_path")/$filename"
+      c4_raw_log_available "$source" || continue
+      if [[ $filename == cluster_crash.log* ]] && ! crash_log_has_diagnostics "$source"; then continue; fi
+      upload_live_log "$source" "$prefix" pi || \
         printf 'CLUSTER_LOG_WARNING: %s 전송 및 임시 사본 보관에 실패했습니다.\n' "$filename"
     done
     printf '%s\n' 'CLUSTER_LOG_WARNING: 임시 보관 경로를 만들지 못해 Driving 로그를 수집하지 못했습니다.'
@@ -299,7 +308,8 @@ retry_pending() (
     if [[ $pi_enabled == 1 && -s $job/cluster_pi_debug.log && ! -f $job/pi_uploaded ]]; then eligible=1; fi
     if [[ -f $job/cluster_debug.log && ! -f $job/c4_uploaded ]]; then eligible=1; fi
     if [[ -f $job/.cluster_debug.log.snapshot ]]; then eligible=1; fi
-    if job_complete "$job" && { [[ $pi_enabled == 1 || ! -f $job/cluster_pi_debug.log ]] || [[ -f $job/cluster_crash.log || -f $job/cluster_crash.log.1 ]]; }; then
+    if job_complete "$job" && [[ $pi_enabled == 1 || ! -f $job/cluster_pi_debug.log ||
+                                 -f $job/cluster_crash.log || -f $job/cluster_crash.log.1 || -f $job/navi_tbt_debug.log ]]; then
       eligible=1
     fi
     (( eligible == 1 )) || continue
@@ -317,7 +327,7 @@ retry_pending() (
     fi
     # Older versions saved startup-only files too. Finish these snapshots
     # locally under their job lock; never manufacture a crash upload for them.
-    for filename in cluster_crash.log cluster_crash.log.1; do
+    for filename in "${C4_CRASH_LOGS[@]}"; do
       if [[ -f $job/$filename && ! -f $job/$filename.uploaded ]] && ! crash_log_has_diagnostics "$job/$filename"; then
         touch "$job/$filename.uploaded"
       fi
@@ -388,7 +398,7 @@ retry_pending() (
 
 upload_cluster() (
   umask 077
-  local log_path="$1" prefix="$2" outbox directory pending_kib snapshot_bytes filename bytes pi_enabled=0 warning_prefix primary_snapshot
+  local log_path="$1" prefix="$2" outbox directory pending_kib snapshot_bytes filename bytes source pi_enabled=0 warning_prefix primary_snapshot
   local -a pending_jobs
   if pi_log_upload_enabled; then pi_enabled=1; fi
   warning_prefix=CLUSTER_LOG_WARNING
@@ -396,7 +406,7 @@ upload_cluster() (
   outbox="$(dirname "$log_path")/.cluster-pi-pending"
   if [[ -L $outbox ]] || ! mkdir -p -- "$outbox" || ! chmod 700 "$outbox"; then
     upload_cluster_fallback "$log_path" "$prefix" \
-      "$warning_prefix: 추가 로그 보관 경로를 만들지 못했습니다. Driving 및 Crash 로그는 별도 전송을 시도했으며 Pi 수집은 생략했습니다." || return 1
+      "$warning_prefix: 추가 로그 보관 경로를 만들지 못했습니다. 추가 C4 진단 로그는 별도 전송을 시도했으며 Pi 수집은 생략했습니다." || return 1
     return 0
   fi
   retry_pending "$outbox" "$pi_enabled"
@@ -409,15 +419,16 @@ upload_cluster() (
   if command -v flock >/dev/null 2>&1; then flock -w 2 8 || {
     exec 8>&-
     upload_cluster_fallback "$log_path" "$prefix" \
-      "$warning_prefix: 다른 로그 보관 작업이 진행 중입니다. Driving 및 Crash 로그는 별도 전송을 시도했으며 새 Pi 수집은 생략했습니다." || return 1
+      "$warning_prefix: 다른 로그 보관 작업이 진행 중입니다. 추가 C4 진단 로그는 별도 전송을 시도했으며 새 Pi 수집은 생략했습니다." || return 1
     return 0
   }; fi
   shopt -s nullglob
   pending_jobs=("$outbox"/pending.*)
   snapshot_bytes=$(wc -c < "$log_path") || return 1
-  for filename in cluster_crash.log cluster_crash.log.1; do
-    if [[ -f $(dirname "$log_path")/$filename ]]; then
-      bytes=$(wc -c < "$(dirname "$log_path")/$filename") || bytes=0
+  for filename in "${C4_RAW_LOGS[@]}"; do
+    source="$(dirname "$log_path")/$filename"
+    if c4_raw_log_available "$source"; then
+      bytes=$(wc -c < "$source") || bytes=0
       snapshot_bytes=$((snapshot_bytes + bytes))
     fi
   done
@@ -427,14 +438,14 @@ upload_cluster() (
   if (( ${#pending_jobs[@]} >= PI_OUTBOX_MAX_JOBS || pending_kib + (snapshot_bytes + 1023) / 1024 + (${#pending_jobs[@]} + 1) * 512 + 2048 >= PI_OUTBOX_MAX_KIB )); then
     exec 8>&-
     upload_cluster_fallback "$log_path" "$prefix" \
-      "$warning_prefix: 추가 로그 보관 한도에 도달했습니다. 이전 파일은 보존했고 Driving 및 Crash 로그는 별도 전송을 시도했으며 새 Pi 수집은 생략했습니다." || return 1
+      "$warning_prefix: 추가 로그 보관 한도에 도달했습니다. 이전 파일은 보존했고 추가 C4 진단 로그는 별도 전송을 시도했으며 새 Pi 수집은 생략했습니다." || return 1
     trace_upload "$outbox" "$outbox" outbox_limit_skip_pi
     return 0
   fi
   directory=$(mktemp -d "$outbox/pending.XXXXXXXX") || {
     exec 8>&-
     upload_cluster_fallback "$log_path" "$prefix" \
-      "$warning_prefix: 추가 로그 보관을 준비하지 못했습니다. Driving 및 Crash 로그는 별도 전송을 시도했으며 Pi 수집은 생략했습니다." || return 1
+      "$warning_prefix: 추가 로그 보관을 준비하지 못했습니다. 추가 C4 진단 로그는 별도 전송을 시도했으며 Pi 수집은 생략했습니다." || return 1
     return 0
   }
   exec 9> "$directory/lock"
@@ -456,7 +467,7 @@ upload_cluster() (
     remove_job "$outbox" "$directory"
     return 1
   fi
-  snapshot_crash_logs "$log_path" "$directory" || true
+  snapshot_c4_raw_logs "$log_path" "$directory" || true
   chmod 400 "$directory/prefix"
   exec 8>&-
   trace_upload "$outbox" "$directory" c4_upload_started

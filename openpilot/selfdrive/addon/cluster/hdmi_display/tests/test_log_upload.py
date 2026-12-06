@@ -78,6 +78,7 @@ ftp_upload_file() {
   fi
   if [[ $(basename "$1") == cluster_debug.log && ${MOCK_C4_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == driving_debug.log && ${MOCK_DRIVING_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
+  if [[ $(basename "$1") == navi_tbt_debug.log && ${MOCK_TBT_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_pi_debug.log && ${MOCK_PI_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_crash.log && ${MOCK_CRASH_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
   if [[ $(basename "$1") == cluster_crash.log.1 && ${MOCK_ROTATED_CRASH_UPLOAD_FAIL:-} == 1 ]]; then return 1; fi
@@ -192,6 +193,34 @@ def test_failed_driving_upload_retries_original_snapshot_with_same_prefix_withou
   assert names.count(f"/logs/{prefix}_driving_debug.log") == 2
   assert (sandbox.parent / "uploaded" / f"{prefix}_driving_debug.log".replace(":", "_")).read_bytes() == original
   assert b"later navigation sample" in (sandbox.parent / "uploaded/driving_debug.log").read_bytes()
+  assert not job.exists()
+
+
+def test_failed_tbt_companion_retries_the_saved_log_with_the_same_c4_prefix(sandbox):
+  live = sandbox.parent / "navi_tbt_debug.log"
+  original = b"2026-12-06 12:00:00.000 [INFO] [NAVDY TBT] type=13 distance_m=3\n"
+  live.write_bytes(original)
+  live.with_suffix(".log.1").write_bytes(b"older navigation run\n")
+
+  first = _upload(sandbox, MOCK_TBT_UPLOAD_FAIL="1")
+  assert first.returncode == 0, first.stderr
+  assert "CLUSTER_LOG_WARNING: navi_tbt_debug.log" in first.stdout
+  job = next((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+  prefix = job.joinpath("prefix").read_text().strip()
+  assert (job / live.name).read_bytes() == original
+  assert job.joinpath("pi_uploaded").is_file()
+
+  newer = b"2026-12-06 12:01:00.000 [INFO] [NAVDY ROUTE] points=1000\n"
+  live.write_bytes(newer)
+  retry = _upload(sandbox)
+  assert retry.returncode == 0, retry.stderr
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  assert names.count(f"/logs/{prefix}_cluster_debug.log") == 1
+  assert names.count(f"/logs/{prefix}_navi_tbt_debug.log") == 2
+  assert all(not name.endswith("navi_tbt_debug.log.1") for name in names)
+  archived = f"{prefix}_navi_tbt_debug.log".replace(":", "_")
+  assert (sandbox.parent / "uploaded" / archived).read_bytes() == original
+  assert (sandbox.parent / "uploaded" / live.name).read_bytes() == newer
   assert not job.exists()
 
 
@@ -543,6 +572,7 @@ export -f cp
 def test_every_outbox_fallback_still_attempts_raw_crashes_with_matching_unique_prefix(sandbox, fallback):
   sandbox.parent.joinpath("cluster_crash.log").write_bytes(b"raw crash\x00\xff")
   sandbox.parent.joinpath("cluster_crash.log.1").write_bytes(b"previous raw crash")
+  sandbox.parent.joinpath("navi_tbt_debug.log").write_bytes(b"Navdy current log\n")
   outbox = sandbox.parent / ".cluster-pi-pending"
   env = {}
   if fallback == "outbox_unusable":
@@ -571,9 +601,11 @@ def test_every_outbox_fallback_still_attempts_raw_crashes_with_matching_unique_p
   assert result.returncode == 0, result.stderr
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
   prefix = names[0].removesuffix("cluster_debug.log")
-  assert names == [prefix + filename for filename in ("cluster_debug.log", "cluster_crash.log", "cluster_crash.log.1", "driving_debug.log")]
+  assert names == [prefix + filename for filename in
+                   ("cluster_debug.log", "cluster_crash.log", "cluster_crash.log.1", "navi_tbt_debug.log", "driving_debug.log")]
   assert "-" in prefix.rsplit("_TEST_CAR_test-dongle_", 1)[0]
   assert sandbox.parent.joinpath("uploaded/cluster_crash.log").read_bytes() == b"raw crash\x00\xff"
+  assert sandbox.parent.joinpath("uploaded/navi_tbt_debug.log").read_bytes() == b"Navdy current log\n"
   assert not sandbox.parent.joinpath("collector-call.txt").exists()
   assert "CLUSTER_LOG_WARNING:" in result.stdout
   assert not _temporary_work_files(sandbox)

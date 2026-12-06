@@ -138,8 +138,12 @@ def _service_environment(script_sandbox):
                              'WIFI_DISPATCHER="$TEST_DISPATCHER_DIR/90-cluster-wifi-power"'), encoding="utf-8", newline="\n")
   (scripts / "fan_setup.sh").write_text('printf "%s\\n" "$*" >> fan-setup.log\n', encoding="utf-8", newline="\n")
   (scripts / "udp_buffer_setup.sh").write_text('printf "%s\\n" "$*" >> udp-setup.log\n', encoding="utf-8", newline="\n")
+  helper = scripts / "navdy_setup.sh"
+  helper.write_text(helper.read_text(encoding="utf-8").replace("/etc/systemd/system/", '"$TEST_UNIT_DIR"/'),
+                    encoding="utf-8", newline="\n")
   (scripts.parent / "cluster_receiver.py").touch()
   shutil.copyfile(SCRIPTS.parent / "cluster-hdmi.service", scripts.parent / "cluster-hdmi.service")
+  shutil.copyfile(SCRIPTS.parent / "cluster-navdy.service", scripts.parent / "cluster-navdy.service")
   return {"TEST_STATE_DIR": "state with spaces", "TEST_UNIT_DIR": "units with spaces",
           "TEST_DISPATCHER_DIR": "NM dispatcher", "SYSTEMCTL_CALL_LOG": "systemctl.log"}
 
@@ -157,6 +161,8 @@ def test_service_enable_preserves_target_and_desktop_restores_it(script_sandbox)
     assert (state / "previous-target").read_text() == "graphical.target\n"
   assert (units / "cluster-hdmi.service.d" / "account.conf").read_text() == "[Service]\nUser=receiver\nGroup=orangepi\n"
   assert "ExecStartPre=-+" in (units / "cluster-hdmi.service.d" / "wifi.conf").read_text()
+  assert "Wants=cluster-navdy.service" in (units / "cluster-hdmi.service.d" / "navdy.conf").read_text()
+  assert "PartOf=cluster-hdmi.service" in (units / "cluster-navdy.service").read_text()
   actions = log.read_text().splitlines()
   assert actions.count("get-default") == 1
   assert actions.index("stop display-manager.service") < actions.index("enable --now cluster-hdmi.service")
@@ -448,6 +454,7 @@ def update_sandbox(script_sandbox):
     "TEST_WIFI_CONF": "unit dropins/wifi.conf", "TEST_WIFI_DISPATCHER": "NM dispatcher/90-cluster-wifi-power",
     "TEST_FAN_BOOT_FILE": "fan boot environment",
     "TEST_UDP_CONF": "unit dropins/udp-buffer.conf", "TEST_UDP_MAX_FILE": "udp-rmem-max",
+    "TEST_NAVDY_UNIT": "unit dropins/installed-navdy.service", "TEST_NAVDY_CONF": "unit dropins/navdy.conf",
     "CLUSTER_OS_PYTHON": "preflight-python",
   }
   target = root / environment["TEST_TARGET_DIR"]
@@ -466,7 +473,8 @@ def update_sandbox(script_sandbox):
   for name in ("control_socket.py", "hdmi_profiles.py", "display_controls.py", "texture_presenter.py", "touch_status.py",
                "receiver_build.py", "receiver_resources.py",
                "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
-               "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py"):
+               "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
+               "navi_tbt_bridge.py", "navdy_pairing.py", "navdy_protocol.py", "navdy_confirmation.py"):
     (incoming / name).write_text("# current runtime dependency\n", encoding="utf-8", newline="\n")
   for name in ("ensure_wifi.sh", "wifi_boot_setup.sh", "wifi_power_save.sh", "prepare_h264.sh", "package_sources.sh"):
     shutil.copyfile(scripts / name, incoming / "scripts" / name)
@@ -475,6 +483,11 @@ def update_sandbox(script_sandbox):
     .replace("MAX_FILE=/proc/sys/net/core/rmem_max", 'MAX_FILE="$TEST_UDP_MAX_FILE"')
     .replace("UNIT_CONF=/etc/systemd/system/cluster-hdmi.service.d/udp-buffer.conf", 'UNIT_CONF="$TEST_UDP_CONF"')
     .replace("TARGET=/opt/cluster-receiver", 'TARGET="$TEST_TARGET_DIR"'), encoding="utf-8", newline="\n")
+  shutil.copyfile(SCRIPTS.parent / "cluster-navdy.service", incoming / "cluster-navdy.service")
+  navdy = scripts / "navdy_setup.sh"
+  (incoming / "scripts" / "navdy_setup.sh").write_text(navdy.read_text(encoding="utf-8")
+    .replace("UNIT_PATH=/etc/systemd/system/cluster-navdy.service", 'UNIT_PATH="$TEST_NAVDY_UNIT"')
+    .replace("DROPIN_PATH=/etc/systemd/system/cluster-hdmi.service.d/navdy.conf", 'DROPIN_PATH="$TEST_NAVDY_CONF"'), encoding="utf-8", newline="\n")
   # Exercise the real updater transaction without changing host boot files.
   # The helper's own sysfs/device-tree behavior is tested separately.
   (incoming / "scripts" / "fan_setup.sh").write_text('''#!/usr/bin/env bash
@@ -539,7 +552,9 @@ if [[ ${MOCK_MISSING_READY:-} == 1 && $count == 1 ]]; then
   printf 'No ready message in this invocation\\n'
 else printf 'Cluster receiver ready\\nOrange Pi HDMI display ready\\n'; fi''',
     "preflight-python": '''cat > /dev/null
+if [[ ${MOCK_NAVDY_DEPS_ERROR:-} == 1 && "$*" == *dbus.service* ]]; then exit 1; fi
 if [[ ${MOCK_PREFLIGHT_ERROR:-} == 1 ]]; then printf 'Python preflight failed\\n' >&2; exit 1; fi''',
+    "bluetoothctl": "exit 0",
     "apt-get": "printf 'optional apt %s\\n' \"$*\" >> \"$SYSTEMCTL_CALL_LOG\"; exit 1",
     "sleep": "exit 0",
     "flock": "[[ ${MOCK_LOCK_ERROR:-} != 1 ]]",
@@ -624,8 +639,11 @@ def test_remote_update_and_manual_rollback_preserve_configuration(update_sandbox
   assert (state / "update.sh").exists()
   assert (state / "fan_setup.sh").exists()
   assert (state / "udp_buffer_setup.sh").exists()
+  assert (state / "navdy_setup.sh").exists()
   assert (root / environment["TEST_UDP_MAX_FILE"]).read_text() == "1048576\n"
   assert (root / environment["TEST_UDP_CONF"]).exists()
+  assert (root / environment["TEST_NAVDY_UNIT"]).read_bytes() == (incoming / "cluster-navdy.service").read_bytes()
+  assert "Wants=cluster-navdy.service" in (root / environment["TEST_NAVDY_CONF"]).read_text()
 
   result = _update(update_sandbox, "rollback")
   assert result.returncode == 0, result.stdout + result.stderr
@@ -637,8 +655,11 @@ def test_remote_update_and_manual_rollback_preserve_configuration(update_sandbox
   assert not (target / "scripts" / "update.sh").exists()
   assert not (target / "scripts" / "fan_setup.sh").exists()
   assert not (target / "scripts" / "udp_buffer_setup.sh").exists()
+  assert not (target / "scripts" / "navdy_setup.sh").exists()
   assert (root / environment["TEST_UDP_MAX_FILE"]).read_text() == "212992\n"
   assert not (root / environment["TEST_UDP_CONF"]).exists()
+  assert not (root / environment["TEST_NAVDY_UNIT"]).exists()
+  assert not (root / environment["TEST_NAVDY_CONF"]).exists()
   assert not (root / environment["TEST_FAN_BOOT_FILE"]).exists()
   assert (state / "update.sh").exists()
   # Recovery always has a standalone script outside the runtime directory.
@@ -648,6 +669,8 @@ def test_remote_update_and_manual_rollback_preserve_configuration(update_sandbox
   assert (root / environment["TEST_FAN_BOOT_FILE"]).read_text() == "fan minimum 60%\n"
   assert (root / environment["TEST_UDP_MAX_FILE"]).read_text() == "1048576\n"
   assert (root / environment["TEST_UDP_CONF"]).exists()
+  assert (root / environment["TEST_NAVDY_UNIT"]).exists()
+  assert (root / environment["TEST_NAVDY_CONF"]).exists()
   calls = (root / "systemctl.log").read_text().splitlines()
   assert "daemon-reload" in calls
   assert not any(line.startswith(("enable", "disable", "set-default")) or "display-manager" in line for line in calls)
@@ -840,7 +863,7 @@ def test_invalid_update_does_not_stop_running_receiver(update_sandbox, failure):
   "control_socket.py", "display_controls.py", "texture_presenter.py", "receiver_build.py", "receiver_resources.py",
   "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py",
-  "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh",
+  "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh", "navdy_confirmation.py",
 ])
 def test_incomplete_runtime_update_does_not_stop_running_receiver(update_sandbox, helper):
   sandbox, _environment, target, incoming = update_sandbox
@@ -952,6 +975,19 @@ def test_missing_h264_dependencies_preserve_running_receiver_without_stop(update
   calls = (sandbox[1].parent / "systemctl.log").read_text().splitlines()
   assert "required_prepare" in calls
   assert "stop cluster-hdmi.service" not in calls
+
+
+def test_missing_navdy_dependencies_leave_previous_receiver_running_and_update_retryable(update_sandbox):
+  sandbox, environment, target, _incoming = update_sandbox
+  result = _update(update_sandbox, extra_env={"MOCK_NAVDY_DEPS_ERROR": "1"})
+  assert result.returncode != 0
+  assert "Bluetooth dependencies are unavailable; the running receiver was preserved" in result.stderr
+  assert (target / "cluster_receiver.py").read_text() == "# old\n"
+  root = sandbox[1].parent
+  calls = (root / "systemctl.log").read_text().splitlines()
+  assert "optional apt install -y --no-install-recommends bluez python3-dbus python3-gi" in calls
+  assert "stop cluster-hdmi.service" not in calls
+  assert not (root / environment["TEST_UPDATE_STATE_DIR"] / "version").exists()
 
 
 def test_fan_boot_preparation_keeps_current_receiver_running(update_sandbox):

@@ -86,6 +86,16 @@ PARK_CAR_IMAGE = "ioniq5_park.png"
 STOCK_PATH_GRADIENT = STOCK_PATH_COLORS
 
 
+def _navdy_tbt_text(hud):
+  if "navdy_connected" not in hud:
+    return ""
+  return hud_render_support.navi_tbt_status_text(
+    connected=hud["navdy_connected"], active=hud.get("navdy_active", False),
+    guidance_valid=hud.get("navdy_guidance_valid", False), guidance_seen=hud.get("navdy_guidance_seen", False),
+    turn_type=hud.get("navdy_turn_type", 0), distance=hud.get("navdy_distance", 0), route_points=hud.get("navdy_route_points", 0),
+  )
+
+
 def _acceleration_path_gradient(track_y, sample_indices, acceleration_x, height):
   colors, stops = [], []
   denominator = max(height - 1, 1)
@@ -1205,6 +1215,11 @@ class ClusterRenderer:
     if not has_camera:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h / 2,
                      "WAITING FOR CAMERA SIGNAL...", self.font_warning, Colors.RED)
+
+    navdy_status = _navdy_tbt_text(data)
+    if navdy_status:
+      self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h - 24,
+                     navdy_status, self.font_small, Colors.WHITE, stroke_width=2, stroke_fill=Colors.BLACK)
 
     status_color = self._get_border_color(data)
     draw.rectangle([0, 0, self.target_w - 1, self.target_h - 1],

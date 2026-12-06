@@ -10,11 +10,13 @@ import time
 try:
   from .hdmi_profiles import HDMI_PROFILES
   from .display_controls import DEFAULT_BRIGHTNESS, DisplayControls, cluster_font_path
+  from .navdy_confirmation import read_pairing_prompt
   from .texture_presenter import TexturePresenter
   from .touch_status import TouchWorker
 except ImportError:
   from hdmi_profiles import HDMI_PROFILES
   from display_controls import DEFAULT_BRIGHTNESS, DisplayControls, cluster_font_path
+  from navdy_confirmation import read_pairing_prompt
   from texture_presenter import TexturePresenter
   from touch_status import TouchWorker
 
@@ -135,6 +137,7 @@ class HdmiDisplay:
     self._panel_executor = None
     self._panel_future = None
     self._panel_next_check = 0.0
+    self._pairing_next_check = 0.0
     self._last_panel_job = None
 
   def set_c4_peer(self, host):
@@ -361,6 +364,8 @@ class HdmiDisplay:
       return False
     if self._output_closed:
       return not self.close_requested
+    if self.controls is not None and not self._pairing_view_available():
+      self.controls.set_pairing_prompt(None)
     for event in pygame.event.get():
       if event.type == pygame.QUIT or (
         event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE
@@ -388,12 +393,23 @@ class HdmiDisplay:
     if self.controls is not None:
       self.controls.update()
       self._refresh_panel()
+      self._refresh_pairing_prompt()
     if redraw and self.screen is not None:
       if self._waiting_requested:
         self.show_waiting()
       elif self.controls is not None and self._controls_revision != self.controls.revision:
         self._redraw_local()
     return True
+
+  def _pairing_view_available(self):
+    return self._waiting_requested or (self._park_frame_presented and self.park_visible)
+
+  def _refresh_pairing_prompt(self):
+    if self._pairing_view_available() and not self.controls.screen_off:
+      now = time.monotonic()
+      if now >= self._pairing_next_check:
+        self.controls.set_pairing_prompt(read_pairing_prompt())
+        self._pairing_next_check = now + 0.25
 
   def _handle_touch(self, event_type, finger_id, raw_x, raw_y):
     x, y = raw_x, raw_y
@@ -416,6 +432,8 @@ class HdmiDisplay:
       # Gear can leave P before the next live frame replaces the Park view.
       view_available = (not self._waiting_requested and (self._latest_frame is not None or self._latest_layers is not None)
                         and (self.park_visible or not self._park_frame_presented))
+      if self.controls.pairing_prompt is not None:
+        view_available = self._pairing_view_available()
       self.controls.handle_touch(self.last_touch, view_available=view_available)
     if self.touch_handler is not None:
       self.touch_handler(self.last_touch)
@@ -499,9 +517,9 @@ class HdmiDisplay:
       return False
     if not self.connected and not self.open():
       return False
+    self._waiting_requested = False
     if not self.pump_events(redraw=False):
       return False
-    self._waiting_requested = False
     if self.controls.screen_off:
       self._latest_frame = self._latest_layers = None
       self._overlay_cache = None
@@ -670,6 +688,7 @@ class HdmiDisplay:
         self._draw_black()
       return True
     self._refresh_network_status()
+    self._refresh_pairing_prompt()
     if self._waiting_frame is None or self._waiting_network_status != self._network_status:
       self._waiting_frame = self._make_waiting_frame()
       self._waiting_network_status = self._network_status

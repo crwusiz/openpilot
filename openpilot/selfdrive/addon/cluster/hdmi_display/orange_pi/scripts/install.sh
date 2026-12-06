@@ -9,6 +9,7 @@ apt-get update
 apt-get install -y python3 python3-pygame iproute2 iw network-manager \
   libdrm2 libgbm1 libegl1 libgles2 libgl1 libinput-tools
 bash "$PACKAGE_DIR/scripts/prepare_h264.sh"
+bash "$PACKAGE_DIR/scripts/navdy_setup.sh" prepare
 
 install -d "$TARGET"
 source "$PACKAGE_DIR/scripts/package_sources.sh"
@@ -39,6 +40,7 @@ if [[ -f /etc/systemd/system/cluster-hdmi.service ]]; then
   # Repair a previously installed receiver without rewriting its custom unit,
   # account, HDMI options or boot target, and without restarting its connection.
   bash "$TARGET/scripts/wifi_boot_setup.sh" install
+  bash "$TARGET/scripts/navdy_setup.sh" install "$TARGET"
   systemctl daemon-reload
   if ! /usr/bin/python3 "$TARGET/touch_status.py" --install-gpu-access </dev/null; then
     printf '[CLUSTER_GPU_ACCESS] GPU reader setup unavailable; continuing receiver installation.\n' >&2

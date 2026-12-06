@@ -86,6 +86,7 @@ _services: dict[str, tuple] = {
 
   # add
   "naviData": (False, 10.),
+  "naviTbt": (False, 2.),
 
   # debug
   "uiDebug": (True, 0., 1),

@@ -105,7 +105,7 @@ def test_asset_manifest_cannot_escape_the_receiver_directory(tmp_path):
 
 def _populate_package(directory):
   _populate_sources(directory)
-  for name in ("README.md", "requirements.txt", "cluster-hdmi.service"):
+  for name in ("README.md", "requirements.txt", "cluster-hdmi.service", "cluster-navdy.service"):
     (directory / name).write_bytes(b"package text\r\n")
   (directory / "scripts").mkdir()
   (directory / "scripts/common.sh").write_bytes(b"#!/bin/bash\r\n")

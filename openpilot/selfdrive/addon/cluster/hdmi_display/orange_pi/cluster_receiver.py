@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import suppress
 import errno
 import ipaddress
 import json
@@ -14,18 +15,19 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 try:
   from .control_socket import ReceiveStats, recv_exact
   from .h264_protocol import CONTROL_HEADER, HELLO, decode_payload, unpack_control_header
-  from .h264_receiver import receive_h264_session
+  from .h264_receiver import receive_h264_session, validate_hello
   from .receiver_build import source_fingerprint
 except ImportError:
   from control_socket import ReceiveStats, recv_exact
   from h264_protocol import CONTROL_HEADER, HELLO, decode_payload, unpack_control_header
-  from h264_receiver import receive_h264_session
+  from h264_receiver import receive_h264_session, validate_hello
   from receiver_build import source_fingerprint
 
 
@@ -368,6 +370,27 @@ def wait_for_wifi_ready(display, interface) -> bool:
   return True
 
 
+def _record_navdy_peer(sock, hello):
+  peer_file = os.environ.get("CLUSTER_NAVDY_PEER_FILE")
+  if not peer_file:
+    return
+  path = Path(peer_file)
+  temporary = None
+  try:
+    validate_hello(hello)
+    address = str(ipaddress.IPv4Address(sock.getpeername()[0]))
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="ascii") as stream:
+      temporary = stream.name
+      stream.write(address + "\n")
+    os.replace(temporary, path)
+  except (OSError, ValueError) as error:
+    LOG.warning("[NAVDY] Could not record C4 peer: %s", error)
+  finally:
+    if temporary is not None:
+      with suppress(OSError):
+        Path(temporary).unlink(missing_ok=True)
+
+
 def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=FRAME_TIMEOUT_SECONDS) -> int:
   """Validate the H.264 hello before starting WebRTC and local composition."""
   if max_frames == 0:
@@ -384,6 +407,7 @@ def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=F
   payload = recv_exact(sock, size, deadline=header_stats.first_byte_at + frame_timeout,
                        poll_events=poll_events, phase="h264_hello")
   hello = decode_payload(payload)
+  _record_navdy_peer(sock, hello)
   return receive_h264_session(sock, display, hello, frame_timeout, max_frames)
 
 

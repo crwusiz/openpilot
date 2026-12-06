@@ -207,6 +207,19 @@ def test_h264_handshake_has_a_separate_bounded_budget_after_idle(monkeypatch, fr
   assert display.poll_count > 0
 
 
+def test_record_comma_address_for_navdy_after_valid_control_handshake(monkeypatch, tmp_path):
+  peer_file = tmp_path / "c4-address"
+  monkeypatch.setenv("CLUSTER_NAVDY_PEER_FILE", str(peer_file))
+  monkeypatch.setattr(cluster_receiver, "receive_h264_session", lambda *_args: 1)
+  hello = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 480, "fps": 20}
+  for address, payload in (("192.168.0.2", hello), ("192.168.0.3", {"codec": "unexpected"}), ("192.168.0.4", hello)):
+    sock, _now = _scheduled_receive_socket(monkeypatch, [(0.1, pack_control(HELLO, payload))])
+    sock.getpeername = lambda ip=address: (ip, 9200)
+    assert cluster_receiver.receive_frames(sock, FakeDisplay(), max_frames=1) == 1
+    expected = "192.168.0.2" if address == "192.168.0.3" else address
+    assert peer_file.read_text(encoding="ascii").strip() == expected
+
+
 @pytest.mark.parametrize("phase,packets,received,expected", [
   ("idle_header", [], 0, 16),
   ("partial_header", [(0.1, pack_control(HELLO, {})[:3])], 3, 16),

@@ -9,6 +9,7 @@ WIFI_CONF=/etc/systemd/system/cluster-hdmi.service.d/wifi.conf
 WIFI_DISPATCHER=/etc/NetworkManager/dispatcher.d/90-cluster-wifi-power
 FAN_HELPER="$STATE/fan_setup.sh"
 UDP_HELPER="$STATE/udp_buffer_setup.sh"
+NAVDY_HELPER="$STATE/navdy_setup.sh"
 FILES=()
 REMOVE=()
 pending=0
@@ -19,13 +20,14 @@ backup=''
 wifi_rollback_snapshot=''
 fan_rollback_snapshot=''
 udp_rollback_snapshot=''
+navdy_rollback_snapshot=''
 update_action=''
 # Reserved for deploy.sh: recover any pending transaction, then retry once.
 RETRY_AFTER_RECOVERY=75
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-hdmi\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)$ ]]
 }
 safe_parents() {
   local directory=$1 name=$2 parent=$2
@@ -153,6 +155,13 @@ restore_udp_state() {
   fi
   systemctl daemon-reload
 }
+restore_navdy_state() {
+  local directory=$1
+  [[ -d "$directory" ]] || return 0
+  [[ -f "$NAVDY_HELPER" && ! -L "$NAVDY_HELPER" ]] || return 1
+  bash "$NAVDY_HELPER" restore "$directory" || return 1
+  systemctl daemon-reload
+}
 check_ready() {
   local marker=$1 invocation current journal successes=0 attempt
   invocation=$(systemctl show --property=InvocationID --value "$UNIT") || return 1
@@ -196,6 +205,7 @@ restore_backup() {
   restore_wifi_state "$backup/wifi-system" || return 1
   restore_fan_state "$backup/fan-system" || return 1
   restore_udp_state "$backup/udp-system" || return 1
+  restore_navdy_state "$backup/navdy-system" || return 1
   if [[ $resume == 1 ]]; then
     start_receiver || return 1
     check_ready 'Orange Pi HDMI display ready' || return 1
@@ -263,6 +273,7 @@ if [[ $1 == rollback ]]; then
   wifi_rollback_snapshot="$STATE/$latest/wifi-system"
   fan_rollback_snapshot="$STATE/$latest/fan-system"
   udp_rollback_snapshot="$STATE/$latest/udp-system"
+  navdy_rollback_snapshot="$STATE/$latest/navdy-system"
   while IFS= read -r name; do
     valid_file "$name" || fail 'Invalid saved payload path.'
     [[ -f "$source_dir/$name" ]] || REMOVE+=("$name")
@@ -277,7 +288,8 @@ if [[ $1 == apply ]]; then
     h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py path_worker.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py receiver_assets.txt \
     assets/fonts/NotoSansKR-Bold.ttf scripts/prepare_h264.sh scripts/package_sources.sh \
-    scripts/update.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh scripts/fan_setup.sh scripts/udp_buffer_setup.sh; do
+    scripts/update.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh scripts/fan_setup.sh scripts/udp_buffer_setup.sh \
+    cluster-navdy.service scripts/navdy_setup.sh navi_tbt_bridge.py navdy_protocol.py navdy_pairing.py navdy_confirmation.py; do
     [[ " ${FILES[*]} " == *" $name "* ]] || fail "Payload is missing $name."
   done
   while IFS= read -r name || [[ -n "$name" ]]; do
@@ -304,8 +316,9 @@ for name in "${FILES[@]}"; do
   [[ "$name" != scripts/*.sh ]] || bash -n "$source_dir/$name"
 done
 if [[ $1 == apply ]]; then
-  # Keep the live receiver running until all mandatory H.264 dependencies are ready.
+  # Prepare runtime dependencies while the old receiver is still running.
   bash "$source_dir/scripts/prepare_h264.sh" || fail 'H.264 dependencies are unavailable; the running receiver was preserved.'
+  bash "$source_dir/scripts/navdy_setup.sh" prepare || fail 'Bluetooth dependencies are unavailable; the running receiver was preserved.'
 fi
 # Compile and import without initializing HDMI or writing bytecode. Run this
 # before stopping the old receiver, using the same OS Python as the service.
@@ -346,14 +359,22 @@ if [[ $1 == apply ]]; then
 elif [[ ! -e "$UDP_HELPER" && -f "$(dirname -- "${BASH_SOURCE[0]}")/udp_buffer_setup.sh" ]]; then
   install -m 700 -- "$(dirname -- "${BASH_SOURCE[0]}")/udp_buffer_setup.sh" "$UDP_HELPER"
 fi
+if [[ $1 == apply ]]; then
+  install -m 700 -- "$source_dir/scripts/navdy_setup.sh" "$STATE/navdy_setup.sh.tmp"
+  mv -f -- "$STATE/navdy_setup.sh.tmp" "$NAVDY_HELPER"
+fi
 backup=$(mktemp -d "$STATE/$(date -u +%Y%m%dT%H%M%SZ).XXXXXXXX")
 printf '%s\n' "$resume" > "$backup/resume"
 snapshot_wifi_state "$backup/wifi-system" || fail 'Cannot safely back up receiver Wi-Fi setup.'
 snapshot_fan_state "$backup/fan-system" || fail 'Cannot safely back up Orange Pi fan boot setup.'
 snapshot_udp_state "$backup/udp-system" || fail 'Cannot safely back up receiver UDP setup.'
+if [[ -f "$NAVDY_HELPER" ]]; then
+  bash "$NAVDY_HELPER" snapshot "$backup/navdy-system"
+fi
 install -d -m 700 -- "$backup/previous/scripts"
 shopt -s nullglob
-previous_paths=("$TARGET"/*.py "$TARGET"/scripts/*.sh "$TARGET/README.md" "$TARGET/requirements.txt" "$TARGET/receiver_assets.txt" "$TARGET/cluster-hdmi.service")
+previous_paths=("$TARGET"/*.py "$TARGET"/scripts/*.sh "$TARGET/README.md" "$TARGET/requirements.txt" "$TARGET/receiver_assets.txt"
+  "$TARGET/cluster-hdmi.service" "$TARGET/cluster-navdy.service")
 [[ ! -L "$TARGET/assets" ]] || fail 'Unsafe installed assets directory.'
 if [[ -d "$TARGET/assets" ]]; then
   [[ -z $(find "$TARGET/assets" -type l -print -quit) ]] || fail 'Installed assets contain symlinks.'
@@ -408,6 +429,7 @@ done
 clear_bytecode
 if [[ $1 == apply ]]; then
   bash "$TARGET/scripts/wifi_boot_setup.sh" install
+  bash "$NAVDY_HELPER" install "$TARGET"
   systemctl daemon-reload
   # A running SSH/receiver connection is preserved: change only powersave,
   # never reapply/reconnect the profile or restart NetworkManager.
@@ -418,6 +440,7 @@ else
   restore_wifi_state "$wifi_rollback_snapshot"
   restore_fan_state "$fan_rollback_snapshot"
   restore_udp_state "$udp_rollback_snapshot" "$backup/udp-system"
+  restore_navdy_state "$navdy_rollback_snapshot"
 fi
 if [[ $resume == 1 ]]; then
   start_receiver

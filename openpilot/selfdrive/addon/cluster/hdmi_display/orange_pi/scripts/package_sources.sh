@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One mapping for a full checkout and an already bundled standalone receiver.
 package_valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-hdmi\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)$ ]]
 }
 package_safe_parents() {
   local directory=$1 name=$2 parent=$2
@@ -26,7 +26,7 @@ package_collect_files() {
   files=()
   file_sources=()
   [[ ! -L "$PACKAGE_DIR/scripts" && ! -L "$PACKAGE_DIR/assets" ]] || fail 'Package directories must not be symlinks.'
-  for relative in README.md requirements.txt receiver_assets.txt cluster-hdmi.service; do
+  for relative in README.md requirements.txt receiver_assets.txt cluster-hdmi.service cluster-navdy.service; do
     package_add_file "$relative" "$PACKAGE_DIR"
   done
   for source in "$PACKAGE_DIR"/*.py "$PACKAGE_DIR"/scripts/*.sh; do
@@ -64,7 +64,7 @@ package_collect_files() {
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py \
     assets/fonts/NotoSansKR-Bold.ttf scripts/common.sh scripts/package_sources.sh scripts/prepare_h264.sh \
     scripts/update.sh scripts/incremental.sh scripts/ssh_port.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh \
-    scripts/fan_setup.sh scripts/udp_buffer_setup.sh; do
+    scripts/fan_setup.sh scripts/udp_buffer_setup.sh scripts/navdy_setup.sh navi_tbt_bridge.py navdy_protocol.py navdy_pairing.py navdy_confirmation.py; do
     [[ " ${files[*]} " == *" $required "* ]] || fail "Package is missing $required."
   done
 }
