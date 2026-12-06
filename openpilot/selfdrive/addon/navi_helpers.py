@@ -1,7 +1,9 @@
 import math
+from types import SimpleNamespace
 
 
 NAVI_SERVICE_MESSAGE = b"EON:ROAD_LIMIT_SERVICE:v2"
+ROAD_EVENT = SimpleNamespace(school_zone_start=20, school_zone_end=21, speed_bump=22)
 CAMERA_SOURCE_TIMEOUT = 3.0
 REAR_CAMERA_TYPES = {
   75: "후면 과속 단속",

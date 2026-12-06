@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, NETWORK, USB, selected_transport
 from openpilot.selfdrive.addon.cluster.cluster_frame_clock import ClusterFrameClock
 
 
@@ -24,7 +25,8 @@ def cluster(monkeypatch):
   prefix = "openpilot.selfdrive.addon.cluster."
   modules = {
     "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
-    prefix + "cluster_config": SimpleNamespace(ClusterConfig=lambda: config),
+    prefix + "cluster_config": SimpleNamespace(ClusterConfig=lambda: config, DISPLAY=DISPLAY, NETWORK=NETWORK,
+                                               USB=USB, selected_transport=selected_transport),
     prefix + "cluster_logging": SimpleNamespace(close_log=Mock(), flog=Mock(), initialize_log=Mock()),
     prefix + "cluster_display_pipeline": SimpleNamespace(ClusterDisplayPipeline=lambda d: pipeline),
     prefix + "cluster_live_camera": SimpleNamespace(ClusterLiveCamera=camera_factory),
@@ -73,6 +75,13 @@ def test_existing_egpu_prevents_opening_usb_display(cluster):
   cluster.module.close_log.assert_called_once()
 
 
+def test_egpu_attached_during_dependency_probe_prevents_opening_usb(cluster):
+  cluster.policy.side_effect = [True, False]
+  cluster.module.cluster_main()
+  cluster.display_factory.assert_not_called()
+  cluster.pipeline.start.assert_not_called()
+
+
 def test_configuration_error_still_closes_session_log(cluster, monkeypatch):
   monkeypatch.setattr(cluster.entrypoint, "ClusterConfig", Mock(side_effect=ValueError("bad transport")))
   with pytest.raises(ValueError, match="bad transport"):
@@ -89,8 +98,20 @@ def test_backend_error_still_closes_session_log(cluster, monkeypatch):
   cluster.module.close_log.assert_called_once()
 
 
+def test_renderer_setup_failure_stops_workers_and_closes_acquired_resources(cluster, monkeypatch):
+  cleanup = Mock()
+  for name in ("pipeline", "display", "camera", "models"):
+    cleanup.attach_mock(getattr(cluster, name).close, name)
+  monkeypatch.setattr(cluster.module, "ClusterRenderer", Mock(side_effect=RuntimeError("renderer setup failed")))
+
+  with pytest.raises(RuntimeError, match="renderer setup failed"):
+    cluster.module.cluster_main()
+
+  assert cleanup.mock_calls == [call.pipeline(), call.display(), call.camera(), call.models()]
+
+
 def test_hotplug_stops_workers_without_sending_clear_frame(cluster):
-  cluster.policy.side_effect = [True, False, False]
+  cluster.policy.side_effect = [True, True, False]
   cluster.module.cluster_main()
   cluster.pipeline.close.assert_called_once()
   cluster.pipeline.push.assert_not_called()
@@ -150,7 +171,7 @@ def _set_frame_clock(cluster, monkeypatch):
 
 def test_usb_skips_render_and_encode_while_transport_is_full(cluster, monkeypatch):
   renderer = _set_frame_clock(cluster, monkeypatch)
-  cluster.policy.side_effect = [True, True, False, False]
+  cluster.policy.side_effect = [True, True, True, False]
   cluster.pipeline.has_render_capacity.side_effect = [False] * 18 + [True, True]
 
   cluster.module.cluster_main()
@@ -198,7 +219,7 @@ def test_render_cpu_statistics_exclude_waiting_and_reset_each_window(cluster, mo
 
 def test_driving_input_fault_limits_rendering_and_camera_preprocessing(cluster, monkeypatch):
   renderer = _set_frame_clock(cluster, monkeypatch)
-  cluster.policy.side_effect = [True, True, True, False, False]
+  cluster.policy.side_effect = [True, True, True, True, False]
   cluster.models.get_health_data.return_value = {
     'onroad_started': True, 'model_seen': True, 'model_age_ms': 1200.0, 'diagnostic_events': (),
   }
@@ -215,7 +236,7 @@ def test_disconnected_display_prepares_only_one_bootstrap_image_per_second(clust
   cluster.config.params.get.return_value = transport
   cluster.display.connected = False
   renderer = _set_frame_clock(cluster, monkeypatch)
-  cluster.policy.side_effect = [True, True, True, False, False]
+  cluster.policy.side_effect = [True, True, True, True, False]
 
   cluster.module.cluster_main()
 

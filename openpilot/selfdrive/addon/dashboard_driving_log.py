@@ -253,11 +253,13 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   body_budget = MAX_OUTPUT_BYTES - len(header.encode('utf-8'))
   available = body_budget
   selected = []
-  for _, stamp, from_swaglog, i, text in newest:
+  for priority, stamp, from_swaglog, i, text in newest:
     size = len(text.encode('utf-8')) + 1
     if size > body_budget:
       continue
     if size > available:
+      if priority:
+        continue  # Try the remaining diagnostics and recent driving records.
       break
     available -= size
     selected.append((stamp, from_swaglog, i, text))

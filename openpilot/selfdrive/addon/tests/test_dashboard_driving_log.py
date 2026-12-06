@@ -196,6 +196,23 @@ def test_driving_log_tail_and_entry_limits_keep_most_recent_records(tmp_path, mo
   assert latest.text.index('latest cruise record') < latest.text.index('newest navi record')
 
 
+def test_large_priority_record_leaves_room_for_recent_driving_updates(tmp_path, monkeypatch):
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_OUTPUT_BYTES', 1024)
+  timestamp = '2026-11-25 15:17:25'
+  created = datetime.fromisoformat(timestamp).timestamp()
+  write_log(tmp_path, 'swaglog.1', '\n'.join(
+    swag_record(created + offset, {'event': 'card.can_fault', 'parsers': [value]})
+    for offset, value in ((1, 'x' * 380), (2, 'y' * 240))
+  ) + '\n')
+  write_log(tmp_path, 'navi_debug.log', f'{timestamp}.100 [INFO] short navigation update\n')
+
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 2
+  assert len(snapshot.text.encode('utf-8')) <= 1024
+  assert 'x' * 380 not in snapshot.text
+  assert snapshot.text.index('short navigation update') < snapshot.text.index('y' * 240)
+
+
 @pytest.mark.parametrize('limit', ['entries', 'bytes'])
 def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_path, monkeypatch, limit):
   timestamp = '2026-11-26 19:30:05'

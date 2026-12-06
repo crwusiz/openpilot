@@ -2,6 +2,7 @@ import math
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 try:
   from openpilot.selfdrive.addon.cluster.cluster_render_support import park_segment_upload_button_bounds, park_upload_button_bounds
@@ -10,30 +11,38 @@ except ImportError:
 
 if __package__:
   from .navdy_confirmation import answer_pairing_prompt
+  from .touch_status import DASHBOARD
 else:
   from navdy_confirmation import answer_pairing_prompt
+  from touch_status import DASHBOARD
 
 
-DEFAULT_BRIGHTNESS = 80
-MIN_BRIGHTNESS = 10
-BRIGHTNESS_STEP = 10
-MENU_TIMEOUT_SECONDS = 8.0
-SWIPE_WIDTH_FRACTION = 0.08
-SWIPE_HORIZONTAL_RATIO = 1.5
-TOUCH_IDLE_SECONDS = 0.75
-TAP_SLOP = 24
-
-MENU_BACKGROUND = (11, 17, 29)
-CARD_BACKGROUND = (20, 29, 46)
-CARD_BORDER = (42, 56, 78)
-GAUGE_TRACK = (48, 63, 86)
-TEXT_COLOR = (238, 246, 255)
-MUTED_TEXT = (164, 183, 207)
-USAGE_COLOR = (97, 179, 255)
-FAN_COLOR = (87, 219, 195)
-BRIGHTNESS_COLOR = (255, 205, 113)
-UPDATE_ACTIONS = {"pull": ("commit_check", "git_pull"), "update": ("pi_update",)}
-PARK_UPLOAD_ACTIONS = ("park_upload_logs", "upload_segments")
+BRIGHTNESS = SimpleNamespace(
+  default=80,
+  minimum=10,
+  step=10,
+)
+TOUCH = SimpleNamespace(
+  menu_timeout_s=8.0,
+  swipe_width_fraction=0.08,
+  swipe_horizontal_ratio=1.5,
+  idle_s=0.75,
+  tap_slop=24,
+)
+PALETTE = SimpleNamespace(
+  menu_background=(11, 17, 29),
+  card_background=(20, 29, 46),
+  card_border=(42, 56, 78),
+  gauge_track=(48, 63, 86),
+  text=(238, 246, 255),
+  muted_text=(164, 183, 207),
+  usage=(97, 179, 255),
+  fan=(87, 219, 195),
+  brightness=(255, 205, 113),
+)
+ACTIONS = SimpleNamespace(
+  update={"pull": ("commit_check", "git_pull"), "update": ("pi_update",)},
+)
 
 
 def cluster_font_path():
@@ -45,8 +54,8 @@ def cluster_font_path():
 
 
 def _quantize_brightness(value):
-  value = BRIGHTNESS_STEP * math.floor(float(value) / BRIGHTNESS_STEP + 0.5)
-  return max(MIN_BRIGHTNESS, min(100, value))
+  value = BRIGHTNESS.step * math.floor(float(value) / BRIGHTNESS.step + 0.5)
+  return max(BRIGHTNESS.minimum, min(100, value))
 
 
 class DisplayControls:
@@ -57,8 +66,8 @@ class DisplayControls:
   in place. This controls image brightness, not an HDMI panel's backlight.
   """
 
-  def __init__(self, pygame_module, logical_size=(1920, 480), brightness=DEFAULT_BRIGHTNESS,
-               clock=time.monotonic, menu_timeout=MENU_TIMEOUT_SECONDS):
+  def __init__(self, pygame_module, logical_size=(1920, 480), brightness=BRIGHTNESS.default,
+               clock=time.monotonic, menu_timeout=TOUCH.menu_timeout_s):
     self.pygame = pygame_module
     self.clock = clock
     self.menu_timeout = max(0.1, float(menu_timeout))
@@ -184,7 +193,7 @@ class DisplayControls:
     if frame_size is not None:
       width, height = frame_size
       bounds = (park_upload_button_bounds(frame_size, paired=True), park_segment_upload_button_bounds(frame_size))
-      for action, (left, top, right, bottom) in zip(PARK_UPLOAD_ACTIONS, bounds, strict=True):
+      for action, (left, top, right, bottom) in zip(DASHBOARD.park_upload_actions, bounds, strict=True):
         button_width, button_height = right - left, bottom - top
         if rotate_180:
           left, top = width - right, height - bottom
@@ -213,7 +222,7 @@ class DisplayControls:
 
   def _cancel_park_press(self):
     self._park_upload_pressed = None
-    if self._pending_action in PARK_UPLOAD_ACTIONS:
+    if self._pending_action in DASHBOARD.park_upload_actions:
       self._pending_action = None
       self.set_action_status({**self.action_status, "action": None, "state": "idle"})
 
@@ -244,9 +253,9 @@ class DisplayControls:
     return action
 
   def _request_action(self, action):
-    if action not in ("pi_update", "git_pull", *PARK_UPLOAD_ACTIONS) or self.action_busy or not self.actions_available:
+    if action not in ("pi_update", "git_pull", *DASHBOARD.park_upload_actions) or self.action_busy or not self.actions_available:
       return False
-    if action in PARK_UPLOAD_ACTIONS and not self.park_touch_active:
+    if action in DASHBOARD.park_upload_actions and not self.park_touch_active:
       return False
     if action == "git_pull" and not self.action_status.get("update_available"):
       return False
@@ -268,7 +277,7 @@ class DisplayControls:
   def button_color(self, name):
     if name not in ("pull", "update"):
       return (38, 46, 58) if self.button_enabled(name) else (27, 31, 37)
-    if self.action_busy and self.action_status.get("action") in UPDATE_ACTIONS[name]:
+    if self.action_busy and self.action_status.get("action") in ACTIONS.update[name]:
       return 108, 87, 34
     colors = {"current": (30, 85, 53), "available": (112, 39, 44), "failed": (82, 40, 44)}
     return colors.get(self._version_state(name), (87, 74, 36))
@@ -317,7 +326,7 @@ class DisplayControls:
         return self._changed()
       now = self.clock()
       # A lost UP can leave a contact active even after the next gesture starts.
-      if not finite or not view_available or (self._active_finger is not None and now - self._last_interaction < TOUCH_IDLE_SECONDS):
+      if not finite or not view_available or (self._active_finger is not None and now - self._last_interaction < TOUCH.idle_s):
         return False
       self._active_finger = finger
       self._touch_start = point
@@ -332,16 +341,16 @@ class DisplayControls:
       return False
 
     now = self.clock()
-    recent_contact = now - self._last_interaction < TOUCH_IDLE_SECONDS
+    recent_contact = now - self._last_interaction < TOUCH.idle_s
     self._last_interaction = now
     start = self._touch_start
     width, height = self.logical_size
     if start is not None and finite:
       dx, dy = point[0] - start[0], point[1] - start[1]
-      self._tap_moved |= math.hypot(dx * width, dy * height) > TAP_SLOP * self._layout["scale"]
+      self._tap_moved |= math.hypot(dx * width, dy * height) > TOUCH.tap_slop * self._layout["scale"]
       if (view_available and self.pairing_prompt is None and self._park_available and not self.menu_visible
           and (event_type == self.pygame.FINGERMOTION or recent_contact)
-          and abs(dx) >= SWIPE_WIDTH_FRACTION and abs(dx * width) >= SWIPE_HORIZONTAL_RATIO * abs(dy * height)):
+          and abs(dx) >= TOUCH.swipe_width_fraction and abs(dx * width) >= TOUCH.swipe_horizontal_ratio * abs(dy * height)):
         # Consume this contact once. Some controllers report the original
         # position on UP or lose the release altogether.
         self._touch_start = None
@@ -399,9 +408,9 @@ class DisplayControls:
     if hit("close"):
       return self._close_menu()
     if hit("brightness_down"):
-      return self.set_brightness(self.brightness - BRIGHTNESS_STEP)
+      return self.set_brightness(self.brightness - BRIGHTNESS.step)
     if hit("brightness_up"):
-      return self.set_brightness(self.brightness + BRIGHTNESS_STEP)
+      return self.set_brightness(self.brightness + BRIGHTNESS.step)
     for name, action in (("update", "pi_update"), ("pull", "git_pull")):
       if hit(name):
         return self._request_action(action)
@@ -441,16 +450,16 @@ class DisplayControls:
       return self._menu_surface, (0, 0)
     width, height = self.logical_size
     surface = self.pygame.Surface(self.logical_size)
-    surface.fill(MENU_BACKGROUND)
+    surface.fill(PALETTE.menu_background)
     scale = self._layout["scale"]
     if self.pairing_prompt is not None:
-      self._label(surface, "Navdy 블루투스 페어링", 38 * scale, (width // 2, height // 2 - round(157 * scale)), TEXT_COLOR)
-      self._label(surface, self.pairing_prompt[1], 84 * scale, (width // 2, height // 2 - round(44 * scale)), TEXT_COLOR)
-      self._label(surface, "휴대폰에 표시된 번호와 같으면 승인하세요", 29 * scale, (width // 2, height // 2 + round(41 * scale)), MUTED_TEXT)
-      for button, label, color in (("pair_reject", "거절", CARD_BACKGROUND), ("pair_accept", "승인", (32, 100, 78))):
+      self._label(surface, "Navdy 블루투스 페어링", 38 * scale, (width // 2, height // 2 - round(157 * scale)), PALETTE.text)
+      self._label(surface, self.pairing_prompt[1], 84 * scale, (width // 2, height // 2 - round(44 * scale)), PALETTE.text)
+      self._label(surface, "휴대폰에 표시된 번호와 같으면 승인하세요", 29 * scale, (width // 2, height // 2 + round(41 * scale)), PALETTE.muted_text)
+      for button, label, color in (("pair_reject", "거절", PALETTE.card_background), ("pair_accept", "승인", (32, 100, 78))):
         x, y, w, h = self._layout[button]
         self._draw_box(surface, (x, y, w, h), fill=color)
-        self._label(surface, label, 34 * scale, (x + w // 2, y + h // 2), TEXT_COLOR)
+        self._label(surface, label, 34 * scale, (x + w // 2, y + h // 2), PALETTE.text)
       self.apply_dimming(surface)
       self._menu_surface, self._menu_revision = surface, self.revision
       return surface, (0, 0)
@@ -458,28 +467,28 @@ class DisplayControls:
     korean = self._font_path is not None
 
     self._draw_icon_button(surface, "off", (255, 146, 152))
-    self._draw_icon_button(surface, "close", TEXT_COLOR)
+    self._draw_icon_button(surface, "close", PALETTE.text)
     for key, title, temperature_key in (("cpu", "CPU", "temperature"), ("gpu", "GPU", "gpu_temperature")):
-      center = self._draw_gauge_card(surface, key, title, USAGE_COLOR)
+      center = self._draw_gauge_card(surface, key, title, PALETTE.usage)
       self._draw_processor_gauge(surface, center, self._measurement(temperature_key), self._measurement(key), korean)
 
-    center = self._draw_gauge_card(surface, "fan", "FAN", FAN_COLOR)
+    center = self._draw_gauge_card(surface, "fan", "FAN", PALETTE.fan)
     fan_pwm = self._measurement("fan_pwm")
-    self._draw_ring(surface, center, -44, 224, fan_pwm, FAN_COLOR, reverse=True)
+    self._draw_ring(surface, center, -44, 224, fan_pwm, PALETTE.fan, reverse=True)
     power = self._number(fan_pwm, "%")
     power_label = f"{'출력' if korean else 'Power'} {power}"
     fan_rpm = self._measurement("fan_rpm")
     reading = power_label if fan_rpm is None else f"{self._number(fan_rpm)} RPM"
     detail = ("RPM 미수신" if korean else "RPM unavailable") if fan_rpm is None else power_label
-    self._label(surface, reading, 32 * scale, center, TEXT_COLOR)
+    self._label(surface, reading, 32 * scale, center, PALETTE.text)
     self._label(surface, detail, 21 * scale, (center[0], center[1] + round(39 * scale)),
-                MUTED_TEXT if fan_rpm is None else FAN_COLOR)
+                PALETTE.muted_text if fan_rpm is None else PALETTE.fan)
 
-    center = self._draw_gauge_card(surface, "brightness", "밝기" if korean else "Brightness", BRIGHTNESS_COLOR)
-    self._draw_ring(surface, center, -44, 224, self.brightness, BRIGHTNESS_COLOR, reverse=True)
-    self._label(surface, f"{self.brightness}%", 46 * scale, (center[0], center[1] - round(16 * scale)), TEXT_COLOR)
-    self._draw_icon_button(surface, "brightness_down", BRIGHTNESS_COLOR, enabled=self.brightness > MIN_BRIGHTNESS)
-    self._draw_icon_button(surface, "brightness_up", BRIGHTNESS_COLOR, enabled=self.brightness < 100)
+    center = self._draw_gauge_card(surface, "brightness", "밝기" if korean else "Brightness", PALETTE.brightness)
+    self._draw_ring(surface, center, -44, 224, self.brightness, PALETTE.brightness, reverse=True)
+    self._label(surface, f"{self.brightness}%", 46 * scale, (center[0], center[1] - round(16 * scale)), PALETTE.text)
+    self._draw_icon_button(surface, "brightness_down", PALETTE.brightness, enabled=self.brightness > BRIGHTNESS.minimum)
+    self._draw_icon_button(surface, "brightness_up", PALETTE.brightness, enabled=self.brightness < 100)
 
     self._draw_action_button(surface, "pull", "GIT PULL", self._current_commit(), self.action_label("pull", korean))
     self._draw_action_button(surface, "update", "PI UPDATE", self.action_status.get("pi_version") or "--",
@@ -489,7 +498,7 @@ class DisplayControls:
     self._draw_box(surface, (fps_x - round(86 * scale), fps_y - round(18 * scale),
                              round(172 * scale), round(36 * scale)), radius=18)
     self._label(surface, "FPS " + self._number(self._measurement("fps"), precision=1), 21 * scale,
-                (fps_x, fps_y), USAGE_COLOR)
+                (fps_x, fps_y), PALETTE.usage)
     self.apply_dimming(surface)
     self._menu_surface = surface
     self._menu_revision = self.revision
@@ -511,7 +520,7 @@ class DisplayControls:
     return ((108, 211, 145) if temperature < 60 else (238, 211, 105) if temperature < 70
             else (246, 164, 80) if temperature < 80 else (241, 101, 101))
 
-  def _draw_box(self, surface, rect, *, fill=CARD_BACKGROUND, border=CARD_BORDER, radius=22):
+  def _draw_box(self, surface, rect, *, fill=PALETTE.card_background, border=PALETTE.card_border, radius=22):
     scale = self._layout["scale"]
     draw = self.pygame.draw
     radius = max(1, round(radius * scale))
@@ -521,7 +530,7 @@ class DisplayControls:
   def _draw_icon_button(self, surface, name, color, *, enabled=True):
     x, y, width, height = self._layout[name]
     self._draw_box(surface, (x, y, width, height), radius=16)
-    self._draw_icon(surface, name, (x + width // 2, y + height // 2), color if enabled else MUTED_TEXT, size=28)
+    self._draw_icon(surface, name, (x + width // 2, y + height // 2), color if enabled else PALETTE.muted_text, size=28)
 
   def _draw_gauge_card(self, surface, name, title, color):
     x, y, width, height = self._layout[name]
@@ -532,24 +541,24 @@ class DisplayControls:
     title_width = self._font(25 * scale).size(title)[0]
     icon_width = round(24 * scale)
     self._draw_icon(surface, name, (center_x - title_width // 2 - round(6 * scale), title_y), color, size=24)
-    self._label(surface, title, 25 * scale, (center_x + icon_width // 2 + round(6 * scale), title_y), TEXT_COLOR)
+    self._label(surface, title, 25 * scale, (center_x + icon_width // 2 + round(6 * scale), title_y), PALETTE.text)
     return center_x, y + round(157 * scale)
 
   def _draw_processor_gauge(self, surface, center, temperature, utilization, korean):
     scale = self._layout["scale"]
     color = self._temperature_color(temperature)
     self._draw_ring(surface, center, 109, 251, temperature, color, reverse=True)
-    self._draw_ring(surface, center, -71, 71, utilization, USAGE_COLOR)
+    self._draw_ring(surface, center, -71, 71, utilization, PALETTE.usage)
     x, y = center
-    self.pygame.draw.line(surface, CARD_BORDER, (x, y - round(24 * scale)), (x, y + round(35 * scale)),
+    self.pygame.draw.line(surface, PALETTE.card_border, (x, y - round(24 * scale)), (x, y + round(35 * scale)),
                           max(1, round(scale)))
     for side, value, caption, text_color in (
       (-1, self._number(temperature, "°C", 1), "온도" if korean else "Temp", color),
-      (1, self._number(utilization, "%"), "사용량" if korean else "Load", TEXT_COLOR),
+      (1, self._number(utilization, "%"), "사용량" if korean else "Load", PALETTE.text),
     ):
       value_x = x + round(side * 50 * scale)
       self._label(surface, value, 27 * scale, (value_x, y - round(6 * scale)), text_color)
-      self._label(surface, caption, 17 * scale, (value_x, y + round(26 * scale)), MUTED_TEXT)
+      self._label(surface, caption, 17 * scale, (value_x, y + round(26 * scale)), PALETTE.muted_text)
 
   def _draw_ring(self, surface, center, start_degrees, end_degrees, percent, color, *, reverse=False):
     from pygame import gfxdraw
@@ -578,7 +587,7 @@ class DisplayControls:
         gfxdraw.aacircle(surface, cap_x, cap_y, cap, arc_color)
 
     start, end = math.radians(start_degrees), math.radians(end_degrees)
-    draw_arc(start, end, GAUGE_TRACK)
+    draw_arc(start, end, PALETTE.gauge_track)
     if percent is not None and percent > 0:
       sweep = (end - start) * min(percent / 100, 1)
       start, end = (end - sweep, end) if reverse else (start, start + sweep)
@@ -593,9 +602,9 @@ class DisplayControls:
     icon_x, icon_y = x + round(19 * scale), y + (height - icon_size) // 2
     self._draw_box(surface, (icon_x, icon_y, icon_size, icon_size), fill=self.button_color(name), radius=15)
     self._draw_icon(surface, name, (icon_x + icon_size // 2, icon_y + icon_size // 2),
-                    TEXT_COLOR if enabled else MUTED_TEXT, size=29)
+                    PALETTE.text if enabled else PALETTE.muted_text, size=29)
     label_x = icon_x + icon_size + round(20 * scale)
-    color = TEXT_COLOR if enabled else MUTED_TEXT
+    color = PALETTE.text if enabled else PALETTE.muted_text
     label = self._font(30 * scale).render(title, True, color)
     title_y = y + round(37 * scale)
     surface.blit(label, label.get_rect(midleft=(label_x, title_y)))
@@ -673,7 +682,7 @@ class DisplayControls:
       if reason == "update_c4":
         return "대시보드 업데이트 필요" if korean else "Dashboard update required"
       return "연결 필요" if korean else "Connection required"
-    if action not in UPDATE_ACTIONS[name]:
+    if action not in ACTIONS.update[name]:
       return self._version_label(name, korean)
     if state == "checking":
       return "요청 확인 중…" if korean else "Checking request…"

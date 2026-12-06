@@ -112,10 +112,10 @@ def test_invalid_access_units_are_rejected_before_native_packetization(sender, d
 
 
 def test_access_unit_byte_and_nal_budgets_are_bounded(sender, monkeypatch):
-  monkeypatch.setattr(sender, "MAX_ACCESS_UNIT_BYTES", 80)
+  monkeypatch.setattr(sender.H264, "max_access_unit_bytes", 80)
   with pytest.raises(ValueError, match="byte budget"):
     sender.normalize_access_unit(START + IDR + b"\x11" * 80)
-  monkeypatch.setattr(sender, "MAX_NAL_UNITS", 2)
+  monkeypatch.setattr(sender.H264, "max_nal_units", 2)
   with pytest.raises(ValueError, match="too many"):
     sender.normalize_access_unit(START + SPS + START + PPS + START + IDR)
 
@@ -417,7 +417,7 @@ def test_only_cluster_nack_history_is_replaced_before_sending_and_all_wrappers_s
   stream._add_producer_tracks("offer")
   replacement = pli.next()
   assert replacement is not old and isinstance(replacement, sender.RtcpNackResponder)
-  assert replacement.max_size == sender.NACK_HISTORY_PACKETS == 96
+  assert replacement.max_size == sender.RTP.nack_history_packets == 96
   assert packetizer.next() is reporter and reporter.next() is pli and replacement.next() is extension
   assert old in stream._native_video_handlers and replacement in stream._native_video_handlers
   assert len(stream._native_video_handlers) == 6
@@ -463,7 +463,7 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
     return late_reset, resets, frames
 
   original = receive(512)
-  recent = receive(sender.NACK_HISTORY_PACKETS)
+  recent = receive(sender.RTP.nack_history_packets)
   assert original[0] and original[1] == 1 and len(original[2][0]) == 9
   assert not recent[0] and recent[1] == 0
   assert recent[2] == [bytes(range(150, 160)), bytes(range(160, 170))]
@@ -472,7 +472,7 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
   for sequence in range(151):
     if sequence != 144:
       receiver.add(packet(sequence))
-  assert 150 - 144 < sender.NACK_HISTORY_PACKETS
+  assert 150 - 144 < sender.RTP.nack_history_packets
   reset, frame = receiver.add(packet(144))
   assert not reset and frame.data == bytes(range(140, 150))
 
@@ -513,14 +513,14 @@ def test_malformed_nack_compounds_never_publish_partial_requests_or_raise(sender
 
 def test_nack_byte_block_and_request_budgets_have_explicit_limited_results(sender):
   unknown = rtcp_packet(204, b"\x00" * 4)
-  assert sender.parse_nack_feedback(unknown * sender.MAX_RTCP_BLOCKS, 123) == (0, (), None)
-  assert sender.parse_nack_feedback(unknown * (sender.MAX_RTCP_BLOCKS + 1), 123) == (0, (), "limited")
-  boundary = rtcp_packet(204, b"\x00" * (sender.MAX_RTCP_BYTES - 4))
+  assert sender.parse_nack_feedback(unknown * sender.RTP.max_rtcp_blocks, 123) == (0, (), None)
+  assert sender.parse_nack_feedback(unknown * (sender.RTP.max_rtcp_blocks + 1), 123) == (0, (), "limited")
+  boundary = rtcp_packet(204, b"\x00" * (sender.RTP.max_rtcp_bytes - 4))
   assert sender.parse_nack_feedback(boundary, 123) == (0, (), None)
   assert sender.parse_nack_feedback(boundary + unknown, 123) == (0, (), "limited")
   pairs = [(0, 0xFFFF)] * 30 + [(10, 0), (20, 0)]
   packets, requests, status = sender.parse_nack_feedback(nack_packet(pairs=pairs), 123)
-  assert packets == 1 and len(requests) == sender.MAX_NACK_REQUESTS and status is None
+  assert packets == 1 and len(requests) == sender.RTP.max_nack_requests and status is None
   assert sender.parse_nack_feedback(nack_packet(pairs=[(0, 0xFFFF)] * 30 + [(1, 3)]), 123) == (0, (), "limited")
 
 
@@ -564,7 +564,7 @@ def test_rr_passthrough_and_malformed_feedback_do_not_change_request_counters(se
   stream._update_receiver_report("road", 123, nack_packet(999))
   invalid = nack_packet() + b"\x00"
   stream._update_receiver_report("road", 123, invalid)
-  oversized = rtcp_packet(204, b"\x00" * sender.MAX_RTCP_BYTES)
+  oversized = rtcp_packet(204, b"\x00" * sender.RTP.max_rtcp_bytes)
   stream._update_receiver_report("road", 123, oversized)
   assert [entry[2] for entry in stream.receiver_reports] == [rr, nack_packet(999), invalid]
   assert stream.get_cluster_rtcp_stats() == {"nack_packets": 0, "nack_requested": 0, "nack_distance_ge100": 0,

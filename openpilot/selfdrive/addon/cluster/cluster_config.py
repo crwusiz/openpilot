@@ -2,21 +2,10 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors as Colors, colors_alpha as colors_alpha
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import HDMI_PROFILES, normalize_hdmi_profile
-
-DISPLAY = SimpleNamespace(
-  transport="usb",  # "usb" or "network"
-  rotate_180=False,
-  status_interval_s=10,
-  border_size=10,
-)
-
-IMAGE = SimpleNamespace(
-  camera_contrast=1.08,
-)
+from openpilot.selfdrive.addon.cluster.cluster_render_support import IMAGE, LAYOUT
 
 USB = SimpleNamespace(
+  name="usb",
   width=1920,
   height=462,
   write_timeout_ms=1000,
@@ -31,10 +20,24 @@ USB = SimpleNamespace(
 # C4 and the Orange Pi join the same hotspot. C4 listens on every Wi-Fi
 # address, and the Orange Pi discovers this port in its current IPv4 subnet.
 NETWORK = SimpleNamespace(
+  name="network",
   bind_host="0.0.0.0",
   port=9200,
   fps=20,  # Reuse the hardware camera stream; compose the HUD on the Pi.
+  max_fps=60,
 )
+
+DISPLAY = SimpleNamespace(
+  transport=USB.name,
+  rotate_180=False,
+  status_interval_s=10,
+  min_fps=1,
+  border_size=LAYOUT.border_px,
+)
+
+
+def selected_transport(params):
+  return params.get("ClusterDisplayTransport") or DISPLAY.transport
 
 
 class ClusterConfig:
@@ -45,23 +48,30 @@ class ClusterConfig:
     cloudlog.info("Loading Lightweight Cluster Configuration...")
 
     self.params = Params()
-    self.display_transport = self.params.get("ClusterDisplayTransport") or DISPLAY.transport
-    if self.display_transport not in ("network", "usb"):
-      raise ValueError(f"Unsupported cluster display transport: {self.display_transport}")
-    if self.display_transport == "network":
+    self.display_transport = selected_transport(self.params)
+    if self.display_transport == NETWORK.name:
+      from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import PROFILE, normalize_hdmi_profile
       self.hdmi_profile = normalize_hdmi_profile(self.params.get("ClusterHdmiProfile"))
-      profile = HDMI_PROFILES[self.hdmi_profile]
+      profile = PROFILE.sizes[self.hdmi_profile]
       self.width, self.height = profile["width"], profile["height"]
-    else:
+      # Keep the cluster cadence independent of the C4 UI's FPS override.
+      try:
+        fps = int(os.getenv("CLUSTER_FPS", NETWORK.fps))
+      except ValueError:
+        fps = NETWORK.fps
+        cloudlog.warning(f"Invalid CLUSTER_FPS, using {fps} fps")
+      self.fps = min(max(fps, DISPLAY.min_fps), NETWORK.max_fps)
+    elif self.display_transport == USB.name:
       self.width, self.height = USB.width, USB.height
-    # Keep the cluster cadence independent of the C4 UI's FPS override.
-    self.fps = min(max(int(os.getenv("CLUSTER_FPS", NETWORK.fps)), 1), 60) if self.display_transport == "network" else USB.h264_fps
+      self.fps = USB.h264_fps
+    else:
+      raise ValueError(f"Unsupported cluster display transport: {self.display_transport}")
     self.status_interval_frames = self.fps * DISPLAY.status_interval_s
     self.border_size = DISPLAY.border_size
     self.content_width = self.width - self.border_size * 2
     self.content_height = self.height - self.border_size * 2
-    self.side_panel_width = self.content_height // 3
-    self.camera_panel_width = self.content_width - self.side_panel_width * 4
+    self.side_panel_width = self.content_height // LAYOUT.rows
+    self.camera_panel_width = self.content_width - self.side_panel_width * LAYOUT.side_columns
     self.camera_panel_height = self.content_height
     self.camera_contrast = IMAGE.camera_contrast
 

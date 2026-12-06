@@ -91,7 +91,7 @@ async def test_hud_readiness_requires_a_presented_fresh_scene(monkeypatch, displ
     {"screen_off": True},
   ]
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
-    *((wire.FEEDBACK, i, report) for i, report in enumerate(reports)), EOFError(),
+    *((wire.KIND.feedback, i, report) for i, report in enumerate(reports)), EOFError(),
   ]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
@@ -120,13 +120,13 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
-    assert (await network.read_control(reader))[0] == wire.HELLO
-    await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
-    assert (await network.read_control(reader))[0] == wire.ANSWER
-    assert (await network.read_control(reader))[0] == wire.STATE
+    assert (await network.read_control(reader))[0] == wire.KIND.hello
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+    assert (await network.read_control(reader))[0] == wire.KIND.answer
+    assert (await network.read_control(reader))[0] == wire.KIND.state
     server.receiver_stall_at = time.monotonic()
     server.receiver_stall_pending = True
-    server.state_congestion_until = time.monotonic() + network.STATE_CONGESTION_HOLD_S
+    server.state_congestion_until = time.monotonic() + network.STATE.congestion_hold_s
     server._bitrate_sample_requested.set()
     await server.close()
   finally:
@@ -182,7 +182,7 @@ async def test_hello_delivers_selected_native_hdmi_profile(monkeypatch, profile,
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
     kind, _sequence, hello = await network.read_control(reader)
-    assert kind == wire.HELLO
+    assert kind == wire.KIND.hello
     assert hello["display_profile"] == profile
     assert (hello["width"], hello["height"]) == (1920, height)
   finally:
@@ -241,7 +241,7 @@ def test_driving_fault_guard_omits_path_serialization_while_retaining_current_hu
 
   source.get_render_data.return_value = True, {"v_ego": 31.0, "enabled": True}, UnusedPath()
   scene = network.scene_snapshot(config(), source, {"model_age_ms": 550.0, "car_state_age_ms": 7.0}, degraded=True)
-  decoded = wire.decode_payload(wire.pack_scene(scene)[wire.CONTROL_HEADER.size:])
+  decoded = wire.decode_payload(wire.pack_scene(scene)[wire.CONTROL.header.size:])
   assert decoded["model_valid"] is False and decoded["path"] == {}
   assert decoded["hud"] == {"v_ego": 31.0, "enabled": True}
   assert decoded["source_size"] == [1344, 760] and decoded["model_age_ms"] == 550.0
@@ -255,7 +255,7 @@ def test_park_fields_use_backward_compatible_scalar_hud_values(monkeypatch):
   source.get_render_data.return_value = True, hud, {}
   monkeypatch.setattr(network.time, "localtime", lambda: SimpleNamespace(tm_gmtoff=32400))
   state = network.scene_snapshot(config(), source, {"car_state_age_ms": 10.0})
-  payload = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL_HEADER.size:])
+  payload = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL.header.size:])
   assert payload["car_state_age_ms"] == 14.0
   assert payload["hud"] == {"parked": True, "trip_distance_km": 12.45, "trip_duration_s": 504.0, "park_utc_offset_s": 32400,
                             "park_weather_code": 2, "park_weather_temperature_c": 17.123, "park_weather_max_c": 18,
@@ -276,7 +276,7 @@ def test_scene_rounding_reduces_payload_without_visible_projection_error():
   compact = network.scene_snapshot(config(), source, {})
   full = deepcopy(compact)
   full.update(hud=hud, path={**path, "calib_transform": matrix.tolist()})
-  assert len(wire.pack_control(wire.STATE, compact)) < len(wire.pack_control(wire.STATE, full)) * 0.6
+  assert len(wire.pack_control(wire.KIND.state, compact)) < len(wire.pack_control(wire.KIND.state, full)) * 0.6
   before = matrix @ np.stack((xs, ys, zs))
   after = np.array(compact["path"]["calib_transform"]) @ np.array([compact["path"][key] for key in ("path_x", "path_y", "path_z")])
   np.testing.assert_allclose(before[:2] / before[2], after[:2] / after[2], atol=0.75, rtol=0)
@@ -339,18 +339,18 @@ async def test_invalid_current_scene_recovers_over_same_real_socket(monkeypatch,
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
 
   async def read_scene():
-    kind, sequence, size = wire.unpack_control_header(await asyncio.wait_for(reader.readexactly(wire.CONTROL_HEADER.size), 1))
-    assert kind in (wire.STATE, wire.STATE_ZLIB)
+    kind, sequence, size = wire.unpack_control_header(await asyncio.wait_for(reader.readexactly(wire.CONTROL.header.size), 1))
+    assert kind in (wire.KIND.state, wire.KIND.state_zlib)
     payload = wire.decode_state_payload(kind, await reader.readexactly(size))
     return sequence, wire.validate_scene(payload)
 
   try:
-    assert (await network.read_control(reader))[0] == wire.HELLO
+    assert (await network.read_control(reader))[0] == wire.KIND.hello
     offer = {"type": "offer", "sdp": "v=0\r\noffer"}
     if compression is not None:
       offer["state_compression"] = compression
-    await network.write_control(writer, wire.OFFER, offer)
-    assert (await network.read_control(reader))[0] == wire.ANSWER
+    await network.write_control(writer, wire.KIND.offer, offer)
+    assert (await network.read_control(reader))[0] == wire.KIND.answer
     owner = server.active
     sequence, rejected = await read_scene()
     assert sequence == 0 and rejected["state_seq"] == sequence
@@ -403,12 +403,12 @@ def test_invalid_scene_fallback_is_bounded_and_preserves_only_current_valid_valu
     "v_ego": 22.5, "enabled": True, "tpms": [34.0, float("nan"), 33.0, 33.0], "bad": {"nested": "HUD"},
     **{f"unused_{index}": index for index in range(110)},
   }, "model_age_ms": float("inf"), "car_state_age_ms": -1.0, "source_size": [1_000_000, 2],
-    "camera_contrast": "x" * wire.MAX_CONTROL_SIZE, "is_metric": "yes", "rotate_180": True,
+    "camera_contrast": "x" * wire.CONTROL.max_size, "is_metric": "yes", "rotate_180": True,
     "video_timestamp_eof": float("nan"), "video_frame_id": 12, "state_created_mono_ns": 1234, "state_seq": 8}
   before = repr(scene)
   fallback, dropped = network.invalid_scene_fallback(scene)
   assert wire.validate_scene(fallback)
-  assert len(wire.pack_scene(fallback)) < wire.MAX_CONTROL_SIZE
+  assert len(wire.pack_scene(fallback)) < wire.CONTROL.max_size
   assert fallback["model_valid"] is False and fallback["path"] == {}
   assert fallback["hud"]["v_ego"] == 22.5 and fallback["hud"]["enabled"] is True
   assert "tpms" not in fallback["hud"] and "bad" not in fallback["hud"] and len(fallback["hud"]) <= 96
@@ -486,11 +486,11 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
   monkeypatch.setattr(network, "flog", messages.append)
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
-    (wire.FEEDBACK, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
-    (wire.FEEDBACK, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
+    (wire.KIND.feedback, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
+    (wire.KIND.feedback, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
                         "video_age_ms": 352, "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5, "video_track_age_ms": 1234}),
-    (wire.FEEDBACK, 2, {"keyframe_request": True}),
-    (wire.FEEDBACK, 3, {"keyframe_request": True}), EOFError(),
+    (wire.KIND.feedback, 2, {"keyframe_request": True}),
+    (wire.KIND.feedback, 3, {"keyframe_request": True}), EOFError(),
   ]))
   track = SimpleNamespace(request_recovery=Mock(), last_video_at=track_at)
   server = network.H264NetworkServer(config(), models())
@@ -521,7 +521,7 @@ async def test_recovery_timing_telemetry_requires_a_known_request_and_bounded_ag
   monkeypatch.setattr(network, "flog", messages.append)
   payload = {"keyframe_request": True, "recovery_reason": "video_stale",
              "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5, **changes}
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, payload), EOFError()]))
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, SimpleNamespace())
@@ -550,7 +550,7 @@ async def test_bitrate_decoder_feedback_requires_recent_media_at_both_ends(monke
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
   payload = {"keyframe_request": True, "recovery_reason": "decoder_error", "decoder_errors": 5,
              "screen_off": False, "latest_rtp_age_ms": 1.0, **changes}
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, payload), EOFError()]))
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   note = Mock()
   monkeypatch.setattr(server.bitrate, "note_decoder_error", note)
@@ -584,7 +584,7 @@ async def test_only_recent_video_stale_recovery_feedback_is_kept_as_receiver_pre
   if following is not None:
     reports.append(following)
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
-    *((wire.FEEDBACK, i, report) for i, report in enumerate(reports)), EOFError(),
+    *((wire.KIND.feedback, i, report) for i, report in enumerate(reports)), EOFError(),
   ]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
@@ -594,11 +594,11 @@ async def test_only_recent_video_stale_recovery_feedback_is_kept_as_receiver_pre
 
 @asyncio_test
 async def test_recovered_feedback_cannot_hide_stall_from_next_bitrate_sample(monkeypatch):
-  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 0.005)
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
   bad_report = {"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 360}
   recovered_report = {"decoded_fps": 20, "video_age_ms": 50}
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
-    (wire.FEEDBACK, 0, bad_report), (wire.FEEDBACK, 1, recovered_report), EOFError(),
+    (wire.KIND.feedback, 0, bad_report), (wire.KIND.feedback, 1, recovered_report), EOFError(),
   ]))
   settings = config()
   settings.params = SimpleNamespace(get=lambda _key: None)
@@ -635,6 +635,7 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
   monkeypatch.setattr(network, "flog", messages.append)
   stream, track = factory()
   track.take_source_status_fields = Mock(return_value=" | source_input_frames=0")
+  track.params = SimpleNamespace(get=Mock(side_effect=[OSError("temporary read failure"), 5_000_000]))
   stream.get_cluster_rtcp_stats = Mock(side_effect=[
     {"nack_packets": 3, "nack_requested": 18, "nack_distance_ge100": 2, "nack_distance_unavailable": 1,
      "nack_distance_max": 130, "rtcp_invalid": 0, "rtcp_limited": 0},
@@ -659,6 +660,8 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
   assert track.take_source_status_fields.call_args_list == [call(10.0), call(20.0)]
   assert all("source_input_frames=0" in report for report in reports)
   assert all("state_target_hz=20" in report for report in reports)
+  assert "encoder_bitrate_setting=unavailable" in reports[0]
+  assert "encoder_bitrate_setting=5000000" in reports[1]
   assert "rtcp_nack_requested=18" in reports[0] and "rtcp_nack_distance_max=130" in reports[0]
   assert "rtcp_nack_distance_ge100=2" in reports[0] and "rtcp_nack_distance_unavailable=1" in reports[0]
   assert "rtcp_invalid=0" in reports[0] and "rtcp_limited=0" in reports[0]
@@ -677,7 +680,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rgb_catchup_dequeued": 1, "pending_replaced_frames": 2,
                "udp_sockets": 1, "udp_drops_total": 103, "udp_drops_delta": 3,
                "udp_rmem_bytes": 201216, "udp_rcvbuf_bytes": 2097152}
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, telemetry), EOFError()]))
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, telemetry), EOFError()]))
   track = SimpleNamespace(request_recovery=Mock())
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
@@ -700,7 +703,7 @@ async def test_unavailable_or_malformed_receiver_network_telemetry_is_omitted(mo
           "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes")
   payload = dict.fromkeys(keys, invalid)
   payload["camera_display_fps"] = 19.5
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, payload), EOFError()]))
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, SimpleNamespace())
@@ -728,19 +731,19 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
     kind, _, hello = await network.read_control(reader)
-    assert kind == wire.HELLO and hello["codec"] == "h264" and hello["transport"] == "webrtc"
-    await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
-    assert (await network.read_control(reader))[0] == wire.ANSWER
+    assert kind == wire.KIND.hello and hello["codec"] == "h264" and hello["transport"] == "webrtc"
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+    assert (await network.read_control(reader))[0] == wire.KIND.answer
     for _ in range(3):
       kind, sequence, state = await network.read_control(reader)
-      assert kind == wire.STATE and wire.validate_scene(state)
+      assert kind == wire.KIND.state and wire.validate_scene(state)
       assert state["state_seq"] == sequence
     server.status_updated = time.monotonic() - 2
     await network.read_control(reader)
     assert statuses.count("127.0.0.1") >= 2  # Connection status expires after 10s unless renewed.
     display_readiness.assert_called_once_with("network", False)
     # A feedback packet reports telemetry only; state sends did not wait for it.
-    await network.write_control(writer, wire.FEEDBACK, {"screen_off": True, "display_fps": 19.5})
+    await network.write_control(writer, wire.KIND.feedback, {"screen_off": True, "display_fps": 19.5})
     for _ in range(20):
       if server.screen_off:
         break
@@ -766,17 +769,17 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
     kind, _, hello = await network.read_control(reader)
-    assert kind == wire.HELLO and hello["state_compression"] == "zlib"
+    assert kind == wire.KIND.hello and hello["state_compression"] == "zlib"
     offer = {"type": "offer", "sdp": "v=0\r\noffer"}
     if offered is not None:
       offer["state_compression"] = offered
-    await network.write_control(writer, wire.OFFER, offer)
+    await network.write_control(writer, wire.KIND.offer, offer)
     kind, _, answer = await network.read_control(reader)
-    assert kind == wire.ANSWER
+    assert kind == wire.KIND.answer
     assert answer.get("state_compression") == ("zlib" if offered == "zlib" else None)
     for _ in range(2):
-      kind, sequence, size = wire.unpack_control_header(await reader.readexactly(wire.CONTROL_HEADER.size))
-      assert kind == (wire.STATE_ZLIB if offered == "zlib" else wire.STATE)
+      kind, sequence, size = wire.unpack_control_header(await reader.readexactly(wire.CONTROL.header.size))
+      assert kind == (wire.KIND.state_zlib if offered == "zlib" else wire.KIND.state)
       scene = wire.decode_state_payload(kind, await reader.readexactly(size))
       assert scene["state_seq"] == sequence and scene["hud"]["v_ego"] == 12.5
       assert wire.validate_scene(scene)
@@ -790,9 +793,9 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
 @pytest.mark.parametrize("send_offer", [False, True])
 @asyncio_test
 async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, send_offer):
-  assert network.INITIAL_OFFER_TIMEOUT_S == 30.0
+  assert network.SESSION.initial_offer_timeout_s == 30.0
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network, "INITIAL_OFFER_TIMEOUT_S", 0.2 if send_offer else 0.03)
+  monkeypatch.setattr(network.SESSION, "initial_offer_timeout_s", 0.2 if send_offer else 0.03)
   real_read, budgets = network.read_control, []
 
   async def record_read(reader, budget_s=8.0):
@@ -806,17 +809,17 @@ async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, 
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
-    assert (await real_read(reader))[0] == wire.HELLO
+    assert (await real_read(reader))[0] == wire.KIND.hello
     if send_offer:
       await asyncio.sleep(0.06)
-      await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
-      assert (await real_read(reader))[0] == wire.ANSWER
-      assert (await real_read(reader))[0] == wire.STATE
+      await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+      assert (await real_read(reader))[0] == wire.KIND.answer
+      assert (await real_read(reader))[0] == wire.KIND.state
       assert budgets == [0.2, 8.0]  # Only initial preparation gets extra time.
       create_stream.assert_called_once()
     else:
       kind, _, payload = await real_read(reader)
-      assert kind == wire.ERROR and payload["error"] == "TimeoutError"
+      assert kind == wire.KIND.error and payload["error"] == "TimeoutError"
       assert budgets == [0.03]
       create_stream.assert_not_called()
   finally:
@@ -831,8 +834,8 @@ async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, 
 @asyncio_test
 async def test_negotiated_scene_preparation_is_one_bounded_extension_before_media(monkeypatch, action):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network, "INITIAL_OFFER_TIMEOUT_S", 0.08)
-  monkeypatch.setattr(network, "SCENE_PREPARATION_TIMEOUT_S", 0.3)
+  monkeypatch.setattr(network.SESSION, "initial_offer_timeout_s", 0.08)
+  monkeypatch.setattr(network.SESSION, "scene_preparation_timeout_s", 0.3)
   real_read, budgets = network.read_control, []
 
   async def record_read(reader, budget_s=8.0):
@@ -847,21 +850,21 @@ async def test_negotiated_scene_preparation_is_one_bounded_extension_before_medi
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
     kind, _, hello = await real_read(reader)
-    assert kind == wire.HELLO and hello["scene_prepare"] is True
+    assert kind == wire.KIND.hello and hello["scene_prepare"] is True
     await asyncio.sleep(0.02)
-    await network.write_control(writer, wire.PREPARE, {"phase": "wrong" if action == "invalid" else "scene"})
+    await network.write_control(writer, wire.KIND.prepare, {"phase": "wrong" if action == "invalid" else "scene"})
     if action == "offer":
       await asyncio.sleep(0.1)  # Cold setup exceeds the ordinary initial budget.
-      await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
-      assert (await real_read(reader))[0] == wire.ANSWER
-      assert (await real_read(reader))[0] == wire.STATE
+      await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+      assert (await real_read(reader))[0] == wire.KIND.answer
+      assert (await real_read(reader))[0] == wire.KIND.state
       assert budgets[-1] == 8.0  # Live watchdog has no preparation extension.
       make_stream.assert_called_once()
     else:
       if action == "repeat":
-        await network.write_control(writer, wire.PREPARE, {"phase": "scene"})
+        await network.write_control(writer, wire.KIND.prepare, {"phase": "scene"})
       kind, _, payload = await real_read(reader)
-      assert kind == wire.ERROR
+      assert kind == wire.KIND.error
       assert payload["error"] == ("TimeoutError" if action == "stall" else "ValueError")
       make_stream.assert_not_called()
     assert budgets[0] == 0.08
@@ -906,10 +909,10 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
-    assert (await network.read_control(reader))[0] == wire.HELLO
-    await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
-    assert (await network.read_control(reader))[0] == wire.ANSWER
-    assert (await network.read_control(reader))[0] == wire.STATE
+    assert (await network.read_control(reader))[0] == wire.KIND.hello
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+    assert (await network.read_control(reader))[0] == wire.KIND.answer
+    assert (await network.read_control(reader))[0] == wire.KIND.state
     await asyncio.sleep(0.35)  # Exceeds the former 250 ms reconnect threshold.
     assert server.active is not None and not stream.stopped
     assert server.state_drain_started is not None
@@ -918,7 +921,7 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
     source.get_render_data.return_value = valid, {**hud, "v_ego": 31.0}, path
     resumed.set()
     kind, sequence, snapshot = await network.read_control(reader, budget_s=1)
-    assert kind == wire.STATE and sequence == 1 and snapshot["hud"]["v_ego"] == 31.0
+    assert kind == wire.KIND.state and sequence == 1 and snapshot["hud"]["v_ego"] == 31.0
     assert sum("[CLUSTER_H264_CONNECTED]" in line for line in messages) == 1
     assert any("STATE_BACKPRESSURE" in line for line in messages)
     assert any("STATE_RECOVERED" in line for line in messages)
@@ -932,8 +935,8 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
 @pytest.mark.parametrize("cancel", [False, True])
 @asyncio_test
 async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(monkeypatch, cancel):
-  monkeypatch.setattr(network, "STATE_DRAIN_WARN_S", 0.01)
-  monkeypatch.setattr(network, "STATE_DRAIN_TIMEOUT_S", 0.05)
+  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.01)
+  monkeypatch.setattr(network.STATE, "drain_timeout_s", 0.05)
   started, finished = asyncio.Event(), asyncio.Event()
 
   async def stalled():
@@ -951,7 +954,7 @@ async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(mo
     with pytest.raises(asyncio.CancelledError):
       await task
   else:
-    with pytest.raises(TimeoutError, match="Scene TCP write stalled for 0.05 seconds"):
+    with pytest.raises(TimeoutError, match=r"Scene TCP write stalled for 0\.05 seconds"):
       await asyncio.wait_for(task, 0.5)
   assert finished.is_set()
 
@@ -959,7 +962,7 @@ async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(mo
 @pytest.mark.parametrize("pressure", ["tcp_only", "video_send", "receiver", "expired_receiver"])
 @asyncio_test
 async def test_network_budget_runs_while_state_drain_is_pending_and_survives_reconnect(monkeypatch, pressure):
-  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 0.005)
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
   clock = Mock(side_effect=(10 + index / 2 for index in range(100)))
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=clock))
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
@@ -1003,10 +1006,10 @@ async def test_network_budget_runs_while_state_drain_is_pending_and_survives_rec
 async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bitrate_floor(monkeypatch, condition):
   clock = [10.0]
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 0.005)
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
   log = Mock()
   monkeypatch.setattr(network, "flog", log)
-  bitrate = 3_000_000 if condition == "above_floor" else network.MIN_BITRATE
+  bitrate = 3_000_000 if condition == "above_floor" else network.BITRATE.minimum_bps
   settings = config()
   settings.params = SimpleNamespace(get=Mock(return_value=bitrate), put=Mock())
   server = network.H264NetworkServer(settings, models())
@@ -1062,7 +1065,7 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
 @pytest.mark.parametrize("feedback_first", [False, True])
 @asyncio_test
 async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeypatch, feedback_first):
-  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 60)
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 60)
   tcp_blocked, release_drain, adapted = asyncio.Event(), asyncio.Event(), asyncio.Event()
   values, logs = {}, []
 
@@ -1087,7 +1090,7 @@ async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeyp
 
   async def feedback():
     report = {"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 700}
-    monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.FEEDBACK, 0, report), EOFError()]))
+    monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, report), EOFError()]))
     with pytest.raises(EOFError):
       await server._feedback(None, track)
 
@@ -1112,7 +1115,7 @@ async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeyp
 
 @asyncio_test
 async def test_optional_network_budget_failure_cannot_end_a_healthy_video_session(monkeypatch):
-  monkeypatch.setattr(network, "SAMPLE_INTERVAL", 0.005)
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
   server = network.H264NetworkServer(config(), models())
   server.bitrate = SimpleNamespace(disabled=False, reset_connection=Mock(), sample=Mock())
   failed = asyncio.Event()
@@ -1137,7 +1140,7 @@ async def test_optional_network_budget_failure_cannot_end_a_healthy_video_sessio
 @asyncio_test
 async def test_failed_connection_aborts_a_transport_that_cannot_finish_closing(monkeypatch):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network, "read_control", AsyncMock(return_value=(wire.OFFER, 0, {"type": "offer", "sdp": "v=0\r\noffer"})))
+  monkeypatch.setattr(network, "read_control", AsyncMock(return_value=(wire.KIND.offer, 0, {"type": "offer", "sdp": "v=0\r\noffer"})))
   stream, track = factory()
   server = network.H264NetworkServer(config(), models(), lambda _sdp: (stream, track))
 
@@ -1163,11 +1166,11 @@ async def test_second_peer_cannot_replace_active_cluster_and_shutdown_cancels_ne
   r1, w1 = await asyncio.open_connection(*address)
   r2 = w2 = None
   try:
-    assert (await network.read_control(r1))[0] == wire.HELLO
+    assert (await network.read_control(r1))[0] == wire.KIND.hello
     owner = server.active
     r2, w2 = await asyncio.open_connection(*address)
     kind, _, error = await network.read_control(r2)
-    assert kind == wire.ERROR and error["error"] == "h264_cluster_busy"
+    assert kind == wire.KIND.error and error["error"] == "h264_cluster_busy"
     assert server.active is owner
     await server.close()
     assert await r1.read() == b"" and not server.clients
@@ -1191,10 +1194,10 @@ async def test_missing_webrtc_is_explicit(monkeypatch):
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
-    assert (await network.read_control(reader))[0] == wire.HELLO
-    await network.write_control(writer, wire.OFFER, {"type": "offer", "sdp": "v=0\r\noffer"})
+    assert (await network.read_control(reader))[0] == wire.KIND.hello
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
     kind, _, error = await network.read_control(reader)
-    assert kind == wire.ERROR and error["error"] == "ImportError"
+    assert kind == wire.KIND.error and error["error"] == "ImportError"
     assert await reader.read() == b""
   finally:
     writer.close()
@@ -1211,10 +1214,10 @@ async def test_receiver_dependency_error_is_preserved_in_c4_log(monkeypatch):
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
   try:
-    assert (await network.read_control(reader))[0] == wire.HELLO
-    await network.write_control(writer, wire.ERROR, {"error": "ImportError", "detail": "aiortc unavailable; run pi_update.sh"})
+    assert (await network.read_control(reader))[0] == wire.KIND.hello
+    await network.write_control(writer, wire.KIND.error, {"error": "ImportError", "detail": "aiortc unavailable; run pi_update.sh"})
     kind, _, error = await network.read_control(reader)
-    assert kind == wire.ERROR and "aiortc unavailable" in error["detail"]
+    assert kind == wire.KIND.error and "aiortc unavailable" in error["detail"]
     assert any("Pi H.264 unavailable: ImportError" in message and "pi_update.sh" in message for message in messages)
   finally:
     writer.close()
@@ -1621,7 +1624,7 @@ async def test_real_webrtc_h264_reaches_pi_decoder_with_independent_scene_contro
   def connect():
     sock = socket.create_connection(address, timeout=3)
     kind, _, size = wire.unpack_control_header(recv_exact(sock, 16))
-    assert kind == wire.HELLO
+    assert kind == wire.KIND.hello
     return sock, wire.decode_payload(recv_exact(sock, size))
 
   sock, hello = await asyncio.to_thread(connect)

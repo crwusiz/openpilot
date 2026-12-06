@@ -1,34 +1,51 @@
 """Portable rendering primitives shared by C4 and the standalone Pi bundle."""
 
+from types import SimpleNamespace
+
 try:
   from openpilot.selfdrive.color_support import ClusterColors as Colors, RGBColor, RGBAColor, colors_alpha
 except ImportError:
   from color_support import ClusterColors as Colors, RGBColor, RGBAColor, colors_alpha
 
 
-__all__ = ["Colors", "FirstOrderFilter", "RGBAColor", "RGBColor", "colors_alpha",
+__all__ = ["CALIBRATION", "IMAGE", "LAYOUT", "PARK_LAYOUT", "Colors", "FirstOrderFilter", "RGBAColor", "RGBColor", "colors_alpha",
            "park_layout", "park_segment_upload_button_bounds", "park_upload_button_bounds"]
+
+
+CALIBRATION = SimpleNamespace(default_camera_height_m=1.22)
+IMAGE = SimpleNamespace(camera_contrast=1.08, min_contrast=0.5, max_contrast=2.0)
+LAYOUT = SimpleNamespace(border_px=10, rows=3, side_columns=4)
+
+PARK_LAYOUT = SimpleNamespace(
+  width=1920,
+  height=480,
+  button_left=1434,
+  button_right=1808,
+  single_button_y=(321, 401),
+  paired_button_y=(313, 363),
+  segment_button_y=(373, 423),
+)
 
 
 def park_layout(size):
   width, height = size
-  scale = min(width / 1920, height / 480)
-  return scale, (width - 1920 * scale) / 2, (height - 480 * scale) / 2
+  scale = min(width / PARK_LAYOUT.width, height / PARK_LAYOUT.height)
+  return scale, (width - PARK_LAYOUT.width * scale) / 2, (height - PARK_LAYOUT.height * scale) / 2
 
 
 def _park_button_bounds(size, y_top, y_bottom):
   scale, left, top = park_layout(size)
-  return (round(left + 1434 * scale), round(top + y_top * scale),
-          round(left + 1808 * scale), round(top + y_bottom * scale))
+  return (round(left + PARK_LAYOUT.button_left * scale), round(top + y_top * scale),
+          round(left + PARK_LAYOUT.button_right * scale), round(top + y_bottom * scale))
 
 
 def park_upload_button_bounds(size, *, paired=False):
   """Inclusive edges in the unrotated logical frame."""
-  return _park_button_bounds(size, 313, 363) if paired else _park_button_bounds(size, 321, 401)
+  return _park_button_bounds(size, *(PARK_LAYOUT.paired_button_y if paired else PARK_LAYOUT.single_button_y))
 
 
 def park_segment_upload_button_bounds(size):
-  return _park_button_bounds(size, 373, 423)
+  return _park_button_bounds(size, *PARK_LAYOUT.segment_button_y)
 
 
 class FirstOrderFilter:

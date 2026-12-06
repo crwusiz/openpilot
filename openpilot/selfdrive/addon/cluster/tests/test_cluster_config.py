@@ -42,7 +42,7 @@ def test_transport_selection_is_preserved_with_egpu(monkeypatch, transport, size
   params.put.assert_not_called()
 
 
-@pytest.mark.parametrize("cluster_fps,expected", [(None, 20), ("30", 30), ("120", 60), ("0", 1)])
+@pytest.mark.parametrize("cluster_fps,expected", [(None, 20), ("30", 30), ("120", 60), ("0", 1), ("", 20), ("invalid", 20)])
 def test_network_fps_is_independent_of_the_main_ui(monkeypatch, cluster_fps, expected):
   monkeypatch.setenv("FPS", "60")
   monkeypatch.delenv("CLUSTER_FPS", raising=False)

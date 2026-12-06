@@ -13,7 +13,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display import pi_log_collector as c
 @pytest.fixture
 def remote_network():
   namespace = {"__name__": "network_journal_test"}
-  exec(collector.REMOTE_NETWORK_JOURNAL_SCRIPT, namespace)
+  exec(collector.REMOTE.network_journal_script, namespace)
   return SimpleNamespace(**namespace)
 
 
@@ -208,7 +208,7 @@ def test_optional_failures_and_event_flood_leave_the_receiver_query_last(remote_
   assert remote_network.main() == 0
   output = capsys.readouterr().out
   assert len(output.encode()) <= 16 * 1024 and "query_timeout_or_killed" in output
-  tokens = shlex.split(collector.REMOTE_SCRIPT)
-  assert tokens[-1] == collector.REMOTE_JOURNAL_SCRIPT
-  assert tokens.index(collector.REMOTE_UDP_SCRIPT) < tokens.index(collector.REMOTE_NETWORK_JOURNAL_SCRIPT) < len(tokens) - 1
+  tokens = shlex.split(collector.REMOTE.script)
+  assert tokens[-1] == collector.REMOTE.journal_script
+  assert tokens.index(collector.REMOTE.udp_script) < tokens.index(collector.REMOTE.network_journal_script) < len(tokens) - 1
 

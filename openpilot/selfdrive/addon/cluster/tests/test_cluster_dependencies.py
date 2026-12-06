@@ -34,6 +34,21 @@ def test_ready_mode_activates_without_installing_even_while_onroad(bootstrap):
   item.module.activate_groups.assert_called_once_with(("cluster-h264",))
 
 
+@pytest.mark.parametrize("stage", ["groups_ready", "activate_groups"])
+@pytest.mark.parametrize("change", [{"ClusterEnable": False}, {"ClusterDisplayTransport": None}])
+def test_selection_changed_during_probe_prevents_stale_backend_start(bootstrap, stage, change):
+  item = bootstrap
+  item.module.groups_ready.return_value = True
+  def change_selection(_groups):
+    item.values.update(change)
+    return True
+  getattr(item.module, stage).side_effect = change_selection
+  assert not item.module.ensure_cluster_dependencies(item.config)
+  item.module.prepare_groups.assert_not_called()
+  if stage == "groups_ready":
+    item.module.activate_groups.assert_not_called()
+
+
 def test_missing_mode_waits_onroad_and_stops_when_disabled(bootstrap):
   item = bootstrap
   assert not item.module.ensure_cluster_dependencies(item.config)

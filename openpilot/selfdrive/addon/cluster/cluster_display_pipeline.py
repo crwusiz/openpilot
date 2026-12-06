@@ -1,7 +1,15 @@
 import threading
 import time
+from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
+
+
+PIPELINE = SimpleNamespace(
+  reconnect_delay_s=1.0,
+  error_retry_s=0.5,
+  shutdown_timeout_s=3.0,
+)
 
 
 class ClusterDisplayPipeline:
@@ -32,6 +40,8 @@ class ClusterDisplayPipeline:
     with self._condition:
       if self.running:
         return
+      if self.encoder_thread is not None or self.sender_thread is not None:
+        raise RuntimeError("Close the previous display pipeline workers before restarting")
       self.running = True
       self._closing = False
       self._pending_frame = None
@@ -45,8 +55,14 @@ class ClusterDisplayPipeline:
       self.sender_thread = threading.Thread(
         target=self._sender_loop, name="cluster-display-sender", daemon=True,
       )
-      self.encoder_thread.start()
-      self.sender_thread.start()
+      try:
+        self.encoder_thread.start()
+        self.sender_thread.start()
+      except RuntimeError:
+        self.running = False
+        self._closing = True
+        self._condition.notify_all()
+        raise
     flog("Cluster display pipeline threads started.")
 
   def push(self, frame_image, created_at=None):
@@ -177,7 +193,7 @@ class ClusterDisplayPipeline:
         if not self.display.connected:
           success = self.display.open()
           if not success:
-            self._wait_for_reconnect(1.0)
+            self._wait_for_reconnect(PIPELINE.reconnect_delay_s)
             self._requeue_prepared_if_empty(prepared)
             continue
 
@@ -220,7 +236,7 @@ class ClusterDisplayPipeline:
         except Exception as close_error:
           flog(f"[CLUSTER_PIPELINE_ERROR] Display close exception: {type(close_error).__name__}: {close_error}")
           self.display.connected = False
-        self._wait_for_reconnect(0.5)
+        self._wait_for_reconnect(PIPELINE.error_retry_s)
       finally:
         with self._condition:
           self._sending = False
@@ -234,13 +250,14 @@ class ClusterDisplayPipeline:
       self._condition.notify_all()
 
     threads = [thread for thread in (self.encoder_thread, self.sender_thread) if thread is not None]
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + PIPELINE.shutdown_timeout_s
     for thread in threads:
-      thread.join(timeout=max(0.0, deadline - time.monotonic()))
+      if thread.is_alive():
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
     alive = [thread.name for thread in threads if thread.is_alive()]
     stopped = not alive
     if alive:
-      flog(f"[CLUSTER_PIPELINE_WARN] Pipeline threads did not stop within 3 seconds: {', '.join(alive)}")
+      flog(f"[CLUSTER_PIPELINE_WARN] Pipeline threads did not stop within {PIPELINE.shutdown_timeout_s:g} seconds: {', '.join(alive)}")
     else:
       self.encoder_thread = None
       self.sender_thread = None

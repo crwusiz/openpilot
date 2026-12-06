@@ -3,33 +3,36 @@ import os
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 if __package__:
   from . import navdy_confirmation as confirmation
-  from .navdy_protocol import NAVDY_UUID
+  from .navdy_protocol import WIRE
 else:
   import navdy_confirmation as confirmation
-  from navdy_protocol import NAVDY_UUID
+  from navdy_protocol import WIRE
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
-AGENT_PATH = "/org/openpilot/navdy_agent"
-AGENT = "org.bluez.Agent1"
-ADAPTER = "org.bluez.Adapter1"
-DEVICE = "org.bluez.Device1"
-PROPERTIES = "org.freedesktop.DBus.Properties"
-PAIRING_SECONDS = 180
+PAIRING = SimpleNamespace(
+  agent_path="/org/openpilot/navdy_agent",
+  agent="org.bluez.Agent1",
+  adapter="org.bluez.Adapter1",
+  device="org.bluez.Device1",
+  properties="org.freedesktop.DBus.Properties",
+  window_s=180,
+)
 
 
 def start_navdy_pairing(bus, owner, dbus, glib):
   bluez = bus.get_object(owner, "/org/bluez")
   manager = dbus.Interface(bluez, "org.bluez.AgentManager1")
   objects = dbus.Interface(bus.get_object(owner, "/"), "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
-  adapters = sorted(path for path, interfaces in objects.items() if ADAPTER in interfaces)
+  adapters = sorted(path for path, interfaces in objects.items() if PAIRING.adapter in interfaces)
   if not adapters:
     raise RuntimeError("No Bluetooth adapter found")
   adapter_path = adapters[0]
-  properties = dbus.Interface(bus.get_object(owner, adapter_path), PROPERTIES)
+  properties = dbus.Interface(bus.get_object(owner, adapter_path), PAIRING.properties)
   state_dir = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/cluster-navdy"))
   phone_file = state_dir / "phone"
   known_phone = ""
@@ -41,7 +44,7 @@ def start_navdy_pairing(bus, owner, dbus, glib):
 
   class NavdyAgent(dbus.service.Object):
     def __init__(self):
-      super().__init__(bus, AGENT_PATH)
+      super().__init__(bus, PAIRING.agent_path)
       self.previous = {}
       self.phone = known_phone
       self.pending = None
@@ -58,8 +61,8 @@ def start_navdy_pairing(bus, owner, dbus, glib):
     def authorize_connection(self, device):
       if not device.startswith(adapter_path + "/dev_"):
         raise Rejected("Device is on another adapter")
-      peer = dbus.Interface(bus.get_object(owner, device), PROPERTIES)
-      if not peer.Get(DEVICE, "Paired"):
+      peer = dbus.Interface(bus.get_object(owner, device), PAIRING.properties)
+      if not peer.Get(PAIRING.device, "Paired"):
         raise Rejected("Pair the phone with Navdy Display first")
 
     def remember(self, device):
@@ -72,14 +75,14 @@ def start_navdy_pairing(bus, owner, dbus, glib):
       self.close_window()
 
     def open_window(self):
-      self.previous = {key: properties.Get(ADAPTER, key) for key in
+      self.previous = {key: properties.Get(PAIRING.adapter, key) for key in
                        ("Pairable", "PairableTimeout", "Discoverable", "DiscoverableTimeout")}
-      properties.Set(ADAPTER, "PairableTimeout", dbus.UInt32(PAIRING_SECONDS))
-      properties.Set(ADAPTER, "DiscoverableTimeout", dbus.UInt32(PAIRING_SECONDS))
-      properties.Set(ADAPTER, "Pairable", dbus.Boolean(True))
-      properties.Set(ADAPTER, "Discoverable", dbus.Boolean(True))
-      glib.timeout_add_seconds(PAIRING_SECONDS, self.close_window)
-      LOG.info("Navdy Display is available for Bluetooth pairing for %d seconds", PAIRING_SECONDS)
+      properties.Set(PAIRING.adapter, "PairableTimeout", dbus.UInt32(PAIRING.window_s))
+      properties.Set(PAIRING.adapter, "DiscoverableTimeout", dbus.UInt32(PAIRING.window_s))
+      properties.Set(PAIRING.adapter, "Pairable", dbus.Boolean(True))
+      properties.Set(PAIRING.adapter, "Discoverable", dbus.Boolean(True))
+      glib.timeout_add_seconds(PAIRING.window_s, self.close_window)
+      LOG.info("Navdy Display is available for Bluetooth pairing for %d seconds", PAIRING.window_s)
 
     def close_window(self):
       self.finish_confirmation(False)
@@ -87,7 +90,7 @@ def start_navdy_pairing(bus, owner, dbus, glib):
         previous, self.previous = self.previous, {}
         for key, value in previous.items():
           with suppress(dbus.DBusException):
-            properties.Set(ADAPTER, key, value)
+            properties.Set(PAIRING.adapter, key, value)
         LOG.info("Navdy pairing window closed")
       return False
 
@@ -115,19 +118,19 @@ def start_navdy_pairing(bus, owner, dbus, glib):
     def close(self):
       self.close_window()
       with suppress(dbus.DBusException):
-        manager.UnregisterAgent(AGENT_PATH)
+        manager.UnregisterAgent(PAIRING.agent_path)
 
-    @dbus.service.method(AGENT, in_signature="", out_signature="", sender_keyword="sender")
+    @dbus.service.method(PAIRING.agent, in_signature="", out_signature="", sender_keyword="sender")
     def Release(self, sender):
       self.require_bluez(sender)
       self.close_window()
 
-    @dbus.service.method(AGENT, in_signature="o", out_signature="", sender_keyword="sender")
+    @dbus.service.method(PAIRING.agent, in_signature="o", out_signature="", sender_keyword="sender")
     def RequestAuthorization(self, device, sender):
       self.require_pairable(device, sender)
       raise Rejected("Pair using numeric comparison with the HDMI display")
 
-    @dbus.service.method(AGENT, in_signature="ou", out_signature="", sender_keyword="sender", async_callbacks=("reply", "error"))
+    @dbus.service.method(PAIRING.agent, in_signature="ou", out_signature="", sender_keyword="sender", async_callbacks=("reply", "error"))
     def RequestConfirmation(self, device, passkey, reply, error, sender):
       self.require_pairable(device, sender)
       if self.pending is not None:
@@ -139,26 +142,26 @@ def start_navdy_pairing(bus, owner, dbus, glib):
       self.pending = token, deadline, reply, error
       glib.timeout_add(250, self.poll_confirmation, token)
 
-    @dbus.service.method(AGENT, in_signature="os", out_signature="", sender_keyword="sender")
+    @dbus.service.method(PAIRING.agent, in_signature="os", out_signature="", sender_keyword="sender")
     def AuthorizeService(self, device, uuid, sender):
       self.require_bluez(sender)
-      if uuid.lower() != NAVDY_UUID:
+      if uuid.lower() != WIRE.uuid:
         raise Rejected("This agent only authorizes the Navdy service")
       self.authorize_connection(device)
 
-    @dbus.service.method(AGENT, in_signature="", out_signature="", sender_keyword="sender")
+    @dbus.service.method(PAIRING.agent, in_signature="", out_signature="", sender_keyword="sender")
     def Cancel(self, sender):
       self.require_bluez(sender)
       self.finish_confirmation(False)
 
   agent = NavdyAgent()
   confirmation.clear_pairing_prompt()
-  manager.RegisterAgent(AGENT_PATH, "DisplayYesNo")
+  manager.RegisterAgent(PAIRING.agent_path, "DisplayYesNo")
   try:
-    manager.RequestDefaultAgent(AGENT_PATH)
-    properties.Set(ADAPTER, "Powered", dbus.Boolean(True))
-    properties.Set(ADAPTER, "Alias", "Navdy Display")
-    if not objects.get(known_phone, {}).get(DEVICE, {}).get("Paired"):
+    manager.RequestDefaultAgent(PAIRING.agent_path)
+    properties.Set(PAIRING.adapter, "Powered", dbus.Boolean(True))
+    properties.Set(PAIRING.adapter, "Alias", "Navdy Display")
+    if not objects.get(known_phone, {}).get(PAIRING.device, {}).get("Paired"):
       agent.open_window()
   except dbus.DBusException:
     agent.close()

@@ -2,7 +2,6 @@
 import json
 import select
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -15,18 +14,97 @@ import math
 
 from collections import Counter, deque
 from threading import Thread
+from types import SimpleNamespace
+
 from openpilot.cereal import messaging
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.constants import UnitConverter
 from openpilot.common.logging_extra import queued_file_logging
 from openpilot.selfdrive.addon.navi_helpers import (
-  CAMERA_SOURCE_TIMEOUT, NAVI_SERVICE_MESSAGE, REAR_CAMERA_TYPES, CameraDistanceTracker,
+  CAMERA_SOURCE_TIMEOUT, NAVI_SERVICE_MESSAGE, REAR_CAMERA_TYPES, ROAD_EVENT, CameraDistanceTracker,
   camera_limit_active, camera_limit_distance, rear_camera_hold_active,
 )
 
-terminate_flag = threading.Event()
+DEBUG = SimpleNamespace(
+  log_path="/data/log/navi_debug.log",
+  udp_interval_s=5.0,
+  road_duplicate_interval_s=1.0,
+  event_interval_s=1.0,
+)
 
-LOG_FILE = "/data/log/navi_debug.log"
+UDP = SimpleNamespace(
+  broadcast_port=2899,
+  receive_port=3843,
+  car_state_port=3847,
+  listen_host="0.0.0.0",
+  car_state_host="127.0.0.1",
+  interface=b"wlan0",
+  buffer_size=2048,
+  timeout_s=6.0,
+  poll_timeout_s=1.0,
+  broadcast_interval_s=5.0,
+  address_refresh_cycles=10,
+)
+UDP.timeout_ns = int(UDP.timeout_s * 1e9)
+
+PACKET = SimpleNamespace(
+  data_fields=frozenset({"active", "road_limit", "traffic_signal"}),
+  road_int_fields=frozenset({
+    "road_limit_speed", "cam_type", "cam_limit_speed_left_dist", "cam_limit_speed",
+    "section_limit_speed", "section_left_dist", "section_avg_speed",
+  }),
+  road_bool_fields=frozenset({"is_highway", "section_adjust_speed"}),
+  traffic_bool_fields=frozenset({"isGreenLightOn", "isLeftLightOn", "isRedLightOn"}),
+  traffic_int_fields=frozenset({"greenLightRemainTime", "leftLightRemainTime", "redLightRemainTime", "distance"}),
+  int16_min=-32768,
+  int16_max=32767,
+  source_id_max=2**63 - 1,
+  float32_max=float(np.finfo(np.float32).max),
+  cam_speed_factor_max=10.0,
+)
+PACKET.road_fields = PACKET.road_int_fields | PACKET.road_bool_fields | {
+  "current_road_name", "cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age", "cam_distance_id", "section_left_time",
+}
+
+PUBLISH = SimpleNamespace(
+  rate_hz=10,
+  speed_window_samples=3,
+)
+
+CAMERA = SimpleNamespace(
+  section_start_types=(2, 86, 88),
+  speed_factor_min=1.0,
+  speed_factor_max=1.1,
+  highway_limits=(40, 120),
+  road_limits=(20, 100),
+  tight_zone_min_limit=10,
+  safe_time_s=8.0,
+  tight_safe_time_s=4.0,
+  approach_time_s=18.0,
+  tight_approach_time_s=10.0,
+  min_approach_distance_m=150.0,
+  tight_min_approach_distance_m=60.0,
+  closer_jump_time_s=6.0,
+  closer_jump_min_m=1.0,
+  farther_jump_time_s=3,
+  farther_jump_min_m=20.0,
+  decel_exponent=0.6,
+)
+
+SECTION = SimpleNamespace(
+  end_distance_m=10,
+  speed_error_gain=0.5,
+  adjustment_start_distance_m=500,
+  adjustment_gain_per_m=0.002,
+)
+
+STOCK_CAMERA = SimpleNamespace(
+  safe_time_s=8.0,
+  decel_mps2=1.2,
+  max_target_speed_clu=255.0,
+)
+
+terminate_flag = threading.Event()
 
 log = logging.getLogger("navi")
 log.setLevel(logging.DEBUG)
@@ -35,35 +113,8 @@ log.addHandler(logging.NullHandler())
 
 
 def navi_debug_logging():
-  return queued_file_logging(log, LOG_FILE, mode="a")
+  return queued_file_logging(log, DEBUG.log_path, mode="a")
 
-class Port:
-  BROADCAST_PORT = 2899
-  RECEIVE_PORT = 3843
-  CS_PORT = 3847
-
-
-NAVI_INT_FIELDS = frozenset({
-  "road_limit_speed",
-  "cam_type",
-  "cam_limit_speed_left_dist",
-  "cam_limit_speed",
-  "section_limit_speed",
-  "section_left_dist",
-  "section_avg_speed",
-})
-NAVI_BOOL_FIELDS = frozenset({"is_highway", "section_adjust_speed"})
-NAVI_ACTIVE_MIN = 0
-NAVI_ACTIVE_MAX = 32767
-NAVI_UDP_BUFFER_SIZE = 2048
-NAVI_UDP_TIMEOUT_S = 6.0
-NAVI_UDP_LOG_INTERVAL_S = 5.0
-NAVI_ROAD_LOG_DUPLICATE_S = 1.0
-NAVI_EVENT_LOG_INTERVAL_S = 1.0
-NAVI_UDP_FIELDS = frozenset({"active", "road_limit", "traffic_signal", "cmd", "echo", "echo_cmd"})
-NAVI_ROAD_LIMIT_FIELDS = NAVI_INT_FIELDS | NAVI_BOOL_FIELDS | frozenset({
-  "current_road_name", "cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age", "cam_distance_id", "section_left_time",
-})
 
 class NaviServer:
   def __init__(self, start_broadcast=True):
@@ -72,6 +123,7 @@ class NaviServer:
     self.active = 0
     self.last_updated = 0
     self.last_updated_active = 0
+    self.last_updated_traffic_signal = 0
     self.last_road_log_time = 0.0
     self.last_road_log_addr = None
     self.lock = threading.Lock()
@@ -91,8 +143,8 @@ class NaviServer:
       with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         ip = fcntl.ioctl(
           s.fileno(),
-          0x8919,
-          struct.pack('256s', b'wlan0')
+          0x8919,  # Linux SIOCGIFBRDADDR
+          struct.pack('256s', UDP.interface)
         )[20:24]
         return socket.inet_ntoa(ip)
     except Exception as e:
@@ -108,7 +160,7 @@ class NaviServer:
         # sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         while not terminate_flag.is_set():
           try:
-            if broadcast_address is None or frame % 10 == 0:
+            if broadcast_address is None or frame % UDP.address_refresh_cycles == 0:
               broadcast_address = self.get_broadcast_address()
 
             with self.lock:
@@ -119,12 +171,12 @@ class NaviServer:
               for i in range(1, 255):
                 ip_tuple = socket.inet_aton(broadcast_address)
                 new_ip = ip_tuple[:-1] + bytes([i])
-                address = (socket.inet_ntoa(new_ip), Port.BROADCAST_PORT)
+                address = (socket.inet_ntoa(new_ip), UDP.broadcast_port)
                 sock.sendto(msg, address)
           except Exception as e:
             log.debug(f"Error in broadcast loop: {e}")
 
-          time.sleep(5.)
+          time.sleep(UDP.broadcast_interval_s)
           frame += 1
       except Exception:
         log.exception("Broadcast thread exited with error")
@@ -134,7 +186,7 @@ class NaviServer:
       with self.lock:
         remote_addr = self.remote_addr
       if remote_addr:
-        sock.sendto(NAVI_SERVICE_MESSAGE, (remote_addr[0], Port.BROADCAST_PORT))
+        sock.sendto(NAVI_SERVICE_MESSAGE, (remote_addr[0], UDP.broadcast_port))
     except Exception as e:
       log.debug(f"Failed to send SDP: {e}")
 
@@ -146,28 +198,80 @@ class NaviServer:
     for key, value in road_limit.items():
       if value is None:
         return False
-      if key in NAVI_BOOL_FIELDS:
+      if key in PACKET.road_bool_fields:
         if not isinstance(value, bool):
           return False
       elif key == "current_road_name":
         if not isinstance(value, str):
           return False
+        try:
+          value.encode("utf-8")
+        except UnicodeEncodeError:
+          return False
       elif key in ("cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age"):
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-          return False
-        if value < 0 or (key == "cam_speed_factor" and value > 10.0):
-          return False
-        if value > float(np.finfo(np.float32).max):
+        maximum = PACKET.cam_speed_factor_max if key == "cam_speed_factor" else PACKET.float32_max
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
           return False
       elif key == "cam_distance_id":
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 2**63 - 1:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= PACKET.source_id_max:
           return False
-      elif key in NAVI_INT_FIELDS:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-          return False
-        if not -32768 <= value <= 32767:
+      elif key in PACKET.road_int_fields:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not PACKET.int16_min <= value <= PACKET.int16_max:
           return False
 
+    return True
+
+  @staticmethod
+  def _valid_traffic_signal(traffic):
+    if not isinstance(traffic, dict):
+      return False
+    for key, value in traffic.items():
+      if key in PACKET.traffic_bool_fields and not isinstance(value, bool):
+        return False
+      if key in PACKET.traffic_int_fields:
+        if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+            not PACKET.int16_min <= value <= PACKET.int16_max or value != int(value)):
+          return False
+    return True
+
+  def _last_contact(self):
+    # Some senders deliver road or signal data before the first heartbeat.
+    return self.last_updated_active or max(self.last_updated, self.last_updated_traffic_signal)
+
+  def _update_navigation(self, packet, remote_addr):
+    received_at = time.monotonic()
+    with self.lock:
+      if self.remote_addr is None or self.remote_addr[0] != remote_addr[0] or received_at - self._last_contact() > UDP.timeout_s:
+        self.last_camera_source_id = 0
+        self.source_generation += 1
+        self.active = 0
+        self.json_road_limit = None
+        self.json_traffic_signal = None
+        self.last_updated = self.last_updated_active = self.last_updated_traffic_signal = 0
+      source_id = packet.get('road_limit', {}).get('cam_distance_id', 0)
+      if source_id and source_id < self.last_camera_source_id:
+        log.debug(f"Ignoring reordered camera sample: {source_id} < {self.last_camera_source_id}")
+        return False
+      self.last_camera_source_id = max(source_id, self.last_camera_source_id)
+      self.remote_addr = remote_addr
+
+      if 'active' in packet:
+        self.active = int(packet['active'])
+        self.last_updated_active = received_at
+
+      if 'road_limit' in packet:
+        road_limit = packet['road_limit']
+        if (road_limit != self.json_road_limit or remote_addr != self.last_road_log_addr or
+            received_at - self.last_road_log_time >= DEBUG.road_duplicate_interval_s):
+          log.debug("[3843 RECV] %s", road_limit)
+          self.last_road_log_time = received_at
+          self.last_road_log_addr = remote_addr
+        self.json_road_limit = road_limit
+        self.last_updated = received_at
+
+      if 'traffic_signal' in packet:
+        self.json_traffic_signal = packet['traffic_signal']
+        self.last_updated_traffic_signal = received_at
     return True
 
   def udp_recv(self, sock):
@@ -176,86 +280,41 @@ class NaviServer:
     packet_size = 0
     json_obj = None
     try:
-      ready = select.select([sock], [], [], 1.)
+      ready = select.select([sock], [], [], UDP.poll_timeout_s)
       ret = bool(ready[0])
       if ret:
         result = "receive_error"
-        data, remote_addr = sock.recvfrom(NAVI_UDP_BUFFER_SIZE)
+        data, remote_addr = sock.recvfrom(UDP.buffer_size)
         packet_size = len(data)
         result = "invalid_json"
         json_obj = json.loads(data.decode())
         if not isinstance(json_obj, dict):
           result = "invalid_root"
-          raise ValueError("navi command must be a JSON object")
+          raise ValueError("navi packet must be a JSON object")
+        if PACKET.data_fields.isdisjoint(json_obj):
+          result = "unrecognized_packet"
+          return False
         if 'active' in json_obj:
           active = json_obj['active']
-          if isinstance(active, bool) or not isinstance(active, int) or not NAVI_ACTIVE_MIN <= active <= NAVI_ACTIVE_MAX:
+          if isinstance(active, bool) or not isinstance(active, int) or not 0 <= active <= PACKET.int16_max:
             result = "invalid_active"
-            raise ValueError(f"active must be an integer between {NAVI_ACTIVE_MIN} and {NAVI_ACTIVE_MAX}")
+            raise ValueError(f"active must be an integer between 0 and {PACKET.int16_max}")
         if 'road_limit' in json_obj:
           result = "invalid_road_limit"
           if not self._valid_road_limit(json_obj['road_limit']):
             raise ValueError("invalid road_limit payload")
+        if 'traffic_signal' in json_obj and not self._valid_traffic_signal(json_obj['traffic_signal']):
+          result = "invalid_traffic_signal"
+          raise ValueError("invalid traffic_signal payload")
 
         result = "processing_error"
-        with self.lock:
-          if (self.remote_addr is None or self.remote_addr[0] != remote_addr[0] or
-              time.monotonic() - self.last_updated_active > NAVI_UDP_TIMEOUT_S):
-            self.last_camera_source_id = 0
-            self.source_generation += 1
-          source_id = json_obj.get('road_limit', {}).get('cam_distance_id', 0)
-          if source_id and source_id < self.last_camera_source_id:
-            result = "reordered"
-            log.debug(f"Ignoring reordered camera sample: {source_id} < {self.last_camera_source_id}")
-            return False
-          self.last_camera_source_id = max(source_id, self.last_camera_source_id)
-          self.remote_addr = remote_addr
-
-        if 'cmd' in json_obj:
-          try:
-            subprocess.run(json_obj['cmd'], shell=True, timeout=5)
-            ret = False
-          except Exception as e:
-            log.debug(f"Command execution failed: {e}")
-
-        if 'echo' in json_obj:
-          try:
-            echo = json.dumps(json_obj["echo"])
-            sock.sendto(echo.encode(), (remote_addr[0], Port.BROADCAST_PORT))
-            ret = False
-          except Exception as e:
-            log.debug(f"Echo response failed: {e}")
-
-        if 'echo_cmd' in json_obj:
-          try:
-            result = subprocess.run(json_obj['echo_cmd'], shell=True, capture_output=True, text=True, timeout=5)
-            echo = json.dumps({"echo_cmd": json_obj['echo_cmd'], "result": result.stdout})
-            sock.sendto(echo.encode(), (remote_addr[0], Port.BROADCAST_PORT))
-            ret = False
-          except Exception as e:
-            log.debug(f"Echo cmd execution failed: {e}")
-
-        with self.lock:
-          if 'active' in json_obj:
-            self.active = int(json_obj['active'])
-            self.last_updated_active = time.monotonic()
-
-          if 'road_limit' in json_obj:
-            road_limit = json_obj['road_limit']
-            received_at = time.monotonic()
-            if (road_limit != self.json_road_limit or remote_addr != self.last_road_log_addr or
-                received_at - self.last_road_log_time >= NAVI_ROAD_LOG_DUPLICATE_S):
-              log.debug("[3843 RECV] %s", road_limit)
-              self.last_road_log_time = received_at
-              self.last_road_log_addr = remote_addr
-            self.json_road_limit = road_limit
-            self.last_updated = received_at
-
-          if 'traffic_signal' in json_obj:
-            self.json_traffic_signal = json_obj['traffic_signal']
+        if not self._update_navigation(json_obj, remote_addr):
+          result = "reordered"
+          return False
         result = "accepted"
 
     except Exception as e:
+      ret = False
       log.debug(f"Exception in udp_recv: {e}")
     finally:
       if result:
@@ -270,9 +329,9 @@ class NaviServer:
     with self.lock:
       counts = self._udp_log_counts
       # Count unexpected fields without recording their names or values.
-      counts["extra_root_fields"] += len(packet.keys() - NAVI_UDP_FIELDS)
-      counts["extra_road_fields"] += len(road_fields - NAVI_ROAD_LIMIT_FIELDS)
-      counts["at_buffer_limit"] += packet_size == NAVI_UDP_BUFFER_SIZE
+      counts["extra_root_fields"] += len(packet.keys() - PACKET.data_fields)
+      counts["extra_road_fields"] += len(road_fields - PACKET.road_fields)
+      counts["at_buffer_limit"] += packet_size == UDP.buffer_size
       if result == "accepted":
         counts["accepted"] += 1
         counts["heartbeat"] += "active" in packet
@@ -294,7 +353,7 @@ class NaviServer:
       rejected = self._udp_log_rejections
       if not (gap or link_restored or expiry_changed):
         relevant = connected or road_present or counts["accepted"] or rejected
-        if not relevant or now - self._udp_log_at < NAVI_UDP_LOG_INTERVAL_S:
+        if not relevant or now - self._udp_log_at < DEBUG.udp_interval_s:
           return
       event = "sample"
       if gap:
@@ -335,18 +394,21 @@ class NaviServer:
   def check(self):
     now = time.monotonic()
     with self.lock:
-      if now - self.last_updated > NAVI_UDP_TIMEOUT_S:
+      if now - self.last_updated > UDP.timeout_s:
         self.json_road_limit = None
+      if now - self.last_updated_traffic_signal > UDP.timeout_s:
         self.json_traffic_signal = None
 
-      if now - self.last_updated_active > NAVI_UDP_TIMEOUT_S:
+      if now - self._last_contact() > UDP.timeout_s:
+        self.json_road_limit = None
+        self.json_traffic_signal = None
         self.active = 0
         self.remote_addr = None
         self.last_camera_source_id = 0
 
   def get_limit_val(self, key, default=None):
     value = self.get_json_val(self.json_road_limit, key, default)
-    return int(value) if key in NAVI_INT_FIELDS and value is not None else value
+    return int(value) if key in PACKET.road_int_fields and value is not None else value
 
   def get_ts_val(self, key, default=None):
     return self.get_json_val(self.json_traffic_signal, key, default)
@@ -360,8 +422,8 @@ class NaviServer:
 def publish_thread(server):
   sm = messaging.SubMaster(['carState'])
   naviData = messaging.pub_sock('naviData')
-  rk = Ratekeeper(10, print_delay_threshold=None)
-  v_ego_q = deque(maxlen=3)
+  rk = Ratekeeper(PUBLISH.rate_hz, print_delay_threshold=None)
+  v_ego_q = deque(maxlen=PUBLISH.speed_window_samples)
   car_state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
   distance_tracker = CameraDistanceTracker()
@@ -413,11 +475,11 @@ def publish_thread(server):
 
       try:
         data_in_bytes = struct.pack('!f', current_v_ego)
-        car_state_sock.sendto(data_in_bytes, ('127.0.0.1', Port.CS_PORT))
+        car_state_sock.sendto(data_in_bytes, (UDP.car_state_host, UDP.car_state_port))
       except Exception as e:
         log.debug(f"Failed to send carState UDP: {e}")
 
-    v_ego = np.mean(v_ego_q) if len(v_ego_q) > 0 else 0.
+    v_ego = sum(v_ego_q) / len(v_ego_q) if v_ego_q else 0.
 
     t_since_last_update = max(now - last_updated, 0.0)
     if not connected or source_generation != last_source_generation:
@@ -427,8 +489,8 @@ def publish_thread(server):
       raw_camera_distance, navi.camType, navi.camLimitSpeed, navi.camRearHoldDist, source_age,
       navi.camDistanceId, last_updated, now, v_ego,
     )
-    navi.camDistanceAge = min(camera_age, np.finfo(np.float32).max)
-    navi.camLimitSpeedLeftDist = int(np.clip(camera_distance, -32768, 32767))
+    navi.camDistanceAge = min(camera_age, PACKET.float32_max)
+    navi.camLimitSpeedLeftDist = int(min(max(camera_distance, PACKET.int16_min), PACKET.int16_max))
     navi.camLimitSpeedLeftDistPrecise = camera_distance
     if not camera_valid:
       navi.camLimitSpeed = 0
@@ -458,7 +520,7 @@ def publish_thread(server):
 
 def main():
   try:
-    with open(LOG_FILE, "w") as f:
+    with open(DEBUG.log_path, "w") as f:
       f.write(f"=== Navi Session Started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
   except OSError:
     pass
@@ -469,7 +531,7 @@ def main():
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
       try:
-        sock.bind(('0.0.0.0', Port.RECEIVE_PORT))
+        sock.bind((UDP.listen_host, UDP.receive_port))
         sock.setblocking(True)
         while not terminate_flag.is_set():
           server.udp_recv(sock)
@@ -494,6 +556,7 @@ class SpeedLimiter:
     self.conv = UnitConverter()
 
     self._init_time = time.monotonic()
+    self._navi_expires_ns = 0
     self._first_navidata_logged = False
     self._last_reset_log_msg = None
     self._last_log_time = {}
@@ -508,17 +571,29 @@ class SpeedLimiter:
   def recv(self):
     try:
       dat = messaging.recv_one_or_none(self.sock)
-      if dat is not None:
-        was_active = self.naviData is not None and self.naviData.active > 0
-        self.naviData = dat.naviData
-        is_active = self.naviData.active > 0
-        if was_active and not is_active:
-          self._reset_navigation_state()
-        if not self._first_navidata_logged:
-          log.info(f"first naviData received ({time.monotonic() - self._init_time:.1f}s after SpeedLimiter init)")
-          self._first_navidata_logged = True
     except Exception as e:
       log.debug(f"Messaging receive error: {e}")
+      dat = None
+
+    now_ns = time.monotonic_ns()
+    expired = now_ns > self._navi_expires_ns
+    if dat is not None and (not dat.valid or not 0 <= now_ns - dat.logMonoTime <= UDP.timeout_ns):
+      dat = None
+      expired = True
+    if self.naviData is not None and expired:
+      self.naviData = None
+      self._reset_navigation_state()
+    if dat is None:
+      return
+
+    was_active = self.naviData is not None and self.naviData.active > 0
+    self._navi_expires_ns = dat.logMonoTime + UDP.timeout_ns
+    self.naviData = dat.naviData
+    if was_active and self.naviData.active <= 0:
+      self._reset_navigation_state()
+    if not self._first_navidata_logged:
+      log.info(f"first naviData received ({time.monotonic() - self._init_time:.1f}s after SpeedLimiter init)")
+      self._first_navidata_logged = True
 
   def get_active(self):
     if self.naviData is not None:
@@ -569,11 +644,11 @@ class SpeedLimiter:
       log.debug(msg)
       self._last_reset_log_msg = msg
 
-  def _log_throttled(self, key, msg, *, force=False):
+  def _log_throttled(self, key, msg, *args, force=False):
     now = time.monotonic()
     last = self._last_log_time.get(key)
-    if force or last is None or now - last >= NAVI_EVENT_LOG_INTERVAL_S:
-      log.debug(msg)
+    if force or last is None or now - last >= DEBUG.event_interval_s:
+      log.debug(msg, *args)
       self._last_log_time[key] = now
 
   def get_max_speed(self, cluster_speed_clu):
@@ -594,17 +669,16 @@ class SpeedLimiter:
       section_left_dist = navi_data.sectionLeftDist
       section_avg_speed = navi_data.sectionAvgSpeed
       section_adjust_speed = navi_data.sectionAdjustSpeed
-      cam_speed_factor = np.clip(navi_data.camSpeedFactor, 1.0, 1.1)
+      cam_speed_factor = min(max(navi_data.camSpeedFactor, CAMERA.speed_factor_min), CAMERA.speed_factor_max)
 
-      min_limit = 40 if is_highway else 20
-      max_limit = 120 if is_highway else 100
+      min_limit, max_limit = CAMERA.highway_limits if is_highway else CAMERA.road_limits
 
-      is_school_zone_start = (cam_type == 20)
-      is_school_zone_end = (cam_type == 21)
-      is_speed_bump = (cam_type == 22)
+      is_school_zone_start = (cam_type == ROAD_EVENT.school_zone_start)
+      is_school_zone_end = (cam_type == ROAD_EVENT.school_zone_end)
+      is_speed_bump = (cam_type == ROAD_EVENT.speed_bump)
 
       if is_speed_bump or is_school_zone_start:
-        min_limit = 10
+        min_limit = CAMERA.tight_zone_min_limit
 
       has_camera_limit = camera_limit_active(navi_data)
       was_in_school_zone = self.get_in_school_zone()
@@ -634,16 +708,16 @@ class SpeedLimiter:
           current_road_name = self.last_road_name
 
       if is_speed_bump:
-        self._log_throttled("bump_event", f"speed bump event: cam_limit_speed={cam_limit_speed}, dist={cam_limit_speed_left_dist}")
+        self._log_throttled("bump_event", "speed bump event: cam_limit_speed=%s, dist=%s", cam_limit_speed, cam_limit_speed_left_dist)
 
       if is_school_zone_start:
-        self._log_throttled("school_zone_event", f"school zone start event: cam_limit_speed={cam_limit_speed}, dist={cam_limit_speed_left_dist}")
+        self._log_throttled("school_zone_event", "school zone start event: cam_limit_speed=%s, dist=%s", cam_limit_speed, cam_limit_speed_left_dist)
 
       if cam_type in REAR_CAMERA_TYPES:
         self._log_throttled(
           "rear_camera_event",
-          f"rear camera event: cam_type={cam_type} ({REAR_CAMERA_TYPES[cam_type]}), " +
-          f"cam_limit_speed={cam_limit_speed}, dist={cam_limit_speed_left_dist}"
+          "rear camera event: cam_type=%s (%s), cam_limit_speed=%s, dist=%s",
+          cam_type, REAR_CAMERA_TYPES[cam_type], cam_limit_speed, cam_limit_speed_left_dist,
         )
 
       if has_camera_limit:
@@ -651,23 +725,22 @@ class SpeedLimiter:
         cluster_speed_ms = self.conv.clu_to_ms(cluster_speed_clu)
 
         tight_zone = is_speed_bump or is_school_zone_start
-        safe_dist = cluster_speed_ms * 4. if tight_zone else cluster_speed_ms * 8.
-
-        min_starting_dist_tight = 60.
-        min_starting_dist_normal = 150.
-        starting_dist = max(cluster_speed_ms * 10., min_starting_dist_tight) if tight_zone \
-                        else max(cluster_speed_ms * 18., min_starting_dist_normal)
+        safe_time = CAMERA.tight_safe_time_s if tight_zone else CAMERA.safe_time_s
+        approach_time = CAMERA.tight_approach_time_s if tight_zone else CAMERA.approach_time_s
+        min_approach_distance = CAMERA.tight_min_approach_distance_m if tight_zone else CAMERA.min_approach_distance_m
+        safe_dist = cluster_speed_ms * safe_time
+        starting_dist = max(cluster_speed_ms * approach_time, min_approach_distance)
 
         # Legacy camera distance is published in whole metres; its rounding
         # must not restart the approach when the speed-based threshold is tiny.
-        closer_jump_threshold = max(cluster_speed_ms * 6., 1.)
+        closer_jump_threshold = max(cluster_speed_ms * CAMERA.closer_jump_time_s, CAMERA.closer_jump_min_m)
         if self.cam_decel and self.last_limit_speed_left_dist > 0 and \
            not rear_camera_hold_active(navi_data) and cam_limit_speed_left_dist < (self.last_limit_speed_left_dist - closer_jump_threshold):
           self._log_reset(f"decel reset (dist jumped closer): cam_type={cam_type} {self.last_limit_speed_left_dist:.0f}m -> {cam_limit_speed_left_dist:.0f}m")
           self.cam_decel = False
 
-        elif self.cam_decel and \
-             cam_limit_speed_left_dist > (self.last_limit_speed_left_dist + max(cluster_speed_ms * 3, 20.)):
+        elif (self.cam_decel and cam_limit_speed_left_dist >
+              self.last_limit_speed_left_dist + max(cluster_speed_ms * CAMERA.farther_jump_time_s, CAMERA.farther_jump_min_m)):
           self._log_reset(
             f"decel reset (new distinct event, dist jumped farther): cam_type={cam_type} " +
             f"{self.last_limit_speed_left_dist:.0f}m -> {cam_limit_speed_left_dist:.0f}m"
@@ -681,8 +754,8 @@ class SpeedLimiter:
         if tight_zone and not (min_limit <= cam_limit_speed <= max_limit and (self.cam_decel or cam_limit_speed_left_dist < starting_dist)):
           self._log_throttled(
             "gate_rejected",
-            f"bump/school gate REJECTED: cam_limit_speed={cam_limit_speed} (min={min_limit},max={max_limit}), " +
-            f"dist={cam_limit_speed_left_dist}, starting_dist={starting_dist:.1f}, decel={self.cam_decel}"
+            "bump/school gate REJECTED: cam_limit_speed=%s (min=%s,max=%s), dist=%s, starting_dist=%.1f, decel=%s",
+            cam_limit_speed, min_limit, max_limit, cam_limit_speed_left_dist, starting_dist, self.cam_decel,
           )
 
         self.last_limit_speed_left_dist = cam_limit_speed_left_dist
@@ -703,15 +776,15 @@ class SpeedLimiter:
 
           decel_rate_factor = 0
           if remain_decel_dist > 0. and total_decel_dist > 0. and diff_speed > 0. and \
-             (section_left_dist is None or section_left_dist < 10 or cam_type in (2, 86, 88)):
-            decel_rate_factor = (remain_decel_dist / total_decel_dist) ** 0.6
+             (section_left_dist is None or section_left_dist < SECTION.end_distance_m or cam_type in CAMERA.section_start_types):
+            decel_rate_factor = (remain_decel_dist / total_decel_dist) ** CAMERA.decel_exponent
 
           target_speed = cam_limit_speed * cam_speed_factor + int(decel_rate_factor * diff_speed)
 
           self._log_throttled(
             "target_speed",
-            f"cam_type={cam_type} target_speed={target_speed:.1f}, is_limit_zone={is_limit_zone}, " +
-            f"dist={cam_limit_speed_left_dist}, starting_dist={starting_dist:.1f}",
+            "cam_type=%s target_speed=%.1f, is_limit_zone=%s, dist=%s, starting_dist=%.1f",
+            cam_type, target_speed, is_limit_zone, cam_limit_speed_left_dist, starting_dist,
             force=is_limit_zone,
           )
 
@@ -729,8 +802,8 @@ class SpeedLimiter:
 
           speed_diff = 0
           if section_adjust_speed is not None and section_adjust_speed:
-            speed_diff = (section_limit_speed - section_avg_speed) / 2.
-            speed_diff *= np.interp(section_left_dist, [500, 1000], [0., 1.])
+            speed_diff = (section_limit_speed - section_avg_speed) * SECTION.speed_error_gain
+            speed_diff *= min(max((section_left_dist - SECTION.adjustment_start_distance_m) * SECTION.adjustment_gain_per_m, 0.), 1.)
 
           target_speed = section_limit_speed * cam_speed_factor + speed_diff
 
@@ -754,7 +827,7 @@ class SpeedLimiter:
       self.stock_decel = False
       return 0, False
 
-    safe_dist = cluster_speed_ms * 8.
+    safe_dist = cluster_speed_ms * STOCK_CAMERA.safe_time_s
     decel_dist = speed_limit_distance - safe_dist
 
     is_limit_zone = not self.stock_decel
@@ -762,17 +835,16 @@ class SpeedLimiter:
       if not self.stock_decel:
         self.stock_decel = True
 
-    safe_decel_rate = 1.2
     # v_i^2 = v_f^2 + 2ad (physics formula)
-    temp = speed_limit_ms**2 + 2 * safe_decel_rate * decel_dist
+    temp = speed_limit_ms**2 + 2 * STOCK_CAMERA.decel_mps2 * decel_dist
 
     if temp < 0:
       speed_ms = speed_limit_ms
     else:
-      speed_ms = np.sqrt(temp)
+      speed_ms = math.sqrt(temp)
 
     calculated_speed = self.conv.ms_to_clu(speed_ms)
-    target_speed = max(speed_limit, min(255., calculated_speed))
+    target_speed = max(speed_limit, min(STOCK_CAMERA.max_target_speed_clu, calculated_speed))
 
     return target_speed, is_limit_zone
 

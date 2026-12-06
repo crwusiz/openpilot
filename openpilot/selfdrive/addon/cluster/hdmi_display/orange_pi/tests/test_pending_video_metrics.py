@@ -121,7 +121,7 @@ def test_two_rgb_updates_before_gpu_deadline_count_one_owner_pending_replacement
   assert received == 3 and pictures == [1, 3] and not waiting
   assert receiver.pending_replacements == 1
   assert receiver.catchup_times[0] is None
-  assert receiver.catchup_times[1] == pytest.approx(1.0 + 1 / h264_receiver.GPU_BURST_FPS)
+  assert receiver.catchup_times[1] == pytest.approx(1.0 + 1 / h264_receiver.PRESENTATION.gpu_burst_fps)
   assert receiver.catchup_times[2:4] == [float("inf"), float("inf")]
 
 

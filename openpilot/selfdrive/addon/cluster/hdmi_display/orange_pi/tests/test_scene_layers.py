@@ -9,7 +9,7 @@ import pytest
 from PIL import Image
 
 from openpilot.selfdrive.addon.cluster.cluster_renderer import (
-  TEXT_CACHE_MAX_BYTES, TEXT_CACHE_MAX_ENTRIES, ClusterRenderer, ColorBlendWorkspace, TextGlyph,
+  CACHE, ClusterRenderer, ColorBlendWorkspace, TextGlyph,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
@@ -166,8 +166,8 @@ def test_hud_preparation_keeps_inputs_filters_and_publication_empty():
     camera = np.s_[renderer.camera_y:renderer.camera_y + renderer.camera_h,
                    renderer.camera_x:renderer.camera_x + renderer.camera_w]
     assert not np.any(renderer._overlay_camera_base[camera])
-    assert 0 < len(renderer._text_cache) <= TEXT_CACHE_MAX_ENTRIES
-    assert 0 < renderer._text_cache_bytes <= TEXT_CACHE_MAX_BYTES
+    assert 0 < len(renderer._text_cache) <= CACHE.text_entries
+    assert 0 < renderer._text_cache_bytes <= CACHE.text_bytes
     assert renderer._text_cache_bytes == sum(glyph.byte_size for glyph in renderer._text_cache.values())
   finally:
     scene.close()
@@ -285,7 +285,7 @@ def test_hud_cache_preserves_blinker_animation_and_resets_after_turn_off(monkeyp
     scene.update(active)
     first = scene.render_layers()
     original = first.overlay.tobytes()
-    now[0] += cluster_renderer.BLINKER_SEQUENCE_MS * 0.6 / 1000
+    now[0] += cluster_renderer.BLINKER.sequence_ms * 0.6 / 1000
     animated = scene.render_layers()
     assert animated.overlay is not first.overlay and animated.overlay.tobytes() != original
     assert first.overlay.tobytes() == original

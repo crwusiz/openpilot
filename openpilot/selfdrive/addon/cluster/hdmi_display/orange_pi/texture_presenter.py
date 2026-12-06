@@ -4,9 +4,17 @@ import math
 from pathlib import Path
 import threading
 import time
+from types import SimpleNamespace
 
 
-ARGB_MASKS = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+SDL = SimpleNamespace(
+  argb_masks=(0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000),
+  texture_access_streaming=1,
+  scale_mode_linear=1,
+  blend_factor_one=2,
+  blend_factor_one_minus_src_alpha=6,
+  blend_operation_add=1,
+)
 LOG = logging.getLogger("cluster_receiver.hdmi")
 
 
@@ -62,7 +70,8 @@ class _LayerTextures:
     self.sources = {}
     # Premultiplied path RGB already includes alpha. Applying straight alpha
     # here would darken its edges and make overlapping paths too faint.
-    self._premultiplied_blend = library.SDL_ComposeCustomBlendMode(2, 6, 1, 2, 6, 1)
+    blend = (SDL.blend_factor_one, SDL.blend_factor_one_minus_src_alpha, SDL.blend_operation_add)
+    self._premultiplied_blend = library.SDL_ComposeCustomBlendMode(*blend, *blend)
     self._vertices = (_Vertex * 4)()
     self._triangles = ((ctypes.c_int * 3)(0, 1, 2), (ctypes.c_int * 3)(0, 2, 3))
 
@@ -90,12 +99,16 @@ class _LayerTextures:
       pixel_format = self.sdl.SDL_MasksToPixelFormatEnum(*format_key)
       if not pixel_format:
         raise RuntimeError("SDL does not support the camera/overlay pixel format")
-      texture = self.sdl.SDL_CreateTexture(self.renderer, pixel_format, 1, *size)  # SDL_TEXTUREACCESS_STREAMING
+      texture = self.sdl.SDL_CreateTexture(self.renderer, pixel_format, SDL.texture_access_streaming, *size)
       if not texture:
         self._check(-1)
+      try:
+        self._check(self.sdl.SDL_SetTextureBlendMode(texture, blend))
+        self._check(self.sdl.SDL_SetTextureScaleMode(texture, SDL.scale_mode_linear))
+      except BaseException:
+        self.sdl.SDL_DestroyTexture(texture)
+        raise
       self.textures[name] = key, texture
-      self._check(self.sdl.SDL_SetTextureBlendMode(texture, blend))
-      self._check(self.sdl.SDL_SetTextureScaleMode(texture, 1))  # SDL_ScaleModeLinear
       if name == "camera":
         LOG.info("[CLUSTER_HDMI_CAMERA_UPLOAD] source_depth=%d | pixel_format=%d | size=%dx%d | packed_32=%d",
                  format_key[0], pixel_format, *size, int(format_key[0] == 32))
@@ -269,7 +282,7 @@ class TexturePresenter:
         # Match the texture's explicit ARGB8888 format. pygame Texture.update
         # otherwise allocates/converts an entire RGB24 Surface every frame.
         # Keep one conversion destination and upload it without that allocation.
-        self._upload_surface = self.pygame.Surface(size, depth=32, masks=ARGB_MASKS)
+        self._upload_surface = self.pygame.Surface(size, depth=32, masks=SDL.argb_masks)
         self._upload_surface.set_alpha(None)
         depth = getattr(frame, "get_bitsize", lambda: "n/a")()
         LOG.info("[CLUSTER_HDMI_UPLOAD] source_depth=%s | texture_depth=32 | staging=reused_argb8888 | size=%sx%s",

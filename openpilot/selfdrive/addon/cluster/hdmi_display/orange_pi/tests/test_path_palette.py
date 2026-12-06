@@ -3,13 +3,14 @@ from unittest.mock import Mock
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.addon.cluster.cluster_renderer import ClusterRenderer, ColorBlendWorkspace, LeadVehicle, StopPoint, STOCK_PATH_GRADIENT
+from openpilot.selfdrive.color_support import STOCK_PATH_COLORS
+from openpilot.selfdrive.addon.cluster.cluster_renderer import ClusterRenderer, ColorBlendWorkspace, LeadVehicle, StopPoint
 from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer, _gradient_palette
 
 
 PALETTES = [
-  (STOCK_PATH_GRADIENT, [0.0, 0.5, 1.0]),
+  (STOCK_PATH_COLORS, [0.0, 0.5, 1.0]),
   (Colors.STEERING_PRESSED, [0.0, 0.5, 1.0]),
   ([(231, 7, 83, 0), (11, 193, 247, 255), (93, 19, 117, 37), (255, 233, 1, 189)], [0, 0.17, 0.61, 1]),
 ]

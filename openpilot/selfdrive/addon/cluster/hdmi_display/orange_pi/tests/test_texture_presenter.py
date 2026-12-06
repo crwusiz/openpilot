@@ -717,6 +717,30 @@ def test_failed_native_upload_does_not_cache_the_failed_source(raster_pygame, mo
     presenter.close()
 
 
+@pytest.mark.parametrize("setting", ["SDL_SetTextureBlendMode", "SDL_SetTextureScaleMode"])
+def test_failed_texture_setup_is_retried(raster_pygame, monkeypatch, setting):
+  pygame, video = raster_pygame
+  presenter = TexturePresenter(pygame, size=(8, 4), fullscreen=False, accelerated=False, vsync=False, hidden=True, video_module=video)
+  try:
+    assert presenter.can_present_layers
+    layers = presenter._layers
+    native_setting = getattr(layers.sdl, setting)
+    configure = Mock(return_value=-1)
+    destroy = Mock(wraps=layers.sdl.SDL_DestroyTexture)
+    monkeypatch.setattr(layers.sdl, setting, configure)
+    monkeypatch.setattr(layers.sdl, "SDL_DestroyTexture", destroy)
+    surface = pygame.Surface((8, 4), depth=24)
+    with pytest.raises(RuntimeError):
+      layers.upload("camera", surface)
+    destroy.assert_called_once()
+    assert "camera" not in layers.textures
+    configure.side_effect = native_setting
+    assert layers.upload("camera", surface) > 0
+    assert configure.call_count == 2
+  finally:
+    presenter.close()
+
+
 @pytest.mark.parametrize("rotation", [0, 90])
 def test_immutable_overlay_cache_keeps_alpha_rotation_and_new_hud_pixels(accelerated_pygame, monkeypatch, rotation):
   import numpy as np

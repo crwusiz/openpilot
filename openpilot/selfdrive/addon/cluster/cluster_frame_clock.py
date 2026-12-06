@@ -1,11 +1,17 @@
+import math
 import time
+
+from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY
 
 
 class ClusterFrameClock:
   """A display deadline independent of the 20 Hz camera, with no catch-up bursts."""
 
   def __init__(self, fps, clock=time.monotonic, sleep=time.sleep):
-    self.interval = 1.0 / max(float(fps), 1.0)
+    fps = float(fps)
+    if not math.isfinite(fps):
+      raise ValueError("Cluster display FPS must be finite")
+    self.interval = 1.0 / max(fps, DISPLAY.min_fps)
     self.clock = clock
     self.sleep = sleep
     self.next_frame = self.clock()

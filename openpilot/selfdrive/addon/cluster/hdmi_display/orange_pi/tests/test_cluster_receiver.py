@@ -13,7 +13,7 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import control_socket, cluster_receiver, hdmi_display
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import ReceiveStats, ReceiveTimeout, recv_exact as pi_recv_exact
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import HELLO, pack_control
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import KIND, pack_control
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_display import HdmiDisplay
 
 
@@ -194,7 +194,7 @@ def _scheduled_receive_socket(monkeypatch, packets):
 
 @pytest.mark.parametrize("fragment_header", [False, True])
 def test_h264_handshake_has_a_separate_bounded_budget_after_idle(monkeypatch, fragment_header):
-  packet = pack_control(HELLO, {"codec": "h264", "transport": "webrtc"})
+  packet = pack_control(KIND.hello, {"codec": "h264", "transport": "webrtc"})
   header, payload = packet[:16], packet[16:]
   packets = ([(1.9, header[:3]), (2.2, header[3:]), (2.4, payload)] if fragment_header
              else [(1.9, header), (2.1, payload)])
@@ -213,7 +213,7 @@ def test_record_comma_address_for_navdy_after_valid_control_handshake(monkeypatc
   monkeypatch.setattr(cluster_receiver, "receive_h264_session", lambda *_args: 1)
   hello = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 480, "fps": 20}
   for address, payload in (("192.168.0.2", hello), ("192.168.0.3", {"codec": "unexpected"}), ("192.168.0.4", hello)):
-    sock, _now = _scheduled_receive_socket(monkeypatch, [(0.1, pack_control(HELLO, payload))])
+    sock, _now = _scheduled_receive_socket(monkeypatch, [(0.1, pack_control(KIND.hello, payload))])
     sock.getpeername = lambda ip=address: (ip, 9200)
     assert cluster_receiver.receive_frames(sock, FakeDisplay(), max_frames=1) == 1
     expected = "192.168.0.2" if address == "192.168.0.3" else address
@@ -222,8 +222,8 @@ def test_record_comma_address_for_navdy_after_valid_control_handshake(monkeypatc
 
 @pytest.mark.parametrize("phase,packets,received,expected", [
   ("idle_header", [], 0, 16),
-  ("partial_header", [(0.1, pack_control(HELLO, {})[:3])], 3, 16),
-  ("partial_h264_hello", [(0.1, pack_control(HELLO, {})[:16]), (0.7, b"{"), (2.2, b"}")], 1, 2),
+  ("partial_header", [(0.1, pack_control(KIND.hello, {})[:3])], 3, 16),
+  ("partial_h264_hello", [(0.1, pack_control(KIND.hello, {})[:16]), (0.7, b"{"), (2.2, b"}")], 1, 2),
 ])
 def test_h264_handshake_progress_never_extends_a_partial_message(monkeypatch, phase, packets, received, expected):
   sock, now = _scheduled_receive_socket(monkeypatch, packets)
@@ -235,10 +235,10 @@ def test_h264_handshake_progress_never_extends_a_partial_message(monkeypatch, ph
 
 
 def test_unknown_wire_protocol_never_starts_a_video_session(monkeypatch):
-  header = b"NONE" + pack_control(HELLO, {})[4:16]
+  header = b"NONE" + pack_control(KIND.hello, {})[4:16]
   sock, _now = _scheduled_receive_socket(monkeypatch, [(0.1, header)])
   monkeypatch.setattr(cluster_receiver, "receive_h264_session", lambda *_args: pytest.fail("unsupported protocol"))
-  with pytest.raises(ValueError, match="Unsupported H.264 cluster protocol"):
+  with pytest.raises(ValueError, match=r"Unsupported H\.264 cluster protocol"):
     cluster_receiver.receive_frames(sock, FakeDisplay(), frame_timeout=2.0)
 
 
@@ -313,7 +313,7 @@ def test_first_header_read_returning_late_cannot_renew_the_idle_deadline(monkeyp
   class LateReadSocket:
     def recv_into(self, view):
       now[0] = 2.01
-      view[:] = pack_control(HELLO, {})[:16]
+      view[:] = pack_control(KIND.hello, {})[:16]
       return len(view)
 
   monkeypatch.setattr(control_socket, "time", SimpleNamespace(monotonic=lambda: now[0]))
@@ -460,7 +460,7 @@ def test_discovery_gives_only_a_same_subnet_cached_peer_a_longer_probe(monkeypat
   assert winner is (sock if preferred else None)
   expected = [(f"192.168.1.{i}", 0.12, False) for i in range(2, 7)]
   if preferred:
-    expected[-1] = (cached_address, cluster_receiver.KNOWN_CONNECT_TIMEOUT, True)
+    expected[-1] = (cached_address, cluster_receiver.DISCOVERY.known_host_timeout_s, True)
   assert sorted(attempts) == expected
 
 
@@ -529,7 +529,7 @@ def test_cancellable_probe_connects_and_returns_a_bounded_socket():
     stop = threading.Event()
     with cluster_receiver._probe(address, port, 1.0, stop, cancellable=True) as sock:
       assert sock.getpeername() == (address, port)
-      assert sock.gettimeout() == cluster_receiver.FRAME_TIMEOUT_SECONDS
+      assert sock.gettimeout() == cluster_receiver.NETWORK.frame_timeout_s
 
 
 def test_known_c4_allows_handshake_longer_than_subnet_scan_timeout(monkeypatch):
@@ -543,8 +543,8 @@ def test_known_c4_allows_handshake_longer_than_subnet_scan_timeout(monkeypatch):
 
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
   assert cluster_receiver.connect_known_c4("192.168.77.40", 9200, lambda: polls.append(True)) is sock
-  assert attempts == [("192.168.77.40", 9200, cluster_receiver.KNOWN_CONNECT_TIMEOUT)]
-  assert cluster_receiver.DEFAULT_SCAN_TIMEOUT < 0.3 and polls
+  assert attempts == [("192.168.77.40", 9200, cluster_receiver.DISCOVERY.known_host_timeout_s)]
+  assert cluster_receiver.DISCOVERY.scan_timeout_s < 0.3 and polls
 
 
 def test_known_c4_retries_transient_refusal_and_pumps_events_between_attempts(monkeypatch):
@@ -561,7 +561,7 @@ def test_known_c4_retries_transient_refusal_and_pumps_events_between_attempts(mo
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
   assert cluster_receiver.connect_known_c4("192.168.77.40", 9200, lambda: polls.append(now[0])) is sock
   assert len(attempts) == 2 and all(attempt[2] == 1.0 for attempt in attempts)
-  assert now[0] == pytest.approx(cluster_receiver.KNOWN_CONNECT_RETRY_DELAY)
+  assert now[0] == pytest.approx(cluster_receiver.DISCOVERY.known_host_retry_s)
   assert len(polls) >= 3
 
 
@@ -579,7 +579,7 @@ def test_known_c4_failed_handshakes_share_a_bounded_total_budget(monkeypatch):
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
   assert cluster_receiver.connect_known_c4("192.168.77.40", 9200) is None
   assert timeouts == pytest.approx([1.0, 0.85])
-  assert now[0] == pytest.approx(cluster_receiver.KNOWN_CONNECT_BUDGET)
+  assert now[0] == pytest.approx(cluster_receiver.DISCOVERY.known_host_budget_s)
 
 
 def test_known_c4_closes_a_connection_returned_after_total_budget(monkeypatch):
@@ -587,7 +587,7 @@ def test_known_c4_closes_a_connection_returned_after_total_budget(monkeypatch):
   monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
 
   def probe(*_args):
-    now[0] = cluster_receiver.KNOWN_CONNECT_BUDGET + 0.01
+    now[0] = cluster_receiver.DISCOVERY.known_host_budget_s + 0.01
     return SimpleNamespace(close=lambda: closed.append(True))
 
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
@@ -777,7 +777,7 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   def probe(address, *_args):
     events.append(("probe", address))
     assert address == "192.168.77.40"
-    if outage == "during_probe" and events.count(("probe", address)) <= cluster_receiver.KNOWN_CONNECT_ATTEMPTS:
+    if outage == "during_probe" and events.count(("probe", address)) <= cluster_receiver.DISCOVERY.known_host_attempts:
       return None
     return Connection(address) if cached_available else None
 
@@ -797,9 +797,9 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   if connection_duration < args.reconnect_delay:
     expected.append(("retry", args.reconnect_delay))
   if outage == "during_probe":
-    expected += [("probe", "192.168.77.40")] * cluster_receiver.KNOWN_CONNECT_ATTEMPTS
+    expected += [("probe", "192.168.77.40")] * cluster_receiver.DISCOVERY.known_host_attempts
   if outage:
-    expected += [("retry", cluster_receiver.WIFI_READY_POLL_SECONDS)] * 2
+    expected += [("retry", cluster_receiver.DISCOVERY.wifi_poll_s)] * 2
   expected.append(("probe", "192.168.77.40"))
   if not cached_available:
     expected.append(("probe", "192.168.77.40"))

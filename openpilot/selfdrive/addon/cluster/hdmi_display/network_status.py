@@ -6,14 +6,17 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 
 
-STATUS_FILE = Path(os.environ.get("CLUSTER_NETWORK_STATUS_FILE", "/dev/shm/cluster-network-status.json"))
-STATUS_MAX_AGE = 10.0
+STATUS = SimpleNamespace(
+  path=Path(os.environ.get("CLUSTER_NETWORK_STATUS_FILE", "/dev/shm/cluster-network-status.json")),
+  max_age_s=10.0,
+)
 
 
 def write_network_status(ip: str | None, path: Path | None = None):
-  path = path or STATUS_FILE
+  path = path or STATUS.path
   temporary = None
   try:
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
@@ -29,14 +32,15 @@ def write_network_status(ip: str | None, path: Path | None = None):
 def get_connected_pi_ip(path: Path | None = None) -> str | None:
   """Ignore disconnected, corrupt or expired state, including a crashed sender."""
   try:
-    status = json.loads((path or STATUS_FILE).read_text(encoding="utf-8"))
+    status = json.loads((path or STATUS.path).read_text(encoding="utf-8"))
     if not isinstance(status, dict) or status.get("connected") is not True or not isinstance(status.get("ip"), str):
       return None
     updated = status.get("updated_at")
-    if type(updated) not in (int, float) or not 0 <= time.monotonic() - updated <= STATUS_MAX_AGE:
+    now = time.monotonic()
+    if type(updated) not in (int, float) or not now - STATUS.max_age_s <= updated <= now:
       return None
     return str(ipaddress.IPv4Address(status["ip"]))
-  except (OSError, UnicodeError, ValueError, TypeError, KeyError):
+  except (OSError, ValueError, TypeError, KeyError, RecursionError):
     return None
 
 

@@ -122,6 +122,24 @@ def calculate_d_path(d_rel: float, y_rel: float, md_arrays: dict[str, np.ndarray
   return float(y_rel + center_y)
 
 
+def model_geometry(md) -> dict[str, np.ndarray] | None:
+  lanes = md.laneLines
+  if len(lanes) < 3:
+    return None
+  left, right = lanes[1], lanes[2]
+  position = md.position
+  lane_xs, left_ys, right_ys = left.x, left.y, right.y
+  pos_x, pos_y, pos_y_std = position.x, position.y, position.yStd
+  if not (0 < len(lane_xs) == len(left_ys) == len(right_ys) and 0 < len(pos_x) == len(pos_y)):
+    return None
+
+  return {
+    'lane_xs': np.array(lane_xs), 'left_ys': np.array(left_ys), 'right_ys': np.array(right_ys),
+    'pos_x': np.array(pos_x), 'pos_y': np.array(pos_y),
+    'pos_y_std': np.array(pos_y_std) if len(pos_y_std) == len(pos_x) else np.array([]),
+  }
+
+
 def is_radar_center_promotion_safe(lead: dict[str, Any], md_arrays: dict[str, np.ndarray]) -> bool:
   d_rel = float(lead.get("dRel", 999.0))
   y_rel = float(lead.get("yRel", 999.0))
@@ -158,7 +176,7 @@ def select_side_leads(front_leads: list[dict[str, Any]], corner_leads: list[dict
   return corner_leads if corner_tracks_available else front_leads
 
 
-def pick_side_leads(leads: list[dict[str, Any]], md_arrays: dict[str, np.ndarray]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+def pick_side_leads(leads: list[dict[str, Any]], tracks: dict[int, "Track"]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
   closest = None
   gap_candidates = []
   for lead in leads:
@@ -168,7 +186,7 @@ def pick_side_leads(leads: list[dict[str, Any]], md_arrays: dict[str, np.ndarray
     if not (can_pick_closest or can_pick_with_gap):
       continue
 
-    d_path = abs(calculate_d_path(d_rel, lead['yRel'], md_arrays))
+    d_path = abs(tracks[lead['radarTrackId']].dPath)
     if can_pick_closest and d_path < 3.5 and (closest is None or d_rel < closest['dRel']):
       closest = lead
     if can_pick_with_gap and d_path < 4.2:
@@ -257,7 +275,7 @@ class Track:
 
     self.yRel_future = self.yRel + self.yvLead
     self.dRel_future = self.dRel + self.vLead
-    if ready:
+    if ready and md_arrays is not None:
       self.d_path(md_arrays)
       if self.selected_count > 0:
         self.sticky_dPath, self.sticky_path_y_std = self.path_d_path(md_arrays)
@@ -265,6 +283,12 @@ class Track:
       if self.selected_count > 0 and abs(self.sticky_dPath) > self.sticky_dpath_limit():
         self.selected_count = 0
         self.is_stopped_car_count = 0
+    elif ready:
+      # Do not use the previous frame's lane evidence for vision matching.
+      self.in_lane_prob = 0.0
+      self.selected_count = 0
+      self.is_stopped_car_count = 0
+      self.cut_in_count = 0
 
     a_lead_threshold = 0.5
     if abs(self.aLeadK) < a_lead_threshold:
@@ -505,14 +529,7 @@ class RadarD:
     self.enable_radar_tracks = self.params.get_bool("RadarTrackEnable")
     self.enable_corner_radar = self.params.get_bool("IsHda2")
 
-    self.md_arrays = {
-      'pos_x': np.array([]),
-      'pos_y': np.array([]),
-      'pos_y_std': np.array([]),
-      'lane_xs': np.array([]),
-      'left_ys': np.array([]),
-      'right_ys': np.array([]),
-    }
+    self.md_arrays: dict[str, np.ndarray] | None = None
 
     self.cutin_confirm_frames = max(1, int(round(CUTIN.confirm_s / DT_MDL)))
     self.cutin_min_track_age = max(1, int(round(CUTIN.min_track_age_s / DT_MDL)))
@@ -543,26 +560,19 @@ class RadarD:
     leads_v3 = md.leadsV3
     has_model_leads = len(leads_v3) > 1
 
-    if self.ready and sm.updated['modelV2']:
-      position = md.position
-      lane_lines = md.laneLines
-      left_lane = lane_lines[1]
-      self.md_arrays['pos_x'] = np.array(position.x)
-      self.md_arrays['pos_y'] = np.array(position.y)
-      self.md_arrays['pos_y_std'] = np.array(position.yStd)
-      self.md_arrays['lane_xs'] = np.array(left_lane.x)
-      self.md_arrays['left_ys'] = np.array(left_lane.y)
-      self.md_arrays['right_ys'] = np.array(lane_lines[2].y)
-
     if sm.recv_frame['carState'] != self.last_v_ego_frame:
       self.v_ego = sm['carState'].vEgo
       self.last_v_ego_frame = sm.recv_frame['carState']
 
     if vision_only_mode:
       self.tracks.clear()
+      self.md_arrays = None
     else:
+      points = rr.points
+      if self.ready and sm.updated['modelV2']:
+        self.md_arrays = model_geometry(md) if len(points) else None
       valid_ids = set()
-      for pt in rr.points:
+      for pt in points:
         track_id = pt.trackId
         valid_ids.add(track_id)
 
@@ -618,7 +628,8 @@ class RadarD:
                                                self.lead_prob_filters[1].x, low_speed_override=False)
 
       lane_line_probs = md.laneLineProbs
-      self.lane_line_available = lane_line_probs[1] > 0.5 and lane_line_probs[2] > 0.5
+      self.lane_line_available = (self.md_arrays is not None and len(lane_line_probs) >= 3 and
+                                  lane_line_probs[1] > 0.5 and lane_line_probs[2] > 0.5)
       compute_tracks = front_tracks | corner_tracks if corner_tracks else front_tracks
 
       self.compute_leads(compute_tracks, md, self.lead_prob_filters[0].x, front_tracks)
@@ -638,22 +649,12 @@ class RadarD:
   def _is_corner_track(self, t: Track) -> bool:
     return is_corner_track_id(t.identifier)
 
-  def _matching_front_track(self, corner: Track, front_tracks: dict[int, Track]) -> Track | None:
-    best_match = None
-    best_score = math.inf
+  def _has_matching_front_track(self, corner: Track, front_tracks: dict[int, Track]) -> bool:
     for t in front_tracks.values():
-      if t.cnt <= 2:
-        continue
-      drel_diff = abs(t.dRel - corner.dRel)
-      if drel_diff > CORNER_FRONT_MATCH.drel:
-        continue
-      vrel_diff = abs(t.vRel - corner.vRel)
-      if vrel_diff > CORNER_FRONT_MATCH.vrel:
-        continue
-      score = drel_diff + vrel_diff
-      if best_match is None or score < best_score:
-        best_match, best_score = t, score
-    return best_match
+      if (t.cnt > 2 and abs(t.dRel - corner.dRel) <= CORNER_FRONT_MATCH.drel and
+          abs(t.vRel - corner.vRel) <= CORNER_FRONT_MATCH.vrel):
+        return True
+    return False
 
   def _corner_in_lane_ok(self, t: Track, matched_front: bool = False) -> bool:
     if not self.lane_line_available:
@@ -881,8 +882,7 @@ class RadarD:
     self.cornerLeadStopped = empty_lead()
     front_tracks = front_tracks or {}
 
-    lead_msg = md.leadsV3[0] if (md is not None and len(self.md_arrays['pos_x']) == 33) else None
-    if lead_msg is None:
+    if md is None or self.md_arrays is None or len(self.md_arrays['pos_x']) != 33:
       self.radar_state.leadsLeft = []
       self.radar_state.leadsCenter = []
       self.radar_state.leadsRight = []
@@ -893,13 +893,14 @@ class RadarD:
       self.radar_state.leadRight = empty_lead()
       return
 
+    lead_msg = md.leadsV3[0]
     front_left_list, front_right_list = [], []
     corner_left_list, corner_right_list = [], []
     center_list, cutin_list = [], []
     corner_stopped_list = []
     for c in tracks.values():
       is_corner = self._is_corner_track(c)
-      matched_front = is_corner and self.lane_line_available and self._matching_front_track(c, front_tracks) is not None
+      matched_front = is_corner and self.lane_line_available and self._has_matching_front_track(c, front_tracks)
       is_center = self._is_center_lead_candidate(c)
       if is_center:
         c.cut_in_count = max(c.cut_in_count - 1, 0)
@@ -943,8 +944,8 @@ class RadarD:
       default=empty_lead()
     )
 
-    self.radar_state.leadLeft, self.radar_state.leadsLeft2 = pick_side_leads(left_list, self.md_arrays)
-    self.radar_state.leadRight, self.radar_state.leadsRight2 = pick_side_leads(right_list, self.md_arrays)
+    self.radar_state.leadLeft, self.radar_state.leadsLeft2 = pick_side_leads(left_list, tracks)
+    self.radar_state.leadRight, self.radar_state.leadsRight2 = pick_side_leads(right_list, tracks)
 
     if self.lane_line_available:
       self.leadCenter = min(

@@ -10,19 +10,26 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors, colors_alpha
+from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors
 
 
 @pytest.fixture
 def renderer_module(monkeypatch):
   # Pixel compositing can be checked on a PC without target Params bindings.
   monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_config",
-                      SimpleNamespace(Colors=SimpleNamespace(), colors_alpha=Mock()))
   spec = importlib.util.spec_from_file_location("cluster_renderer_under_test", Path(__file__).parents[1] / "cluster_renderer.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   return module
+
+
+def test_c4_renderer_uses_common_filter_and_logger(renderer_module):
+  from openpilot.common.filter_simple import FirstOrderFilter
+  from openpilot.common.swaglog import cloudlog
+
+  assert renderer_module.FirstOrderFilter is FirstOrderFilter
+  assert renderer_module.cloudlog is cloudlog
+  assert renderer_module.Colors is Colors
 
 
 @pytest.mark.parametrize("distance", [0.0, -10.0, -87.5])
@@ -177,7 +184,7 @@ def test_gradient_preserves_previous_bands_and_pixels(renderer_module, shape, po
   polygon = np.array(polygon, dtype=np.int32)
   colors = [(255, 0, 0, 0), (20, 180, 99, 180), (70, 210, 110, 220)]
   stops = [0.0, 0.5, 1.0]
-  _old_gradient_blend(expected, polygon, colors, stops, renderer_module.GRADIENT_BANDS)
+  _old_gradient_blend(expected, polygon, colors, stops, renderer_module.PATH_DRAW.gradient_bands)
   blender = renderer_module.ColorBlendWorkspace(shape[1]) if reuse else None
   renderer_module.ClusterRenderer._fill_polygon_gradient(actual, polygon, colors, stops, blender=blender)
   np.testing.assert_array_equal(actual, expected)
@@ -231,8 +238,7 @@ def _previous_lane_lines(renderer, region, data, calib):
   ([0.6], [0.2], 2),
 ])
 def test_transparent_lane_geometry_is_skipped_without_changing_pixels(renderer_module, probabilities, edge_stds, visible_count):
-  renderer_module.Colors.WHITE = (255, 255, 255, 255)
-  renderer_module.Colors.RED = (201, 34, 49, 255)
+  renderer_module.Colors = SimpleNamespace(WHITE=(255, 255, 255, 255), RED=(201, 34, 49, 255))
   renderer_module.colors_alpha = lambda color, alpha: (*color[:3], alpha)
   renderer = renderer_module.ClusterRenderer.__new__(renderer_module.ClusterRenderer)
   renderer.camera_x = renderer.camera_y = 0
@@ -284,7 +290,7 @@ def test_color_blend_workspace_reuses_output_and_bounds_color_memory(renderer_mo
     expected = cv2.addWeighted(np.full_like(region, paint), alpha, region, 1.0 - alpha, 0)
     np.testing.assert_array_equal(output, expected)
 
-  limit = renderer_module.GRADIENT_BANDS + 4
+  limit = renderer_module.PATH_DRAW.gradient_bands + 4
   for value in range(limit):
     verify(image[:4, :11], (value, 180, 99))
   allocations = {id(solid) for solid, _, _ in blender._colors.values()}
@@ -394,10 +400,8 @@ def test_park_trip_duration_omits_seconds_at_minute_and_hour_boundaries(renderer
 def test_park_replaces_the_camera_and_restores_the_previous_driving_view(renderer_module, monkeypatch, size):
   assets = Path(__file__).parents[3] / "assets"
   font_path = str(assets / "fonts" / "NotoSansKR-Bold.ttf")
-  config = SimpleNamespace(width=size[0], height=size[1], fps=20, BASEDIR=assets.parent, asset_dir=assets,
+  config = SimpleNamespace(width=size[0], height=size[1], fps=20, asset_dir=assets, require_assets=True,
                            font_bold=font_path, font_regular=font_path, is_metric=True, speed_unit="km/h")
-  monkeypatch.setattr(renderer_module, "Colors", Colors)
-  monkeypatch.setattr(renderer_module, "colors_alpha", colors_alpha)
   trip_labels = {"거리", "시간", "42.7 km", "1시간 04분", "로그 전송"}
   drawn_sizes = {}
   original_text = ImageDraw.ImageDraw.text
@@ -431,24 +435,24 @@ def test_park_replaces_the_camera_and_restores_the_previous_driving_view(rendere
   left, top, _, bottom = renderer_module.park_upload_button_bounds(size)
   park_screen = renderer._park_screen
   assert drawn_sizes == dict.fromkeys(trip_labels, round(28 * park_screen.scale))
-  assert park_screen._point(1468, park_screen.TRIP_DURATION_Y)[1] < top < bottom < park_screen._point(1468, 416)[1]
+  assert park_screen._point(1468, renderer_module.PARK.trip_duration_y)[1] < top < bottom < park_screen._point(1468, 416)[1]
   assert (top, bottom) == (park_screen._point(1621, 321)[1], park_screen._point(1621, 401)[1])
-  for center_y in (park_screen.TRIP_TITLE_Y, park_screen.TRIP_DISTANCE_Y, park_screen.TRIP_DURATION_Y):
-    x, y = park_screen._point(park_screen.TRIP_ICON_X, center_y)
+  for center_y in (renderer_module.PARK.trip_title_y, renderer_module.PARK.trip_distance_y, renderer_module.PARK.trip_duration_y):
+    x, y = park_screen._point(renderer_module.PARK.trip_icon_x, center_y)
     icon_region = parked.crop((x - 12, y - 12, x + 13, y + 13))
-    assert np.any(np.all(np.asarray(icon_region) == renderer_module.ParkScreen.ACCENT, axis=-1))
+    assert np.any(np.all(np.asarray(icon_region) == renderer_module.PARK.accent, axis=-1))
     assert parked.getpixel((x, y - round(24 * park_screen.scale))) == (43, 63, 94)
     assert parked.getpixel((x, y + round(24 * park_screen.scale))) == (43, 63, 94)
   button_pixels = ((left + 20, top + 5), (left + 20, bottom - 5))
-  icon_pixel = (park_screen._point(park_screen.TRIP_ICON_X, 0)[0], (top + bottom) // 2)
+  icon_pixel = (park_screen._point(renderer_module.PARK.trip_icon_x, 0)[0], (top + bottom) // 2)
   assert all(parked.getpixel(pixel) == (30, 44, 64) for pixel in button_pixels)
-  assert parked.getpixel(icon_pixel) == renderer_module.ParkScreen.MUTED
+  assert parked.getpixel(icon_pixel) == renderer_module.PARK.muted
   park_hud = parking.get_render_data.return_value[1]
   enabled = renderer.render_park({**park_hud, "park_log_upload_enabled": True})
   assert all(enabled.getpixel(pixel) == (24, 56, 94) for pixel in button_pixels)
-  assert enabled.getpixel(icon_pixel) == renderer_module.ParkScreen.TEXT
+  assert enabled.getpixel(icon_pixel) == renderer_module.PARK.text
   running = renderer.render_park({**park_hud, "park_log_upload_state": "running"})
-  assert running.getpixel(icon_pixel) == renderer_module.ParkScreen.MUTED
+  assert running.getpixel(icon_pixel) == renderer_module.PARK.muted
   assert running.crop(renderer._park_screen.upload_bounds).tobytes() != parked.crop(renderer._park_screen.upload_bounds).tobytes()
   np.testing.assert_array_equal(renderer.render(camera, driving), before)
   camera.get_frame.assert_called_once_with()
@@ -481,6 +485,12 @@ def test_park_draws_two_upload_buttons_and_segment_status_inside_their_bounds(re
   assert {"주행 로그 전송", "기록 중 구간 제외"} <= labels.keys()
   assert warning.crop(park.segment_upload_bounds).tobytes() != enabled.crop(park.segment_upload_bounds).tobytes()
   assert warning.crop(park.paired_upload_bounds).tobytes() == enabled.crop(park.paired_upload_bounds).tobytes()
+
+  for reason, label in (("park_required", "P에서 다시 시도"), ("update_c4", "C4 업데이트 필요")):
+    labels.clear()
+    failed = park.render({**data, "park_log_upload_state": "failed", "park_log_upload_reason": reason}, metric=True)
+    assert {label, "주행구간 로그 전송"} <= labels.keys()
+    assert failed.crop(park.segment_upload_bounds).tobytes() == enabled.crop(park.segment_upload_bounds).tobytes()
 
 
 @pytest.mark.parametrize("x", [-30, 4, 80, 156, 195])
@@ -613,8 +623,8 @@ def test_color_changes_reuse_glyph_masks(renderer_module, monkeypatch):
 
 def test_text_cache_bounds_bytes_and_retains_recent_glyphs(renderer_module, monkeypatch):
   renderer = _text_renderer(renderer_module)
-  monkeypatch.setattr(renderer_module, "TEXT_CACHE_MAX_BYTES", 2048)
-  monkeypatch.setattr(renderer_module, "TEXT_CACHE_MAX_ENTRIES", 4)
+  monkeypatch.setattr(renderer_module.CACHE, "text_bytes", 2048)
+  monkeypatch.setattr(renderer_module.CACHE, "text_entries", 4)
   font = ImageFont.load_default()
   draw = ImageDraw.Draw(Image.new("RGB", (320, 160)))
   for value in range(30):

@@ -37,3 +37,9 @@ def test_slow_work_does_not_cause_a_catch_up_burst():
   assert clock.sleeps == []
   frames.wait()
   assert clock.sleeps == [pytest.approx(1 / 60)]
+
+
+@pytest.mark.parametrize("fps", [float("nan"), float("inf")])
+def test_nonfinite_rate_cannot_start_an_unpaced_loop(fps):
+  with pytest.raises(ValueError, match="FPS must be finite"):
+    ClusterFrameClock(fps)

@@ -9,7 +9,7 @@ from openpilot.selfdrive.addon.cluster import cluster_logging
 
 def test_logger_reuses_session_handle(tmp_path, monkeypatch):
   log_path = tmp_path / "cluster_debug.log"
-  monkeypatch.setattr(cluster_logging, "LOG_FILE", str(log_path))
+  monkeypatch.setattr(cluster_logging.DEBUG, "path", str(log_path))
 
   cluster_logging.initialize_log()
   handle = cluster_logging._log_handle
@@ -30,13 +30,38 @@ def test_logger_reuses_session_handle(tmp_path, monkeypatch):
 def crash_logs(tmp_path, monkeypatch):
   cluster_logging.close_log()
   cluster_logging.close_crash_log()
-  monkeypatch.setattr(cluster_logging, "LOG_FILE", str(tmp_path / "cluster_debug.log"))
-  monkeypatch.setattr(cluster_logging, "CRASH_LOG_FILE", str(tmp_path / "cluster_crash.log"))
+  monkeypatch.setattr(cluster_logging.DEBUG, "path", str(tmp_path / "cluster_debug.log"))
+  monkeypatch.setattr(cluster_logging.CRASH, "path", str(tmp_path / "cluster_crash.log"))
   try:
     yield tmp_path
   finally:
     cluster_logging.close_log()
     cluster_logging.close_crash_log()
+
+
+def test_debug_log_preserves_utf8_and_escapes_undecodable_input(crash_logs):
+  cluster_logging.initialize_log()
+  for entry in ("첫 기록", "다시 열기"):
+    cluster_logging.flog(f"{entry} \udcff")
+    cluster_logging.close_log()
+  content = (crash_logs / "cluster_debug.log").read_text(encoding="utf-8")
+  for entry in ("첫 기록", "다시 열기"):
+    assert f"{entry} \\udcff" in content
+
+
+def test_failed_debug_write_closes_its_own_handle_before_retry(crash_logs, monkeypatch):
+  class FailedLog:
+    def write(self, _text):
+      raise OSError("write failed")
+
+    def close(self):
+      assert cluster_logging._log_lock.locked()
+
+  monkeypatch.setattr(cluster_logging, "_log_handle", FailedLog())
+  cluster_logging.flog("failed")
+  assert cluster_logging._log_handle is None
+  cluster_logging.flog("recovered")
+  assert (crash_logs / "cluster_debug.log").read_text().strip().endswith("recovered")
 
 
 def test_python_crash_is_separate_from_debug_and_survives_fresh_sessions(crash_logs, capsys):
@@ -51,7 +76,7 @@ def test_python_crash_is_separate_from_debug_and_survives_fresh_sessions(crash_l
   summary = (crash_logs / "cluster_debug.log").read_text()
   assert "stage=cluster imports" in summary and "pid=" in summary
   assert "ImportError: native module unavailable" in summary
-  assert f"crash_log={cluster_logging.CRASH_LOG_FILE}" in summary
+  assert f"crash_log={cluster_logging.CRASH.path}" in summary
   assert "Traceback (most recent call last)" not in summary
   assert "Traceback (most recent call last)" in capsys.readouterr().err
 
@@ -73,8 +98,8 @@ def test_python_crash_is_separate_from_debug_and_survives_fresh_sessions(crash_l
 
 
 def test_crash_file_rotation_keeps_only_one_previous_bounded_file(crash_logs, monkeypatch):
-  monkeypatch.setattr(cluster_logging, "MAX_CRASH_LOG_BYTES", 4096)
-  monkeypatch.setattr(cluster_logging, "MAX_CRASH_RECORD_BYTES", 1024)
+  monkeypatch.setattr(cluster_logging.CRASH, "max_file_bytes", 4096)
+  monkeypatch.setattr(cluster_logging.CRASH, "max_record_bytes", 1024)
   cluster_logging.initialize_crash_log()
   for index in range(20):
     cluster_logging.record_crash(RuntimeError("x" * 2000 + f" final failure {index}"), "test")
@@ -83,6 +108,22 @@ def test_crash_file_rotation_keeps_only_one_previous_bounded_file(crash_logs, mo
   assert len(files) == 2
   assert all(path.stat().st_size <= 4096 for path in files)
   assert "final failure 19" in (crash_logs / "cluster_crash.log").read_text()
+
+
+def test_crash_summary_survives_an_unprintable_exception(crash_logs):
+  class BrokenMessage(Exception):
+    def __str__(self):
+      raise RuntimeError("format failed")
+
+  cluster_logging.record_crash(BrokenMessage(), "test")
+  assert "BrokenMessage" in (crash_logs / "cluster_debug.log").read_text()
+  assert "BrokenMessage" in (crash_logs / "cluster_crash.log").read_text()
+
+
+@pytest.mark.parametrize("limit", [0, 1, 8, 35, 36, 37, 38, 64])
+def test_truncated_utf8_record_respects_small_byte_budgets(limit):
+  text = "시작" * 20 + "\n" + "끝" * 200
+  assert len(cluster_logging._bounded_text(text, limit).encode("utf-8")) <= limit
 
 
 def test_fault_handler_has_live_persistent_descriptor(crash_logs):
@@ -95,7 +136,7 @@ def test_fault_handler_has_live_persistent_descriptor(crash_logs):
 def test_shutdown_stages_survive_debug_session_reset_without_logging_vehicle_data(crash_logs):
   cluster_logging.initialize_crash_log()
   handle = cluster_logging._crash_handle
-  for stage in sorted(cluster_logging.SHUTDOWN_STAGES):
+  for stage in sorted(cluster_logging.CRASH.shutdown_stages):
     cluster_logging.record_shutdown_stage(stage)
   cluster_logging.initialize_log()
   cluster_logging.close_log()
@@ -103,15 +144,15 @@ def test_shutdown_stages_survive_debug_session_reset_without_logging_vehicle_dat
   assert cluster_logging._crash_handle is handle and not handle.closed
   assert faulthandler.is_enabled()
   lines = (crash_logs / "cluster_crash.log").read_text().splitlines()[1:]
-  assert len(lines) == len(cluster_logging.SHUTDOWN_STAGES)
+  assert len(lines) == len(cluster_logging.CRASH.shutdown_stages)
   pattern = (r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[CLUSTER_SHUTDOWN_STAGE\] "
              + r"pid=\d+ mono=\d+\.\d{6} stage=([a-z_]+)")
-  assert {re.fullmatch(pattern, line).group(1) for line in lines} == cluster_logging.SHUTDOWN_STAGES
+  assert {re.fullmatch(pattern, line).group(1) for line in lines} == cluster_logging.CRASH.shutdown_stages
   assert "CLUSTER_SHUTDOWN_STAGE" not in (crash_logs / "cluster_debug.log").read_text()
 
 
 def test_shutdown_stages_use_bounded_rotation_and_reject_unknown_records(crash_logs, monkeypatch):
-  monkeypatch.setattr(cluster_logging, "MAX_CRASH_LOG_BYTES", 1024)
+  monkeypatch.setattr(cluster_logging.CRASH, "max_file_bytes", 1024)
   cluster_logging.initialize_crash_log()
   for _ in range(40):
     cluster_logging.record_shutdown_stage("native_stream_stop_begin")
@@ -124,7 +165,7 @@ def test_shutdown_stages_use_bounded_rotation_and_reject_unknown_records(crash_l
 
 
 def test_unwritable_shutdown_log_does_not_prevent_teardown(crash_logs, monkeypatch):
-  monkeypatch.setattr(cluster_logging, "CRASH_LOG_FILE", str(crash_logs / "missing/cluster_crash.log"))
+  monkeypatch.setattr(cluster_logging.CRASH, "path", str(crash_logs / "missing/cluster_crash.log"))
   cluster_logging.record_shutdown_stage("launcher_finalize_begin")
   assert cluster_logging._crash_handle is None
 
@@ -143,15 +184,15 @@ def test_native_failure_is_preserved_without_copying_into_next_debug_session(cra
 
 
 def test_unwritable_crash_path_does_not_mask_original_failure(crash_logs, monkeypatch):
-  monkeypatch.setattr(cluster_logging, "CRASH_LOG_FILE", str(crash_logs / "missing" / "cluster_crash.log"))
+  monkeypatch.setattr(cluster_logging.CRASH, "path", str(crash_logs / "missing" / "cluster_crash.log"))
   cluster_logging.initialize_crash_log()
   cluster_logging.record_crash(RuntimeError("original failure"), "test")
   assert "original failure" in (crash_logs / "cluster_debug.log").read_text()
 
 
 def test_crash_prints_original_chained_error_to_terminal_even_when_both_logs_unwritable(crash_logs, monkeypatch, capsys):
-  monkeypatch.setattr(cluster_logging, "LOG_FILE", str(crash_logs / "missing/cluster_debug.log"))
-  monkeypatch.setattr(cluster_logging, "CRASH_LOG_FILE", str(crash_logs / "missing/cluster_crash.log"))
+  monkeypatch.setattr(cluster_logging.DEBUG, "path", str(crash_logs / "missing/cluster_debug.log"))
+  monkeypatch.setattr(cluster_logging.CRASH, "path", str(crash_logs / "missing/cluster_crash.log"))
   try:
     try:
       raise OSError("encoder device unavailable")
@@ -197,7 +238,7 @@ def test_parent_reports_native_signal_and_only_matching_pid_fatal_stack(crash_lo
   assert "[CLUSTER_PROCESS_EXIT] pid=22" in collected and "reason=SIGABRT" in collected
   assert "current native stack" not in collected and "old native stack" not in collected
   assert "Fatal Python error" not in collected
-  assert cluster_logging.CRASH_LOG_FILE in collected
+  assert cluster_logging.CRASH.path in collected
 
 
 def test_native_exit_summary_is_in_debug_without_a_cluster_restart(crash_logs):
@@ -212,7 +253,7 @@ def test_native_exit_summary_is_in_debug_without_a_cluster_restart(crash_logs):
   assert collected.index("last live cluster frame") < collected.index("[CLUSTER_PROCESS_EXIT]")
   assert "pid=321" in collected and "reason=SIGSEGV" in collected
   assert "Fatal Python error: Segmentation fault" not in collected and "native send_frame" not in collected
-  assert cluster_logging.CRASH_LOG_FILE in collected
+  assert cluster_logging.CRASH.path in collected
   assert "native send_frame" in (crash_logs / "cluster_crash.log").read_text()
 
 
@@ -228,7 +269,7 @@ def test_full_native_trace_survives_exit_and_restart_but_terminal_output_stays_b
   assert persistent.count("Fatal Python error") == 1
   terminal = capsys.readouterr().err
   assert "Fatal Python error: Segmentation fault" in terminal
-  assert len(terminal.encode()) < cluster_logging.MAX_CONSOLE_CRASH_BYTES + 1024
+  assert len(terminal.encode()) < cluster_logging.CRASH.max_console_bytes + 1024
   cluster_logging.initialize_log()
   cluster_logging.close_log()
   next_session = (crash_logs / "cluster_debug.log").read_text()
@@ -278,21 +319,21 @@ def test_parent_reports_exit_without_needing_child_traceback(crash_logs, capsys,
 
 
 def test_parent_exit_is_visible_even_if_crash_log_cannot_be_written(crash_logs, monkeypatch, capsys):
-  monkeypatch.setattr(cluster_logging, "CRASH_LOG_FILE", str(crash_logs / "missing/cluster_crash.log"))
+  monkeypatch.setattr(cluster_logging.CRASH, "path", str(crash_logs / "missing/cluster_crash.log"))
   cluster_logging.record_process_exit(123, 1)
   assert "exit_code=1 reason=error_exit" in capsys.readouterr().err
   assert "exit_code=1 reason=error_exit" in (crash_logs / "cluster_debug.log").read_text()
 
 
 def test_unwritable_upload_log_does_not_prevent_persistent_crash_record(crash_logs, monkeypatch, capsys):
-  monkeypatch.setattr(cluster_logging, "LOG_FILE", str(crash_logs / "missing/cluster_debug.log"))
+  monkeypatch.setattr(cluster_logging.DEBUG, "path", str(crash_logs / "missing/cluster_debug.log"))
   cluster_logging.record_process_exit(123, -signal.SIGSEGV)
   assert "reason=SIGSEGV" in capsys.readouterr().err
   assert "reason=SIGSEGV" in (crash_logs / "cluster_crash.log").read_text()
 
 
 def test_unwritable_debug_log_does_not_prevent_python_crash_trace(crash_logs, monkeypatch, capsys):
-  monkeypatch.setattr(cluster_logging, "LOG_FILE", str(crash_logs / "missing/cluster_debug.log"))
+  monkeypatch.setattr(cluster_logging.DEBUG, "path", str(crash_logs / "missing/cluster_debug.log"))
   try:
     raise ValueError("original Python failure")
   except ValueError as error:

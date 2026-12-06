@@ -267,9 +267,8 @@ def test_install_repairs_existing_wifi_without_changing_receiver_or_desktop(scri
     unit.write_text("custom receiver unit\n")
   installer = scripts / "install.sh"
   installer.write_text(installer.read_text().replace("TARGET=/opt/cluster-receiver", 'TARGET="$PACKAGE_DIR"')
-                       .replace("/etc/systemd/system/cluster-hdmi.service", '"$TEST_UNIT_DIR/cluster-hdmi.service"')
-                       .replace("/usr/bin/python3", "mock-python"), encoding="utf-8", newline="\n")
-  for command in ("apt-get", "mock-python"):
+                       .replace("/etc/systemd/system/cluster-hdmi.service", '"$TEST_UNIT_DIR/cluster-hdmi.service"'), encoding="utf-8", newline="\n")
+  for command in ("apt-get", "mock-python", "bluetoothctl"):
     path = bin_dir / command
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     path.chmod(0o755)

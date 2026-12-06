@@ -7,10 +7,8 @@ import weakref
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import (
-  MAX_SENSOR_ENTRIES,
-  MAX_STATUS_BYTES,
-  MAX_UDP_TRANSPORTS,
-  UDP_METRIC_NAMES,
+  SAMPLE,
+  UDP,
   ReceiverResourceSampler,
   ReceiverUDPSampler,
   ResourceSampleWorker,
@@ -247,7 +245,7 @@ def test_missing_invalid_and_oversize_inputs_are_unknown(tmp_path):
   assert result["cpu_temp_max_c"] is None
   assert result["fan_pwm_pct"] is None
   assert result["cpu_freq_min_mhz"] is None
-  _write(sampler.proc / "self/status", "VmRSS: 1024 kB\n" + "a" * MAX_STATUS_BYTES)
+  _write(sampler.proc / "self/status", "VmRSS: 1024 kB\n" + "a" * SAMPLE.max_status_bytes)
   assert sampler.sample()["rss_mb"] is None
 
 
@@ -265,7 +263,7 @@ def test_invalid_clock_deltas_rebase_without_emitting_bad_cpu_values(tmp_path, c
 
 def test_sensor_discovery_and_reads_are_bounded(tmp_path, monkeypatch):
   sampler = _sampler(tmp_path)
-  for index in range(MAX_SENSOR_ENTRIES + 8):
+  for index in range(SAMPLE.max_sensor_entries + 8):
     zone = sampler.sysfs / "class/thermal" / f"thermal_zone{index}"
     _write(zone / "type", "cpu")
     _write(zone / "temp", 50000)
@@ -278,8 +276,8 @@ def test_sensor_discovery_and_reads_are_bounded(tmp_path, monkeypatch):
 
   monkeypatch.setattr(type(sampler.sysfs), "open", record_open)
   assert sampler.sample()["cpu_temp_max_c"] == 50
-  assert len([path for path in opened if path.name == "type"]) == MAX_SENSOR_ENTRIES
-  assert len([path for path in opened if path.name == "temp"]) == MAX_SENSOR_ENTRIES
+  assert len([path for path in opened if path.name == "type"]) == SAMPLE.max_sensor_entries
+  assert len([path for path in opened if path.name == "temp"]) == SAMPLE.max_sensor_entries
 
 
 def test_read_failures_and_loaded_opencv_failures_do_not_interrupt_stream(tmp_path, monkeypatch):
@@ -344,7 +342,7 @@ def test_cpu_stat_read_stops_at_bounded_cpu_prefix_and_rejects_invalid_counters(
   sampler.sample()
   _write(sampler.proc / "stat", "cpu 100 0 0 100\n" + "".join(f"cpu{index} 10 0 0 10\n" for index in range(100)))
   result = sampler.sample()
-  assert len(result["cpu_cores_pct"]) == MAX_SENSOR_ENTRIES
+  assert len(result["cpu_cores_pct"]) == SAMPLE.max_sensor_entries
   _write(sampler.proc / "stat", "cpu -1 0 0 100\ncpu0 invalid 0 0 10\ncpu1 0 0 0 10\n")
   result = sampler.sample()
   assert result["system_cpu_pct"] is None
@@ -407,7 +405,7 @@ def test_udp_zero_drops_from_readable_socket_are_known_but_no_socket_is_unknown(
 
 def test_udp_unavailable_sampler_snapshot_has_no_claim_of_zero_owned_sockets():
   result = ReceiverUDPSampler.empty_snapshot()
-  assert tuple(result) == UDP_METRIC_NAMES
+  assert tuple(result) == UDP.metric_names
   assert all(value is None for value in result.values())
 
 
@@ -513,16 +511,16 @@ def test_udp_transport_setup_borrows_only_the_registered_live_set():
 
 def test_udp_tracking_cap_preserves_unknown_coverage_instead_of_reporting_a_partial_zero():
   sampler = _udp_sampler()
-  transports = [_UDPTransport() for _ in range(MAX_UDP_TRANSPORTS + 1)]
+  transports = [_UDPTransport() for _ in range(UDP.max_transports + 1)]
   for transport in transports[:-1]:
     assert sampler.register(transport)
   assert not sampler.register(transports[-1])
   result = sampler.sample()
-  assert result["udp_sockets"] == MAX_UDP_TRANSPORTS
+  assert result["udp_sockets"] == UDP.max_transports
   assert result["udp_drops_total"] is None
   transports[0].closing = True
   assert sampler.register(transports[-1])
-  assert sampler.sample()["udp_sockets"] == MAX_UDP_TRANSPORTS
+  assert sampler.sample()["udp_sockets"] == UDP.max_transports
   # An untracked interval keeps complete coverage unknown for this sampler.
   assert sampler.sample()["udp_drops_delta"] is None
 

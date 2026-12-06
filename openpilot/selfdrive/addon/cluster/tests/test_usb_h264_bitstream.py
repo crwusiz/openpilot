@@ -64,12 +64,12 @@ def idr(*, pps_id=0, first_mb=0):
   return b"\x65" + Bitstream().ue(first_mb).ue(7).ue(pps_id).finish()
 
 
-def annex(*nals, start_code=stream.START_CODE):
+def annex(*nals, start_code=stream.ANNEX_B.start_code):
   return b"".join(start_code + nal for nal in nals)
 
 
 def nals(data):
-  return data.split(stream.START_CODE)[1:]
+  return data.split(stream.ANNEX_B.start_code)[1:]
 
 
 def parse_patched_sps(nal):
@@ -192,7 +192,7 @@ def test_idr_requires_matching_parameter_sets(units):
 ])
 def test_malformed_or_unsupported_headers_fail_with_a_bounded_error(broken):
   formatter = stream.H264AccessUnitFormatter(462, 1920, 20)
-  with pytest.raises(RuntimeError, match="Invalid USB H.264"):
+  with pytest.raises(RuntimeError, match=r"Invalid USB H\.264"):
     formatter.format(broken)
 
 
@@ -205,10 +205,10 @@ def test_invalid_callback_does_not_poison_last_complete_configuration():
 
 
 @pytest.mark.parametrize("data,error", [
-  (b"x" * (stream.MAX_ACCESS_UNIT_BYTES + 1), "2 MiB"),
-  (annex(b"\x67" + b"x" * stream.MAX_PARAMETER_SET_BYTES), "8 KiB"),
-  (annex(b"\x68" + b"x" * stream.MAX_PARAMETER_SET_BYTES), "8 KiB"),
-  (annex(*([b"\x0c\x80"] * (stream.MAX_NALS + 1))), "too many"),
+  (b"x" * (stream.ANNEX_B.max_access_unit_bytes + 1), "2 MiB"),
+  (annex(b"\x67" + b"x" * stream.ANNEX_B.max_parameter_set_bytes), "8 KiB"),
+  (annex(b"\x68" + b"x" * stream.ANNEX_B.max_parameter_set_bytes), "8 KiB"),
+  (annex(*([b"\x0c\x80"] * (stream.ANNEX_B.max_nals + 1))), "too many"),
 ], ids=["oversized-au", "oversized-sps", "oversized-pps", "too-many-nals"])
 def test_access_unit_and_parameter_set_limits(data, error):
   with pytest.raises(RuntimeError, match=error):
@@ -218,8 +218,8 @@ def test_access_unit_and_parameter_set_limits(data, error):
 def test_repeated_headers_cannot_push_output_past_the_access_unit_limit():
   formatter = stream.H264AccessUnitFormatter(462, 1920, 20)
   formatter.format(annex(sps(), pps()))
-  data = annex(b"\x06" + b"\xff" * (stream.MAX_ACCESS_UNIT_BYTES - len(annex(idr())) - 5), idr())
-  assert len(data) == stream.MAX_ACCESS_UNIT_BYTES
+  data = annex(b"\x06" + b"\xff" * (stream.ANNEX_B.max_access_unit_bytes - len(annex(idr())) - 5), idr())
+  assert len(data) == stream.ANNEX_B.max_access_unit_bytes
   with pytest.raises(RuntimeError, match="formatted access unit"):
     formatter.format(data)
 

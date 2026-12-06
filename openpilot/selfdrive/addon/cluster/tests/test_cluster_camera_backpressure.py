@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -51,9 +52,9 @@ def _run_camera(module, monkeypatch, events, demand=None, consume=True):
       if should_consume and camera.has_frame():
         camera.get_frame()
       consumed[0] += 1
-      if consumed[0] == len(events):
-        camera.running = False
       if identity is None:
+        if consumed[0] == len(events):
+          camera.running = False
         return None
       received.append(identity)
       return SimpleNamespace(identity=identity, width=4, height=2)
@@ -90,6 +91,51 @@ def test_camera_without_capacity_callback_processes_all_frames(camera_module, mo
   camera, received, converted, _ = _run_camera(camera_module, monkeypatch, events)
   assert len(converted) == len(received) == 40
   assert camera.frame_count == 40
+
+
+@pytest.mark.parametrize("fast", [True, False])
+def test_nv12_uses_visible_rows_with_stride_padding_and_trailing_bytes(camera_module, fast):
+  camera = camera_module.ClusterLiveCamera(SimpleNamespace(camera_panel_width=4, height=4, camera_contrast=1.0))
+  camera._use_fast_yuv = fast
+  y = np.arange(16, dtype=np.uint8).reshape(4, 4) * 12 + 16
+  uv = np.array([[[80, 140], [70, 180]], [[96, 90], [144, 40]]], dtype=np.uint8)
+  raw = bytearray([255] * 59)  # 8-byte stride, 40-byte UV offset, 3 trailing bytes
+  for row in range(4):
+    raw[row * 8:row * 8 + 4] = y[row].tobytes()
+  for row in range(2):
+    raw[40 + row * 8:44 + row * 8] = uv[row].tobytes()
+  buffer = SimpleNamespace(width=4, height=4, stride=8, uv_offset=40, data=raw)
+  frame, transform = camera._panel_rgb_from_vision_buffer(buffer)
+  expected = camera_module.cv2.cvtColorTwoPlane(y, uv, camera_module.cv2.COLOR_YUV2RGB_NV12)
+  np.testing.assert_array_equal(frame, expected)
+  np.testing.assert_array_equal(transform, np.eye(3))
+  assert camera._use_fast_yuv == fast
+
+
+def test_close_during_conversion_never_republishes_an_image(camera_module, monkeypatch):
+  camera = camera_module.ClusterLiveCamera(SimpleNamespace(camera_panel_width=4, height=2))
+  entered, release = threading.Event(), threading.Event()
+  stream = SimpleNamespace(is_connected=lambda: True, recv=lambda timeout_ms: SimpleNamespace(width=4, height=2))
+
+  def convert(_buffer):
+    entered.set()
+    assert release.wait(2)
+    return np.zeros((2, 4, 3), dtype=np.uint8), np.eye(3)
+
+  camera.vipc = stream
+  monkeypatch.setattr(camera, "_panel_rgb_from_vision_buffer", convert)
+  monkeypatch.setattr(camera_module.CAMERA, "shutdown_timeout_s", 0.01)
+  worker = camera.thread = threading.Thread(target=camera._camera_thread)
+  worker.start()
+  try:
+    assert entered.wait(2)
+    camera.close()
+    assert worker.is_alive() and camera.vipc is stream
+  finally:
+    release.set()
+    worker.join(2)
+  assert not worker.is_alive() and camera.vipc is None
+  assert not camera.has_frame() and camera.frame_count == 0
 
 
 def test_available_transport_does_not_reconvert_unconsumed_camera_frames(camera_module, monkeypatch):

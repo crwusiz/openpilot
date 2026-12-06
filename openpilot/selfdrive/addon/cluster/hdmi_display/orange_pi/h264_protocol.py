@@ -3,17 +3,40 @@ import json
 import math
 import struct
 import zlib
+from types import SimpleNamespace
 
-H264_MAGIC = b"OPCH"
-CONTROL_HEADER = struct.Struct("!4sBB2xII")
-PROTOCOL_VERSION = 1
-MAX_CONTROL_SIZE = 64 * 1024
-HELLO, OFFER, ANSWER, STATE, FEEDBACK, ERROR, STATE_ZLIB, PREPARE = range(1, 9)
-KINDS = frozenset((HELLO, OFFER, ANSWER, STATE, FEEDBACK, ERROR, STATE_ZLIB, PREPARE))
-PATH_KEYS = ("path_x", "path_y", "path_z", "model_frame_id", "velocity_x", "acceleration_x", "lane_lines", "lane_line_probs",
-             "road_edges", "road_edge_stds", "leads", "camera_height", "calib_transform")
-PARK_WEATHER_FIELDS = ("code", "temperature_c", "max_c", "min_c", "dust_grade")
-DEFAULT_STATE_FRESHNESS_SECONDS = 0.5
+KIND = SimpleNamespace(
+  hello=1,
+  offer=2,
+  answer=3,
+  state=4,
+  feedback=5,
+  error=6,
+  state_zlib=7,
+  prepare=8,
+)
+CONTROL = SimpleNamespace(
+  magic=b"OPCH",
+  header=struct.Struct("!4sBB2xII"),
+  version=1,
+  max_size=64 * 1024,
+  kinds=frozenset(vars(KIND).values()),
+)
+SCENE = SimpleNamespace(
+  path_keys=(
+    "path_x", "path_y", "path_z", "model_frame_id", "velocity_x", "acceleration_x", "lane_lines", "lane_line_probs",
+    "road_edges", "road_edge_stds", "leads", "camera_height", "calib_transform",
+  ),
+  park_weather_fields=("code", "temperature_c", "max_c", "min_c", "dust_grade"),
+  state_freshness_s=0.5,
+)
+VIDEO = SimpleNamespace(
+  max_output_width=4096,
+  max_output_height=2160,
+  max_decoded_dimension=4096,
+  max_pixels=4 * 1024 * 1024,
+  max_fps=60,
+)
 
 
 def source_input_deadline(state, field, received_at):
@@ -25,12 +48,12 @@ def source_input_deadline(state, field, received_at):
   else:
     # Older snapshots only carry receiver-side freshness information.
     return math.inf
-  if type(age_ms) not in (int, float) or not 0 <= age_ms <= DEFAULT_STATE_FRESHNESS_SECONDS * 1000:
+  if type(age_ms) not in (int, float) or not 0 <= age_ms <= SCENE.state_freshness_s * 1000:
     return -math.inf
-  return received_at + DEFAULT_STATE_FRESHNESS_SECONDS - age_ms / 1000
+  return received_at + SCENE.state_freshness_s - age_ms / 1000
 
 
-def park_state_deadline(state, received_at, timeout=DEFAULT_STATE_FRESHNESS_SECONDS):
+def park_state_deadline(state, received_at, timeout=SCENE.state_freshness_s):
   hud = state.get("hud")
   if not isinstance(hud, dict) or hud.get("parked") is not True:
     return -math.inf
@@ -46,7 +69,7 @@ def _check_value(value, depth=0):
     if abs(value) > 1e30 or not math.isfinite(value):
       raise ValueError("Cluster state has invalid numeric data")
   elif isinstance(value, str):
-    if len(value) > MAX_CONTROL_SIZE:
+    if len(value) > CONTROL.max_size:
       raise ValueError("Cluster control string exceeds limit")
   elif isinstance(value, list):
     if len(value) > 128:
@@ -65,7 +88,7 @@ def _check_value(value, depth=0):
 
 
 def decode_payload(data):
-  if not 0 < len(data) <= MAX_CONTROL_SIZE:
+  if not 0 < len(data) <= CONTROL.max_size:
     raise ValueError("Invalid cluster control size")
   try:
     payload = json.loads(data)
@@ -78,9 +101,9 @@ def decode_payload(data):
 
 
 def pack_control(kind, payload, sequence=0):
-  if kind not in KINDS:
+  if kind not in CONTROL.kinds:
     raise ValueError("Unknown cluster control kind")
-  if kind == STATE_ZLIB:
+  if kind == KIND.state_zlib:
     raise ValueError("Compressed cluster state must use pack_scene")
   _check_value(payload)
   if not isinstance(payload, dict):
@@ -92,13 +115,13 @@ def _encode_validated_payload(payload):
   # Callers must validate the whole payload before entering this private
   # encoder. Keep the JSON and encoded-byte limits here for both send paths.
   data = json.dumps(payload, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode()
-  if not 0 < len(data) <= MAX_CONTROL_SIZE:
+  if not 0 < len(data) <= CONTROL.max_size:
     raise ValueError("Cluster control exceeds byte limit")
   return data
 
 
 def _pack_encoded_control(kind, data, sequence):
-  return CONTROL_HEADER.pack(H264_MAGIC, PROTOCOL_VERSION, kind, sequence & 0xFFFFFFFF, len(data)) + data
+  return CONTROL.header.pack(CONTROL.magic, CONTROL.version, kind, sequence & 0xFFFFFFFF, len(data)) + data
 
 
 def _pack_validated_control(kind, payload, sequence):
@@ -115,35 +138,35 @@ def pack_scene(state, sequence=0, *, compression=None):
   if compression == "zlib":
     compressed = zlib.compress(data, level=1)
     if len(compressed) < len(data):
-      return _pack_encoded_control(STATE_ZLIB, compressed, sequence)
-  return _pack_encoded_control(STATE, data, sequence)
+      return _pack_encoded_control(KIND.state_zlib, compressed, sequence)
+  return _pack_encoded_control(KIND.state, data, sequence)
 
 
 def decode_state_payload(kind, data):
   """Decode one bounded state; compressed input never lifts the JSON limit."""
-  if kind == STATE:
+  if kind == KIND.state:
     return decode_payload(data)
-  if kind != STATE_ZLIB:
+  if kind != KIND.state_zlib:
     raise ValueError("Expected cluster scene state")
-  if not 0 < len(data) <= MAX_CONTROL_SIZE:
+  if not 0 < len(data) <= CONTROL.max_size:
     raise ValueError("Invalid compressed cluster state size")
   try:
     decoder = zlib.decompressobj()
-    payload = decoder.decompress(data, MAX_CONTROL_SIZE + 1)
+    payload = decoder.decompress(data, CONTROL.max_size + 1)
   except zlib.error as error:
     raise ValueError("Invalid compressed cluster state") from error
   # No flush(): even malicious input may produce at most one byte beyond the
   # uncompressed budget. Reject unfinished, concatenated or trailing streams.
-  if (len(payload) > MAX_CONTROL_SIZE or not decoder.eof or decoder.unconsumed_tail or decoder.unused_data):
+  if (len(payload) > CONTROL.max_size or not decoder.eof or decoder.unconsumed_tail or decoder.unused_data):
     raise ValueError("Invalid or oversized compressed cluster state")
   return decode_payload(payload)
 
 
 def unpack_control_header(data):
-  magic, version, kind, sequence, size = CONTROL_HEADER.unpack(data)
-  if magic != H264_MAGIC or version != PROTOCOL_VERSION or kind not in KINDS:
+  magic, version, kind, sequence, size = CONTROL.header.unpack(data)
+  if magic != CONTROL.magic or version != CONTROL.version or kind not in CONTROL.kinds:
     raise ValueError("Unsupported H.264 cluster protocol")
-  if not 0 < size <= MAX_CONTROL_SIZE:
+  if not 0 < size <= CONTROL.max_size:
     raise ValueError("Invalid cluster control size")
   return kind, sequence, size
 

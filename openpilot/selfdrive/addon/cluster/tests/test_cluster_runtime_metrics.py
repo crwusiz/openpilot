@@ -571,6 +571,44 @@ def test_deferred_render_coalesces_car_updates_and_reads_latest_without_a_timer(
   assert not state.models._pending_render_services
 
 
+@pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
+def test_render_discards_old_lanes_and_rejects_mismatched_path_axes(cluster_models):
+  state = cluster_models
+  state.updated['modelV2'] = True
+  state.models.sm.alive['modelV2'] = state.models.sm.valid['modelV2'] = True
+  model = state.messages['modelV2'] = _model_message([1., 2., 3.])
+  model.laneLines = [SimpleNamespace(x=[1.], y=[offset], z=[0.]) for offset in (-5., -1., 1., 5.)]
+  model.laneLineProbs = [1.] * 4
+  state.models._update_once()
+  valid, _, original = state.models.get_render_data()
+  assert valid and original['left_lane_y'] == [-1.]
+
+  model.laneLines = []
+  model.position.z = []
+  state.models._update_once()
+  valid, _, current = state.models.get_render_data()
+  assert not valid and current['path_z'] == original['path_z']
+  assert all(not current[key] for key in ('lane_lines', 'lane_line_probs', 'left_lane_x', 'left_lane_y', 'right_lane_x', 'right_lane_y'))
+  assert original['left_lane_y'] == [-1.]  # A previously delivered snapshot stays intact.
+  model.position.z = [1., 2., 3.]
+  state.models._update_once()
+  assert state.models.get_render_data()[0]
+
+
+def test_incomplete_e2e_lead_does_not_discard_the_other_vehicle(cluster_models):
+  state = cluster_models
+  state.messages['longitudinalPlan'] = SimpleNamespace(longitudinalPlanSource=1)
+  state.messages['carState'] = _car_message(12., 0.)
+  state.messages['modelV2'] = SimpleNamespace(leadsV3=[
+    SimpleNamespace(x=[10.], y=[], v=[12.], prob=0.9),
+    SimpleNamespace(x=[18.], y=[1.], v=[11.], prob=0.8),
+  ])
+  state.models._update_leads()
+  assert state.models.leads == [
+    {'present': False}, {'present': True, 'd_rel': 18., 'd_camera': 18., 'y_rel': -1., 'v_rel': -1.},
+  ]
+
+
 def test_default_render_derives_each_input_update_for_usb(cluster_models):
   state = cluster_models
   assert not state.models._defer_render_updates
@@ -741,6 +779,12 @@ def test_process_resources_missing_or_malformed_file_is_safe(tmp_path):
   assert read_process_resources(status) == (None, None)
 
 
+def test_process_resources_keeps_valid_fields_independently(tmp_path):
+  status = tmp_path / 'status'
+  status.write_bytes(b'Name:\t\xff\nVmRSS:\tinvalid kB\nThreads:\t8\n')
+  assert read_process_resources(status) == (None, 8)
+
+
 @pytest.fixture
 def metrics_state():
   clock = SimpleNamespace(wall=0.0, cpu=0.0)
@@ -790,6 +834,15 @@ def test_metrics_preserves_brief_health_peaks_and_uses_cumulative_error_deltas(m
   assert 'model_drop_max=0.3' in line
   assert 'model_lagging_updates=1' in line
   assert 'locationd_input_error_updates=0' in line
+
+
+def test_missing_counter_does_not_count_past_events_again(metrics_state):
+  metrics_state.clock.wall = 10
+  assert 'comm_issue_logs=5' in metrics_state.metrics.sample({'comm_issue_log_total': 5})
+  metrics_state.clock.wall = 20
+  assert 'comm_issue_logs=0' in metrics_state.metrics.sample({})
+  metrics_state.clock.wall = 30
+  assert 'comm_issue_logs=2' in metrics_state.metrics.sample({'comm_issue_log_total': 7})
 
 
 def test_metrics_unknown_platform_and_unseen_health_do_not_imply_faults(metrics_state):

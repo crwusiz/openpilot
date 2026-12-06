@@ -18,33 +18,38 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 try:
-  from .control_socket import ReceiveStats, recv_exact
-  from .h264_protocol import CONTROL_HEADER, HELLO, decode_payload, unpack_control_header
+  from .control_socket import POLL, ReceiveStats, recv_exact
+  from .h264_protocol import CONTROL, KIND, decode_payload, unpack_control_header
   from .h264_receiver import receive_h264_session, validate_hello
   from .receiver_build import source_fingerprint
 except ImportError:
-  from control_socket import ReceiveStats, recv_exact
-  from h264_protocol import CONTROL_HEADER, HELLO, decode_payload, unpack_control_header
+  from control_socket import POLL, ReceiveStats, recv_exact
+  from h264_protocol import CONTROL, KIND, decode_payload, unpack_control_header
   from h264_receiver import receive_h264_session, validate_hello
   from receiver_build import source_fingerprint
 
 
 LOG = logging.getLogger("cluster_receiver")
-DEFAULT_PORT = 9200
-DEFAULT_INTERFACE = "wlan0"
-DEFAULT_SCAN_TIMEOUT = 0.12
-DEFAULT_SCAN_WORKERS = 32
-SCAN_FAILURE_LOG_INTERVAL = 30.0
-DEFAULT_RECONNECT_DELAY = 2.0
-KNOWN_CONNECT_TIMEOUT = 1.0
-KNOWN_CONNECT_ATTEMPTS = 2
-KNOWN_CONNECT_RETRY_DELAY = 0.15
-KNOWN_CONNECT_BUDGET = 2.0
-WIFI_READY_POLL_SECONDS = 0.25
-FRAME_TIMEOUT_SECONDS = 2.0
-MAX_SCAN_HOSTS = 512
+NETWORK = SimpleNamespace(
+  port=9200,
+  interface="wlan0",
+  reconnect_delay_s=2.0,
+  frame_timeout_s=2.0,
+)
+DISCOVERY = SimpleNamespace(
+  scan_timeout_s=0.12,
+  scan_workers=32,
+  failure_log_interval_s=30.0,
+  known_host_timeout_s=1.0,
+  known_host_attempts=2,
+  known_host_retry_s=0.15,
+  known_host_budget_s=2.0,
+  wifi_poll_s=0.25,
+  max_hosts=512,
+)
 
 
 def log_runtime_versions(pygame_module):
@@ -121,7 +126,7 @@ def get_interface_network(interface: str) -> tuple[ipaddress.IPv4Address, ipaddr
   address = addresses[0]
   local_ip = ipaddress.ip_address(address["local"])
   network = ipaddress.ip_network(f"{local_ip}/{address['prefixlen']}", strict=False)
-  if network.num_addresses - 2 > MAX_SCAN_HOSTS:
+  if network.num_addresses - 2 > DISCOVERY.max_hosts:
     limited = ipaddress.ip_network(f"{local_ip}/24", strict=False)
     LOG.warning("Wi-Fi subnet %s is too large; limiting discovery to %s", network, limited)
     network = limited
@@ -171,7 +176,7 @@ def _connect_cancellable(sock, endpoint, timeout, stop):
       remaining = deadline - time.monotonic()
       if remaining <= 0:
         raise TimeoutError("TCP connection timed out")
-      if selector.select(min(remaining, 0.05)):
+      if selector.select(min(remaining, POLL.interval_s)):
         error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
         if error:
           raise OSError(error, os.strerror(error))
@@ -193,7 +198,7 @@ def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False, 
       return None
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-    sock.settimeout(FRAME_TIMEOUT_SECONDS)
+    sock.settimeout(NETWORK.frame_timeout_s)
     return sock
   except OSError as error:
     sock.close()
@@ -204,7 +209,7 @@ def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False, 
 
 def connect_known_c4(address: str, port: int, poll_events=None):
   """Give a known peer a bounded retry before scanning the entire subnet."""
-  deadline = time.monotonic() + KNOWN_CONNECT_BUDGET
+  deadline = time.monotonic() + DISCOVERY.known_host_budget_s
   stop = threading.Event()
   futures = []
   winner = None
@@ -212,15 +217,15 @@ def connect_known_c4(address: str, port: int, poll_events=None):
   try:
     with ThreadPoolExecutor(max_workers=1) as executor:
       try:
-        for attempt in range(KNOWN_CONNECT_ATTEMPTS):
+        for attempt in range(DISCOVERY.known_host_attempts):
           if poll_events is not None:
             poll_events()
           remaining = deadline - time.monotonic()
           if remaining <= 0:
             break
-          timeout = min(KNOWN_CONNECT_TIMEOUT, remaining)
+          timeout = min(DISCOVERY.known_host_timeout_s, remaining)
           LOG.info("[CLUSTER_RX_CONNECT] Known C4 %s:%d, attempt=%d/%d, timeout=%.2fs",
-                   address, port, attempt + 1, KNOWN_CONNECT_ATTEMPTS, timeout)
+                   address, port, attempt + 1, DISCOVERY.known_host_attempts, timeout)
           future = executor.submit(_probe, address, port, timeout, stop)
           futures.append(future)
           while not future.done():
@@ -229,7 +234,7 @@ def connect_known_c4(address: str, port: int, poll_events=None):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
               break
-            wait([future], timeout=min(remaining, 0.05))
+            wait([future], timeout=min(remaining, POLL.interval_s))
           if not future.done():
             break
           candidate = future.result()
@@ -238,15 +243,15 @@ def connect_known_c4(address: str, port: int, poll_events=None):
           if candidate is not None:
             winner = candidate
             break
-          if attempt + 1 < KNOWN_CONNECT_ATTEMPTS:
-            retry_at = min(deadline, time.monotonic() + KNOWN_CONNECT_RETRY_DELAY)
+          if attempt + 1 < DISCOVERY.known_host_attempts:
+            retry_at = min(deadline, time.monotonic() + DISCOVERY.known_host_retry_s)
             while True:
               if poll_events is not None:
                 poll_events()
               remaining = retry_at - time.monotonic()
               if remaining <= 0:
                 break
-              time.sleep(min(remaining, 0.05))
+              time.sleep(min(remaining, POLL.interval_s))
       finally:
         stop.set()
     completed = True
@@ -267,7 +272,7 @@ class DiscoveryFailures:
 
   def report(self, ended, elapsed, probes, errors):
     self.passes += 1
-    if self.last_report is not None and ended - self.last_report < SCAN_FAILURE_LOG_INTERVAL:
+    if self.last_report is not None and ended - self.last_report < DISCOVERY.failure_log_interval_s:
       return
     counts = dict.fromkeys(("refused", "timeout", "unreachable", "other"), 0)
     while not errors.empty():
@@ -304,7 +309,7 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
         # The initial cached-peer attempts can overlap DHCP recovery. Give it
         # the normal known-peer deadline during fallback without probing twice.
         candidates.remove(preferred_address)
-        preferred = executor.submit(_probe, preferred_address, port, max(timeout, KNOWN_CONNECT_TIMEOUT), stop, cancellable=True,
+        preferred = executor.submit(_probe, preferred_address, port, max(timeout, DISCOVERY.known_host_timeout_s), stop, cancellable=True,
                                     record_error=errors.put)
         futures.append(preferred)
       futures.extend(executor.submit(_probe, address, port, timeout, stop, record_error=errors.put) for address in candidates)
@@ -313,7 +318,7 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
         while pending:
           if poll_events is not None:
             poll_events()
-          done, pending = wait(pending, timeout=0.05, return_when=FIRST_COMPLETED)
+          done, pending = wait(pending, timeout=POLL.interval_s, return_when=FIRST_COMPLETED)
           if preferred in done:
             done.remove(preferred)
             done = (preferred, *done)
@@ -354,7 +359,7 @@ def wait_for_reconnect(display, delay):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
       return
-    time.sleep(min(remaining, 0.05))
+    time.sleep(min(remaining, POLL.interval_s))
 
 
 def wait_for_wifi_ready(display, interface) -> bool:
@@ -364,7 +369,7 @@ def wait_for_wifi_ready(display, interface) -> bool:
   started = time.monotonic()
   LOG.info("[CLUSTER_RX_WIFI_WAIT] interface=%s | reason=%s", interface, reason)
   while reason is not None:
-    wait_for_reconnect(display, WIFI_READY_POLL_SECONDS)
+    wait_for_reconnect(display, DISCOVERY.wifi_poll_s)
     reason = wifi_unavailable_reason(interface)
   LOG.info("[CLUSTER_RX_WIFI_WAIT_END] interface=%s | elapsed_s=%.2f", interface, time.monotonic() - started)
   return True
@@ -391,7 +396,7 @@ def _record_navdy_peer(sock, hello):
         Path(temporary).unlink(missing_ok=True)
 
 
-def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=FRAME_TIMEOUT_SECONDS) -> int:
+def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=NETWORK.frame_timeout_s) -> int:
   """Validate the H.264 hello before starting WebRTC and local composition."""
   if max_frames == 0:
     return 0
@@ -399,10 +404,10 @@ def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=F
   def poll_events():
     _poll_display(display)
   header_stats = ReceiveStats()
-  header = recv_exact(sock, CONTROL_HEADER.size, deadline=time.monotonic() + frame_timeout,
+  header = recv_exact(sock, CONTROL.header.size, deadline=time.monotonic() + frame_timeout,
                       poll_events=poll_events, stats=header_stats, timeout_from_first_byte=frame_timeout, phase="header")
   kind, _sequence, size = unpack_control_header(header)
-  if kind != HELLO:
+  if kind != KIND.hello:
     raise ValueError("Expected H.264 session hello")
   payload = recv_exact(sock, size, deadline=header_stats.first_byte_at + frame_timeout,
                        poll_events=poll_events, phase="h264_hello")
@@ -427,13 +432,13 @@ def _positive_int(value):
 
 def parse_args(argv=None):
   parser = argparse.ArgumentParser(description="Receive C4 cluster frames and show them on an Orange Pi HDMI display")
-  parser.add_argument("--interface", default=DEFAULT_INTERFACE, help="Wi-Fi interface connected to the phone hotspot")
+  parser.add_argument("--interface", default=NETWORK.interface, help="Wi-Fi interface connected to the phone hotspot")
   parser.add_argument("--host", type=ipaddress.IPv4Address, help="Connect directly to this C4 IPv4 address instead of scanning")
-  parser.add_argument("--port", type=int, default=DEFAULT_PORT, help="C4 TCP port to discover")
-  parser.add_argument("--scan-timeout", type=_positive_float, default=DEFAULT_SCAN_TIMEOUT, help="Per-address TCP timeout in seconds")
-  parser.add_argument("--scan-workers", type=_positive_int, default=DEFAULT_SCAN_WORKERS, help="Parallel subnet scan workers")
-  parser.add_argument("--reconnect-delay", type=_positive_float, default=DEFAULT_RECONNECT_DELAY)
-  parser.add_argument("--frame-timeout", type=_positive_float, default=FRAME_TIMEOUT_SECONDS,
+  parser.add_argument("--port", type=int, default=NETWORK.port, help="C4 TCP port to discover")
+  parser.add_argument("--scan-timeout", type=_positive_float, default=DISCOVERY.scan_timeout_s, help="Per-address TCP timeout in seconds")
+  parser.add_argument("--scan-workers", type=_positive_int, default=DISCOVERY.scan_workers, help="Parallel subnet scan workers")
+  parser.add_argument("--reconnect-delay", type=_positive_float, default=NETWORK.reconnect_delay_s)
+  parser.add_argument("--frame-timeout", type=_positive_float, default=NETWORK.frame_timeout_s,
                       help="Video freshness timeout and H.264 signaling handshake deadline in seconds")
   parser.add_argument("--width", type=_positive_int, default=1920, help="Startup HDMI output width; C4 monitor profile overrides it")
   parser.add_argument("--height", type=_positive_int, default=480, help="Startup HDMI output height; C4 monitor profile overrides it")

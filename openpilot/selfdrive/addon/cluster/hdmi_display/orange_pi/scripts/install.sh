@@ -6,7 +6,7 @@ require_root
 TARGET=/opt/cluster-receiver
 
 apt-get update
-apt-get install -y python3 python3-pygame iproute2 iw network-manager \
+apt-get install -y python3.14 python3-pygame iproute2 iw network-manager \
   libdrm2 libgbm1 libegl1 libgles2 libgl1 libinput-tools
 bash "$PACKAGE_DIR/scripts/prepare_h264.sh"
 bash "$PACKAGE_DIR/scripts/navdy_setup.sh" prepare
@@ -42,12 +42,12 @@ if [[ -f /etc/systemd/system/cluster-hdmi.service ]]; then
   bash "$TARGET/scripts/wifi_boot_setup.sh" install
   bash "$TARGET/scripts/navdy_setup.sh" install "$TARGET"
   systemctl daemon-reload
-  if ! /usr/bin/python3 "$TARGET/touch_status.py" --install-gpu-access </dev/null; then
+  if ! "$PI_PYTHON" "$TARGET/touch_status.py" --install-gpu-access </dev/null; then
     printf '[CLUSTER_GPU_ACCESS] GPU reader setup unavailable; continuing receiver installation.\n' >&2
   fi
   timeout --kill-after=2s 8s bash "$TARGET/scripts/wifi_power_save.sh" || \
     printf '[CLUSTER_WIFI_POWER] Live power-save preparation failed or timed out.\n' >&2
 fi
-printf '\nInstalled in %s using the OS /usr/bin/python3.\n' "$TARGET"
+printf '\nInstalled in %s using %s.\n' "$TARGET" "$PI_PYTHON"
 printf 'Receiver account, HDMI options, service state and desktop boot target were preserved.\n'
-PYGAME_HIDE_SUPPORT_PROMPT=1 /usr/bin/python3 "$TARGET/diagnose_display.py"
+PYGAME_HIDE_SUPPORT_PROMPT=1 "$PI_PYTHON" "$TARGET/diagnose_display.py"

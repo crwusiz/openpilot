@@ -1,3 +1,4 @@
+import io
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
@@ -43,5 +44,13 @@ def test_park_weather_queues_one_fetch_and_expires_stale_and_distant_data(monkey
   assert reader.snapshot((37.57, 126.99))['temperature_c'] == 17
   assert not pending
   assert reader.snapshot((35.18, 129.08)) is None and len(pending) == 1
-  clock.now += weather.WEATHER_MAX_AGE_S + 1
+  clock.now += weather.WEATHER.max_age_s + 1
   assert reader.snapshot(None) is None
+
+
+def test_weather_reader_checks_the_entire_bounded_response(monkeypatch):
+  limit = weather.WEATHER.max_response_bytes
+  bounded = b'{}' + b' ' * (limit - 2)
+  for body, expected in ((bounded, {}), (bounded + b'x', None), (b'[' * 2000 + b'0' + b']' * 2000, None)):
+    monkeypatch.setattr(weather, 'urlopen', lambda *_args, body=body, **_kwargs: io.BytesIO(body))
+    assert weather._get_json('http://example.invalid') == expected

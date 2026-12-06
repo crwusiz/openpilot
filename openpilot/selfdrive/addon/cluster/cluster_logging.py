@@ -6,28 +6,39 @@ import sys
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 
 
-LOG_FILE = "/data/log/cluster_debug.log"
-CRASH_LOG_FILE = "/data/log/cluster_crash.log"
-MAX_CRASH_LOG_BYTES = 256 * 1024
-MAX_CRASH_RECORD_BYTES = 64 * 1024
-MAX_CONSOLE_CRASH_BYTES = 8 * 1024
-SHUTDOWN_STAGES = frozenset({
-  "launcher_finalize_begin", "launcher_finalize_end", "network_close_begin", "network_close_end",
-  "native_stream_stop_begin", "native_stream_stop_end", "models_close_begin", "models_close_end",
-})
+LOG_TIME = SimpleNamespace(record="%Y-%m-%d %H:%M:%S", clock="%H:%M:%S")
+
+DEBUG = SimpleNamespace(
+  path="/data/log/cluster_debug.log",
+  console_tags=frozenset({
+    "[CLUSTER_START]", "[CLUSTER_MODE]", "[CLUSTER_MAIN]", "[CLUSTER_EXIT]", "[CLUSTER_RESTART]",
+    "[CLUSTER_PROCESS_START]", "[CLUSTER_USB_H264_STAGE]", "[CLUSTER_USB_H264_ENCODER]",
+  }),
+  console_suffixes=("_ERROR]", "_WARN]", "_SUCCESS]"),
+)
+
+CRASH = SimpleNamespace(
+  path="/data/log/cluster_crash.log",
+  max_file_bytes=256 * 1024,
+  max_record_bytes=64 * 1024,
+  max_console_bytes=8 * 1024,
+  max_summary_bytes=1024,
+  max_heading_bytes=1024,
+  truncation_marker=b"\n[Earlier traceback lines truncated]\n",
+  shutdown_stages=frozenset({
+    "launcher_finalize_begin", "launcher_finalize_end", "network_close_begin", "network_close_end",
+    "native_stream_stop_begin", "native_stream_stop_end", "models_close_begin", "models_close_end",
+  }),
+)
 
 _log_lock = threading.Lock()
 _log_handle = None
 _crash_lock = threading.Lock()
 _crash_handle = None
 _fault_handler_enabled = False
-
-CONSOLE_TAGS = frozenset({
-  "[CLUSTER_START]", "[CLUSTER_MODE]", "[CLUSTER_MAIN]", "[CLUSTER_EXIT]", "[CLUSTER_RESTART]",
-  "[CLUSTER_PROCESS_START]", "[CLUSTER_USB_H264_STAGE]", "[CLUSTER_USB_H264_ENCODER]",
-})
 
 
 def console_log(message):
@@ -44,11 +55,16 @@ def console_log(message):
 
 
 def _bounded_text(text, limit):
+  if limit <= 0:
+    return ""
   encoded = text.encode("utf-8", errors="replace")
   if len(encoded) <= limit:
     return text
-  heading = encoded.split(b"\n", 1)[0][:min(1024, limit // 4)]
-  prefix = heading + b"\n[Earlier traceback lines truncated]\n"
+  if limit <= len(CRASH.truncation_marker):
+    return encoded[-limit:].decode("utf-8", errors="ignore")
+  heading_size = min(CRASH.max_heading_bytes, limit // 4, limit - len(CRASH.truncation_marker) - 1)
+  heading = encoded[:heading_size].partition(b"\n")[0]
+  prefix = heading + CRASH.truncation_marker
   return prefix.decode("utf-8", errors="ignore") + encoded[-(limit - len(prefix)):].decode("utf-8", errors="ignore")
 
 
@@ -68,11 +84,11 @@ def _close_crash_log_unlocked():
 def _write_crash_record(record):
   """Keep two bounded files; faulthandler also writes to the active descriptor."""
   global _crash_handle, _fault_handler_enabled
-  payload = _bounded_text(record, MAX_CRASH_RECORD_BYTES).encode("utf-8", errors="replace")
-  try:
-    with _crash_lock:
-      path = Path(CRASH_LOG_FILE)
-      if path.exists() and path.stat().st_size + len(payload) > MAX_CRASH_LOG_BYTES:
+  payload = _bounded_text(record, CRASH.max_record_bytes).encode("utf-8", errors="replace")
+  with _crash_lock:
+    try:
+      path = Path(CRASH.path)
+      if path.exists() and path.stat().st_size + len(payload) > CRASH.max_file_bytes:
         _close_crash_log_unlocked()
         path.replace(path.with_name(path.name + ".1"))
       if _crash_handle is None:
@@ -83,15 +99,14 @@ def _write_crash_record(record):
         except (OSError, RuntimeError):
           pass
       _crash_handle.write(payload)
-  except OSError:
-    with _crash_lock:
+    except OSError:
       _close_crash_log_unlocked()
 
 
 def initialize_crash_log():
   # Standard-library only: capture failures before core/native imports and the
   # process-local native-pool bootstrap. A normal exec closes this descriptor.
-  record = (f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [CLUSTER_PROCESS_START] pid={os.getpid()} "
+  record = (f"[{time.strftime(LOG_TIME.record)}] [CLUSTER_PROCESS_START] pid={os.getpid()} "
             + f"native_bootstrap={os.environ.get('CLUSTER_NATIVE_BOOTSTRAP', '0')}\n")
   console_log(record)
   _write_crash_record(record)
@@ -99,31 +114,32 @@ def initialize_crash_log():
 
 def record_shutdown_stage(stage):
   """Keep fixed teardown breadcrumbs beside fatal output across later starts."""
-  if stage not in SHUTDOWN_STAGES:
+  if stage not in CRASH.shutdown_stages:
     raise ValueError("Unknown cluster shutdown stage")
-  _write_crash_record(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [CLUSTER_SHUTDOWN_STAGE] "
+  _write_crash_record(f"[{time.strftime(LOG_TIME.record)}] [CLUSTER_SHUTDOWN_STAGE] "
                       + f"pid={os.getpid()} mono={time.monotonic():.6f} stage={stage}\n")
 
 
 def record_crash(error, stage):
-  detail = "".join(traceback.format_exception(type(error), error, error.__traceback__))
-  record = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [CLUSTER_CRASH] stage={stage} pid={os.getpid()}\n{detail}"
-  console_log(_bounded_text(record, MAX_CRASH_RECORD_BYTES))
+  trace = traceback.TracebackException.from_exception(error)
+  detail = "".join(trace.format())
+  record = f"[{time.strftime(LOG_TIME.record)}] [CLUSTER_CRASH] stage={stage} pid={os.getpid()}\n{detail}"
+  console_log(_bounded_text(record, CRASH.max_record_bytes))
   _write_crash_record(record)
   # cluster_main may already have closed the session log in its finally block.
   # Keep performance logs compact; the separate crash upload retains the stack.
-  description = " ".join(_bounded_text(str(error), 1024).splitlines())
+  description = " ".join(_bounded_text(str(trace), CRASH.max_summary_bytes).splitlines())
   flog(f"[CLUSTER_CRASH] stage={stage} pid={os.getpid()} | {type(error).__name__}: {description}"
-       + f" | crash_log={CRASH_LOG_FILE}")
+       + f" | crash_log={CRASH.path}")
 
 
 def _failure_for_pid(pid):
   history = ""
-  for filename in (CRASH_LOG_FILE + ".1", CRASH_LOG_FILE):
+  for filename in (CRASH.path + ".1", CRASH.path):
     try:
       with open(filename, "rb") as handle:
-        handle.seek(max(0, os.fstat(handle.fileno()).st_size - MAX_CRASH_LOG_BYTES))
-        history += handle.read(MAX_CRASH_LOG_BYTES).decode("utf-8", errors="replace")
+        handle.seek(max(0, os.fstat(handle.fileno()).st_size - CRASH.max_file_bytes))
+        history += handle.read(CRASH.max_file_bytes).decode("utf-8", errors="replace")
     except OSError:
       continue
   marker = f"[CLUSTER_PROCESS_START] pid={pid} "
@@ -132,7 +148,7 @@ def _failure_for_pid(pid):
     return ""
   session = history[start + len(marker):].split("[CLUSTER_PROCESS_START]", 1)[0]
   failure = max(session.rfind("[CLUSTER_CRASH]"), session.rfind("Fatal Python error:"))
-  return _bounded_text(session[failure:].rstrip(), MAX_CONSOLE_CRASH_BYTES) if failure >= 0 else ""
+  return _bounded_text(session[failure:].rstrip(), CRASH.max_console_bytes) if failure >= 0 else ""
 
 
 def record_process_exit(pid, exit_code, expected_stop=False):
@@ -145,10 +161,10 @@ def record_process_exit(pid, exit_code, expected_stop=False):
   else:
     reason = "normal_exit" if exit_code == 0 else "error_exit"
   summary = (f"[CLUSTER_PROCESS_EXIT] pid={pid} exit_code={exit_code} reason={reason} "
-             + f"manager_stop={int(expected_stop)} logs={LOG_FILE},{CRASH_LOG_FILE}")
+             + f"manager_stop={int(expected_stop)} logs={DEBUG.path},{CRASH.path}")
   console_log(summary)
   abnormal = exit_code != 0 and not (expected_stop and exit_code in (-signal.SIGINT, -signal.SIGTERM))
-  record = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {summary}\n"
+  record = f"[{time.strftime(LOG_TIME.record)}] {summary}\n"
   if abnormal:
     record += f"[CLUSTER_CRASH] stage=process exit | pid={pid} exit_code={exit_code} reason={reason}\n"
     failure = _failure_for_pid(pid)
@@ -160,13 +176,13 @@ def record_process_exit(pid, exit_code, expected_stop=False):
   # for the *current* process. Its persistent handler belongs only to the child.
   # The stack is already in the crash file. Append only exit metadata to each
   # log, independently, so a missing path does not hide the reason elsewhere.
-  for filename, lock in ((CRASH_LOG_FILE, _crash_lock), (LOG_FILE, _log_lock)):
+  for filename, lock in ((CRASH.path, _crash_lock), (DEBUG.path, _log_lock)):
     try:
       path = Path(filename)
       # Native stack output can end mid-line; separate the manager's record.
-      payload = (("\n" if filename == CRASH_LOG_FILE else "") + record).encode("utf-8", errors="replace")
+      payload = (("\n" if filename == CRASH.path else "") + record).encode("utf-8", errors="replace")
       with lock:
-        if filename == CRASH_LOG_FILE and path.exists() and path.stat().st_size + len(payload) > MAX_CRASH_LOG_BYTES:
+        if filename == CRASH.path and path.exists() and path.stat().st_size + len(payload) > CRASH.max_file_bytes:
           path.replace(path.with_name(path.name + ".1"))
         with path.open("ab", buffering=0) as handle:
           handle.write(payload)
@@ -191,27 +207,28 @@ def _close_log_unlocked():
 
 def initialize_log():
   global _log_handle
-  try:
-    with _log_lock:
+  with _log_lock:
+    try:
       _close_log_unlocked()
-      _log_handle = open(LOG_FILE, "w", buffering=1)
-      _log_handle.write(f"=== Cluster Session Started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
-  except OSError:
-    _log_handle = None
+      _log_handle = open(DEBUG.path, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+      _log_handle.write(f"=== Cluster Session Started at {time.strftime(LOG_TIME.record)} ===\n")
+    except OSError:
+      _close_log_unlocked()
 
 
 def flog(msg):
   global _log_handle
+  line = f"[{time.strftime(LOG_TIME.clock)}] {msg}"
   tag = msg.partition("]")[0] + "]"
-  if tag in CONSOLE_TAGS or (tag.startswith("[CLUSTER") and tag.endswith(("_ERROR]", "_WARN]", "_SUCCESS]"))):
-    console_log(f"[{time.strftime('%H:%M:%S')}] {msg}")
-  try:
-    with _log_lock:
+  if tag in DEBUG.console_tags or (tag.startswith("[CLUSTER") and tag.endswith(DEBUG.console_suffixes)):
+    console_log(line)
+  with _log_lock:
+    try:
       if _log_handle is None:
-        _log_handle = open(LOG_FILE, "a", buffering=1)
-      _log_handle.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
-  except OSError:
-    _close_log_unlocked()
+        _log_handle = open(DEBUG.path, "a", buffering=1, encoding="utf-8", errors="backslashreplace")
+      _log_handle.write(line + "\n")
+    except OSError:
+      _close_log_unlocked()
 
 
 def close_log():

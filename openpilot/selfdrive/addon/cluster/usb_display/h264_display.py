@@ -2,16 +2,17 @@
 
 import time
 
+from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, USB
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 from openpilot.selfdrive.addon.cluster.usb_display.h264_encoder import HardwareH264Encoder
-from openpilot.selfdrive.addon.cluster.usb_display.turing_h264_display import TuringH264Display
+from openpilot.selfdrive.addon.cluster.usb_display.turing_h264_display import PANEL, TuringH264Display
 
 
 class H264DisplayAdapter:
   def __init__(self, config, *, encoder=None, transport=None):
     self.encoder = HardwareH264Encoder(config) if encoder is None else encoder
     self.transport = TuringH264Display(config) if transport is None else transport
-    self.max_frame_age = max(0.05, float(getattr(config, "usb_max_frame_age", 0.25)))
+    self.max_frame_age = max(PANEL.min_frame_age_s, float(getattr(config, "usb_max_frame_age", USB.max_frame_age_s)))
     self.encoder_error = None
     self._perf_started = time.monotonic()
     self._encoded = 0
@@ -42,7 +43,7 @@ class H264DisplayAdapter:
       self._pixels_time += frame.pixels_elapsed
       self._converter = frame.converter
     now = time.monotonic()
-    if now - self._perf_started >= 10.0:
+    if now - self._perf_started >= DISPLAY.status_interval_s:
       flog(f"[CLUSTER_USB_H264_ENCODE_PERF] fps={self._encoded / (now - self._perf_started):.2f} | "
            + f"prepare_avg={self._prepare_time * 1000 / max(self._encoded, 1):.1f}ms | "
            + f"convert_avg={self._convert_time * 1000 / max(self._encoded, 1):.1f}ms | "

@@ -598,7 +598,7 @@ def test_waiting_screen_refreshes_network_without_blocking_or_redrawing_unchange
 
     for status in [("New hotspot", "192.168.0.28"), None, ("Android", "192.168.43.29")]:
       network[0] = status
-      now[0] += hdmi_display.NETWORK_REFRESH_SECONDS
+      now[0] += hdmi_display.REFRESH.network_s
       assert display.pump_events()
       display._network_future.result(timeout=1.0)
       assert display.pump_events()
@@ -944,7 +944,7 @@ def test_waiting_screen_controls_wake_without_any_network_frame(raster_pygame):
 
 @pytest.mark.parametrize("parked,accept", [(False, True), (True, False)])
 def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch, tmp_path, parked, accept):
-  monkeypatch.setattr(navdy_confirmation, "RUNTIME_DIR", tmp_path)
+  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
   read = Mock(wraps=navdy_confirmation.read_pairing_prompt)
   monkeypatch.setattr(hdmi_display, "read_pairing_prompt", read)
   now = [1.0]
@@ -979,7 +979,7 @@ def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch
 
 
 def test_navdy_confirmation_cannot_carry_a_waiting_touch_into_driving_or_another_request(raster_pygame, monkeypatch, tmp_path):
-  monkeypatch.setattr(navdy_confirmation, "RUNTIME_DIR", tmp_path)
+  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
   display = _layered_display(raster_pygame, monkeypatch)
   try:
     first, _ = navdy_confirmation.new_pairing_prompt(123456)

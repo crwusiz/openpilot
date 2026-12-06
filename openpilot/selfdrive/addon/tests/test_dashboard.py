@@ -76,6 +76,55 @@ class TestDashboardHelpers(unittest.TestCase):
     self.assertEqual(dashboard._get_error_summary(f'{git_error}\nCommit check failed: remote lookup failed; check Git error above.'), git_error)
     self.assertEqual(dashboard._get_error_summary(''), 'Unknown error')
 
+  def test_port_recovery_only_stops_the_dashboard_listener(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      proc = Path(tmp)
+      (proc / 'net').mkdir()
+      (proc / 'net/tcp').write_text(f'header\n0: 00000000:{dashboard.SERVER.port:04X} peer 0A 0 0 0 0 0 17\n')
+      owner = proc / '1234'
+      (owner / 'fd').mkdir(parents=True)
+      (owner / 'fd/9').touch()
+      script = owner / 'cwd/dashboard.py'
+      for argv, matches in ((['python3', 'dashboard.py'], True),
+                            (['python3', '-m', 'openpilot.selfdrive.addon.dashboard'], True),
+                            (['python3', 'other/dashboard.py'], False), (['python3', '-m', 'http.server'], False)):
+        (owner / 'cmdline').write_bytes(b'\0'.join(os.fsencode(arg) for arg in argv) + b'\0')
+        with self.subTest(argv=argv), patch.object(dashboard, '__file__', str(script)), \
+             patch.object(dashboard, '_dashboard_port_available', side_effect=[False, True]), \
+             patch.object(os, 'readlink', return_value='socket:[17]'), patch.object(os, 'kill') as kill, \
+             patch.object(dashboard.signal, 'SIGKILL', 9, create=True):
+          if matches:
+            dashboard._prepare_dashboard_port(proc)
+            kill.assert_called_once_with(1234, 9)
+          else:
+            with self.assertRaisesRegex(RuntimeError, '1234'):
+              dashboard._prepare_dashboard_port(proc)
+            kill.assert_not_called()
+
+  def test_manufacturer_updates_model_list_and_persisted_selection_together(self):
+    params = dashboard.MockParams()
+    with tempfile.TemporaryDirectory() as tmp, patch.object(dashboard.PATHS, 'params', tmp), patch.object(dashboard, 'params', params):
+      root = Path(tmp)
+      (root / 'CarList_Hyundai').write_text('Sonata\n')
+      (root / 'CarList_Kia').write_text('K5\n')
+      params.put('SelectedCar', 'Sonata')
+      dashboard._select_manufacturer('HYUNDAI')
+      self.assertEqual(params.get('SelectedCar'), 'Sonata')
+      dashboard._select_manufacturer('KIA')
+      self.assertIsNone(params.get('SelectedCar'))
+      self.assertEqual(params.get('SelectedManufacturer'), 'KIA')
+      self.assertEqual(dashboard.get_list_from_file(root / 'CarList'), ['K5'])
+
+      params.put('SelectedCar', 'K5')
+      with self.assertRaises(ValueError):
+        dashboard._select_manufacturer('GENESIS')
+      self.assertEqual((params.get('SelectedManufacturer'), params.get('SelectedCar')), ('KIA', 'K5'))
+      self.assertEqual(dashboard.get_list_from_file(root / 'CarList'), ['K5'])
+      dashboard._select_manufacturer(None)
+      self.assertEqual(dashboard.get_list_from_file(root / 'CarList'), ['K5', 'Sonata'])
+      self.assertIsNone(params.get('SelectedManufacturer'))
+      self.assertIsNone(params.get('SelectedCar'))
+
   def test_orange_pi_ip_only_shows_for_enabled_network_transport(self):
     params = Mock(get=Mock(return_value=b'network'), get_bool=Mock(return_value=True))
     with patch.object(dashboard, 'params', params), patch.object(dashboard, 'get_connected_pi_ip', return_value='192.168.0.84') as peer:
@@ -96,10 +145,15 @@ class TestDashboardHelpers(unittest.TestCase):
     params = Mock(get=Mock(return_value=b'network'), get_bool=Mock(side_effect=lambda key: key == 'ClusterEnable'))
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer') as timer, \
          patch.object(dashboard, 'get_connected_pi_ip', return_value='192.168.0.84') as peer:
-      dashboard.render_tab_toggles()
+      tabs = SimpleNamespace(value='FUNCTIONS')
+      dashboard.render_tab_toggles(tabs)
       label = next(element for element in client.elements.values() if isinstance(element, ui.label) and 'IP: 192.168.0.84' in element.text)
       interval, refresh = timer.call_args.args
       self.assertEqual(interval, 1.0)
+      peer.reset_mock()
+      refresh()
+      peer.assert_not_called()
+      tabs.value = 'TOGGLES'
       peer.return_value = '192.168.0.90'
       refresh()
       self.assertEqual(label.text, 'Orange Pi 연결됨 · IP: 192.168.0.90')
@@ -217,7 +271,8 @@ class TestDashboardHelpers(unittest.TestCase):
     self.addCleanup(client.delete)
     with client, patch.object(dashboard, 'params') as params, patch.object(ui, 'run_javascript') as javascript, \
          patch.object(ui, 'notify'):
-      dashboard.render_tab_camera()
+      tabs = ui.tabs(value='CAMERA')
+      dashboard.render_tab_camera(tabs)
       params.put_bool.assert_not_called()
       javascript.assert_not_called()
       self.assertFalse(any(isinstance(element, ui.select) for element in client.elements.values()))
@@ -243,8 +298,17 @@ class TestDashboardHelpers(unittest.TestCase):
       javascript.reset_mock()
       click('STOP')
       params.put_bool.assert_called_once_with('CameraPreview', False, block=True)
-      javascript.assert_called_once_with(dashboard.CAMERA_STOP_JAVASCRIPT)
+      javascript.assert_called_once_with(dashboard.CAMERA.stop_javascript)
       self.assertEqual(panels.content, content)
+
+      javascript.reset_mock()
+      params.put_bool.reset_mock()
+      tabs.set_value('DEVICE')
+      javascript.assert_called_once_with(dashboard.CAMERA.stop_javascript)
+      tabs.set_value('DRIVES')
+      tabs.set_value('CAMERA')
+      javascript.assert_called_once()
+      params.put_bool.assert_not_called()
 
 
 class TestDashboardCameraSignaling(unittest.TestCase):
@@ -295,7 +359,8 @@ class TestDashboardCameraSignaling(unittest.TestCase):
     self.session.post.assert_not_called()
 
   def test_negotiation_errors_are_reported_and_invalid_answer_is_rejected(self):
-    for error, expected in ((dashboard.requests.Timeout(), 504), (dashboard.requests.ConnectionError(), 502), (ValueError(), 502)):
+    for error, expected in ((dashboard.requests.Timeout(), 504), (dashboard.requests.ConnectionError(), 502),
+                            (dashboard.requests.exceptions.ChunkedEncodingError(), 502), (ValueError(), 502)):
       with self.subTest(error=error):
         self.session.post.side_effect = error
         self.assertEqual(dashboard._request_camera_stream(['road'], 'v=0')[0], expected)
@@ -311,7 +376,7 @@ class TestDashboardCameraSignaling(unittest.TestCase):
 class TestDashboardCameraProxy(unittest.IsolatedAsyncioTestCase):
   async def request(self, body):
     raw = body if isinstance(body, bytes) else json.dumps(body).encode()
-    request = Request({'type': 'http', 'method': 'POST', 'path': dashboard.CAMERA_STREAM_PATH},
+    request = Request({'type': 'http', 'method': 'POST', 'path': dashboard.CAMERA.stream_path},
                       AsyncMock(return_value={'type': 'http.request', 'body': raw, 'more_body': False}))
     return await dashboard.camera_stream(request)
 
@@ -339,8 +404,8 @@ class TestDashboardCameraProxy(unittest.IsolatedAsyncioTestCase):
                          ({'cameras': [None], 'sdp': 'v=0'}, 400), ({'cameras': [['road']], 'sdp': 'v=0'}, 400),
                          ({'cameras': [123], 'sdp': 'v=0'}, 400), ({'cameras': ['road'], 'sdp': 123}, 400),
                          ({'cameras': ['road'], 'sdp': 'bad'}, 400),
-                         ({'cameras': ['road'], 'sdp': 'v=0' + 'x' * dashboard.MAX_CAMERA_SDP}, 400),
-                         (b'x' * (dashboard.MAX_CAMERA_SDP + 1025), 413)):
+                         ({'cameras': ['road'], 'sdp': 'v=0' + 'x' * dashboard.CAMERA.max_sdp_size}, 400),
+                         (b'x' * (dashboard.CAMERA.max_sdp_size + 1025), 413)):
       with self.subTest(body=str(body)[:50]), patch.object(dashboard, '_request_camera_stream') as relay:
         self.assertEqual((await self.request(body)).status_code, status)
         relay.assert_not_called()
@@ -349,6 +414,26 @@ class TestDashboardCameraProxy(unittest.IsolatedAsyncioTestCase):
     with patch.object(dashboard, '_request_camera_stream', return_value=(503, {'error': 'service did not start'})):
       response = await self.request({'cameras': ['road'], 'sdp': 'v=0'})
     self.assertEqual(response.status_code, 503)
+
+  async def test_proxy_stops_reading_when_streamed_body_exceeds_limit(self):
+    receive = AsyncMock(side_effect=[
+      {'type': 'http.request', 'body': b'x' * dashboard.CAMERA.max_sdp_size, 'more_body': True},
+      {'type': 'http.request', 'body': b'x' * 1025, 'more_body': True},
+    ])
+    with patch.object(dashboard, '_request_camera_stream') as relay:
+      response = await dashboard.camera_stream(Request({'type': 'http'}, receive))
+    self.assertEqual(response.status_code, 413)
+    relay.assert_not_called()
+
+  async def test_disconnected_viewer_does_not_replace_current_camera_session(self):
+    receive = AsyncMock(side_effect=[
+      {'type': 'http.request', 'body': b'{"cameras":["road"],"sdp":"v=0"}', 'more_body': False},
+      {'type': 'http.disconnect'},
+    ])
+    with patch.object(dashboard, '_request_camera_stream') as relay:
+      response = await dashboard.camera_stream(Request({'type': 'http'}, receive))
+    self.assertEqual(response.status_code, 499)
+    relay.assert_not_called()
 
   async def test_concurrent_start_requests_are_serialized(self):
     first_started, release_first = asyncio.Event(), asyncio.Event()
@@ -487,9 +572,11 @@ class TestDashboardCameraJavascript(unittest.TestCase):
       };
       global.fetch = async (requestUrl, options) => {
         fetches++; url = requestUrl; body = JSON.parse(options.body); fetchSignal = options.signal;
-        if (scenario === 'stop_fetch') return await new Promise((resolve, reject) => {
+        const waitForAbort = () => new Promise((resolve, reject) => {
           options.signal.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), {name: 'AbortError'})));
         });
+        if (scenario === 'stop_fetch') return await waitForAbort();
+        if (scenario === 'answer_timeout') return {ok: true, json: waitForAbort};
         return {ok: scenario !== 'service_fail', status:503, json:async () => scenario === 'service_fail'
           ? {error:'Camera streaming service did not start.'} : {type:'answer', sdp:'answer'}};
       };
@@ -505,6 +592,8 @@ class TestDashboardCameraJavascript(unittest.TestCase):
           pc.iceGatheringState = 'complete'; pc.listeners.icegatheringstatechange();
         } else if (scenario === 'ice_timeout') {
           [...timers.values()].find(t => t.ms === 10000).fn();
+        } else if (scenario === 'answer_timeout') {
+          [...timers.values()].find(t => t.ms === 50000).fn();
         } else if (['stop', 'stop_fetch'].includes(scenario)) {
           eval(STOP);
         }
@@ -541,6 +630,10 @@ class TestDashboardCameraJavascript(unittest.TestCase):
           assert.equal(fetches, 1); assert.equal(pc.closed, true); assert.equal(fetchSignal.aborted, true);
           assert.equal(pc.answer, undefined);
         }
+        if (scenario === 'answer_timeout') {
+          for (const status of Object.values(statuses)) assert.match(status.innerText, /Camera request timed out/);
+          assert.equal(pc.closed, true);
+        }
         if (scenario === 'stop_tracks') eval(STOP);
         if (['stop_tracks', 'failed'].includes(scenario)) {
           for (const camera of cameras) {
@@ -553,6 +646,14 @@ class TestDashboardCameraJavascript(unittest.TestCase):
           eval(STOP);
           const late = track('road'); pc.ontrack({streams: [], track: late});
           assert.equal(late.stopped, 1); assert.equal(videos.road.srcObject, null);
+        }
+        if (scenario === 'replace_track') {
+          sendTracks(pc);
+          sendTracks(pc);
+          eval(STOP);
+          for (const group of received) {
+            for (const t of Object.values(group)) assert.equal(t.stopped, 1);
+          }
         }
         if (scenario === 'replace') {
           const first = pc;
@@ -581,7 +682,7 @@ class TestDashboardCameraJavascript(unittest.TestCase):
       })().catch(error => {console.error(error); process.exitCode = 1;});
     '''
     code = harness + '\nconst SCRIPT = ' + json.dumps(dashboard._camera_start_javascript()) + ';\n'
-    code += 'const STOP = ' + json.dumps(dashboard.CAMERA_STOP_JAVASCRIPT) + ';\n' + checks
+    code += 'const STOP = ' + json.dumps(dashboard.CAMERA.stop_javascript) + ';\n' + checks
     result = subprocess.run([shutil.which('node'), '-e', code, scenario], capture_output=True, text=True, timeout=10)
     self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -603,11 +704,17 @@ class TestDashboardCameraJavascript(unittest.TestCase):
   def test_stop_aborts_pending_signaling_and_does_not_apply_answer(self):
     self.run_browser('stop_fetch')
 
+  def test_signaling_timeout_includes_reading_the_answer(self):
+    self.run_browser('answer_timeout')
+
   def test_stop_releases_tracks_for_all_three_cameras(self):
     self.run_browser('stop_tracks')
 
   def test_late_track_after_stop_is_released(self):
     self.run_browser('late_track')
+
+  def test_replaced_tracks_are_released_once(self):
+    self.run_browser('replace_track')
 
   def test_restart_releases_old_session_and_ignores_its_late_tracks(self):
     self.run_browser('replace')
@@ -621,6 +728,35 @@ class TestDashboardCameraJavascript(unittest.TestCase):
 
 
 class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
+  async def test_route_list_is_loaded_on_tab_entry_and_preserves_an_existing_selection(self):
+    client = Client(ui.page('/test-dashboard-log-routes'))
+    self.addCleanup(client.delete)
+    tabs = SimpleNamespace(value='FUNCTIONS', on_value_change=Mock())
+    a, b, c = (dashboard.Route(name) for name in ('a', 'b', 'c'))
+    with client, patch.object(core, 'loop', asyncio.get_running_loop()), \
+         patch.object(dashboard, 'get_routes', side_effect=[[a, b], [c, b], [c]]) as scan:
+      dashboard.render_tab_logs(tabs)
+      refresh = tabs.on_value_change.call_args.args[0]
+      await refresh(tabs)
+      scan.assert_not_called()
+      tabs.value = 'LOGS'
+      await refresh(tabs)
+      select = next(element for element in client.elements.values() if isinstance(element, ui.select) and 'a' in element.options)
+      self.assertEqual(select.value, 'a')
+      select.set_value('b')
+      await refresh(tabs)
+      self.assertEqual(select.value, 'b')
+      await refresh(tabs)
+      self.assertEqual(select.value, 'c')
+
+  def test_log_preview_reads_a_bounded_tail_and_preserves_utf8(self):
+    with tempfile.TemporaryDirectory() as directory, patch.object(dashboard.LOGS, 'preview_bytes', 6):
+      path = Path(directory) / 'test.log'
+      path.write_bytes('한글'.encode())
+      self.assertEqual(dashboard._read_log_preview(path), ('한글', False))
+      path.write_bytes('한글!!'.encode())
+      self.assertEqual(dashboard._read_log_preview(path), ('글!!', True))
+
   async def test_driving_debug_upload_uses_the_displayed_snapshot(self):
     client = Client(ui.page('/test-dashboard-driving-debug'))
     self.addCleanup(client.delete)
@@ -651,14 +787,14 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       }) + '\n', encoding='utf-8')
 
       with client, patch.object(core, 'loop', asyncio.get_running_loop()), \
-           patch.object(dashboard, 'LOG_DIR', root), patch.dict(dashboard.LOG_FILES, {'CAN Missing': can_missing}), \
+           patch.object(dashboard.LOGS, 'directory', root), patch.dict(dashboard.LOGS.files, {'CAN Missing': can_missing}), \
            patch.object(dashboard, 'get_routes', return_value=[]), patch.object(ui, 'run_javascript'), \
            patch.object(ui.button, 'on_click', capture), \
            patch.object(dashboard, 'run_script_async', AsyncMock(side_effect=record_upload)) as run_script:
-        dashboard.render_tab_logs()
-        selection = next(element for element in client.elements.values() if isinstance(element, ui.select))
+        dashboard.render_tab_logs(ui.tabs())
+        selection = next(element for element in client.elements.values() if isinstance(element, ui.select) and 'CAN Missing' in element.options)
         self.assertTrue({'Navi Debug', 'Cruise Debug', 'Traffic Debug'}.isdisjoint(selection.options))
-        selection.set_value(dashboard.DRIVING_DEBUG_LOG)
+        selection.set_value(dashboard.LOGS.driving_debug)
         self.assertIn('UPLOAD', callbacks)
         self.assertNotIn('DOWNLOAD', callbacks)
         await callbacks['VIEW']()
@@ -673,7 +809,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
 
         await callbacks['UPLOAD']()
         (snapshot, text), = uploaded
-        run_script.assert_awaited_once_with('Log Upload', f'{dashboard.SCRIPTS_PATH}/log_upload.sh', args=[str(snapshot)])
+        run_script.assert_awaited_once_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh', args=[str(snapshot)])
         self.assertEqual(displayed, dashboard.html_lib.escape(text))
         self.assertEqual(snapshot.name, 'driving_debug.log')
         self.assertFalse(snapshot.parent.exists())
@@ -683,7 +819,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run_script.await_count, 2)
         self.assertEqual(uploaded[-1][0], can_missing)
 
-        selection.set_value(dashboard.DRIVING_DEBUG_LOG)
+        selection.set_value(dashboard.LOGS.driving_debug)
         await callbacks['UPLOAD']()
         self.assertIn('subsequent update', uploaded[-1][1])
         self.assertIn('subsequent update', viewer.content)
@@ -761,7 +897,7 @@ class TestDashboardCommitUpdates(unittest.IsolatedAsyncioTestCase):
     with self.functions_page(values) as state, patch.object(dashboard, 'run_script_async', AsyncMock(side_effect=check)) as run:
       await state.callbacks['CHECK UPDATES']()
       await asyncio.sleep(0)
-      run.assert_awaited_once_with('Commit Check', f'{dashboard.SCRIPTS_PATH}/commit_compare.sh', on_error=ANY)
+      run.assert_awaited_once_with('Commit Check', f'{dashboard.PATHS.scripts}/commit_compare.sh', on_error=ANY)
       self.assertTrue(callable(run.await_args.kwargs['on_error']))
       self.assertIn('GIT PULL NOW', self.button_texts(state.client))
       self.assertIn('card-danger', self.status_card(state.client))
@@ -858,7 +994,7 @@ class TestDashboardCommitUpdates(unittest.IsolatedAsyncioTestCase):
          patch.object(dashboard, 'run_script_async', AsyncMock(return_value=0)) as run:
       await state.callbacks['GIT PULL NOW']()
       await asyncio.sleep(0)
-      run.assert_awaited_once_with('Git Pull', f'{dashboard.SCRIPTS_PATH}/gitpull.sh', show_modal=True)
+      run.assert_awaited_once_with('Git Pull', f'{dashboard.PATHS.scripts}/gitpull.sh', show_modal=True)
 
   async def test_successful_retry_clears_failure_and_restores_update_button(self):
     values = {'CommitCompare': '"aaaaaaa" != "bbbbbbb"'}
@@ -960,7 +1096,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(snapshots)
 
   async def test_large_output_without_newlines_is_bounded(self):
-    with patch.object(dashboard, 'MAX_COMMAND_OUTPUT', 1024):
+    with patch.object(dashboard.COMMAND, 'max_output_chars', 1024):
       code, output = await dashboard._run_command([sys.executable, '-c', "print('x' * 200000, end='TAIL')"])
     self.assertEqual(code, 0)
     self.assertEqual(len(output), 1024)
@@ -1005,7 +1141,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'tmux_console.log'
       path.write_text('previous capture', encoding='utf-8')
-      with patch.object(dashboard, 'TMUX_LOG_PATH', path), \
+      with patch.object(dashboard.LOGS, 'tmux_path', path), \
            patch.object(dashboard, '_run_command', AsyncMock(side_effect=[(0, ''), (1, 'no server running')])):
         with self.assertRaisesRegex(RuntimeError, 'no server running'):
           await dashboard.save_tmux_log()
@@ -1014,7 +1150,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
   async def test_tmux_capture_saves_only_successful_output(self):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'tmux_console.log'
-      with patch.object(dashboard, 'TMUX_LOG_PATH', path), \
+      with patch.object(dashboard.LOGS, 'tmux_path', path), \
            patch.object(dashboard, '_run_command', AsyncMock(side_effect=[(0, ''), (0, 'captured')])) as command:
         self.assertEqual(await dashboard.save_tmux_log(), path)
       self.assertEqual(path.read_text(encoding='utf-8'), 'captured')
@@ -1052,6 +1188,21 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
          patch.object(ui, 'notify') as notify:
       self.assertEqual(await dashboard.run_script_async('Other', '/tmp/other.sh'), 0)
       self.assertEqual(notify.call_args.kwargs['type'], 'positive')
+
+  async def test_closing_command_dialog_releases_its_ui_while_command_finishes(self):
+    client = Client(ui.page('/test-dashboard-close-modal'))
+    self.addCleanup(client.delete)
+
+    async def command(_args, on_output):
+      dialog = next(element for element in client.elements.values() if isinstance(element, ui.dialog))
+      dialog.close()
+      self.assertTrue(dialog.is_deleted)
+      on_output('late output')
+      return 0, 'done'
+
+    with client, patch.object(ui, 'run_javascript') as js, patch.object(dashboard, '_run_command', side_effect=command):
+      self.assertEqual(await dashboard.run_script_async('Update', '/tmp/check.sh', show_modal=True), 0)
+      js.assert_called_once()
 
   async def test_git_pull_modal_does_not_reboot(self):
     client = Client(ui.page('/test-dashboard-modal'))

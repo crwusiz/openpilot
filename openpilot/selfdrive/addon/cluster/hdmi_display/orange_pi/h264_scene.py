@@ -13,19 +13,16 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 try:
-  from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors
+  from openpilot.selfdrive.addon.cluster.cluster_render_support import IMAGE, LAYOUT, Colors
 except ImportError:
-  from cluster_render_support import Colors
+  from cluster_render_support import IMAGE, LAYOUT, Colors
 
 try:
-  from .h264_protocol import DEFAULT_STATE_FRESHNESS_SECONDS, PARK_WEATHER_FIELDS, park_state_deadline, source_input_deadline, validate_scene
-  from .scene_layers import PATH_MAX_AGE_SECONDS, LayeredRenderer, SceneLayers
+  from .h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
+  from .scene_layers import LAYER, LayeredRenderer, SceneLayers
 except ImportError:
-  from h264_protocol import DEFAULT_STATE_FRESHNESS_SECONDS, PARK_WEATHER_FIELDS, park_state_deadline, source_input_deadline, validate_scene
-  from scene_layers import PATH_MAX_AGE_SECONDS, LayeredRenderer, SceneLayers
-
-
-DEFAULT_FRESHNESS_SECONDS = DEFAULT_STATE_FRESHNESS_SECONDS
+  from h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
+  from scene_layers import LAYER, LayeredRenderer, SceneLayers
 
 
 def source_panel_geometry(source_size, panel_size):
@@ -87,12 +84,13 @@ class H264Scene:
   """
 
   def __init__(self, asset_root=None, width=1920, height=480, fps=20, clock=time.monotonic,
-               state_timeout=DEFAULT_FRESHNESS_SECONDS, video_timeout=DEFAULT_FRESHNESS_SECONDS):
+               state_timeout=SCENE.state_freshness_s, video_timeout=SCENE.state_freshness_s):
     width, height = int(width), int(height)
-    if not 64 <= height <= 2160 or not 128 <= width <= 4096:
+    if not 64 <= height <= VIDEO.max_output_height or not 128 <= width <= VIDEO.max_output_width:
       raise ValueError("Unsupported cluster output dimensions")
-    side_panel_width = (height - 20) // 3
-    if width - 20 - side_panel_width * 4 < 2:
+    borders = 2 * LAYOUT.border_px
+    side_panel_width = (height - borders) // LAYOUT.rows
+    if width - borders - side_panel_width * LAYOUT.side_columns < 2:
       raise ValueError("Output is too narrow for the cluster panels")
     for timeout in (state_timeout, video_timeout):
       if not math.isfinite(timeout) or timeout <= 0:
@@ -101,7 +99,7 @@ class H264Scene:
     self.clock = clock
     self.state_timeout, self.video_timeout = state_timeout, video_timeout
     self.config = SimpleNamespace(
-      width=width, height=height, fps=min(max(float(fps), 1.0), 60.0), border_size=10,
+      width=width, height=height, fps=min(max(float(fps), 1.0), float(VIDEO.max_fps)), border_size=LAYOUT.border_px,
       side_panel_width=side_panel_width, BASEDIR=asset_root.parent, asset_dir=asset_root,
       font_bold=str(asset_root / "fonts" / "NotoSansKR-Bold.ttf"),
       font_regular=str(asset_root / "fonts" / "NotoSansKR-Bold.ttf"),
@@ -121,7 +119,7 @@ class H264Scene:
     self._camera_executor = None
     self._gpu_camera = False
     self._contrast = self._contrast_lut = None
-    self._update_contrast(1.08)
+    self._update_contrast(IMAGE.camera_contrast)
     self.last_frame_timings = {}
     self.last_status = {"state_fresh": False, "video_fresh": False, "model_valid": False}
 
@@ -183,7 +181,7 @@ class H264Scene:
       rgb = rgb.to_ndarray(format="rgb24")
     rgb = np.asarray(rgb)
     if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or any(
-      not 2 <= dimension <= 4096 for dimension in rgb.shape[:2]
+      not 2 <= dimension <= VIDEO.max_decoded_dimension for dimension in rgb.shape[:2]
     ):
       raise ValueError("Decoded video must be a bounded RGB24 frame")
     if take_ownership:
@@ -196,7 +194,7 @@ class H264Scene:
       self._video_generation += 1
 
   def _update_contrast(self, value):
-    contrast = float(value) if type(value) in (float, int) and 0.5 <= value <= 2.0 else 1.08
+    contrast = float(value) if type(value) in (float, int) and IMAGE.min_contrast <= value <= IMAGE.max_contrast else IMAGE.camera_contrast
     if self._contrast != contrast:
       values = np.arange(256, dtype=np.float32)
       self._contrast_lut = np.clip((values - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
@@ -290,12 +288,12 @@ class H264Scene:
       # The shared RGB renderer uses the parked flag to switch views for USB.
       hud = {**hud, "parked": False}
     self._park_image = self._park_overlay = None
-    self._update_contrast(snapshot.get("camera_contrast", 1.08))
+    self._update_contrast(snapshot.get("camera_contrast", IMAGE.camera_contrast))
     path = snapshot.get("path", {"path_x": [], "path_y": [], "path_z": [], "calib_transform": None})
     model_valid = (state_fresh and video_fresh and snapshot.get("model_valid") is True
                    and now <= source_input_deadline(snapshot, "model_age_ms", state_at))
     path_deadline = now if state_at is None else min(
-      state_at + min(self.state_timeout, PATH_MAX_AGE_SECONDS),
+      state_at + min(self.state_timeout, LAYER.path_max_age_s),
       source_input_deadline(snapshot, "car_state_age_ms", state_at),
       source_input_deadline(snapshot, "model_age_ms", state_at),
     )
@@ -352,11 +350,12 @@ class H264Scene:
     started = time.monotonic()
     if self._park_image is None:
       self.renderer.reset_path_for_park()
-    weather = {key: hud.get(f"park_weather_{key}") for key in PARK_WEATHER_FIELDS}
+    weather = {key: hud.get(f"park_weather_{key}") for key in SCENE.park_weather_fields}
     upload_enabled, action, state, reason = self._park_upload_status
     image = self.renderer.render_park({**hud, "park_weather": weather if any(v is not None for v in weather.values()) else None,
                                        "park_show_segment_upload": True, "park_log_upload_enabled": upload_enabled,
                                        "park_log_upload_state": state if action == "park_upload_logs" else None,
+                                       "park_log_upload_reason": reason if action == "park_upload_logs" else None,
                                        "park_segment_upload_state": state if action == "upload_segments" else None,
                                        "park_segment_upload_reason": reason if action == "upload_segments" else None})
     if image is not self._park_image:

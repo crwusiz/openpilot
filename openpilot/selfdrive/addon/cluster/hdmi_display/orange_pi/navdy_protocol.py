@@ -1,25 +1,30 @@
 import json
 import struct
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import BinaryIO
 
 
-NAVDY_UUID = "503b9411-7894-43fa-bc9d-ec62fe9c9d32"
-DEFAULT_PORT = 3848
-MAX_FRAME_SIZE = 10 * 1024 * 1024
-FRAME_HEADER = struct.Struct("!HI")
-ROUTE_POINT = struct.Struct("!ff")
+WIRE = SimpleNamespace(
+  uuid="503b9411-7894-43fa-bc9d-ec62fe9c9d32",
+  port=3848,
+  max_frame_size=10 * 1024 * 1024,
+  header=struct.Struct("!HI"),
+  route_point=struct.Struct("!ff"),
+)
 
-NAVDY_ACTIVE = 0x0E
-NAVDY_GUIDANCE = 0x10
-NAVDY_ROUTE = 0x14
-NAVDY_PROGRESS = 0x18
-BRIDGE_HEARTBEAT = 0xFFFF
+COMMAND = SimpleNamespace(
+  active=0x0E,
+  guidance=0x10,
+  route=0x14,
+  progress=0x18,
+  heartbeat=0xFFFF,
+)
 
 
 def unpack_header(header: bytes) -> tuple[int, int]:
-  command, size = FRAME_HEADER.unpack(header)
-  if size > MAX_FRAME_SIZE:
+  command, size = WIRE.header.unpack(header)
+  if size > WIRE.max_frame_size:
     raise ValueError("Navdy frame exceeds 10 MiB")
   return command, size
 
@@ -38,10 +43,10 @@ def _read_bytes(stream: BinaryIO, size: int) -> bytes:
 
 
 def read_frame(stream: BinaryIO) -> tuple[int, bytes] | None:
-  header = _read_bytes(stream, FRAME_HEADER.size)
+  header = _read_bytes(stream, WIRE.header.size)
   if not header:
     return None
-  if len(header) != FRAME_HEADER.size:
+  if len(header) != WIRE.header.size:
     raise EOFError("incomplete Navdy header")
   command, size = unpack_header(header)
   payload = _read_bytes(stream, size)
@@ -50,10 +55,14 @@ def read_frame(stream: BinaryIO) -> tuple[int, bytes] | None:
   return command, payload
 
 
-def encode_frame(command: int, payload: bytes) -> bytes:
-  if len(payload) > MAX_FRAME_SIZE:
+def encode_header(command: int, size: int) -> bytes:
+  if size > WIRE.max_frame_size:
     raise ValueError("Navdy frame exceeds 10 MiB")
-  return FRAME_HEADER.pack(command, len(payload)) + payload
+  return WIRE.header.pack(command, size)
+
+
+def encode_frame(command: int, payload: bytes) -> bytes:
+  return encode_header(command, len(payload)) + payload
 
 
 @dataclass(frozen=True)
@@ -107,9 +116,9 @@ def decode_active(payload: bytes) -> bool:
 def decode_route(payload: bytes) -> bytes:
   if payload == b"\0" * 4:
     return b""
-  if not payload or len(payload) % ROUTE_POINT.size:
+  if not payload or len(payload) % WIRE.route_point.size:
     raise ValueError("invalid Navdy route length")
   if any(not (-90 <= latitude <= 90 and -180 <= longitude <= 180)
-         for latitude, longitude in ROUTE_POINT.iter_unpack(payload)):
+         for latitude, longitude in WIRE.route_point.iter_unpack(payload)):
     raise ValueError("invalid Navdy route coordinate")
   return payload

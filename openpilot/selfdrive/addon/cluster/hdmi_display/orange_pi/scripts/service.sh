@@ -48,6 +48,7 @@ case "$action" in
   enable)
     [[ $# -le 2 ]] || fail 'Usage: sudo bash scripts/service.sh enable [user]'
     [[ -f /opt/cluster-receiver/cluster_receiver.py ]] || fail 'Run scripts/install.sh first.'
+    require_pi_python
     account=${2:-orangepi}
     [[ "$account" =~ ^[a-z_][a-z0-9_-]*\$?$ ]] || fail 'Invalid account name.'
     id "$account" >/dev/null 2>&1 || fail "Account $account does not exist; pass the actual service account."
@@ -69,7 +70,7 @@ case "$action" in
     stop_if_installed display-manager.service
     systemctl daemon-reload
     if [[ -f /opt/cluster-receiver/touch_status.py ]] && \
-       ! /usr/bin/python3 /opt/cluster-receiver/touch_status.py --install-gpu-access "$account" </dev/null; then
+       ! "$PI_PYTHON" /opt/cluster-receiver/touch_status.py --install-gpu-access "$account" </dev/null; then
       printf '[CLUSTER_GPU_ACCESS] GPU reader setup unavailable; continuing receiver startup.\n' >&2
     fi
     reset_receiver_failed_state
@@ -88,6 +89,7 @@ case "$action" in
     ;;
   restart)
     [[ $# == 1 ]] || fail 'Usage: sudo bash scripts/service.sh restart'
+    require_pi_python
     systemctl daemon-reload
     reset_receiver_failed_state
     systemctl restart cluster-hdmi.service

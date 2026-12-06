@@ -1,8 +1,9 @@
 import asyncio
 import builtins
 import contextlib
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import gc
+from itertools import pairwise
 import logging
 from pathlib import Path
 import socket
@@ -19,8 +20,7 @@ import pytest
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import cluster_receiver, h264_receiver
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import recv_exact
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  ANSWER, CONTROL_HEADER, ERROR, FEEDBACK, HELLO, OFFER, PREPARE, STATE, STATE_ZLIB, decode_payload, pack_control, pack_scene,
-  unpack_control_header,
+  CONTROL, KIND, decode_payload, pack_control, pack_scene, unpack_control_header,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import ResourceSampleWorker
 
@@ -128,7 +128,7 @@ def test_unreadable_or_invalid_linux_udp_limit_keeps_socket_usable(monkeypatch, 
 
 @pytest.mark.parametrize("before", [65536, 2 * 1024 * 1024])
 def test_non_linux_udp_buffer_uses_platform_reported_size(monkeypatch, before):
-  target = h264_receiver.UDP_RECEIVE_BUFFER_BYTES
+  target = h264_receiver.STREAM.udp_receive_buffer_bytes
   sock = Mock(getsockopt=Mock(side_effect=[before, max(before, target)]))
   monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="win32"))
   h264_receiver.configure_udp_receive_buffer(Mock(get_extra_info=Mock(return_value=sock)))
@@ -149,6 +149,7 @@ def test_udp_buffer_failure_does_not_close_the_transport(monkeypatch, caplog):
   h264_receiver.configure_udp_receive_buffer(Mock(get_extra_info=Mock(return_value=None)))
 
 
+@pytest.mark.skipif(not hasattr(asyncio, "Runner"), reason="Python 3.10 uses the default loop for the receiver")
 def test_receiver_loop_tunes_its_udp_only_and_still_delivers_datagrams(caplog):
   control = Mock()
   receiver = h264_receiver.H264Receiver(control, HELLO_DATA)
@@ -240,7 +241,7 @@ def test_legacy_asyncio_still_runs_receiver_without_changing_global_policy(monke
 
 
 def read_control(sock):
-  kind, sequence, size = unpack_control_header(recv_exact(sock, CONTROL_HEADER.size))
+  kind, sequence, size = unpack_control_header(recv_exact(sock, CONTROL.header.size))
   return kind, sequence, decode_payload(recv_exact(sock, size))
 
 
@@ -312,17 +313,17 @@ def fake_aiortc(monkeypatch):
 
 
 def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_frame_ack(monkeypatch, fake_aiortc):
-  monkeypatch.setattr(h264_receiver, "FEEDBACK_INTERVAL", 0.02)
+  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 0.02)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     receiver.start()
     kind, _sequence, offer = read_control(c4_sock)
-    assert kind == OFFER and offer == {"type": "offer", "sdp": "v=0\r\na=recvonly\r\n"}
+    assert kind == KIND.offer and offer == {"type": "offer", "sdp": "v=0\r\na=recvonly\r\n"}
     # State can precede the answer while the encoder is warming up.
-    c4_sock.sendall(pack_control(STATE, {"state_seq": 7}))
-    c4_sock.sendall(pack_control(ANSWER, {"type": "answer", "sdp": "v=0\r\n"}))
+    c4_sock.sendall(pack_control(KIND.state, {"state_seq": 7}))
+    c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))
     wait_until(lambda: receiver.received_frames == 1 and receiver.state_revision == 1)
     rgb, state = receiver.take_updates()
     assert np.array_equal(rgb[0], np.full((2, 3, 3), 90, dtype=np.uint8))
@@ -333,7 +334,7 @@ def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_fra
     feedbacks = []
     for _ in range(10):
       kind, _sequence, feedback = read_control(c4_sock)
-      assert kind == FEEDBACK
+      assert kind == KIND.feedback
       feedbacks.append(feedback)
       if feedback["display_fps"] > 0:
         break
@@ -358,13 +359,14 @@ def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_fra
   assert fake_aiortc[0].closed and not receiver.thread.is_alive()
 
 
+@pytest.mark.skipif(not hasattr(asyncio, "Runner"), reason="Receiver UDP buffer tuning requires asyncio.Runner")
 def test_real_aioice_gathering_overwrite_is_repaired_before_receiver_offer(monkeypatch, fake_aiortc, caplog):
   aioice = pytest.importorskip("aioice")
   # Bind only local loopback; gathering has no STUN/TURN or external traffic.
   monkeypatch.setattr(aioice.ice, "get_host_addresses", lambda **_kwargs: ["127.0.0.1"])
   peer_type = sys.modules["aiortc"].RTCPeerConnection
   original_local, original_close = peer_type.setLocalDescription, peer_type.close
-  target = h264_receiver.UDP_RECEIVE_BUFFER_BYTES
+  target = h264_receiver.STREAM.udp_receive_buffer_bytes
   multiplier = 2 if sys.platform.startswith("linux") else 1
   if multiplier == 2:
     target = min(target, int(Path("/proc/sys/net/core/rmem_max").read_text(encoding="ascii")))
@@ -391,7 +393,7 @@ def test_real_aioice_gathering_overwrite_is_repaired_before_receiver_offer(monke
   try:
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
       receiver.start()
-      assert read_control(c4_sock)[0] == OFFER
+      assert read_control(c4_sock)[0] == KIND.offer
     peer = fake_aiortc[0]
     # The library shrinks the buffer after our endpoint hook. Its public
     # gathering lifecycle has now finished and the offer is not sent until
@@ -407,15 +409,15 @@ def test_real_aioice_gathering_overwrite_is_repaired_before_receiver_offer(monke
 
 
 def test_legacy_default_loop_still_negotiates_without_receiver_udp_setup(monkeypatch, fake_aiortc, caplog):
-  monkeypatch.delattr(asyncio, "Runner")
+  monkeypatch.delattr(asyncio, "Runner", raising=False)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
       receiver.start()
-      assert read_control(c4_sock)[0] == OFFER
-    c4_sock.sendall(pack_control(ANSWER, {"type": "answer", "sdp": "v=0\r\n"}))
+      assert read_control(c4_sock)[0] == KIND.offer
+    c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))
     wait_until(lambda: receiver.received_frames == 1)
     assert "reason=legacy_asyncio" in caplog.text
     assert "phase=ice_ready" not in caplog.text
@@ -458,7 +460,7 @@ def test_close_after_control_eof_finishes_peer_cleanup_without_a_second_cancella
   monkeypatch.setattr(receiver, "_cancel_if_running", cancel_then_release)
   try:
     receiver.start()
-    assert read_control(c4_sock)[0] == OFFER
+    assert read_control(c4_sock)[0] == KIND.offer
     c4_sock.shutdown(socket.SHUT_RDWR)
     assert entered.wait(timeout=2.0), "Control EOF must start the real peer teardown before local close"
     receiver.close()
@@ -480,14 +482,23 @@ def test_receiver_stop_does_not_issue_repeated_cancellation_for_a_live_task(alre
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
 
   async def run():
-    task = asyncio.create_task(asyncio.Event().wait())
+    class CountingTask(asyncio.Task):
+      cancel_calls = 0
+
+      def cancel(self, *args, **kwargs):
+        self.cancel_calls += 1
+        return super().cancel(*args, **kwargs)
+
+    task = CountingTask(asyncio.Event().wait())
     receiver._main_task = task
     await asyncio.sleep(0)
     if already_cancelled:
       task.cancel()
+      if not hasattr(task, "cancelling"):
+        await asyncio.sleep(0)  # On 3.10 only a completed cancellation is observable.
     receiver._cancel_if_running(task)
     receiver._cancel_if_running(task)
-    assert task.cancelling() == 1
+    assert task.cancel_calls == 1
     with pytest.raises(asyncio.CancelledError):
       await task
 
@@ -521,13 +532,13 @@ def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, ackn
   try:
     receiver.start()
     kind, _, offer = read_control(c4_sock)
-    assert kind == OFFER and offer["state_compression"] == "zlib"
+    assert kind == KIND.offer and offer["state_compression"] == "zlib"
     answer = {"type": "answer", "sdp": "v=0\r\n"}
     if acknowledged:
       answer["state_compression"] = "zlib"
-    c4_sock.sendall(pack_control(ANSWER, answer))
+    c4_sock.sendall(pack_control(KIND.answer, answer))
     packet = pack_scene(snapshot, compression="zlib")
-    assert unpack_control_header(packet[:CONTROL_HEADER.size])[0] == STATE_ZLIB
+    assert unpack_control_header(packet[:CONTROL.header.size])[0] == KIND.state_zlib
     c4_sock.sendall(packet)
     if acknowledged:
       wait_until(lambda: receiver.state_revision == 1)
@@ -600,7 +611,7 @@ def test_close_cancels_pending_answer_and_closes_peer_without_waiting_for_negoti
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     receiver.start()
-    assert read_control(c4_sock)[0] == OFFER
+    assert read_control(c4_sock)[0] == KIND.offer
     started = time.monotonic()
     receiver.close()
     assert time.monotonic() - started < 1.0
@@ -611,19 +622,40 @@ def test_close_cancels_pending_answer_and_closes_peer_without_waiting_for_negoti
     pi_sock.close()
 
 
-def test_control_timeout_names_the_failed_stage():
+@pytest.mark.parametrize("stage", ["send", "packet"])
+def test_control_timeout_names_the_failed_stage(monkeypatch, stage):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  monkeypatch.setattr(h264_receiver.STREAM, "timeout_s", 0.01)
 
-  # A pending read must yield to wait_for's deadline rather than return data.
-  async def pending_read(*_args):
+  async def pending_io(*_args):
     await asyncio.Event().wait()
 
   async def run_pending():
-    receiver.loop = SimpleNamespace(sock_recv=pending_read)
-    with pytest.raises(TimeoutError, match="H.264 control packet timed out after 0.01 seconds"):
-      await receiver._read_control(0.01)
+    receiver.loop = SimpleNamespace(sock_recv=pending_io, sock_sendall=pending_io)
+    receiver._send_lock = asyncio.Lock()
+    with pytest.raises(TimeoutError, match=rf"H\.264 control {stage} timed out after 0\.01 seconds"):
+      if stage == "send":
+        await h264_receiver._wait_for_io(receiver._send_control(KIND.feedback, {}), 1.0, "H.264 WebRTC negotiation")
+      else:
+        await receiver._read_control(0.01)
 
   asyncio.run(run_pending())
+
+
+def test_negotiation_timeout_can_be_retried_by_receiver_main(monkeypatch, fake_aiortc):
+  monkeypatch.setattr(h264_receiver.STREAM, "negotiation_timeout_s", 0.05)
+  c4_sock, pi_sock = socket.socketpair()
+  receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
+  try:
+    receiver.start()
+    wait_until(lambda: receiver.done)
+    with pytest.raises(TimeoutError, match=r"H\.264 WebRTC negotiation timed out"):
+      receiver.take_updates()
+    assert fake_aiortc[0].closed
+  finally:
+    receiver.close()
+    c4_sock.close()
+    pi_sock.close()
 
 
 @pytest.mark.parametrize("stalled, expected_seconds, message", [
@@ -738,7 +770,7 @@ def test_missing_optional_webrtc_dependency_reports_error_to_c4(monkeypatch):
   try:
     receiver.start()
     kind, _sequence, payload = read_control(c4_sock)
-    assert kind == ERROR and "aiortc/PyAV dependencies" in payload["error"]
+    assert kind == KIND.error and "aiortc/PyAV dependencies" in payload["error"]
     wait_until(lambda: receiver.done)
     with pytest.raises(RuntimeError, match="aiortc/PyAV dependencies"):
       receiver.take_updates()
@@ -760,10 +792,10 @@ def test_missing_scene_dependency_reports_error_and_uses_normal_reconnect_except
   c4_sock.settimeout(1.0)
   try:
     monkeypatch.setattr(builtins, "__import__", without_scene)
-    with pytest.raises(RuntimeError, match="run pi_update.sh"):
+    with pytest.raises(RuntimeError, match=r"run pi_update\.sh"):
       h264_receiver.receive_h264_session(pi_sock, None, HELLO_DATA)
     kind, _, payload = read_control(c4_sock)
-    assert kind == ERROR and payload["error"] == "h264_scene_dependencies_unavailable"
+    assert kind == KIND.error and payload["error"] == "h264_scene_dependencies_unavailable"
     assert "NumPy and OpenCV" in payload["detail"]
   finally:
     c4_sock.close()
@@ -782,7 +814,7 @@ def test_scene_asset_failure_reports_detail_before_starting_webrtc(monkeypatch):
     with pytest.raises(RuntimeError, match="Required cluster fonts missing"):
       h264_receiver.receive_h264_session(pi_sock, None, HELLO_DATA)
     kind, _, payload = read_control(c4_sock)
-    assert kind == ERROR and payload == {
+    assert kind == KIND.error and payload == {
       "error": "h264_scene_unavailable", "detail": "Required cluster fonts missing: NotoSansKR-Bold.ttf",
     }
     receiver.assert_not_called()
@@ -806,7 +838,7 @@ def test_scene_preparation_is_declared_before_cold_fonts_only_when_negotiated(mo
   def cold_scene(*_args):
     assert pi_sock.gettimeout() == 1.75  # Declaration must restore socket mode.
     if advertised is True:
-      assert read_control(c4_sock) == (PREPARE, 0, {"phase": "scene"})
+      assert read_control(c4_sock) == (KIND.prepare, 0, {"phase": "scene"})
     raise RuntimeError("cold font failure")
 
   monkeypatch.setattr(h264_scene, "H264Scene", cold_scene)
@@ -814,7 +846,7 @@ def test_scene_preparation_is_declared_before_cold_fonts_only_when_negotiated(mo
     with pytest.raises(h264_receiver.H264ConfigurationError, match="cold font failure"):
       h264_receiver.receive_h264_session(pi_sock, None, hello)
     kind, _, payload = read_control(c4_sock)
-    assert kind == ERROR and payload["error"] == "h264_scene_unavailable"
+    assert kind == KIND.error and payload["error"] == "h264_scene_unavailable"
     receiver.assert_not_called()
   finally:
     c4_sock.close()
@@ -836,41 +868,51 @@ def test_failed_preparation_declaration_does_not_allocate_scene_or_start_webrtc(
 
 
 def test_decoder_warning_counter_is_scoped_to_running_receiver(fake_aiortc):
-  decoder_log = logging.getLogger("aiortc.codecs.h264")
+  decoder_log = logging.getLogger("aiortc")
   original_handlers = decoder_log.handlers[:]
+  codec_log = logging.getLogger("aiortc.codecs.h264")
+  receiver_log = logging.getLogger("aiortc.rtcrtpreceiver")
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     receiver.start()
-    assert read_control(c4_sock)[0] == OFFER
-    decoder_log.warning("H264Decoder() failed to decode, skipping package: %s", "avcodec_send_packet()")
-    decoder_log.warning("Unrelated H.264 warning")
-    decoder_log.info("H264Decoder() failed to decode")
+    assert read_control(c4_sock)[0] == KIND.offer
+    codec_log.warning("H264Decoder() failed to decode, skipping package: %s", "avcodec_send_packet()")
+    receiver_log.warning("RTCRtpReceiver(%s) failed to decode %s frame: %s", "video", "H264", "avcodec_send_packet()")
+    receiver_log.warning("RTCRtpReceiver(video) failed to decode VP8 frame: decode failed")
+    receiver_log.warning("RTCRtpReceiver(audio) failed to decode opus frame: decode failed")
+    codec_log.warning("Unrelated H.264 warning")
+    codec_log.info("H264Decoder() failed to decode")
     logging.getLogger("unrelated").warning("failed to decode")
-    assert receiver.decoder_errors == 1
+    assert receiver.decoder_errors == 2
   finally:
     receiver.close()
     c4_sock.close()
     pi_sock.close()
   assert decoder_log.handlers == original_handlers
-  decoder_log.warning("H264Decoder() failed to decode, skipping package")
-  assert receiver.decoder_errors == 1
+  codec_log.warning("H264Decoder() failed to decode, skipping package")
+  receiver_log.warning("RTCRtpReceiver(video) failed to decode H264 frame: decode failed")
+  assert receiver.decoder_errors == 2
 
 
-def test_decoder_warning_requests_idr_before_the_periodic_fps_report(monkeypatch, fake_aiortc):
-  monkeypatch.setattr(h264_receiver, "FEEDBACK_INTERVAL", 30.0)
+@pytest.mark.parametrize(("logger_name", "message"), [
+  ("aiortc.codecs.h264", "H264Decoder() failed to decode, skipping package"),
+  ("aiortc.rtcrtpreceiver", "RTCRtpReceiver(video) failed to decode H264 frame: decode failed"),
+])
+def test_decoder_warning_requests_idr_before_the_periodic_fps_report(monkeypatch, fake_aiortc, logger_name, message):
+  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 30.0)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(1.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     receiver.start()
-    assert read_control(c4_sock)[0] == OFFER
-    c4_sock.sendall(pack_control(ANSWER, {"type": "answer", "sdp": "v=0\r\n"}))
+    assert read_control(c4_sock)[0] == KIND.offer
+    c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))
     wait_until(lambda: receiver.received_frames == 1)
-    logging.getLogger("aiortc.codecs.h264").warning("H264Decoder() failed to decode, skipping package")
+    logging.getLogger(logger_name).warning(message)
     kind, _, feedback = read_control(c4_sock)
-    assert kind == FEEDBACK and feedback["keyframe_request"] is True
+    assert kind == KIND.feedback and feedback["keyframe_request"] is True
     assert feedback["decoder_errors"] == 1 and feedback["recovery_reason"] == "decoder_error"
     assert "display_fps" not in feedback  # Immediate recovery never resets FPS accounting.
   finally:
@@ -893,19 +935,19 @@ def test_decoder_recovery_coalesces_warning_bursts_and_limits_idr_requests():
 
 
 def test_silent_video_stall_requests_idr_before_the_periodic_fps_report(monkeypatch, fake_aiortc, caplog):
-  monkeypatch.setattr(h264_receiver, "FEEDBACK_INTERVAL", 30.0)
+  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 30.0)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(1.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
       receiver.start()
-      assert read_control(c4_sock)[0] == OFFER
-      fake_aiortc[0].get_sync_sources.side_effect = lambda: [SimpleNamespace(timestamp=datetime.now(UTC))]
-      c4_sock.sendall(pack_control(ANSWER, {"type": "answer", "sdp": "v=0\r\n"}))
+      assert read_control(c4_sock)[0] == KIND.offer
+      fake_aiortc[0].get_sync_sources.side_effect = lambda: [SimpleNamespace(timestamp=datetime.now(timezone.utc))]  # noqa: UP017
+      c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))
       wait_until(lambda: receiver.received_frames == 1)
       kind, _, payload = read_control(c4_sock)
-    assert kind == FEEDBACK and payload["keyframe_request"] is True
+    assert kind == KIND.feedback and payload["keyframe_request"] is True
     assert payload["recovery_reason"] == "video_stale" and payload["decoder_errors"] == 0
     assert 350 <= payload["video_age_ms"] < 900
     assert 350 <= payload["decode_age_ms"] < 900 and 0 <= payload["latest_rtp_age_ms"] < 350
@@ -926,7 +968,7 @@ def test_recovery_reports_only_latest_bounded_rtp_age(monkeypatch, caplog, faile
       return cls(2026, 11, 29, tzinfo=tz)
 
   monkeypatch.setattr(h264_receiver, "datetime", Clock)
-  now = Clock.now(UTC)
+  now = Clock.now(timezone.utc)  # noqa: UP017
   sources = Mock(return_value=[
     SimpleNamespace(timestamp=now - timedelta(milliseconds=200), source=101),
     SimpleNamespace(timestamp=now - timedelta(milliseconds=2), source=102),
@@ -967,10 +1009,10 @@ def test_fast_recovery_checks_the_actual_decode_deadline_and_retry_interval(monk
     now[0] += timeout
     if len(timeouts) == 1 and new_frame_at is not None:
       receiver._last_decoded_at = receiver.last_video_at = new_frame_at
-    raise TimeoutError
+    raise asyncio.TimeoutError  # noqa: UP041 - emulate asyncio.wait_for on Python 3.10
 
   async def send(kind, payload):
-    assert kind == FEEDBACK and payload["recovery_reason"] == "video_stale"
+    assert kind == KIND.feedback and payload["recovery_reason"] == "video_stale"
     requests.append(now[0])
     if len(requests) == 2:
       raise asyncio.CancelledError
@@ -981,8 +1023,8 @@ def test_fast_recovery_checks_the_actual_decode_deadline_and_retry_interval(monk
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._recover_video())
 
-  first_request_at = (new_frame_at or 10.0) + h264_receiver.DECODE_RECOVERY_SECONDS
-  assert requests == pytest.approx([first_request_at, first_request_at + h264_receiver.RECOVERY_INTERVAL])
+  first_request_at = (new_frame_at or 10.0) + h264_receiver.RECOVERY.decode_delay_s
+  assert requests == pytest.approx([first_request_at, first_request_at + h264_receiver.RECOVERY.interval_s])
   assert len(timeouts) == (3 if new_frame_at is not None else 2)
 
 
@@ -996,14 +1038,14 @@ def test_fast_recovery_polls_past_due_deadline_while_control_is_stale(monkeypatc
     wait.close()
     timeout = options["timeout"]
     timeouts.append(timeout)
-    assert len(timeouts) <= 2 and timeout == pytest.approx(h264_receiver.RECOVERY_POLL_INTERVAL)
+    assert len(timeouts) <= 2 and timeout == pytest.approx(h264_receiver.RECOVERY.poll_interval_s)
     now[0] += timeout
     if len(timeouts) == 2:
       receiver.last_state_at = now[0]
-    raise TimeoutError
+    raise asyncio.TimeoutError  # noqa: UP041 - emulate asyncio.wait_for on Python 3.10
 
   async def send(kind, payload):
-    assert kind == FEEDBACK and payload["recovery_reason"] == "video_stale"
+    assert kind == KIND.feedback and payload["recovery_reason"] == "video_stale"
     assert len(timeouts) == 2
     raise asyncio.CancelledError
 
@@ -1081,14 +1123,14 @@ def run_feedback_ticks(monkeypatch, receiver, tick_count, update, resource_worke
   now, feedbacks = [0.0], []
 
   async def sleep(interval):
-    assert interval == h264_receiver.FEEDBACK_INTERVAL
+    assert interval == h264_receiver.STREAM.feedback_interval_s
     now[0] += interval
     if len(feedbacks) >= tick_count:
       raise asyncio.CancelledError
     update(len(feedbacks) + 1, now[0])
 
   async def send(kind, payload):
-    assert kind == FEEDBACK
+    assert kind == KIND.feedback
     feedbacks.append(payload)
 
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
@@ -1291,7 +1333,7 @@ def test_blocked_sensor_cannot_stop_feedback_reconnect_or_asyncio_executor_shutd
     await asyncio.sleep(0.001)
 
   async def send(kind, payload):
-    assert kind == FEEDBACK
+    assert kind == KIND.feedback
     feedbacks.append(payload)
 
   def run():
@@ -1672,7 +1714,7 @@ def test_receiver_validates_h264_hello_before_starting_video(monkeypatch):
   monkeypatch.setattr(cluster_receiver, "receive_h264_session", lambda sock, screen, hello, timeout, maximum:
                       called.append((sock, screen, hello, timeout, maximum)) or 5)
   try:
-    c4_sock.sendall(pack_control(HELLO, HELLO_DATA))
+    c4_sock.sendall(pack_control(KIND.hello, HELLO_DATA))
     assert cluster_receiver.receive_frames(pi_sock, display, max_frames=5, frame_timeout=0.5) == 5
     assert called == [(pi_sock, display, HELLO_DATA, 0.5, 5)]
   finally:
@@ -1683,8 +1725,8 @@ def test_receiver_validates_h264_hello_before_starting_video(monkeypatch):
 def test_receiver_rejects_non_hello_h264_packet_without_entering_video_mode():
   c4_sock, pi_sock = socket.socketpair()
   try:
-    c4_sock.sendall(pack_control(STATE, {}))
-    with pytest.raises(ValueError, match="Expected H.264 session hello"):
+    c4_sock.sendall(pack_control(KIND.state, {}))
+    with pytest.raises(ValueError, match=r"Expected H\.264 session hello"):
       cluster_receiver.receive_frames(pi_sock, SimpleNamespace(pump_events=lambda: True), frame_timeout=0.5)
   finally:
     c4_sock.close()
@@ -2111,7 +2153,7 @@ def test_render_deadlines_preserve_phase_without_discarding_a_slot_after_overrun
     expected_fps = 1.0 / work
     actual_fps = (len(starts) - 1) / (starts[-1] - starts[0])
     assert actual_fps >= expected_fps * 0.97
-    assert all(second - first >= work - 1e-6 for first, second in zip(starts, starts[1:], strict=False))
+    assert all(second - first >= work - 1e-6 for first, second in pairwise(starts))
 
 
 def test_gpu_displays_decoded_bursts_without_the_extra_source_timer(monkeypatch):

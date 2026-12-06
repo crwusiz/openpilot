@@ -2,15 +2,18 @@
 from pathlib import Path
 import re
 import stat
+from types import SimpleNamespace
 
 
-_ROUTE = re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}")
-_SEGMENT = re.compile(r"(?:0|[1-9][0-9]{0,9})")
-_LOG_SUFFIXES = (".zst", ".bz2")
+ROUTE_LOG = SimpleNamespace(
+  route_pattern=re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}"),
+  segment_pattern=re.compile(r"(?:0|[1-9][0-9]{0,9})"),
+  suffixes=(".zst", ".bz2"),
+)
 
 
 def _has_log(segment: Path, basename: str) -> bool:
-  for suffix in _LOG_SUFFIXES:
+  for suffix in ROUTE_LOG.suffixes:
     try:
       info = (segment / (basename + suffix)).lstat()
     except FileNotFoundError:
@@ -25,7 +28,7 @@ def current_route_log_targets(root=None, route=None) -> tuple[tuple[Path, ...], 
   if route is None:
     from openpilot.common.params import Params
     route = Params().get("CurrentRoute")
-  if not isinstance(route, str) or _ROUTE.fullmatch(route) is None:
+  if not isinstance(route, str) or ROUTE_LOG.route_pattern.fullmatch(route) is None:
     raise ValueError("Current drive route is unavailable")
   if root is None:
     from openpilot.common.hardware.hw import Paths
@@ -36,7 +39,7 @@ def current_route_log_targets(root=None, route=None) -> tuple[tuple[Path, ...], 
   try:
     for segment in Path(root).iterdir():
       name, _, number = segment.name.rpartition("--")
-      if name != route or _SEGMENT.fullmatch(number) is None:
+      if name != route or ROUTE_LOG.segment_pattern.fullmatch(number) is None:
         continue
       if segment.is_symlink() or not segment.is_dir():
         continue

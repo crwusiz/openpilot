@@ -9,7 +9,7 @@ UNIT_NAME=cluster-navdy.service
 fail() { printf '[CLUSTER_NAVDY] ERROR: %s\n' "$*" >&2; exit 1; }
 
 dependencies_ready() {
-  command -v bluetoothctl >/dev/null && "${CLUSTER_OS_PYTHON:-/usr/bin/python3}" -c 'import dbus.service; from gi.repository import GLib' >/dev/null 2>&1
+  command -v bluetoothctl >/dev/null && "${CLUSTER_OS_PYTHON:-/usr/bin/python3.14}" -c 'import dbus.service; from gi.repository import GLib' >/dev/null 2>&1
 }
 
 ensure_safe() {

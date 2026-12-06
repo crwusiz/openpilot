@@ -9,25 +9,33 @@ import asyncio
 import re
 import struct
 import time
+from types import SimpleNamespace
 
 from teleoprtc.stream import RTCSessionDescription, RtcpNackResponder, WebRTCAnswerStream
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-START_CODE = re.compile(b"\x00\x00\x00\x01|\x00\x00\x01")
-MAX_ACCESS_UNIT_BYTES = 4 * 1024 * 1024
-MAX_NAL_UNITS = 256
-MAX_RTCP_BYTES = 8192
-MAX_RTCP_BLOCKS = 64
-MAX_NACK_REQUESTS = 512
-# A late original-sequence retransmission can reset aiortc's video buffer
-# after it has advanced by 100 packets. Keep recent repairs, without sending
-# a much older reference chain back into an already recovered live stream.
-NACK_HISTORY_PACKETS = 96
-# Use only recent native write results. A source stall can leave the sender
-# waiting on recv() long after its last failed write.
-SEND_PRESSURE_MAX_AGE = 0.25
+H264 = SimpleNamespace(
+  start_code=re.compile(b"\x00\x00\x00\x01|\x00\x00\x01"),
+  max_access_unit_bytes=4 * 1024 * 1024,
+  max_nal_units=256,
+)
+
+RTP = SimpleNamespace(
+  clock_hz=90_000,
+  frame_ticks=4_500,  # One camera period at 20 Hz.
+  max_rtcp_bytes=8192,
+  max_rtcp_blocks=64,
+  max_nack_requests=512,
+  # A late original-sequence retransmission can reset aiortc's video buffer
+  # after it has advanced by 100 packets. Keep recent repairs, without sending
+  # a much older reference chain back into an already recovered live stream.
+  nack_history_packets=96,
+  # Use only recent native write results. A source stall can leave the sender
+  # waiting on recv() long after its last failed write.
+  send_pressure_max_age_s=0.25,
+)
 
 
 def parse_nack_feedback(message, media_ssrc):
@@ -38,12 +46,12 @@ def parse_nack_feedback(message, media_ssrc):
   """
   if not isinstance(message, bytes) or not message:
     return 0, (), "invalid"
-  if len(message) > MAX_RTCP_BYTES:
+  if len(message) > RTP.max_rtcp_bytes:
     return 0, (), "limited"
   offset, blocks, packets = 0, 0, 0
   requested = []
   while offset < len(message):
-    if blocks >= MAX_RTCP_BLOCKS:
+    if blocks >= RTP.max_rtcp_blocks:
       return 0, (), "limited"
     if len(message) - offset < 4:
       return 0, (), "invalid"
@@ -64,7 +72,7 @@ def parse_nack_feedback(message, media_ssrc):
         packets += 1
         for position in range(offset + 12, payload_end, 4):
           pid, mask = struct.unpack_from("!HH", message, position)
-          if len(requested) + 1 + mask.bit_count() > MAX_NACK_REQUESTS:
+          if len(requested) + 1 + mask.bit_count() > RTP.max_nack_requests:
             return 0, (), "limited"
           requested.append(pid)
           requested.extend((pid + bit + 1) & 0xFFFF for bit in range(16) if mask & (1 << bit))
@@ -81,11 +89,11 @@ def normalize_access_unit(data):
   separator into another NAL's RTP payload. Empty/truncated units are rejected
   before native code sees them. This checks framing, not slice decodability.
   """
-  if not data or len(data) > MAX_ACCESS_UNIT_BYTES:
+  if not data or len(data) > H264.max_access_unit_bytes:
     raise ValueError("H.264 access unit outside byte budget")
   units, keyframe, previous = [], False, None
-  for count, match in enumerate(START_CODE.finditer(data), 1):
-    if count > MAX_NAL_UNITS:
+  for count, match in enumerate(H264.start_code.finditer(data), 1):
+    if count > H264.max_nal_units:
       raise ValueError("H.264 access unit has too many NAL units")
     if previous is None:
       if any(data[:match.start()]):
@@ -115,15 +123,15 @@ class CaptureClock:
     if type(eof_ns) is int and eof_ns > 0:
       if self.origin_ns is None:
         self.origin_ns = eof_ns
-      value = (eof_ns - self.origin_ns) * 90000 // 1_000_000_000
+      value = (eof_ns - self.origin_ns) * RTP.clock_hz // 1_000_000_000
     else:
       value = int(fallback or 0)
     if self.last_pts is not None and value <= self.last_pts:
       # Rebase if the camera restarts its capture clock. Do not emit a
       # backwards/equal RTP timestamp or accelerate the replacement stream.
-      value = self.last_pts + 4500
+      value = self.last_pts + RTP.frame_ticks
       if type(eof_ns) is int and eof_ns > 0:
-        self.origin_ns = eof_ns - value * 1_000_000_000 // 90000
+        self.origin_ns = eof_ns - value * 1_000_000_000 // RTP.clock_hz
     self.last_pts = value
     return value
 
@@ -167,19 +175,19 @@ class ClusterH264Stream(WebRTCAnswerStream):
       return handlers
     index = indices[0]
     previous = handlers[index]
-    replacement = RtcpNackResponder(max_size=NACK_HISTORY_PACKETS)
+    replacement = RtcpNackResponder(max_size=RTP.nack_history_packets)
     if index + 1 < len(handlers):
       replacement.set_next(handlers[index + 1])
     handlers[index - 1].set_next(replacement)
     handlers[index] = replacement
-    flog(f"[CLUSTER_H264_NACK_POLICY] cache_packets={NACK_HISTORY_PACKETS} | action=recent_repairs | native=1")
+    flog(f"[CLUSTER_H264_NACK_POLICY] cache_packets={RTP.nack_history_packets} | action=recent_repairs | native=1")
     return [*handlers, previous]
 
   def _update_receiver_report(self, camera_type, ssrc, message):
     packets, requested, status = parse_nack_feedback(message, ssrc)
     # The existing RR parser still receives its bounded ordinary messages,
     # including malformed prefixes it previously handled defensively.
-    if isinstance(message, bytes) and len(message) <= MAX_RTCP_BYTES:
+    if isinstance(message, bytes) and len(message) <= RTP.max_rtcp_bytes:
       super()._update_receiver_report(camera_type, ssrc, message)
     if status is not None:
       self._cluster_rtcp_stats[f"rtcp_{status}"] += 1
@@ -212,7 +220,7 @@ class ClusterH264Stream(WebRTCAnswerStream):
 
   def get_send_pressure_age(self, now):
     streak = self._failed_send_streak
-    if streak is None or now - streak[1] >= SEND_PRESSURE_MAX_AGE:
+    if streak is None or now - streak[1] >= RTP.send_pressure_max_age_s:
       return None
     # An isolated failed write is not sustained, even if the next AU is late.
     return streak[1] - streak[0]
@@ -284,7 +292,7 @@ class ClusterH264Stream(WebRTCAnswerStream):
             send_not_ready_at = now
             flog("[CLUSTER_H264_SEND_BACKPRESSURE] track_send=0 | action=keep_session")
           streak = self._failed_send_streak
-          first = now if streak is None or now - streak[1] >= SEND_PRESSURE_MAX_AGE else streak[0]
+          first = now if streak is None or now - streak[1] >= RTP.send_pressure_max_age_s else streak[0]
           self._failed_send_streak = (first, now)
           # Keep the live reference chain flowing, including P pictures. The
           # receiver requests an IDR if a packet was actually lost. A False

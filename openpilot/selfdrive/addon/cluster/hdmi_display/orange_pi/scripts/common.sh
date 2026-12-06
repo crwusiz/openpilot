@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Shared helpers; source this file from the entry scripts.
 PACKAGE_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+PI_PYTHON=${CLUSTER_OS_PYTHON:-/usr/bin/python3.14}
 
 fail() {
   printf 'ERROR: %s\n' "$*" >&2
@@ -9,6 +10,13 @@ fail() {
 
 require_root() {
   [[ $(id -u) == 0 ]] || fail 'Run this script with sudo (or from a root shell).'
+}
+
+require_pi_python() {
+  # Ubuntu's compiled modules and existing receiver units use the default system Python.
+  # CLUSTER_OS_PYTHON selects an explicit interpreter for dependency probes.
+  [[ -n ${CLUSTER_OS_PYTHON:-} || ( -x "$PI_PYTHON" && /usr/bin/python3 -ef "$PI_PYTHON" ) ]] ||
+    fail 'Orange Pi requires /usr/bin/python3 to point to /usr/bin/python3.14 (Python 3.14.x).'
 }
 
 stop_if_installed() {
@@ -34,6 +42,6 @@ hdmi_card_index() {
 
 run_receiver() {
   cd -- "$PACKAGE_DIR"
-  exec /usr/bin/python3 "$PACKAGE_DIR/cluster_receiver.py" \
+  exec "$PI_PYTHON" "$PACKAGE_DIR/cluster_receiver.py" \
     --interface wlan0 --width 480 --height 1920 --rotation 90 "$@"
 }

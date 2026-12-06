@@ -5,10 +5,15 @@ sets travel with every image so reconnecting or discarding an old image never
 requires a previously delivered frame.
 """
 
-MAX_ACCESS_UNIT_BYTES = 2 * 1024 * 1024
-MAX_PARAMETER_SET_BYTES = 8 * 1024
-MAX_NALS = 1024
-START_CODE = b"\x00\x00\x00\x01"
+from types import SimpleNamespace
+
+ANNEX_B = SimpleNamespace(
+  max_access_unit_bytes=2 * 1024 * 1024,
+  max_parameter_set_bytes=8 * 1024,
+  max_nals=1024,
+  start_code=b"\x00\x00\x00\x01",
+  prefix=b"\x00\x00\x01",
+)
 
 
 class _Bits:
@@ -96,18 +101,18 @@ def _escape(data):
 
 
 def _nals(data):
-  start = data.find(b"\x00\x00\x01")
+  start = data.find(ANNEX_B.prefix)
   if start < 0 or any(data[:start]):
     raise ValueError("hardware encoder output must use Annex B start codes")
   result = []
   while start >= 0:
-    nal_start = start + 3
-    start = data.find(b"\x00\x00\x01", nal_start)
+    nal_start = start + len(ANNEX_B.prefix)
+    start = data.find(ANNEX_B.prefix, nal_start)
     nal = data[nal_start:start if start >= 0 else len(data)].rstrip(b"\x00")
     if not nal or nal[0] & 0x80:
       raise ValueError("empty or invalid H.264 NAL header")
     result.append(nal)
-    if len(result) > MAX_NALS:
+    if len(result) > ANNEX_B.max_nals:
       raise ValueError("too many H.264 NAL units")
   return result
 
@@ -164,7 +169,7 @@ def _skip_vui(reader):
 
 
 def _patch_sps(nal, width, height, fps):
-  if len(nal) > MAX_PARAMETER_SET_BYTES:
+  if len(nal) > ANNEX_B.max_parameter_set_bytes:
     raise ValueError("SPS exceeds 8 KiB")
   rbsp, reader = _rbsp_reader(nal)
   if reader.read(8) != 66:
@@ -226,7 +231,7 @@ def _patch_sps(nal, width, height, fps):
 
 
 def _pps_ids(nal):
-  if len(nal) > MAX_PARAMETER_SET_BYTES:
+  if len(nal) > ANNEX_B.max_parameter_set_bytes:
     raise ValueError("PPS exceeds 8 KiB")
   _rbsp, reader = _rbsp_reader(nal)
   pps_id, sps_id = reader.ue(255), reader.ue(31)
@@ -265,7 +270,7 @@ class H264AccessUnitFormatter:
       raise TypeError("H.264 access units must be bytes")
     if not data:
       return None
-    if len(data) > MAX_ACCESS_UNIT_BYTES:
+    if len(data) > ANNEX_B.max_access_unit_bytes:
       raise RuntimeError("USB H.264 access unit exceeds 2 MiB")
     try:
       return self._format(data)
@@ -308,8 +313,8 @@ class H264AccessUnitFormatter:
       # AUD precedes parameter sets; remaining metadata and slices retain order.
       auds = [nal for nal in image_nals if nal[0] & 31 == 9]
       remaining = [nal for nal in image_nals if nal[0] & 31 != 9]
-      output = b"".join(START_CODE + nal for nal in (*auds, sps, pps, *remaining))
-      if len(output) > MAX_ACCESS_UNIT_BYTES:
+      output = b"".join(ANNEX_B.start_code + nal for nal in (*auds, sps, pps, *remaining))
+      if len(output) > ANNEX_B.max_access_unit_bytes:
         raise ValueError("formatted access unit exceeds 2 MiB")
     else:
       output = None

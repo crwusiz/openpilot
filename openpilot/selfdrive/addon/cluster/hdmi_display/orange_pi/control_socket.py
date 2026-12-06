@@ -3,6 +3,10 @@
 import select
 import time
 from dataclasses import dataclass
+from types import SimpleNamespace
+
+
+POLL = SimpleNamespace(interval_s=0.05)
 
 
 @dataclass
@@ -47,7 +51,7 @@ def recv_exact(sock, size: int, *, deadline: float | None = None, poll_events=No
         raise timed_out(now)
       # Preserve partial packets while keeping SDL responsive during a stall.
       wait_started = time.monotonic() if stats is not None else 0.0
-      readable, _, _ = select.select([sock], [], [], min(remaining, 0.05))
+      readable, _, _ = select.select([sock], [], [], min(remaining, POLL.interval_s))
       if stats is not None:
         wait_elapsed = time.monotonic() - wait_started
         stats.wait_time += wait_elapsed

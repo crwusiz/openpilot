@@ -73,6 +73,7 @@ def test_comm_issue_preserves_actual_failing_service_lists_without_raw_metadata(
 @pytest.mark.parametrize('record', [
   'broken commIssue', json.dumps({'msg': 'commIssue'}), json.dumps({'msg': {'event': 'anotherEvent'}}),
   json.dumps({'msg': {'event': 'commIssue', 'not_alive': 'modelV2'}}), 'commIssue' + 'x' * 16384,
+  '{"msg":"commIssue","unused":' + '[' * 2000 + '0' + ']' * 2000 + '}',
 ])
 def test_malformed_unrelated_and_large_error_logs_are_ignored(record):
   assert parse_comm_issue(record) is None

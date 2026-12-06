@@ -1,16 +1,24 @@
 import time
 import threading
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 from msgq.visionipc import VisionIpcClient
 from openpilot.cereal.visionipc import VisionStreamType
 
+from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, IMAGE
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-CONNECTION_RETRY_SECONDS = 0.5
-FRAME_STALE_SECONDS = 1.2
-BLOCKED_PREPARE_INTERVAL_SECONDS = 0.2
+CAMERA = SimpleNamespace(
+  connection_retry_s=0.5,
+  frame_stale_s=1.2,
+  blocked_prepare_interval_s=0.2,
+  receive_timeout_ms=50,
+  shutdown_timeout_s=1.0,
+  contrast_tolerance=1e-3,
+)
+
 
 class ClusterLiveCamera:
   def __init__(self, config, frame_needed=None):
@@ -26,10 +34,10 @@ class ClusterLiveCamera:
     self.frame_count = 0
     self._consumed_frame_count = 0
     self._use_fast_yuv = hasattr(cv2, "cvtColorTwoPlane")
-    contrast = min(max(float(getattr(config, "camera_contrast", 1.08)), 0.5), 2.0)
+    contrast = min(max(float(getattr(config, "camera_contrast", IMAGE.camera_contrast)), IMAGE.min_contrast), IMAGE.max_contrast)
     self.camera_contrast = contrast
     self._contrast_lut = None
-    if abs(contrast - 1.0) > 1e-3:
+    if abs(contrast - 1.0) > CAMERA.contrast_tolerance:
       values = np.arange(256, dtype=np.float32)
       self._contrast_lut = np.clip((values - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
     self._last_connection_attempt = 0.0
@@ -87,23 +95,19 @@ class ClusterLiveCamera:
     return frame
 
   @staticmethod
-  def _rgb_from_vision_buffer(buffer):
+  def _nv12_planes(buffer):
     height, width, stride = buffer.height, buffer.width, buffer.stride
-    uv_height = ((height // 2) + 15) // 16 * 16
-    uv_plane_size = stride * uv_height
-
-    y = np.frombuffer(buffer.data[:buffer.uv_offset], dtype=np.uint8)
-    y = y.reshape((-1, stride))[:height, :width]
-    uv = memoryview(buffer.data)[buffer.uv_offset:buffer.uv_offset + uv_plane_size]
-    u = np.array(uv[::2], dtype=np.uint8).reshape((-1, stride // 2))[:height // 2, :width // 2]
-    v = np.array(uv[1::2], dtype=np.uint8).reshape((-1, stride // 2))[:height // 2, :width // 2]
-
-    i420 = np.concatenate((y.reshape(-1), u.reshape(-1), v.reshape(-1)))
-    return cv2.cvtColor(i420.reshape((height * 3 // 2, width)), cv2.COLOR_YUV2RGB_I420)
+    if min(height, width) < 2 or height % 2 or width % 2 or stride < width or stride % 2 or buffer.uv_offset < height * stride:
+      raise ValueError("Invalid NV12 frame dimensions or stride")
+    data = memoryview(buffer.data)
+    y = np.frombuffer(data, dtype=np.uint8, count=height * stride).reshape(height, stride)
+    uv = np.frombuffer(data, dtype=np.uint8, count=(height // 2) * stride, offset=buffer.uv_offset)
+    return y[:, :width], uv.reshape(height // 2, stride // 2, 2)[:, :width // 2]
 
   def _panel_rgb_from_vision_buffer(self, buffer):
     """Crop and scale NV12 before RGB conversion to avoid processing unused pixels."""
-    height, width, stride = buffer.height, buffer.width, buffer.stride
+    y, uv = self._nv12_planes(buffer)
+    height, width = y.shape
     target_w, target_h = self.panel_width, self.panel_height
 
     source_aspect = width / height
@@ -133,34 +137,25 @@ class ClusterLiveCamera:
     # VisionIPC provides NV12 with padded rows. Resize its luma and interleaved
     # chroma planes independently, then convert only the final panel-sized image.
     # This replaces a full 1928x1208 RGB conversion and its temporary I420 copy.
-    if self._use_fast_yuv:
+    if self._use_fast_yuv and not (target_w % 2 or target_h % 2):
       try:
-        data = memoryview(buffer.data)
-        uv_height = ((height // 2) + 15) // 16 * 16
-        uv_plane_size = stride * uv_height
-        y = np.frombuffer(data[:buffer.uv_offset], dtype=np.uint8)
-        y = y.reshape((-1, stride))[:height, :width]
-        uv = np.frombuffer(
-          data[buffer.uv_offset:buffer.uv_offset + uv_plane_size],
-          dtype=np.uint8,
-        ).reshape((-1, stride // 2, 2))[:height // 2, :width // 2]
-
-        y = cv2.resize(
+        panel_y = cv2.resize(
           y[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w],
           (target_w, target_h), interpolation=cv2.INTER_LINEAR,
         )
-        uv = cv2.resize(
+        panel_uv = cv2.resize(
           uv[crop_y // 2:(crop_y + crop_h) // 2, crop_x // 2:(crop_x + crop_w) // 2],
           (target_w // 2, target_h // 2), interpolation=cv2.INTER_LINEAR,
         )
-        rgb = cv2.cvtColorTwoPlane(y, uv, cv2.COLOR_YUV2RGB_NV12)
+        rgb = cv2.cvtColorTwoPlane(panel_y, panel_uv, cv2.COLOR_YUV2RGB_NV12)
         return self._apply_camera_contrast(rgb), source_to_panel
       except (AttributeError, cv2.error, ValueError) as e:
         self._use_fast_yuv = False
         flog(f"[CLUSTER_CAM_WARN] Fast NV12 conversion unavailable; using RGB fallback: {e}")
 
     # Compatibility path for OpenCV builds without cvtColorTwoPlane.
-    rgb = self._rgb_from_vision_buffer(buffer)
+    i420 = np.concatenate((y.ravel(), uv[:, :, 0].ravel(), uv[:, :, 1].ravel()))
+    rgb = cv2.cvtColor(i420.reshape((height * 3 // 2, width)), cv2.COLOR_YUV2RGB_I420)
     cropped = rgb[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w]
     panel = cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
     return self._apply_camera_contrast(panel), source_to_panel
@@ -172,18 +167,18 @@ class ClusterLiveCamera:
         if self.vipc is None:
           self._init_camera()
           if self.vipc is None:
-            self._wait_or_stopping(CONNECTION_RETRY_SECONDS)
+            self._wait_or_stopping(CAMERA.connection_retry_s)
             continue
 
         if not self.vipc.is_connected():
           now = time.monotonic()
-          retry_wait = CONNECTION_RETRY_SECONDS - (now - self._last_connection_attempt)
+          retry_wait = CAMERA.connection_retry_s - (now - self._last_connection_attempt)
           if retry_wait > 0.0:
             self._wait_or_stopping(retry_wait)
             continue
           self._last_connection_attempt = now
           if not self.vipc.connect(False) or not self.vipc.num_buffers:
-            self._wait_or_stopping(CONNECTION_RETRY_SECONDS)
+            self._wait_or_stopping(CAMERA.connection_retry_s)
             continue
           self._connected_at = time.monotonic()
           self._last_frame_at = 0.0
@@ -191,14 +186,14 @@ class ClusterLiveCamera:
           flog("[CLUSTER_CAM_SUCCESS] VisionIPC connected: "
                + f"{self.vipc.width}x{self.vipc.height}, stride={self.vipc.stride}")
 
-        buffer = self.vipc.recv(timeout_ms=50)
+        buffer = self.vipc.recv(timeout_ms=CAMERA.receive_timeout_ms)
         if buffer is None:
           now = time.monotonic()
           if not self.vipc.is_connected():
             self._reset_camera("VisionIPC disconnected")
           elif self._connected_at > 0.0 and \
-               now - max(self._connected_at, self._last_frame_at) > FRAME_STALE_SECONDS:
-            self._reset_camera("Camera stream stale for 1.2 seconds")
+               now - max(self._connected_at, self._last_frame_at) > CAMERA.frame_stale_s:
+            self._reset_camera(f"Camera stream stale for {CAMERA.frame_stale_s:g} seconds")
           continue
 
         received_at = time.monotonic()
@@ -216,7 +211,7 @@ class ClusterLiveCamera:
           with self._frame_condition:
             unconsumed = self.frame_count != self._consumed_frame_count
           if (not needed or (unconsumed and not demand_released)) and self._last_prepare_started is not None \
-              and received_at - self._last_prepare_started < BLOCKED_PREPARE_INTERVAL_SECONDS:
+              and received_at - self._last_prepare_started < CAMERA.blocked_prepare_interval_s:
             self._perf_skipped += 1
             self._log_perf(received_at)
             continue
@@ -229,6 +224,8 @@ class ClusterLiveCamera:
         prepare_elapsed = time.monotonic() - prepare_started
 
         with self._frame_condition:
+          if not self.running:
+            break
           self._source_to_panel = source_to_panel
           self.latest_frame = frame
           self.frame_count += 1
@@ -238,7 +235,7 @@ class ClusterLiveCamera:
         self._perf_prepare_time += prepare_elapsed
         if self.frame_count == 1:
           flog(f"[CLUSTER_CAM_SUCCESS] First optimized road frame: source={buffer.width}x{buffer.height}, "
-               + f"panel={self.latest_frame.shape[1]}x{self.latest_frame.shape[0]}, "
+               + f"panel={frame.shape[1]}x{frame.shape[0]}, "
                + f"contrast={self.camera_contrast:.2f}")
         self._log_perf(now)
 
@@ -246,10 +243,12 @@ class ClusterLiveCamera:
         error_count += 1
         flog(f"[CLUSTER_CAM_ERROR] VisionIPC camera error ({error_count}): {e}")
         self._reset_camera()
-        self._wait_or_stopping(CONNECTION_RETRY_SECONDS)
+        self._wait_or_stopping(CAMERA.connection_retry_s)
+
+    self.vipc = None
 
   def _log_perf(self, now):
-    if self._perf_started is not None and now - self._perf_started >= 10.0:
+    if self._perf_started is not None and now - self._perf_started >= DISPLAY.status_interval_s:
       elapsed = max(now - self._perf_started, 1e-6)
       with self._frame_condition:
         consumed, reused = self._perf_consumed, self._perf_reused
@@ -298,5 +297,8 @@ class ClusterLiveCamera:
       self.latest_frame = None
       self._frame_condition.notify_all()
     if self.thread is not None:
-      self.thread.join(timeout=1.0)
+      self.thread.join(timeout=CAMERA.shutdown_timeout_s)
+      if self.thread.is_alive():
+        return
+      self.thread = None
     self.vipc = None

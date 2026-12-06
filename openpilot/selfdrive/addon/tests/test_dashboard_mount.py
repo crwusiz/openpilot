@@ -70,6 +70,31 @@ def test_optical_roll_does_not_generate_heading():
   assert update(adjustment, 51, 100, force=force, gyro=(.3, 0., 0.)) == pytest.approx((0., 0.))
 
 
+@pytest.mark.parametrize('down_deg,roll_deg,left_deg', [(12., 12., 0.), (-12., 12., 0.), (9., -8., 6.), (-9., 8., -6.)])
+def test_combined_tilt_roll_and_turn_matches_known_pose_at_sensor_rate(down_deg, roll_deg, left_deg):
+  adjustment = MountAdjustment()
+  rate_hz, turn_samples = 104, 52
+  duration = turn_samples / rate_hz
+  pitch, roll, yaw = map(math.radians, (-down_deg, roll_deg, -left_deg))
+  for index in range(3 * rate_hz):
+    progress = max(0, min(index - rate_hz, turn_samples)) / turn_samples
+    theta, phi = pitch * progress, roll * progress
+    # Project world gravity and Euler angle rates onto the rotating sensor axes.
+    force = (9.81 * math.sin(theta), -9.81 * math.cos(theta) * math.sin(phi), -9.81 * math.cos(theta) * math.cos(phi))
+    gyro = _RESTING_GYRO
+    if rate_hz < index <= rate_hz + turn_samples:
+      gyro = ((roll - yaw * math.sin(theta)) / duration,
+              (pitch * math.cos(phi) + yaw * math.sin(phi) * math.cos(theta)) / duration,
+              (-pitch * math.sin(phi) + yaw * math.cos(phi) * math.cos(theta)) / duration)
+      if index < rate_hz + turn_samples // 2:
+        force = (0., 0., -13.)  # Gravity is briefly obscured while moving the mount.
+    timestamp = _START_NS + round(index * 1e9 / rate_hz)
+    result = adjustment.update([(timestamp, force)], [(timestamp, gyro)])
+    if index == rate_hz + turn_samples // 4:
+      assert result == pytest.approx((down_deg * progress, left_deg * progress), abs=.1)
+  assert result == pytest.approx((down_deg, left_deg), abs=.05)
+
+
 def test_stale_gap_during_reference_restarts_capture():
   adjustment = MountAdjustment()
   assert update(adjustment, 0, 40) is None
@@ -82,6 +107,23 @@ def test_active_measurement_rejects_interruption():
   assert update(adjustment, 0, 51) == (0., 0.)
   with pytest.raises(ValueError, match='interrupted'):
     adjustment.update(samples(51, 20, _LEVEL_FORCE), [])
+
+
+@pytest.mark.parametrize('force', [(0., 0., 0.), (0., 0., -13.)])
+def test_continuous_unusable_acceleration_expires_even_when_both_sensors_publish(force):
+  adjustment = MountAdjustment()
+  assert update(adjustment, 0, 51) == (0., 0.)
+  assert update(adjustment, 51, 50, force=force) == (0., 0.)
+  with pytest.raises(ValueError, match='Gravity'):
+    update(adjustment, 101, 1, force=force)
+
+
+def test_brief_disturbances_end_when_a_new_gravity_sample_arrives():
+  adjustment = MountAdjustment()
+  assert update(adjustment, 0, 51) == (0., 0.)
+  for start in (51, 92, 133):
+    assert update(adjustment, start, 40, force=(0., 0., -14.)) == (0., 0.)
+    assert update(adjustment, start + 40, 1) == (0., 0.)
 
 
 @pytest.mark.parametrize('accel, gyro', [

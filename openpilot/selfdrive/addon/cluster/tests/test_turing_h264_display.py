@@ -1,5 +1,4 @@
 import struct
-import sys
 import zlib
 from collections import deque
 from types import SimpleNamespace
@@ -9,6 +8,7 @@ import pytest
 import usb.core
 
 from openpilot.selfdrive.addon.cluster.usb_display import turing_h264_display as display_module
+from openpilot.selfdrive.addon.cluster.usb_display import turing_protocol
 
 
 def response(*, queue=0, ok=True):
@@ -60,12 +60,8 @@ def panel(monkeypatch):
     packet[0] = command
     return packet
 
-  state.vendor = SimpleNamespace(
-    build_command_packet_header=header,
-    encrypt_command_packet=lambda packet: packet + bytes(12),
-    response_ok=lambda payload: bool(payload) and (payload[1] == 0xC8 or payload[8] == 0xC8),
-  )
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.usb_display.turing_protocol", state.vendor)
+  monkeypatch.setattr(turing_protocol, "build_command_packet_header", header)
+  monkeypatch.setattr(turing_protocol, "encrypt_command_packet", lambda packet: packet + bytes(12))
   state.config = SimpleNamespace(usb_fps=20, usb_h264_fps=20, usb_write_timeout_ms=1000, usb_max_frame_age=0.25)
   state.display = display_module.TuringH264Display(state.config)
   return state
@@ -88,7 +84,7 @@ def test_open_uses_captured_h264_setup_and_clears_overlay(panel, monkeypatch):
   assert packets[5][8] == 102
   assert packets[-1][8] == 20
   assert packets[7][512:] == display_module.transparent_overlay_png()
-  assert panel.sleeps == [*display_module.SETUP_GAPS, 0.070, 0.015]
+  assert panel.sleeps == [0.020, 0.020, 0.080, 0.125, 0.360, 0.025, 0.070, 0.015]
   assert panel.display.connected
   panel.device.reset.assert_not_called()
 
@@ -181,6 +177,22 @@ def test_live_firmware_without_chunk_or_status_ack_does_not_reconnect(panel):
   assert panel.display.connected
   assert panel.display._status_misses == 2
   panel.dispose.assert_not_called()
+
+
+def test_ack_mode_accepts_short_response_with_ack_at_byte_one(panel):
+  assert panel.display.open()
+  panel.display.wait_ack = True
+  panel.display._next_status_at = panel.clock.now + 5
+  original_write = panel.ep_out.write.side_effect
+
+  def write_with_short_ack(payload, *, timeout):
+    written = original_write(payload, timeout=timeout)
+    panel.pending[-1] = b"\x00\xc8"
+    return written
+
+  panel.ep_out.write.side_effect = write_with_short_ack
+  assert panel.display.send_access_unit(b"frame")
+  assert panel.display.connected
 
 
 def test_no_ack_mode_consumes_unsolicited_ack_queue(panel):
@@ -300,6 +312,20 @@ def test_access_unit_deadline_does_not_restart_for_each_chunk(panel):
   assert not panel.display.send_access_unit(bytes(32768 * 3))
   assert len([packet for packet, _timeout in panel.writes if packet[0] == 121]) == 2
   assert not panel.display.connected
+
+
+def test_input_drain_cannot_start_a_write_after_the_upload_deadline(panel, monkeypatch):
+  assert panel.display.open()
+  panel.display._next_status_at = panel.clock.now + 5
+  panel.display.timeout_ms = 5
+  panel.writes.clear()
+
+  def drain():
+    panel.clock.now += 0.006
+
+  monkeypatch.setattr(panel.display, "_drain_input", drain)
+  assert panel.display.send_access_unit(b"frame") is False
+  assert not panel.writes
 
 
 def test_reopen_after_partial_upload_stops_old_stream_without_usb_reset(panel):

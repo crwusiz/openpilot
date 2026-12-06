@@ -35,24 +35,24 @@ def realistic_scene():
 
 def test_scene_wire_is_bounded_json_with_explicit_codec_magic():
   state = scene()
-  packet = wire.pack_control(wire.STATE, state, 2**32 + 3)
-  assert wire.unpack_control_header(packet[:16]) == (wire.STATE, 3, len(packet) - 16)
+  packet = wire.pack_control(wire.KIND.state, state, 2**32 + 3)
+  assert wire.unpack_control_header(packet[:16]) == (wire.KIND.state, 3, len(packet) - 16)
   assert packet[:4] == b"OPCH"
   assert wire.validate_scene(wire.decode_payload(packet[16:])) == state
 
 
 def test_scene_preparation_uses_a_separate_bounded_control_kind():
-  packet = wire.pack_control(wire.PREPARE, {"phase": "scene"})
+  packet = wire.pack_control(wire.KIND.prepare, {"phase": "scene"})
   assert len(packet) < 64
-  assert wire.unpack_control_header(packet[:16]) == (wire.PREPARE, 0, len(packet) - 16)
+  assert wire.unpack_control_header(packet[:16]) == (wire.KIND.prepare, 0, len(packet) - 16)
   assert wire.decode_payload(packet[16:]) == {"phase": "scene"}
   with pytest.raises(ValueError, match="scene state"):
-    wire.decode_state_payload(wire.PREPARE, packet[16:])
+    wire.decode_state_payload(wire.KIND.prepare, packet[16:])
 
 
 def test_scene_packing_preserves_wire_bytes_and_checks_numeric_tree_once(monkeypatch):
   state = scene()
-  expected = wire.pack_control(wire.STATE, state, 2**32 + 3)
+  expected = wire.pack_control(wire.KIND.state, state, 2**32 + 3)
   check_value = wire._check_value
   roots = []
 
@@ -69,15 +69,15 @@ def test_scene_packing_preserves_wire_bytes_and_checks_numeric_tree_once(monkeyp
 def test_negotiated_compression_is_lossless_and_smaller_for_real_lane_geometry():
   state = realistic_scene()
   legacy = wire.pack_scene(state, 2**32 + 7)
-  assert legacy == wire.pack_control(wire.STATE, state, 2**32 + 7)
+  assert legacy == wire.pack_control(wire.KIND.state, state, 2**32 + 7)
   compressed = wire.pack_scene(state, 2**32 + 7, compression="zlib")
-  kind, sequence, size = wire.unpack_control_header(compressed[:wire.CONTROL_HEADER.size])
-  assert (kind, sequence, size) == (wire.STATE_ZLIB, 7, len(compressed) - wire.CONTROL_HEADER.size)
+  kind, sequence, size = wire.unpack_control_header(compressed[:wire.CONTROL.header.size])
+  assert (kind, sequence, size) == (wire.KIND.state_zlib, 7, len(compressed) - wire.CONTROL.header.size)
   assert len(compressed) < len(legacy) / 2
-  restored = wire.decode_state_payload(kind, compressed[wire.CONTROL_HEADER.size:])
+  restored = wire.decode_state_payload(kind, compressed[wire.CONTROL.header.size:])
   assert restored == state
   assert wire.validate_scene(restored) == state
-  assert wire.decode_state_payload(wire.STATE, legacy[wire.CONTROL_HEADER.size:]) == restored
+  assert wire.decode_state_payload(wire.KIND.state, legacy[wire.CONTROL.header.size:]) == restored
 
 
 def test_compression_checks_numeric_tree_once_and_encodes_json_once(monkeypatch):
@@ -105,7 +105,7 @@ def test_unknown_compression_is_rejected(compression):
 
 def test_generic_json_control_packer_cannot_emit_an_uncompressed_zlib_state():
   with pytest.raises(ValueError, match="pack_scene"):
-    wire.pack_control(wire.STATE_ZLIB, scene())
+    wire.pack_control(wire.KIND.state_zlib, scene())
 
 
 def test_compression_falls_back_to_plain_state_when_not_smaller(monkeypatch):
@@ -123,7 +123,7 @@ def test_small_scene_uses_real_plain_fallback_when_zlib_adds_overhead():
 @pytest.mark.parametrize("compression", [None, "zlib"])
 def test_encoded_json_budget_is_checked_before_compression(compression):
   state = scene()
-  state["extra"] = "a" * wire.MAX_CONTROL_SIZE
+  state["extra"] = "a" * wire.CONTROL.max_size
   with pytest.raises(ValueError, match="byte limit"):
     wire.pack_scene(state, compression=compression)
 
@@ -131,30 +131,30 @@ def test_encoded_json_budget_is_checked_before_compression(compression):
 def test_compressed_state_accepts_exact_uncompressed_boundary():
   state = scene()
   state["extra"] = ""
-  overhead = len(wire.pack_scene(state)) - wire.CONTROL_HEADER.size
-  state["extra"] = "x" * (wire.MAX_CONTROL_SIZE - overhead)
+  overhead = len(wire.pack_scene(state)) - wire.CONTROL.header.size
+  state["extra"] = "x" * (wire.CONTROL.max_size - overhead)
   plain = wire.pack_scene(state)
-  assert len(plain) - wire.CONTROL_HEADER.size == wire.MAX_CONTROL_SIZE
+  assert len(plain) - wire.CONTROL.header.size == wire.CONTROL.max_size
   compressed = wire.pack_scene(state, compression="zlib")
-  kind, _, size = wire.unpack_control_header(compressed[:wire.CONTROL_HEADER.size])
-  assert kind == wire.STATE_ZLIB and size < wire.MAX_CONTROL_SIZE
-  assert wire.decode_state_payload(kind, compressed[wire.CONTROL_HEADER.size:]) == state
+  kind, _, size = wire.unpack_control_header(compressed[:wire.CONTROL.header.size])
+  assert kind == wire.KIND.state_zlib and size < wire.CONTROL.max_size
+  assert wire.decode_state_payload(kind, compressed[wire.CONTROL.header.size:]) == state
 
 
 @pytest.mark.parametrize("payload", [
   b"", b"plain JSON", zlib.compress(b"{}")[:-1], zlib.compress(b"{}")[:3],
   zlib.compress(b"{}") + b"\x00", zlib.compress(b"{}") + zlib.compress(b"{}"),
   zlib.compress(b""), zlib.compress(b"[]"), zlib.compress(b'{"x":NaN}'),
-  zlib.compress(b" " * (wire.MAX_CONTROL_SIZE + 1)),
-  zlib.compress(b" " * (wire.MAX_CONTROL_SIZE * 32)), b"x" * (wire.MAX_CONTROL_SIZE + 1),
+  zlib.compress(b" " * (wire.CONTROL.max_size + 1)),
+  zlib.compress(b" " * (wire.CONTROL.max_size * 32)), b"x" * (wire.CONTROL.max_size + 1),
 ], ids=["empty", "plain", "truncated-tail", "truncated-header", "trailing-byte", "concatenated", "empty-json",
         "non-object-json", "nonfinite-json", "overflow-one", "bomb", "compressed-input-overflow"])
 def test_bad_or_unbounded_compressed_state_is_rejected(payload):
   with pytest.raises(ValueError):
-    wire.decode_state_payload(wire.STATE_ZLIB, payload)
+    wire.decode_state_payload(wire.KIND.state_zlib, payload)
 
 
-@pytest.mark.parametrize("kind", [wire.HELLO, wire.OFFER, wire.ANSWER, wire.FEEDBACK, wire.ERROR, 8])
+@pytest.mark.parametrize("kind", [wire.KIND.hello, wire.KIND.offer, wire.KIND.answer, wire.KIND.feedback, wire.KIND.error, 8])
 def test_state_decoder_rejects_other_control_kinds(kind):
   with pytest.raises(ValueError, match="scene state"):
     wire.decode_state_payload(kind, b"{}")
@@ -177,7 +177,7 @@ def test_local_scene_packer_rejects_non_scene_objects(state):
   lambda s: s.update(extra={str(i): 0 for i in range(97)}),
   lambda s: s.update(extra=[[[[[[[[0]]]]]]]]),
   lambda s: s.update({"x" * 97: 0}),
-  lambda s: s.update(extra="x" * wire.MAX_CONTROL_SIZE),
+  lambda s: s.update(extra="x" * wire.CONTROL.max_size),
   lambda s: s.update(extra="한" * 11000),
 ])
 def test_local_scene_packer_retains_recursive_and_encoded_byte_budgets(mutation):
@@ -195,16 +195,16 @@ def test_malformed_or_nonfinite_control_is_rejected(payload):
     wire.decode_payload(payload)
 
 
-@pytest.mark.parametrize("kind,size", [(0, 1), (255, 1), (wire.STATE, 0), (wire.STATE, 65537), (wire.OFFER, 2**32 - 1)])
+@pytest.mark.parametrize("kind,size", [(0, 1), (255, 1), (wire.KIND.state, 0), (wire.KIND.state, 65537), (wire.KIND.offer, 2**32 - 1)])
 def test_invalid_header_is_rejected_before_allocating_payload(kind, size):
   with pytest.raises(ValueError):
-    wire.unpack_control_header(wire.CONTROL_HEADER.pack(wire.H264_MAGIC, 1, kind, 0, size))
+    wire.unpack_control_header(wire.CONTROL.header.pack(wire.CONTROL.magic, 1, kind, 0, size))
 
 
 @pytest.mark.parametrize("payload", [{"sdp": "x" * 65536}, {"x": [0] * 129}, {"x": math.nan}, {"x": 10**400}])
 def test_oversize_or_bad_local_control_is_not_encoded(payload):
   with pytest.raises(ValueError):
-    wire.pack_control(wire.OFFER, payload)
+    wire.pack_control(wire.KIND.offer, payload)
 
 
 @pytest.mark.parametrize("mutation", [

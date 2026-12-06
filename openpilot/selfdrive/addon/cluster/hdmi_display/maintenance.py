@@ -9,16 +9,19 @@ import re
 import signal
 import time
 import uuid
+from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import package_digest
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
 LOG = logging.getLogger(__name__)
-ACTION_PATH = "/api/cluster/actions"
-MAX_OUTPUT = 64 * 1024
-PARK_UPLOAD_ACTION = "park_upload_logs"
-SEGMENT_UPLOAD_ACTION = "upload_segments"
-PARK_ACTIONS = (PARK_UPLOAD_ACTION, SEGMENT_UPLOAD_ACTION)
+ACTION = SimpleNamespace(
+  path="/api/cluster/actions",
+  max_output_bytes=64 * 1024,
+  park_upload="park_upload_logs",
+  segment_upload="upload_segments",
+)
+ACTION.park_actions = (ACTION.park_upload, ACTION.segment_upload)
 
 
 def car_is_parked():
@@ -45,7 +48,7 @@ async def run_command(command, budget_s):
   async def read():
     while chunk := await process.stdout.read(4096):
       output.extend(chunk)
-      del output[:-MAX_OUTPUT]
+      del output[:-ACTION.max_output_bytes]
     return await process.wait(), output.decode("utf-8", errors="replace")
 
   try:
@@ -103,7 +106,7 @@ class ClusterActions:
 
   def submit(self, action, owner, request_id, connected_peer):
     owner = str(ipaddress.IPv4Address(owner))
-    if action not in ("pi_update", "commit_check", "git_pull", *PARK_ACTIONS):
+    if action not in ("pi_update", "commit_check", "git_pull", *ACTION.park_actions):
       raise ValueError("Unknown cluster action")
     if not isinstance(request_id, str) or re.fullmatch(r"[a-f0-9]{32}", request_id) is None:
       raise ValueError("Invalid action request ID")
@@ -137,13 +140,13 @@ class ClusterActions:
 
   async def _run(self, job):
     action = job["action"]
-    script = self.scripts / {"pi_update": "pi_update.sh", PARK_UPLOAD_ACTION: "log_upload.sh", SEGMENT_UPLOAD_ACTION: "realdata_upload.sh",
+    script = self.scripts / {"pi_update": "pi_update.sh", ACTION.park_upload: "log_upload.sh", ACTION.segment_upload: "realdata_upload.sh",
                              "commit_check": "commit_compare.sh", "git_pull": "gitpull.sh"}[action]
     args = []
-    budget = {"pi_update": 900.0, "commit_check": 20.0, SEGMENT_UPLOAD_ACTION: 3600.0}.get(action, 240.0)
+    budget = {"pi_update": 900.0, "commit_check": 20.0, ACTION.segment_upload: 3600.0}.get(action, 240.0)
     if action == "pi_update":
       args.append(job["owner"])
-    elif action == PARK_UPLOAD_ACTION:
+    elif action == ACTION.park_upload:
       args.append(str(self.log_file))
     LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=running", action, job["job_id"])
     try:
@@ -157,13 +160,10 @@ class ClusterActions:
       if not script.is_file():
         job.update(state="failed", message="Required script is missing")
         return
-      if action == PARK_UPLOAD_ACTION and not self.log_file.is_file():
-        job.update(state="failed", message="Cluster log is missing")
-        return
-      if action in PARK_ACTIONS and not await asyncio.to_thread(self.park_check):
+      if action in ACTION.park_actions and not await asyncio.to_thread(self.park_check):
         job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
         return
-      if action == SEGMENT_UPLOAD_ACTION:
+      if action == ACTION.segment_upload:
         try:
           targets, open_segments = await asyncio.to_thread(self.segment_targets)
         except ValueError:
@@ -174,7 +174,7 @@ class ClusterActions:
           return
         args.extend(("--logs-only", *map(str, targets)))
       code, output = await self.runner(["bash", str(script), *args], budget)
-      if action == SEGMENT_UPLOAD_ACTION:
+      if action == ACTION.segment_upload:
         if code == 0 and open_segments:
           job.update(state="warning", reason="open_segment_skipped", message="Completed logs uploaded; recording segment omitted")
         elif code == 0:
@@ -189,11 +189,11 @@ class ClusterActions:
       if code != 0:
         job.update(state="failed", message=f"Command failed (exit {code}); check C4 dashboard logs")
         LOG.warning("[CLUSTER_TOUCH_ACTION] action=%s job=%s exit=%s output_tail=%s", action, job["job_id"], code, output[-4096:])
-      elif action == PARK_UPLOAD_ACTION:
+      elif action == ACTION.park_upload:
         if "CLUSTER_LOG_WARNING:" in output:
           job.update(state="warning", message="Cluster log uploaded; some diagnostic logs need collection/upload retry")
         elif "CLUSTER_PI_LOG_WARNING:" in output:
-          job.update(state="warning", message="C4 log uploaded; Pi log needs collection/upload retry")
+          job.update(state="warning", reason="pi_log_warning", message="C4 log uploaded; Pi log needs collection/upload retry")
         else:
           job.update(state="succeeded", message="Cluster log upload completed")
       elif action == "commit_check":

@@ -212,8 +212,7 @@ def test_standalone_installer_repairs_asset_permissions_in_place(deploy_sandbox)
   installer.write_text(installer.read_text(encoding="utf-8")
                        .replace('"/opt/cluster-receiver/', '"${PACKAGE_DIR}/')
                        .replace("/opt/cluster-receiver", '"$PACKAGE_DIR"')
-                       .replace("/etc/systemd/system/cluster-hdmi.service", "not-installed.service")
-                       .replace("/usr/bin/python3", "true"), encoding="utf-8", newline="\n")
+                       .replace("/etc/systemd/system/cluster-hdmi.service", "not-installed.service"), encoding="utf-8", newline="\n")
   (package / "scripts/prepare_h264.sh").write_text("exit 0\n", encoding="utf-8", newline="\n")
   (package / "scripts/fan_setup.sh").write_text('printf "%s\\n" "$*" > fan-install.log\n', encoding="utf-8", newline="\n")
   (package / "scripts/udp_buffer_setup.sh").write_text('printf "%s\\n" "$*" > udp-install.log\n', encoding="utf-8", newline="\n")
@@ -229,7 +228,7 @@ def test_standalone_installer_repairs_asset_permissions_in_place(deploy_sandbox)
   directories = [package / "assets", package / "assets/fonts", package / "assets/icons"]
   for directory in directories:
     directory.chmod(0o700)
-  result = _deploy(package, entrypoint=installer, extra_env={"MOCK_INSTALL_LOG": (root / "install.log").as_posix()})
+  result = _deploy(package, entrypoint=installer, extra_env={"MOCK_INSTALL_LOG": (root / "install.log").as_posix(), "CLUSTER_OS_PYTHON": "true"})
   assert result.returncode == 0, result.stdout + result.stderr
   assert (root / "fan-install.log").read_text() == "install\n"
   assert (root / "udp-install.log").read_text() == "install\n"
@@ -561,7 +560,7 @@ def test_shared_renderer_and_assets_are_mapped_from_full_checkout(deploy_sandbox
   assert "/repo/selfdrive/color_support.py" in result.stdout
   assert "/repo/selfdrive/assets/fonts/NotoSansKR-Bold.ttf" in result.stdout
   assert package_digest(nested) == package_digest(deploy_sandbox)
-  assert source_fingerprint(nested).split(" | assets_sha256=")[0] == source_fingerprint(deploy_sandbox).split(" | assets_sha256=")[0]
+  assert source_fingerprint(nested) == source_fingerprint(deploy_sandbox)
   assert _calls(deploy_sandbox) == []
 
 

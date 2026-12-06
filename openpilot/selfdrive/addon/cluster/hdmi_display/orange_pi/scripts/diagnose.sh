@@ -35,9 +35,9 @@ collect() {
   printf '\n--- Python, SDL and libraries ---\n'
   export PYGAME_HIDE_SUPPORT_PROMPT=1 PYTHONUNBUFFERED=1
   if [[ "$probe" == 1 ]]; then
-    /usr/bin/python3 "$PACKAGE_DIR/diagnose_display.py" --egl --card "$card" || probe_status=$?
+    "$PI_PYTHON" "$PACKAGE_DIR/diagnose_display.py" --egl --card "$card" || probe_status=$?
   else
-    /usr/bin/python3 "$PACKAGE_DIR/diagnose_display.py" || probe_status=$?
+    "$PI_PYTHON" "$PACKAGE_DIR/diagnose_display.py" || probe_status=$?
   fi
   printf '\n--- DRM cards and HDMI modes ---\n'
   ls -l /dev/dri /sys/class/drm

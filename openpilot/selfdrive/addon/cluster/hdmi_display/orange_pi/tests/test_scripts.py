@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -121,7 +122,7 @@ def test_card_selection_skips_disconnected_hdmi_and_gpu_only_cards(tmp_path, sta
 
 
 def _service_environment(script_sandbox):
-  scripts, bin_dir = script_sandbox
+  scripts, _ = script_sandbox
   # Redirect only filesystem boundaries to the sandbox. systemctl is a recorder,
   # so this verifies service actions without changing the host's boot settings.
   service = scripts / "service.sh"
@@ -145,12 +146,12 @@ def _service_environment(script_sandbox):
   shutil.copyfile(SCRIPTS.parent / "cluster-hdmi.service", scripts.parent / "cluster-hdmi.service")
   shutil.copyfile(SCRIPTS.parent / "cluster-navdy.service", scripts.parent / "cluster-navdy.service")
   return {"TEST_STATE_DIR": "state with spaces", "TEST_UNIT_DIR": "units with spaces",
-          "TEST_DISPATCHER_DIR": "NM dispatcher", "SYSTEMCTL_CALL_LOG": "systemctl.log"}
+          "TEST_DISPATCHER_DIR": "NM dispatcher", "SYSTEMCTL_CALL_LOG": "systemctl.log", "CLUSTER_OS_PYTHON": "true"}
 
 
 def test_service_enable_preserves_target_and_desktop_restores_it(script_sandbox):
   environment = _service_environment(script_sandbox)
-  scripts, bin_dir = script_sandbox
+  _, bin_dir = script_sandbox
   state = bin_dir.parent / environment["TEST_STATE_DIR"]
   units = bin_dir.parent / environment["TEST_UNIT_DIR"]
   log = bin_dir.parent / environment["SYSTEMCTL_CALL_LOG"]
@@ -160,6 +161,8 @@ def test_service_enable_preserves_target_and_desktop_restores_it(script_sandbox)
     assert result.returncode == 0, result.stderr
     assert (state / "previous-target").read_text() == "graphical.target\n"
   assert (units / "cluster-hdmi.service.d" / "account.conf").read_text() == "[Service]\nUser=receiver\nGroup=orangepi\n"
+  for name in ("cluster-hdmi.service", "cluster-navdy.service"):
+    assert "ExecStart=/usr/bin/python3.14 " in (units / name).read_text()
   assert "ExecStartPre=-+" in (units / "cluster-hdmi.service.d" / "wifi.conf").read_text()
   assert "Wants=cluster-navdy.service" in (units / "cluster-hdmi.service.d" / "navdy.conf").read_text()
   assert "PartOf=cluster-hdmi.service" in (units / "cluster-navdy.service").read_text()
@@ -216,7 +219,7 @@ def test_service_start_errors_are_not_ignored_after_reset_is_skipped(script_sand
 
 
 def test_service_status_only_queries_enabled_and_running_state(script_sandbox):
-  scripts, bin_dir = script_sandbox
+  _, bin_dir = script_sandbox
   result = _run_script(script_sandbox, "service.sh", "status", extra_env={"SYSTEMCTL_CALL_LOG": "systemctl.log"})
   assert result.returncode == 0, result.stderr
   assert (bin_dir.parent / "systemctl.log").read_text().splitlines() == [
@@ -444,8 +447,7 @@ def update_sandbox(script_sandbox):
                      .replace("WIFI_CONF=/etc/systemd/system/cluster-hdmi.service.d/wifi.conf", 'WIFI_CONF="$TEST_WIFI_CONF"')
                      .replace("WIFI_DISPATCHER=/etc/NetworkManager/dispatcher.d/90-cluster-wifi-power",
                               'WIFI_DISPATCHER="$TEST_WIFI_DISPATCHER"')
-                     .replace("/etc/systemd/system/cluster-hdmi.service", '"$TEST_UNIT_FILE"')
-                     .replace("/usr/bin/python3", "preflight-python"), encoding="utf-8", newline="\n")
+                     .replace("/etc/systemd/system/cluster-hdmi.service", '"$TEST_UNIT_FILE"'), encoding="utf-8", newline="\n")
   environment = {
     "TEST_TARGET_DIR": "receiver with spaces", "TEST_UPDATE_STATE_DIR": "updates with spaces",
     "TEST_UNIT_FILE": "installed.service", "SYSTEMCTL_CALL_LOG": "systemctl.log",
@@ -962,6 +964,21 @@ def test_asset_directory_symlinks_are_rejected_before_service_stop(update_sandbo
     assert (outside / "unchanged").read_text() == "keep"
 
 
+def test_incompatible_system_python_preserves_running_receiver(update_sandbox):
+  sandbox, environment, target, incoming = update_sandbox
+  # Simulate an OS with the versioned executable installed alongside a different default.
+  common = incoming / "scripts" / "common.sh"
+  common.write_text(common.read_text(encoding="utf-8")
+                    .replace(":-/usr/bin/python3.14}", ":-bin/preflight-python}")
+                    .replace("/usr/bin/python3 -ef", "/bin/sh -ef"), encoding="utf-8", newline="\n")
+  _write_checksums(incoming)
+  result = _update(update_sandbox, extra_env={"CLUSTER_OS_PYTHON": ""})
+  assert result.returncode != 0 and "Python 3.14.x" in result.stderr
+  assert (target / "cluster_receiver.py").read_text() == "# old\n"
+  log = sandbox[1].parent / environment["SYSTEMCTL_CALL_LOG"]
+  assert not log.exists() or "stop cluster-hdmi.service" not in log.read_text()
+
+
 def test_missing_h264_dependencies_preserve_running_receiver_without_stop(update_sandbox):
   sandbox, _environment, target, incoming = update_sandbox
   (incoming / "scripts/prepare_h264.sh").write_text(
@@ -999,8 +1016,29 @@ def test_fan_boot_preparation_keeps_current_receiver_running(update_sandbox):
   assert calls.count("fan install") == 1
 
 
+@pytest.mark.parametrize("has_h264", [True, False])
+def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox, has_h264):
+  for module in ("aiortc", "av", "cv2", "PIL", "pygame"):
+    pytest.importorskip(module)
+  _, bin_dir = script_sandbox
+  apt = bin_dir / "apt-get"
+  apt.write_text("#!/bin/bash\necho called >> deps.log\nexit 1\n", encoding="utf-8", newline="\n")
+  apt.chmod(0o755)
+  if not has_h264:
+    # This installation imports normally but cannot negotiate H.264.
+    (bin_dir.parent / "aiortc.py").write_text(
+      "from types import SimpleNamespace\nRTCRtpSender = SimpleNamespace(getCapabilities=lambda _: SimpleNamespace(codecs=[]))\n",
+      encoding="ascii",
+    )
+  result = _run_script(script_sandbox, "prepare_h264.sh", extra_env={"CLUSTER_OS_PYTHON": Path(sys.executable).as_posix()})
+  assert (result.returncode == 0) == has_h264, result.stderr
+  assert (bin_dir.parent / "deps.log").exists() == (not has_h264)
+  if not has_h264:
+    assert "aiortc does not advertise H.264" in result.stderr
+
+
 def test_required_dependency_installer_fails_without_mutating_service(script_sandbox):
-  scripts, bin_dir = script_sandbox
+  _, bin_dir = script_sandbox
   for name, body in {
     "missing-deps-python": "exit 1",
     "apt-get": 'printf "%s\\n" "$*" >> deps.log; exit 1',
@@ -1012,7 +1050,7 @@ def test_required_dependency_installer_fails_without_mutating_service(script_san
   assert result.returncode != 0
   assert "Required H.264 dependencies are unavailable" in result.stderr
   calls = (bin_dir.parent / "deps.log").read_text()
-  assert "python3-aiortc python3-av python3-numpy python3-pil python3-opencv" in calls
+  assert "python3-aiortc python3-av python3-numpy python3-pil python3-opencv python3-pygame" in calls
   assert not (bin_dir.parent / "systemctl.log").exists()
 
 

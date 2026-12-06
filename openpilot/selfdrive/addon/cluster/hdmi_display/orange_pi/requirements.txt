@@ -1,10 +1,8 @@
-# For PC/windowed pip installs. Orange Pi KMSDRM uses the OS python3-pygame
-# package with /usr/bin/python3 instead; see README.md.
-pygame>=2.5,<3
-# Required H.264/WebRTC receiver modules. Pi install/update uses OS apt packages
-# and stops before replacement if these modules cannot be prepared.
-aiortc>=1.9,<2
-av>=12,<17
-numpy>=1.24
-Pillow>=10
-opencv-python-headless>=4.8
+# PC windowed receiver (CPython 3.12 or 3.13).
+# Orange Pi uses Ubuntu packages with /usr/bin/python3.14 via scripts/install.sh.
+pygame==2.6.1
+aiortc==1.17.2
+av==19.0.2
+numpy==2.5.5
+Pillow==13.0.0
+opencv-python-headless==5.1.0.95

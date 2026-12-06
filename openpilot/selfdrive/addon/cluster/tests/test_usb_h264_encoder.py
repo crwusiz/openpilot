@@ -172,7 +172,7 @@ def test_completed_output_after_usb_pause_is_drained_before_declaring_hardware_s
 
 def test_oversized_native_callback_error_is_propagated_outside_ctypes(native):
   def submit(_handle, data, _size, timestamp, callback, _opaque):
-    callback(data, module.MAX_PACKET_BYTES + 1, 0, timestamp, 0, 1, None)
+    callback(data, module.ENCODER.max_packet_bytes + 1, 0, timestamp, 0, 1, None)
     return 0
 
   native.functions["encode_nv12_packed"].side_effect = submit

@@ -38,6 +38,19 @@ def test_cpu_usage_uses_counter_deltas_and_temperature_uses_the_hottest_cpu(tmp_
   assert sampler.sample()["cpu"] is None
 
 
+def test_touch_cpu_reads_only_the_aggregate_line_and_rejects_oversized_counters(tmp_path):
+  stat = tmp_path / "stat"
+  sampler = PiStatus(tmp_path, tmp_path / "sys")
+  stat.write_bytes(b"cpu 10 0 0 20\n" + b" " * 8192 + b"\xff")
+  assert sampler.sample()["cpu"] is None
+  stat.write_bytes(b"cpu 20 0 0 50\n" + b" " * 8192 + b"\xff")
+  assert sampler.sample()["cpu"] == 25
+  stat.write_bytes(b"cpu 30 0 0 80" + b" " * 8192 + b"\n")
+  assert sampler.sample()["cpu"] is None
+  stat.write_bytes(b"cpu 40 0 0 90\n")
+  assert sampler.sample()["cpu"] is None
+
+
 def test_missing_or_invalid_sensors_are_unknown_rather_than_zero(tmp_path):
   sampler = PiStatus(tmp_path / "proc", tmp_path / "sys")
   assert all(value is None for value in sampler.sample().values())
@@ -166,7 +179,7 @@ def test_gpu_access_setup_validates_and_publishes_only_the_exact_read_command(mo
   touch_status.install_gpu_access(directory=tmp_path, run=run)
   target = tmp_path / "cluster-gpu-status"
   text = target.read_text()
-  assert text == (touch_status.GPU_RULE_MARKER
+  assert text == (touch_status.SENSOR.gpu_rule_marker
                   + "receiver ALL=(root) NOPASSWD: /usr/bin/head -c 4097 -- /sys/kernel/debug/pvr/status\n")
   assert "*" not in text and "NOPASSWD: ALL" not in text
   assert len(calls) == 2 and calls[1][0][:3] == ["/usr/sbin/visudo", "-c", "-f"]
@@ -179,7 +192,7 @@ def test_gpu_access_setup_validates_and_publishes_only_the_exact_read_command(mo
 def test_gpu_access_setup_failure_keeps_the_existing_rule(monkeypatch, tmp_path, failure):
   monkeypatch.setattr(touch_status.os, "geteuid", lambda: 0, raising=False)
   target = tmp_path / "cluster-gpu-status"
-  previous = touch_status.GPU_RULE_MARKER + "previous GPU reader rule\n"
+  previous = touch_status.SENSOR.gpu_rule_marker + "previous GPU reader rule\n"
   target.write_text(previous)
   run = Mock(return_value=SimpleNamespace(returncode=1)) if failure == "validation" else Mock(side_effect=OSError("visudo missing"))
   with pytest.raises((RuntimeError, OSError)):
@@ -234,7 +247,7 @@ def test_lost_post_reply_retries_the_same_id_and_then_polls_instead_of_redeployi
 
 
 @pytest.mark.parametrize("stays_in_park", [True, False])
-@pytest.mark.parametrize("action", touch_status.PARK_UPLOAD_ACTIONS)
+@pytest.mark.parametrize("action", touch_status.DASHBOARD.park_upload_actions)
 def test_park_upload_retries_a_lost_post_only_if_still_parked(stays_in_park, action):
   calls = []
 
@@ -256,7 +269,7 @@ def test_park_upload_retries_a_lost_post_only_if_still_parked(stays_in_park, act
   assert calls[2] is None
 
 
-@pytest.mark.parametrize("action", touch_status.PARK_UPLOAD_ACTIONS)
+@pytest.mark.parametrize("action", touch_status.DASHBOARD.park_upload_actions)
 def test_park_upload_never_posts_without_fresh_park(action):
   request = Mock()
   worker = _worker(request)
@@ -265,9 +278,10 @@ def test_park_upload_never_posts_without_fresh_park(action):
   request.assert_not_called()
 
 
-def test_c4_without_segment_upload_action_gives_an_update_instruction():
+@pytest.mark.parametrize("action", touch_status.DASHBOARD.park_upload_actions)
+def test_c4_without_the_requested_park_action_gives_an_update_instruction(action):
   worker = _worker(Mock(side_effect=ActionHTTPError(400)))
-  result = worker.exchange("192.168.0.82", "upload_segments", park_allowed=True)[1]
+  result = worker.exchange("192.168.0.82", action, park_allowed=True)[1]
   assert result["state"] == "failed" and result["reason"] == "update_c4"
 
 

@@ -2,35 +2,40 @@
 
 import os
 from collections import deque
+from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-BITRATE_PARAM = "LivestreamEncoderBitrate"
-MIN_BITRATE = 1_500_000
-SAMPLE_INTERVAL = 0.5
-DOWN_INTERVAL = 2.0
-RECOVERY_SECONDS = 20.0
-RECOVERY_PROBE_SECONDS = 30.0
-# Interruptions can reset the healthy streak while a raised rate is under
-# observation. Bound how long a subsequent cut can count against that raise.
-RECOVERY_PROBE_FAILURE_SECONDS = 60.0
-MAX_RECOVERY_SECONDS = 120.0
-REPORT_MAX_AGE = 3.0
-TCP_PRESSURE_SECONDS = 1.0
-VIDEO_TCP_PRESSURE_SECONDS = 0.25
-RECOVERY_DRAIN_LIMIT = 0.25
-DECODER_ERROR_MIN_INTERVAL = 0.25
-DECODER_ERROR_PAIR_SECONDS = 5.0
-DECODER_LOSS_OVERLAP_SECONDS = 2.0
+BITRATE = SimpleNamespace(
+  param="LivestreamEncoderBitrate",
+  minimum_bps=1_500_000,
+  default_bps=5_000_000,
+  max_bps=100_000_000,
+  sample_interval_s=0.5,
+  down_interval_s=2.0,
+  recovery_s=20.0,
+  recovery_probe_s=30.0,
+  # Interruptions can reset the healthy streak while a raised rate is under
+  # observation. Bound how long a subsequent cut can count against that raise.
+  recovery_probe_failure_s=60.0,
+  max_recovery_s=120.0,
+  report_max_age_s=3.0,
+  tcp_pressure_s=1.0,
+  video_tcp_pressure_s=0.25,
+  recovery_drain_limit_s=0.25,
+  decoder_error_min_interval_s=0.25,
+  decoder_error_pair_s=5.0,
+  decoder_loss_overlap_s=2.0,
+)
 
 
 def default_bitrate():
   try:
-    value = int(os.environ.get("STREAM_BITRATE", "5000000"))
-    return value if 0 < value <= 100_000_000 else 5_000_000
+    value = int(os.environ.get("STREAM_BITRATE", BITRATE.default_bps))
+    return value if 0 < value <= BITRATE.max_bps else BITRATE.default_bps
   except ValueError:
-    return 5_000_000
+    return BITRATE.default_bps
 
 
 class ClusterBitrateController:
@@ -52,14 +57,14 @@ class ClusterBitrateController:
     self.last_change = None
     # Keep failed-probe history for this server's lifetime, like its reduced
     # bitrate. Reconnecting must not immediately retry the same higher load.
-    self.recovery_wait_s = RECOVERY_SECONDS
+    self.recovery_wait_s = BITRATE.recovery_s
     self.probe_failures = 0
     self.reset_connection()
     if not self.disabled:
       try:
-        self.expected = params.get(BITRATE_PARAM)
+        self.expected = params.get(BITRATE.param)
         if self.expected is not None:
-          if type(self.expected) is not int or not 0 < self.expected <= 100_000_000:
+          if type(self.expected) is not int or not 0 < self.expected <= BITRATE.max_bps:
             raise ValueError("Invalid existing bitrate")
           self.ceiling = self.current = self.expected
       except (OSError, RuntimeError, ValueError, TypeError) as error:
@@ -99,7 +104,7 @@ class ClusterBitrateController:
     flog(f"[CLUSTER_H264_BITRATE] action=yield | reason={reason}")
 
   def _owns_parameter(self, now):
-    value = self.params.get(BITRATE_PARAM)
+    value = self.params.get(BITRATE.param)
     if self.pending is not None and value == self.pending:
       self.expected, self.pending = self.pending, None
     if value != self.expected:
@@ -113,14 +118,14 @@ class ClusterBitrateController:
     return True
 
   def _publish(self, value, now, reason):
-    self.params.put(BITRATE_PARAM, value, block=False)
+    self.params.put(BITRATE.param, value, block=False)
     before, self.current = self.current, value
     failed_probe = ""
     if reason == "link_recovered":
       self.probe_at = now
     elif value < before:
-      if self.probe_at is not None and 0 <= now - self.probe_at <= RECOVERY_PROBE_FAILURE_SECONDS:
-        self.recovery_wait_s = min(MAX_RECOVERY_SECONDS, self.recovery_wait_s * 2)
+      if self.probe_at is not None and 0 <= now - self.probe_at <= BITRATE.recovery_probe_failure_s:
+        self.recovery_wait_s = min(BITRATE.max_recovery_s, self.recovery_wait_s * 2)
         self.probe_failures += 1
         failed_probe = f" | failed_probe_age_s={now - self.probe_at:.1f}"
       # Additional reductions repair this congestion episode, rather than
@@ -145,13 +150,13 @@ class ClusterBitrateController:
       # A 0.5s poll can hit a different short 20Hz write on every sample.
       # Only the age of this exact pending drain proves sustained pressure.
       self.drain_age_s = drain_age_s if type(drain_age_s) in (int, float) and 0 <= drain_age_s <= 60 else 0.0
-      tcp_pressure = queued_bytes > 0 and self.drain_age_s >= TCP_PRESSURE_SECONDS
+      tcp_pressure = queued_bytes > 0 and self.drain_age_s >= BITRATE.tcp_pressure_s
       self.send_pressure_age_s = (send_pressure_age_s if type(send_pressure_age_s) in (int, float)
                                   and 0 <= send_pressure_age_s <= 60 else 0.0)
       # The native bool alone can fail while the Pi still decodes video.
       # A sustained state write on the same session corroborates link pressure.
-      video_pressure = self.send_pressure_age_s >= VIDEO_TCP_PRESSURE_SECONDS
-      queued_state_pressure = queued_bytes > 0 and self.drain_age_s >= VIDEO_TCP_PRESSURE_SECONDS
+      video_pressure = self.send_pressure_age_s >= BITRATE.video_tcp_pressure_s
+      queued_state_pressure = queued_bytes > 0 and self.drain_age_s >= BITRATE.video_tcp_pressure_s
       video_tcp_pressure = video_pressure and queued_state_pressure
       receiver_tcp_pressure = receiver_stalled and queued_state_pressure
 
@@ -175,7 +180,7 @@ class ClusterBitrateController:
               self.healthy_since = None
               self.probe_at = None
               self.loss_samples = 0
-            elif now - self.report_at > REPORT_MAX_AGE:
+            elif now - self.report_at > BITRATE.report_max_age_s:
               # A delayed owner loop can miss every poll during an outage.
               # Its first fresh report starts a new observation interval.
               self.healthy_since = None
@@ -186,7 +191,7 @@ class ClusterBitrateController:
             if type(total_lost) is not int or not -(1 << 23) <= total_lost < (1 << 23):
               total_lost = None
             if (total_lost is None or self.last_packets_lost is None or self.report_at is None
-                or now - self.report_at > REPORT_MAX_AGE or total_lost < self.last_packets_lost):
+                or now - self.report_at > BITRATE.report_max_age_s or total_lost < self.last_packets_lost):
               self.loss_increased_at = None
             elif total_lost > self.last_packets_lost:
               self.loss_increased_at = now
@@ -199,12 +204,12 @@ class ClusterBitrateController:
             self.loss_samples = self.loss_samples + 1 if loss >= 0.05 else 0
 
       errors = self.decoder_error_times
-      recent_error = bool(errors) and 0 <= now - errors[-1] <= DECODER_LOSS_OVERLAP_SECONDS
+      recent_error = bool(errors) and 0 <= now - errors[-1] <= BITRATE.decoder_loss_overlap_s
       # Pi rate-limits its requests to one per 0.5s. Back-to-back reads on
       # the control stream can be buffered feedback from an older incident.
       decoder_loss = (recent_error and len(errors) == 2
-                      and DECODER_ERROR_MIN_INTERVAL <= errors[-1] - errors[0] <= DECODER_ERROR_PAIR_SECONDS
-                      and self.loss_increased_at is not None and 0 <= now - self.loss_increased_at <= DECODER_LOSS_OVERLAP_SECONDS)
+                      and BITRATE.decoder_error_min_interval_s <= errors[-1] - errors[0] <= BITRATE.decoder_error_pair_s
+                      and self.loss_increased_at is not None and 0 <= now - self.loss_increased_at <= BITRATE.decoder_loss_overlap_s)
       reason = ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
                 else "receiver_tcp_backpressure" if receiver_tcp_pressure
                 else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2)
@@ -212,19 +217,19 @@ class ClusterBitrateController:
       if reason is not None:
         self.healthy_since = None
         self.recovery_blocked = reason
-        if self.last_change is None or now - self.last_change >= DOWN_INTERVAL:
-          target = max(min(MIN_BITRATE, self.ceiling), self.current * 3 // 4)
+        if self.last_change is None or now - self.last_change >= BITRATE.down_interval_s:
+          target = max(min(BITRATE.minimum_bps, self.ceiling), self.current * 3 // 4)
           if target < self.current:
             self._publish(target, now, reason)
         return
 
       # An observed stall interrupts a healthy streak even if it recovered
       # before this sample. Reductions still require current corroboration.
-      blocked = ("driving_guard" if degraded else "tcp_drain" if self.drain_age_s >= RECOVERY_DRAIN_LIMIT
+      blocked = ("driving_guard" if degraded else "tcp_drain" if self.drain_age_s >= BITRATE.recovery_drain_limit_s
                  else "video_send_pressure" if video_pressure
                  else "decoder_error" if recent_error
                  else "receiver_video_stale" if receiver_stalled or receiver_stall_observed
-                 else "no_report" if self.report_at is None or now - self.report_at > REPORT_MAX_AGE
+                 else "no_report" if self.report_at is None or now - self.report_at > BITRATE.report_max_age_s
                  else "rtcp_loss" if fresh and loss > 0.01 else None)
       if blocked is not None:
         self.healthy_since = None
@@ -235,10 +240,10 @@ class ClusterBitrateController:
           self.healthy_since = now
         else:
           healthy_for = now - self.healthy_since
-          if self.probe_at is not None and healthy_for >= RECOVERY_PROBE_SECONDS:
+          if self.probe_at is not None and healthy_for >= BITRATE.recovery_probe_s:
             # Only sustained health at the raised rate validates that probe.
             # Waiting safely at its previous lower rate cannot erase backoff.
-            self.recovery_wait_s = RECOVERY_SECONDS
+            self.recovery_wait_s = BITRATE.recovery_s
             self.probe_at = None
           if self.probe_at is None and healthy_for >= self.recovery_wait_s and self.current < self.ceiling:
             self._publish(min(self.ceiling, self.current + 500_000), now, "link_recovered")
@@ -267,11 +272,11 @@ class ClusterBitrateController:
     if not self.changed:
       return
     try:
-      value = self.params.get(BITRATE_PARAM)
+      value = self.params.get(BITRATE.param)
       # A queued write can still be unconfirmed during shutdown. Restore after
       # it on the same Params owner, but preserve another writer's new value.
       if value == self.expected or (self.pending is not None and value == self.pending):
-        self.params.put(BITRATE_PARAM, self.ceiling, block=False)
+        self.params.put(BITRATE.param, self.ceiling, block=False)
         flog(f"[CLUSTER_H264_BITRATE] action=restore | to_bps={self.ceiling}")
     except (OSError, RuntimeError, ValueError, TypeError) as error:
       flog(f"[CLUSTER_H264_BITRATE] action=restore_failed | reason={type(error).__name__}")

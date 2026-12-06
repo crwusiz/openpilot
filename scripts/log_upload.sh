@@ -67,7 +67,7 @@ snapshot_c4_raw_logs() {
     temporary="$directory/.$filename.snapshot"
     if cp -- "$source" "$temporary" && chmod 400 "$temporary"; then
       # Inspect the stable copy, never edit or truncate the live descriptor.
-      if [[ $filename != cluster_crash.log* ]] || crash_log_has_diagnostics "$temporary"; then
+      if [[ -s $temporary ]] && { [[ $filename != cluster_crash.log* ]] || crash_log_has_diagnostics "$temporary"; }; then
         if mv -- "$temporary" "$directory/$filename"; then continue; fi
       else
         rm -f -- "$temporary"
@@ -308,10 +308,7 @@ retry_pending() (
     if [[ $pi_enabled == 1 && -s $job/cluster_pi_debug.log && ! -f $job/pi_uploaded ]]; then eligible=1; fi
     if [[ -f $job/cluster_debug.log && ! -f $job/c4_uploaded ]]; then eligible=1; fi
     if [[ -f $job/.cluster_debug.log.snapshot ]]; then eligible=1; fi
-    if job_complete "$job" && [[ $pi_enabled == 1 || ! -f $job/cluster_pi_debug.log ||
-                                 -f $job/cluster_crash.log || -f $job/cluster_crash.log.1 || -f $job/navi_tbt_debug.log ]]; then
-      eligible=1
-    fi
+    if job_complete "$job"; then eligible=1; fi
     (( eligible == 1 )) || continue
     # A still running collector/uploader keeps this lock across UI cancellation.
     # Never recreate a lock unlinked by a finishing uploader. If we opened its
@@ -459,15 +456,18 @@ upload_cluster() (
   if [[ $pi_enabled == 1 ]]; then
     printf '=== Orange Pi cluster diagnostics ===\nCollection status: pending\nFailure: upload or collection has not completed.\n' > "$directory/cluster_pi_debug.log"
   fi
-  # Publish the primary snapshot after the driving collection attempt so a
-  # retry cannot send the primary file from an unfinished batch.
-  snapshot_driving_log "$(dirname "$log_path")" "$directory"
-  if ! cp -- "$log_path" "$primary_snapshot" || ! chmod 400 "$primary_snapshot" ||
-     ! mv -- "$primary_snapshot" "$directory/cluster_debug.log"; then
+  if ! cp -- "$log_path" "$primary_snapshot" || ! chmod 400 "$primary_snapshot"; then
     remove_job "$outbox" "$directory"
     return 1
   fi
   snapshot_c4_raw_logs "$log_path" "$directory" || true
+  snapshot_driving_log "$(dirname "$log_path")" "$directory"
+  # The final primary filename makes the batch eligible for FTP retries.
+  # Publish it only after all C4 companion snapshots have been attempted.
+  if ! mv -- "$primary_snapshot" "$directory/cluster_debug.log"; then
+    remove_job "$outbox" "$directory"
+    return 1
+  fi
   chmod 400 "$directory/prefix"
   exec 8>&-
   trace_upload "$outbox" "$directory" c4_upload_started

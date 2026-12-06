@@ -1,20 +1,24 @@
 from heapq import merge
 import math
+from types import SimpleNamespace
 
 
 Vector = tuple[float, float, float]
 TimedVector = tuple[int, Vector]
 
-_GRAVITY = 9.81
-_GRAVITY_TOLERANCE = 0.8  # m/s²
-_MAX_STILL_ACCEL_CHANGE = 0.4  # m/s²
-_MAX_STILL_GYRO = math.radians(3.)
-_MAX_GYRO = 10.0  # rad/s, same sanity limit as locationd
-_REFERENCE_NS = 500_000_000
-_MIN_REFERENCE_SAMPLES = 8
-_MAX_GAP_NS = 150_000_000
-_GRAVITY_FILTER_S = 0.20
-_MIN_HORIZONTAL_PROJECTION = 0.20
+IMU = SimpleNamespace(
+  gravity_m_s2=9.81,
+  gravity_tolerance_m_s2=0.8,
+  max_still_accel_change_m_s2=0.4,
+  max_still_gyro_rad_s=math.radians(3.),
+  max_gyro_rad_s=10.0,  # Same sanity limit as locationd.
+  reference_ns=500_000_000,
+  min_reference_samples=8,
+  max_gap_ns=150_000_000,
+  max_gravity_age_ns=500_000_000,
+  gravity_filter_s=0.20,
+  min_horizontal_projection=0.20,
+)
 
 
 def _mean_update(mean: Vector, sample: Vector, count: int) -> Vector:
@@ -27,12 +31,29 @@ def _pitch(down: Vector) -> float:
   return math.atan2(down[0], math.hypot(down[1], down[2]))
 
 
+def _rotate_gravity(down: Vector, omega: Vector, dt: float) -> Vector:
+  speed = math.hypot(*omega)
+  if not speed:
+    return down
+  # Gravity is fixed in the world. In camera coordinates it rotates by the
+  # inverse of the measured body rotation (Rodrigues' rotation formula).
+  ax, ay, az = (rate / speed for rate in omega)
+  gx, gy, gz = down
+  angle = -speed * dt
+  c, s = math.cos(angle), math.sin(angle)
+  parallel = (1. - c) * (ax * gx + ay * gy + az * gz)
+  return (c * gx + s * (ay * gz - az * gy) + parallel * ax,
+          c * gy + s * (az * gx - ax * gz) + parallel * ay,
+          c * gz + s * (ax * gy - ay * gx) + parallel * az)
+
+
 class MountAdjustment:
   """Track changes from a stationary reference using camera-frame IMU samples."""
 
   def __init__(self):
     self._last_accel_ns = 0
     self._last_gyro_ns = 0
+    self._last_gravity_ns = 0
     self._clear_reference()
     self._down: Vector | None = None
     self._baseline_pitch = 0.
@@ -49,13 +70,14 @@ class MountAdjustment:
 
   def _observe_acceleration(self, timestamp_ns: int, sample: Vector, dt: float):
     magnitude = math.hypot(*sample)
-    if abs(magnitude - _GRAVITY) > _GRAVITY_TOLERANCE:
+    if abs(magnitude - IMU.gravity_m_s2) > IMU.gravity_tolerance_m_s2:
       if self._down is None:
         self._clear_reference()
       return
 
+    self._last_gravity_ns = timestamp_ns
     if self._down is None:
-      if self._still_accel_count and math.dist(sample, self._mean_accel) > _MAX_STILL_ACCEL_CHANGE:
+      if self._still_accel_count and math.dist(sample, self._mean_accel) > IMU.max_still_accel_change_m_s2:
         self._clear_reference()
       if not self._still_accel_count:
         self._still_accel_start_ns = timestamp_ns
@@ -65,18 +87,22 @@ class MountAdjustment:
       # The accelerometer measures specific force, which points up at rest.
       ax, ay, az = sample
       gx, gy, gz = self._down
-      weight = dt / (_GRAVITY_FILTER_S + dt)
+      weight = dt / (IMU.gravity_filter_s + dt)
       x = (1. - weight) * gx - weight * ax / magnitude
       y = (1. - weight) * gy - weight * ay / magnitude
       z = (1. - weight) * gz - weight * az / magnitude
-      norm = math.hypot(x, y, z)
-      if norm < _MIN_HORIZONTAL_PROJECTION or math.hypot(y, z) < norm * _MIN_HORIZONTAL_PROJECTION:
+      # x determines camera pitch. Correct roll in the lateral/vertical plane
+      # without letting a roll-only accelerometer correction change that pitch.
+      lateral_norm = math.hypot(y, z)
+      horizontal = math.sqrt(max(0., 1. - x * x))
+      if min(lateral_norm, horizontal) < IMU.min_horizontal_projection:
         raise ValueError('Camera direction is nearly vertical')
-      self._down = x / norm, y / norm, z / norm
+      scale = horizontal / lateral_norm
+      self._down = x, y * scale, z * scale
 
   def _observe_gyroscope(self, timestamp_ns: int, sample: Vector, dt: float):
     if self._down is None:
-      if math.hypot(*sample) > _MAX_STILL_GYRO:
+      if math.hypot(*sample) > IMU.max_still_gyro_rad_s:
         self._clear_reference()
         return
       if not self._still_gyro_count:
@@ -84,26 +110,28 @@ class MountAdjustment:
       self._still_gyro_count += 1
       self._gyro_bias = _mean_update(self._gyro_bias, sample, self._still_gyro_count)
     else:
+      omega = (sample[0] - self._gyro_bias[0], sample[1] - self._gyro_bias[1], sample[2] - self._gyro_bias[2])
+      self._down = _rotate_gravity(self._down, omega, dt)
       _, y, z = self._down
-      omega_y = sample[1] - self._gyro_bias[1]
-      omega_z = sample[2] - self._gyro_bias[2]
+      if math.hypot(y, z) < IMU.min_horizontal_projection:
+        raise ValueError('Camera direction is nearly vertical')
       # Heading depends on gravity's lateral/vertical components. Rotation around
       # the camera's forward axis does not change where it points.
-      yaw_rate = -(y * omega_y + z * omega_z) / (y * y + z * z)
+      yaw_rate = -(y * omega[1] + z * omega[2]) / (y * y + z * z)
       self._yaw += 0.5 * (self._previous_yaw_rate + yaw_rate) * dt
       self._previous_yaw_rate = yaw_rate
 
   def _capture_reference(self):
-    if min(self._still_accel_count, self._still_gyro_count) < _MIN_REFERENCE_SAMPLES:
+    if min(self._still_accel_count, self._still_gyro_count) < IMU.min_reference_samples:
       return
     end = min(self._last_accel_ns, self._last_gyro_ns)
     start = max(self._still_accel_start_ns, self._still_gyro_start_ns)
-    if end - start < _REFERENCE_NS:
+    if end - start < IMU.reference_ns:
       return
 
     x, y, z = self._mean_accel
     norm = math.hypot(x, y, z)
-    if norm < _MIN_HORIZONTAL_PROJECTION or math.hypot(y, z) < norm * _MIN_HORIZONTAL_PROJECTION:
+    if norm < IMU.min_horizontal_projection or math.hypot(y, z) < norm * IMU.min_horizontal_projection:
       raise ValueError('Camera direction is nearly vertical')
     self._down = -x / norm, -y / norm, -z / norm
     self._baseline_pitch = _pitch(self._down)
@@ -115,19 +143,25 @@ class MountAdjustment:
     """
     accel_samples = ((timestamp, False, sample) for timestamp, sample in acceleration)
     gyro_samples = ((timestamp, True, sample) for timestamp, sample in gyroscope)
-    for timestamp_ns, is_gyro, sample in merge(accel_samples, gyro_samples, key=lambda event: event[0]):
+    # For a shared sensor IRQ, predict up to its timestamp before correcting
+    # the estimate with the accelerometer sample taken at that same time.
+    for timestamp_ns, is_gyro, sample in merge(gyro_samples, accel_samples, key=lambda event: event[0]):
       previous = self._last_gyro_ns if is_gyro else self._last_accel_ns
       if timestamp_ns <= previous or len(sample) != 3 or not all(math.isfinite(value) for value in sample):
         raise ValueError('Invalid or out-of-order IMU sample')
-      if is_gyro and math.hypot(*sample) >= _MAX_GYRO:
+      if is_gyro and math.hypot(*sample) >= IMU.max_gyro_rad_s:
         raise ValueError('Gyroscope sample is outside its valid range')
-      if previous and timestamp_ns - previous > _MAX_GAP_NS:
+      if previous and timestamp_ns - previous > IMU.max_gap_ns:
         if self._down is not None:
           raise ValueError('IMU samples were interrupted')
         # If the other source already restarted capture, retain its newer samples.
         still_samples = self._still_gyro_count if is_gyro else self._still_accel_count
         if still_samples:
           self._clear_reference()
+      # Brief vibration may obscure gravity. A fresh timestamp on an unusable
+      # accelerometer sample cannot keep an old tilt or yaw projection valid.
+      if self._down is not None and timestamp_ns - self._last_gravity_ns > IMU.max_gravity_age_ns:
+        raise ValueError('Gravity measurement is unavailable')
       dt = (timestamp_ns - previous) * 1e-9 if previous else 0.
 
       if is_gyro:
@@ -139,7 +173,7 @@ class MountAdjustment:
 
       if self._down is None:
         self._capture_reference()
-      elif abs(self._last_accel_ns - self._last_gyro_ns) > _MAX_GAP_NS:
+      elif abs(self._last_accel_ns - self._last_gyro_ns) > IMU.max_gap_ns:
         raise ValueError('IMU samples were interrupted')
 
     if self._down is None:

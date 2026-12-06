@@ -3,31 +3,41 @@
 import hashlib
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 
-BUILD_FILES = (
-  "control_socket.py", "cluster_receiver.py", "display_controls.py",
-  "hdmi_display.py", "hdmi_profiles.py", "receiver_build.py", "receiver_resources.py", "texture_presenter.py", "touch_status.py",
-  "h264_protocol.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
-  "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
+PACKAGE = SimpleNamespace(
+  build_files=(
+    "control_socket.py", "cluster_receiver.py", "display_controls.py", "navdy_confirmation.py",
+    "hdmi_display.py", "hdmi_profiles.py", "receiver_build.py", "receiver_resources.py", "texture_presenter.py", "touch_status.py",
+    "h264_protocol.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
+    "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
+  ),
+  retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"},
+  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)"),
+  checkout_sources={
+    "cluster_renderer.py": "../../cluster_renderer.py",
+    "cluster_render_support.py": "../../cluster_render_support.py",
+    "model_render_support.py": "../../../../model_render_support.py",
+    "hud_render_support.py": "../../../../hud_render_support.py",
+    "color_support.py": "../../../../color_support.py",
+  },
 )
-
-RETIRED_FILES = {"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"}
-_ASSET_PATH = re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)")
-_CHECKOUT_SOURCES = {
-  "cluster_renderer.py": "../../cluster_renderer.py",
-  "cluster_render_support.py": "../../cluster_render_support.py",
-  "model_render_support.py": "../../../../model_render_support.py",
-  "hud_render_support.py": "../../../../hud_render_support.py",
-  "color_support.py": "../../../../color_support.py",
-}
 
 
 def _runtime_source(directory, name):
   bundled = directory / name
-  if name in _CHECKOUT_SOURCES and not (bundled.exists() or bundled.is_symlink()):
-    return directory / _CHECKOUT_SOURCES[name]
+  if name in PACKAGE.checkout_sources and not (bundled.exists() or bundled.is_symlink()):
+    return directory / PACKAGE.checkout_sources[name]
   return bundled
+
+
+def _asset_root(directory):
+  directory = directory.absolute()
+  assets = directory / "assets"
+  if assets.is_dir() or assets.is_symlink() or len(directory.parents) < 4:
+    return directory
+  return directory.parents[3]  # Full checkout keeps the shared files under selfdrive/assets.
 
 
 def package_digest(directory=None):
@@ -36,17 +46,17 @@ def package_digest(directory=None):
   sources = {name: directory / name for name in ("README.md", "requirements.txt", "receiver_assets.txt", "cluster-hdmi.service", "cluster-navdy.service")}
   for pattern in ("*.py", "scripts/*.sh"):
     for path in directory.glob(pattern):
-      if path.name not in RETIRED_FILES:
+      if path.name not in PACKAGE.retired_files:
         sources[path.relative_to(directory).as_posix()] = path
-  for name in _CHECKOUT_SOURCES:
+  for name in PACKAGE.checkout_sources:
     if name not in sources:
       sources[name] = _runtime_source(directory, name)
-  asset_root = directory if (directory / "assets").is_dir() else directory.parents[3]
+  asset_root = _asset_root(directory)
   assets = (directory / "receiver_assets.txt").read_text(encoding="ascii").splitlines()
   if not assets or len(assets) > 128 or len(set(assets)) != len(assets):
     raise ValueError("Invalid receiver asset manifest")
   for name in assets:
-    if _ASSET_PATH.fullmatch(name) is None:
+    if PACKAGE.asset_path.fullmatch(name) is None:
       raise ValueError("Invalid receiver asset path")
     sources[name] = asset_root / name
   entries = []
@@ -93,13 +103,14 @@ def _asset_snapshot(directory):
   except (OSError, UnicodeError):
     return "assets_sha256=unavailable | missing_assets=manifest"
   if not names or len(names) > 128 or len(set(names)) != len(names) or any(
-    _ASSET_PATH.fullmatch(name) is None for name in names
+    PACKAGE.asset_path.fullmatch(name) is None for name in names
   ):
     return "assets_sha256=unavailable | missing_assets=invalid_manifest"
+  asset_root = _asset_root(directory)
   for name in names:
-    path = directory / name
+    path = asset_root / name
     try:
-      if path.is_symlink() or any((directory / parent).is_symlink() for parent in Path(name).parents):
+      if path.is_symlink() or any((asset_root / parent).is_symlink() for parent in Path(name).parents):
         raise OSError("unsafe asset path")
       digest = hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError:
@@ -115,7 +126,7 @@ def source_fingerprint(directory=None):
   files = []
   missing = []
   unreadable = []
-  for name in BUILD_FILES:
+  for name in PACKAGE.build_files:
     try:
       digest = hashlib.sha256(_runtime_source(directory, name).read_bytes()).hexdigest()
     except FileNotFoundError:

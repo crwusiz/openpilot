@@ -14,8 +14,8 @@ from openpilot.cereal import log
 from openpilot.selfdrive.addon import dashboard
 
 
-def calibration_bytes(rpy, status='calibrated'):
-  return log.Event.new_message(valid=True, extrinsicsCalibration={'calStatus': status, 'rpyCalib': rpy}).to_bytes()
+def calibration_bytes(rpy, status='calibrated', *, valid=True):
+  return log.Event.new_message(valid=valid, extrinsicsCalibration={'calStatus': status, 'rpyCalib': rpy}).to_bytes()
 
 
 def test_read_device_position_converts_persisted_calibration_to_degrees(monkeypatch):
@@ -32,6 +32,7 @@ def test_read_device_position_converts_persisted_calibration_to_degrees(monkeypa
   pytest.param(b'', id='empty'),
   pytest.param(b'corrupt calibration payload', id='corrupt'),
   pytest.param(log.Event.new_message(valid=True, logMessage='wrong cereal union').to_bytes(), id='wrong-union'),
+  pytest.param(calibration_bytes([0.0, 0.01, 0.02], valid=False), id='invalid-event'),
   pytest.param(calibration_bytes([0.0, 0.01, 0.02], 'uncalibrated'), id='uncalibrated'),
   pytest.param(calibration_bytes([0.0, 0.01, 0.02], 'recalibrating'), id='recalibrating'),
   pytest.param(calibration_bytes([0.0, 0.01, 0.02], 'invalid'), id='invalid-status'),
@@ -44,6 +45,11 @@ def test_read_device_position_converts_persisted_calibration_to_degrees(monkeypa
 def test_read_device_position_rejects_missing_or_unusable_calibration(monkeypatch, payload):
   monkeypatch.setattr(dashboard, 'params', Mock(get=Mock(return_value=payload)))
 
+  assert dashboard._read_device_position() is None
+
+
+def test_unavailable_calibration_store_allows_relative_mode(monkeypatch):
+  monkeypatch.setattr(dashboard, 'params', Mock(get=Mock(side_effect=OSError('read failed'))))
   assert dashboard._read_device_position() is None
 
 
@@ -82,6 +88,15 @@ def test_device_orientation_clamps_visual_tilt_and_omits_pose_if_unavailable():
   assert 'Roll' not in unavailable
 
 
+def test_live_arrows_use_a_per_axis_tolerance_and_keep_the_measured_values():
+  near = dashboard._device_position_html((0.3, -0.2), live=True)
+  assert '0.3° 아래' in near and '0.2° 오른쪽' in near
+  assert '목표 자세에 근접했습니다.' in near and 'data-turn=' not in near
+  outside = dashboard._device_position_html((0.2, -0.4), live=True)
+  assert 'data-turn="left"' in outside and 'data-turn="up"' not in outside
+  assert '목표 자세에 근접했습니다.' not in outside
+
+
 async def invoke(callback, *args):
   result = callback(*args)
   if inspect.isawaitable(result):
@@ -92,11 +107,13 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
   @contextmanager
   def device_page(self, *, with_calibration=True):
     client = Client(ui.page(f'/test-dashboard-device-{self._testMethodName}'))
+    client.tab_id = 'device-test'
     self.addCleanup(client.delete)
     tabs = SimpleNamespace(value='FUNCTIONS', on_value_change=Mock())
     payload = calibration_bytes([0.0, math.radians(-1.5), math.radians(-3.2)])
     values = {'CalibrationParams': payload} if with_calibration else {}
-    params = Mock(get=Mock(side_effect=values.get), remove=Mock(side_effect=lambda key: values.pop(key, None)))
+    params = Mock(get=Mock(side_effect=values.get), get_bool=Mock(return_value=False),
+                  remove=Mock(side_effect=lambda key: values.pop(key, None)))
     callbacks = {}
     timers = {}
     on_click = ui.button.on_click
@@ -126,7 +143,34 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
 
   async def select_tab(self, page, tab):
     page.tabs.value = tab
-    await invoke(page.tabs.on_value_change.call_args.args[0], SimpleNamespace(value=tab))
+    await invoke(page.tabs.on_value_change.call_args.args[0])
+
+  async def test_disconnect_during_mount_start_resumes_only_metrics_after_reconnect(self):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_read(callback):
+      started.set()
+      await release.wait()
+      return callback()
+
+    with self.device_page() as page, patch.object(dashboard, 'get_mount_sensor_stream') as open_stream:
+      await self.select_tab(page, 'DEVICE')
+      with patch.object(dashboard.asyncio, 'to_thread', delayed_read):
+        pending_start = asyncio.create_task(invoke(page.callbacks['기준 잡기']))
+        await started.wait()
+        page.client.tab_id = None
+        await invoke(page.client.disconnect_handlers[-1])
+        self.assertFalse(page.timers[1.0].handle.active)
+        page.client.tab_id = 'device-test'
+        await invoke(page.client.connect_handlers[-1])
+        release.set()
+        await pending_start
+      self.assertTrue(page.timers[1.0].handle.active)
+      self.assertFalse(page.timers[0.1].handle.active)
+      open_stream.assert_not_called()
+      page.params.get.reset_mock()
+      await invoke(page.timers[1.0].tick)
+      page.params.get.assert_called_once_with('CalibrationParams')
 
   async def test_cpu_load_refreshes_on_device_tab_and_preserves_cpu_ids(self):
     counts = [
@@ -162,6 +206,56 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       await invoke(timer.tick)
       assert 'CPU 부하 데이터를 읽을 수 없습니다.' in page.cpu.content
 
+  async def test_stop_cancels_the_pending_baseline_read_before_a_new_start(self):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_read(callback):
+      started.set()
+      await release.wait()
+      return callback()
+
+    with self.device_page() as page, patch.object(dashboard, 'get_mount_sensor_stream') as open_stream:
+      await self.select_tab(page, 'DEVICE')
+      with patch.object(dashboard.asyncio, 'to_thread', delayed_read):
+        old_start = asyncio.create_task(invoke(page.callbacks['기준 잡기']))
+        await started.wait()
+        await invoke(page.callbacks['조정 종료'])
+        new_start = asyncio.create_task(invoke(page.callbacks['기준 잡기']))
+        release.set()
+        await asyncio.gather(old_start, new_start)
+      open_stream.assert_called_once()
+      self.assertTrue(page.timers[0.1].handle.active)
+
+  async def test_reset_queued_before_leaving_cannot_run_on_return(self):
+    started, release = asyncio.Event(), asyncio.Event()
+    async def delayed_metrics(callback, *args):
+      started.set()
+      await release.wait()
+      return callback(*args)
+
+    with self.device_page() as page:
+      await self.select_tab(page, 'DEVICE')
+      with patch.object(dashboard.asyncio, 'to_thread', delayed_metrics):
+        pending_metrics = asyncio.create_task(invoke(page.timers[1.0].tick))
+        await started.wait()
+        pending_reset = asyncio.create_task(invoke(page.callbacks['RESET CALIBRATION']))
+        await asyncio.sleep(0)  # The reset is now waiting on the metrics read.
+        await self.select_tab(page, 'FUNCTIONS')
+        await self.select_tab(page, 'DEVICE')
+        release.set()
+        await asyncio.gather(pending_reset, pending_metrics)
+      page.params.remove.assert_not_called()
+      page.params.put_bool.assert_not_called()
+
+  async def test_engaged_reset_preserves_calibration(self):
+    with self.device_page() as page:
+      await self.select_tab(page, 'DEVICE')
+      page.params.get_bool.return_value = True
+      await invoke(page.callbacks['RESET CALIBRATION'])
+      page.params.remove.assert_not_called()
+      page.params.put_bool.assert_not_called()
+      self.assertIn('device-camera-posed', page.position.content)
+
   async def test_position_refreshes_only_on_device_tab_and_reset_clears_pose(self):
     with self.device_page() as page:
       saved_timer = page.timers[1.0]
@@ -178,7 +272,7 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       await invoke(page.callbacks['RESET CALIBRATION'])
       self.assertEqual(page.params.remove.call_args_list, [call('CalibrationParams'), call('LiveTorqueParameters'),
                                                          call('LiveParametersV2'), call('LiveDelay')])
-      page.params.put_bool.assert_called_once_with('OnroadCycleRequested', True)
+      page.params.put_bool.assert_called_once_with('OnroadCycleRequested', True, block=True)
       page.notify.assert_called_once()
       self.assertNotIn('device-camera-posed', page.position.content)
       await invoke(saved_timer.tick)
@@ -211,10 +305,12 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       await invoke(page.callbacks['기준 잡기'])
       live_timer.handle.activate.assert_called_once()
       await invoke(live_timer.tick)
+      started_ns = stream.read.call_args.kwargs['started_ns']
+      self.assertEqual(stream.read.call_args, call(started_ns, started_ns, started_ns=started_ns))
       self.assertEqual(camera_rotation(page.position.content), (7.2, 19.6))
       self.assertNotIn('현재 장착 추정', page.position.content)
       await invoke(live_timer.tick)
-      self.assertEqual(stream.read.call_args, call(101, 102))
+      self.assertEqual(stream.read.call_args, call(101, 102, started_ns=started_ns))
       self.assertIn('목표 자세 (0° / 0°)', page.position.content)
       self.assertIn('현재 장착 추정', page.position.content)
       self.assertEqual(camera_rotation(page.position.content), (7.2, 19.6))
@@ -243,7 +339,7 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(adjustment.update.call_args_list, [call(*batch) for batch in batches])
 
       await invoke(live_timer.tick)
-      self.assertEqual(stream.read.call_args, call(401, 402))
+      self.assertEqual(stream.read.call_args, call(401, 402, started_ns=started_ns))
       live_timer.handle.deactivate.assert_called_once()
       self.assertNotIn('현재 장착 추정', page.position.content)
       self.assertFalse(saved_row.visible)
@@ -275,4 +371,56 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(camera_rotation(page.position.content), (-8.0, 12.0))
       self.assertIn('시작 자세 대비 변화량', page.position.content)
       self.assertNotIn('목표 자세 (0° / 0°)', page.position.content)
+      self.assertNotIn('권장 장착 범위', page.position.content)
       self.assertNotIn('data-turn=', page.position.content)
+
+  async def test_external_reset_removes_absolute_guidance_until_new_reference(self):
+    stream = Mock(read=Mock(return_value=([], [])))
+    with (patch.object(dashboard, 'get_mount_sensor_stream', return_value=stream),
+          patch.object(dashboard, 'MountAdjustment', return_value=Mock(update=Mock(return_value=(0., 0.)))),
+          self.device_page() as page):
+      await self.select_tab(page, 'DEVICE')
+      await invoke(page.callbacks['기준 잡기'])
+      await invoke(page.timers[0.1].tick)
+      self.assertIn('현재 장착 추정', page.position.content)
+      del page.values['CalibrationParams']
+      await invoke(page.timers[1.0].tick)
+      self.assertFalse(page.timers[0.1].handle.active)
+      self.assertNotIn('device-camera-posed', page.position.content)
+      await invoke(page.callbacks['기준 잡기'])
+      await invoke(page.timers[0.1].tick)
+      self.assertIn('현재 변화량', page.position.content)
+      self.assertNotIn('data-turn=', page.position.content)
+
+  async def test_live_estimate_rounds_after_combining_saved_angle_and_delta(self):
+    with (patch.object(dashboard, 'get_mount_sensor_stream', return_value=Mock(read=Mock(return_value=([], [])))),
+          patch.object(dashboard, 'MountAdjustment', return_value=Mock(update=Mock(return_value=(0.049, -0.049)))),
+          self.device_page() as page):
+      page.values['CalibrationParams'] = calibration_bytes([0., math.radians(0.049), math.radians(-0.049)])
+      await self.select_tab(page, 'DEVICE')
+      await invoke(page.callbacks['기준 잡기'])
+      await invoke(page.timers[0.1].tick)
+      self.assertIn('0.1° 아래', page.position.content)
+      self.assertIn('0.1° 오른쪽', page.position.content)
+
+  async def test_turning_device_left_cancels_saved_right_offset_on_screen(self):
+    def read(after_accel_ns, after_gyro_ns, *, started_ns):
+      self.assertEqual(after_accel_ns, after_gyro_ns)
+      timestamps = [after_accel_ns + i * 10_000_000 for i in range(1, 11)]
+      # Rest for 0.6 s, rotate the camera left by 3.2° over one second, then stop.
+      force = [(t, (0., 0., -9.81)) for t in timestamps]
+      gyro = [(t, (0., 0., -math.radians(3.2) if 600_000_000 < t - started_ns <= 1_600_000_000 else 0.)) for t in timestamps]
+      return force, gyro
+
+    with self.device_page() as page, patch.object(dashboard, 'get_mount_sensor_stream', return_value=Mock(read=read)):
+      page.values['CalibrationParams'] = calibration_bytes([0., 0., math.radians(-3.2)])
+      await self.select_tab(page, 'DEVICE')
+      await invoke(page.callbacks['기준 잡기'])
+      for _ in range(6):
+        await invoke(page.timers[0.1].tick)
+      self.assertIn('기기를 왼쪽으로 3.2° 돌리세요.', page.position.content)
+      for _ in range(11):
+        await invoke(page.timers[0.1].tick)
+      self.assertIn('목표 자세에 근접했습니다.', page.position.content)
+      self.assertNotIn('data-turn=', page.position.content)
+      self.assertEqual(camera_rotation(page.position.content), (0., 0.))

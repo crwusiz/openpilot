@@ -111,11 +111,15 @@ def cruise_debug_logging():
 
 
 def _road_limit_target_speed(road_limit_speed: float, conv) -> float:
-  ratio = np.interp(
-    road_limit_speed,
-    [conv.kph_to_clu(ROAD_LIMIT.low_speed_kph), conv.kph_to_clu(ROAD_LIMIT.high_speed_kph)],
-    [ROAD_LIMIT.low_speed_ratio, ROAD_LIMIT.high_speed_ratio],
-  )
+  low = conv.kph_to_clu(ROAD_LIMIT.low_speed_kph)
+  high = conv.kph_to_clu(ROAD_LIMIT.high_speed_kph)
+  if road_limit_speed <= low:
+    ratio = ROAD_LIMIT.low_speed_ratio
+  elif road_limit_speed >= high:
+    ratio = ROAD_LIMIT.high_speed_ratio
+  else:
+    slope = (ROAD_LIMIT.high_speed_ratio - ROAD_LIMIT.low_speed_ratio) / (high - low)
+    ratio = ROAD_LIMIT.low_speed_ratio + slope * (road_limit_speed - low)
   return road_limit_speed * ratio
 
 
@@ -780,8 +784,9 @@ class CruiseController:
     if model is self._model_path_source:
       return self._model_path_data
 
-    x_positions = np.asarray(model.position.x, dtype=float)
-    y_positions = np.asarray(model.position.y, dtype=float)
+    position = model.position
+    x_positions = np.fromiter(position.x, dtype=float)
+    y_positions = np.fromiter(position.y, dtype=float)
     self._model_path_data = None
     if (len(x_positions) >= 10 and x_positions.shape == y_positions.shape and
         np.all(np.isfinite(x_positions)) and np.all(np.isfinite(y_positions)) and
@@ -844,7 +849,7 @@ class CruiseController:
 
     predictive_speed = SPEED_LIMIT.no_active
 
-    if np.sum(lookahead_indices) > 5:
+    if np.count_nonzero(lookahead_indices) > 5:
       x_ahead = x_positions[lookahead_indices]
       curv_ahead = curvatures[lookahead_indices]
 
@@ -884,8 +889,8 @@ class CruiseController:
 
   def _get_acc_based_speed(self, model, current_speed_ms: float, min_curve_speed_ms: float,
                            requested_speed_ms: float):
-    orientation_rate = np.array(model.orientationRate.z)
-    velocity = np.array(model.velocity.x)
+    orientation_rate = np.fromiter(model.orientationRate.z, dtype=float)
+    velocity = np.fromiter(model.velocity.x, dtype=float)
 
     if (len(orientation_rate) == 0 or orientation_rate.shape != velocity.shape or
         not np.all(np.isfinite(orientation_rate)) or not np.all(np.isfinite(velocity))):
@@ -894,14 +899,14 @@ class CruiseController:
     predicted_lat_acc = float(np.max(np.abs(orientation_rate * velocity)))
     acc_based_curvature = predicted_lat_acc / max(current_speed_ms, 1.0) ** 2
 
-    orientation_stability = 1.0 - min(1.0, np.std(orientation_rate) / (np.mean(np.abs(orientation_rate)) + 1e-6))
-    velocity_stability = 1.0 - min(1.0, np.std(velocity) / (np.mean(velocity) + 1e-6))
+    orientation_stability = 1.0 - min(1.0, orientation_rate.std() / (np.abs(orientation_rate).mean() + 1e-6))
+    velocity_stability = 1.0 - min(1.0, velocity.std() / (velocity.mean() + 1e-6))
 
     speed_factor = 1.0 if current_speed_ms < self.conv.clu_to_ms(30.0) else 0.7
     confidence = (orientation_stability + velocity_stability) / 2.0 * speed_factor
 
     a_y_max = 2.975 - current_speed_ms * 0.0375
-    acc_speed_ms = np.sqrt(a_y_max / np.clip(acc_based_curvature, 1e-4, None)) * 0.85
+    acc_speed_ms = np.sqrt(a_y_max / max(acc_based_curvature, 1e-4)) * 0.85
 
     acc_based_speed = float(max(acc_speed_ms, min_curve_speed_ms)) \
       if math.isfinite(acc_speed_ms) else SPEED_LIMIT.no_active
@@ -941,9 +946,9 @@ class CruiseController:
         (model_speed, base_model_weight, model_confidence),
         (acc_speed, 1.0 - base_model_weight, acc_confidence),
       ):
-        if speed == SPEED_LIMIT.no_active or not np.isfinite(speed):
+        if speed == SPEED_LIMIT.no_active or not math.isfinite(speed):
           continue
-        confidence = float(np.clip(confidence, 0.0, 1.0)) if np.isfinite(confidence) else 0.0
+        confidence = min(max(confidence, 0.0), 1.0) if math.isfinite(confidence) else 0.0
         # An ill-conditioned path tail can have almost zero confidence but
         # still predict a tight bend. Do not normalize that trace evidence
         # into a full curve limit when it is the only limiting estimate.

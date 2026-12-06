@@ -4,6 +4,7 @@ import argparse
 import ctypes as ct
 import os
 import sys
+from types import SimpleNamespace
 
 try:
   from .hdmi_display import get_sdl_video_drivers
@@ -11,19 +12,23 @@ except ImportError:
   from hdmi_display import get_sdl_video_drivers
 
 
-GBM_FORMAT_ARGB8888 = int.from_bytes(b"AR24", "little")
-GBM_BO_USE_SCANOUT = 1 << 0
-GBM_BO_USE_RENDERING = 1 << 2
-EGL_PLATFORM_GBM = 0x31D7
-EGL_NONE = 0x3038
-EGL_NATIVE_VISUAL_ID = 0x302E
-EGL_SURFACE_TYPE = 0x3033
-EGL_RENDERABLE_TYPE = 0x3040
-EGL_WINDOW_BIT = 0x0004
-EGL_OPENGL_BIT = 0x0008
-EGL_OPENGL_ES2_BIT = 0x0004
-EGL_OPENGL_ES_API = 0x30A0
-EGL_CONTEXT_CLIENT_VERSION = 0x3098
+GBM = SimpleNamespace(
+  format_argb8888=int.from_bytes(b"AR24", "little"),
+  bo_use_scanout=1 << 0,
+  bo_use_rendering=1 << 2,
+)
+EGL = SimpleNamespace(
+  platform_gbm=0x31D7,
+  none=0x3038,
+  native_visual_id=0x302E,
+  surface_type=0x3033,
+  renderable_type=0x3040,
+  window_bit=0x0004,
+  opengl_bit=0x0008,
+  opengl_es2_bit=0x0004,
+  opengl_es_api=0x30A0,
+  context_client_version=0x3098,
+)
 
 
 def _bind(library, name, result_type, *argument_types):
@@ -56,14 +61,14 @@ def _matching_configs(egl, display):
   matches = {"OpenGL": [], "OpenGL ES2": []}
   for config in configs[:count.value]:
     attributes = {}
-    for attribute in (EGL_NATIVE_VISUAL_ID, EGL_SURFACE_TYPE, EGL_RENDERABLE_TYPE):
+    for attribute in (EGL.native_visual_id, EGL.surface_type, EGL.renderable_type):
       value = ct.c_int()
       _check_egl(egl, egl.eglGetConfigAttrib(display, config, attribute, ct.byref(value)), "eglGetConfigAttrib")
       attributes[attribute] = value.value
-    if attributes[EGL_NATIVE_VISUAL_ID] != GBM_FORMAT_ARGB8888 or not attributes[EGL_SURFACE_TYPE] & EGL_WINDOW_BIT:
+    if attributes[EGL.native_visual_id] != GBM.format_argb8888 or not attributes[EGL.surface_type] & EGL.window_bit:
       continue
-    for name, bit in (("OpenGL", EGL_OPENGL_BIT), ("OpenGL ES2", EGL_OPENGL_ES2_BIT)):
-      if attributes[EGL_RENDERABLE_TYPE] & bit:
+    for name, bit in (("OpenGL", EGL.opengl_bit), ("OpenGL ES2", EGL.opengl_es2_bit)):
+      if attributes[EGL.renderable_type] & bit:
         matches[name].append(config)
   print(f"EGL configs: total={count.value}, ARGB8888 window OpenGL={len(matches['OpenGL'])}, OpenGL ES2={len(matches['OpenGL ES2'])}")
   return matches
@@ -105,12 +110,12 @@ def probe_gbm_egl(card, width, height):
       print("GBM backend:", backend.decode() if backend else "unknown")
     if hasattr(egl, "eglGetPlatformDisplay"):
       get_display = _bind(egl, "eglGetPlatformDisplay", pointer, uint, pointer, pointer)
-      display = get_display(EGL_PLATFORM_GBM, device, None)
+      display = get_display(EGL.platform_gbm, device, None)
     else:
       get_proc = _bind(egl, "eglGetProcAddress", pointer, ct.c_char_p)
       address = get_proc(b"eglGetPlatformDisplayEXT")
       if address:
-        display = ct.CFUNCTYPE(pointer, uint, pointer, ct.POINTER(integer))(address)(EGL_PLATFORM_GBM, device, None)
+        display = ct.CFUNCTYPE(pointer, uint, pointer, ct.POINTER(integer))(address)(EGL.platform_gbm, device, None)
       else:
         display = egl.eglGetDisplay(device)
     _check_egl(egl, display, "eglGetPlatformDisplay(GBM) / eglGetDisplay")
@@ -124,16 +129,16 @@ def probe_gbm_egl(card, width, height):
     configs = _matching_configs(egl, display)
     if not configs["OpenGL ES2"]:
       raise RuntimeError("No ARGB8888 EGL window config supports OpenGL ES2 on this DRM card")
-    flags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING
-    print("GBM ARGB8888 scanout/rendering supported:", bool(gbm.gbm_device_is_format_supported(device, GBM_FORMAT_ARGB8888, flags)))
+    flags = GBM.bo_use_scanout | GBM.bo_use_rendering
+    print("GBM ARGB8888 scanout/rendering supported:", bool(gbm.gbm_device_is_format_supported(device, GBM.format_argb8888, flags)))
     ct.set_errno(0)
-    surface = _check_gbm(gbm.gbm_surface_create(device, width, height, GBM_FORMAT_ARGB8888, flags), "gbm_surface_create")
+    surface = _check_gbm(gbm.gbm_surface_create(device, width, height, GBM.format_argb8888, flags), "gbm_surface_create")
     print("gbm_surface_create: OK")
-    _check_egl(egl, egl.eglBindAPI(EGL_OPENGL_ES_API), "eglBindAPI(OpenGL ES)")
+    _check_egl(egl, egl.eglBindAPI(EGL.opengl_es_api), "eglBindAPI(OpenGL ES)")
     config = configs["OpenGL ES2"][0]
     window = _check_egl(egl, egl.eglCreateWindowSurface(display, config, surface, None), "eglCreateWindowSurface")
     print("eglCreateWindowSurface: OK")
-    attributes = (integer * 3)(EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE)
+    attributes = (integer * 3)(EGL.context_client_version, 2, EGL.none)
     context = _check_egl(egl, egl.eglCreateContext(display, config, None, attributes), "eglCreateContext(ES2)")
     _check_egl(egl, egl.eglMakeCurrent(display, window, window, context), "eglMakeCurrent")
     print("GBM/EGL ES2 probe OK (allocation/context only; scanout and page flips are untested)")

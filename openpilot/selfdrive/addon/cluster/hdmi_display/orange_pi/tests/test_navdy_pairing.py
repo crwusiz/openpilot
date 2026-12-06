@@ -4,9 +4,8 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_confirmation as confirmation
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_pairing import (
-  ADAPTER, AGENT_PATH, DEVICE, NAVDY_UUID, PAIRING_SECONDS, start_navdy_pairing,
-)
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_pairing import PAIRING, start_navdy_pairing
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import WIRE
 
 
 class DBusError(Exception):
@@ -22,12 +21,12 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   adapter_path = "/org/bluez/hci0"
   phone = adapter_path + "/dev_01_02_03_04_05_06"
   owner = ":1.2"
-  objects = {adapter_path: {ADAPTER: {}}, phone: {DEVICE: {"Paired": False}}}
+  objects = {adapter_path: {PAIRING.adapter: {}}, phone: {PAIRING.device: {"Paired": False}}}
   settings = {"Powered": False, "Alias": "Orange Pi", "Pairable": False, "Discoverable": False,
               "PairableTimeout": 0, "DiscoverableTimeout": 180}
 
   def set_adapter(interface, key, value):
-    assert interface == ADAPTER
+    assert interface == PAIRING.adapter
     settings[key] = value
 
   manager = Mock()
@@ -42,15 +41,15 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   dbus = SimpleNamespace(DBusException=DBusError, Interface=lambda target, _: target, UInt32=int, Boolean=bool, service=service)
   glib = Mock()
   monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
-  monkeypatch.setattr(confirmation, "RUNTIME_DIR", tmp_path)
+  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
 
   agent = start_navdy_pairing(bus, owner, dbus, glib)
-  manager.RegisterAgent.assert_called_once_with(AGENT_PATH, "DisplayYesNo")
-  manager.RequestDefaultAgent.assert_called_once_with(AGENT_PATH)
+  manager.RegisterAgent.assert_called_once_with(PAIRING.agent_path, "DisplayYesNo")
+  manager.RequestDefaultAgent.assert_called_once_with(PAIRING.agent_path)
   assert settings["Powered"] and settings["Discoverable"] and settings["Pairable"]
   assert settings["Alias"] == "Navdy Display"
-  assert settings["PairableTimeout"] == settings["DiscoverableTimeout"] == PAIRING_SECONDS
-  glib.timeout_add_seconds.assert_called_once_with(PAIRING_SECONDS, agent.close_window)
+  assert settings["PairableTimeout"] == settings["DiscoverableTimeout"] == PAIRING.window_s
+  glib.timeout_add_seconds.assert_called_once_with(PAIRING.window_s, agent.close_window)
   with pytest.raises(DBusError):
     agent.RequestAuthorization(phone, ":1.3")
   with pytest.raises(DBusError):
@@ -81,10 +80,10 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   agent.Cancel(owner)
   assert confirmation.read_pairing_prompt() is None
   with pytest.raises(DBusError):
-    agent.AuthorizeService(phone, NAVDY_UUID, owner)
+    agent.AuthorizeService(phone, WIRE.uuid, owner)
 
-  objects[phone][DEVICE]["Paired"] = True
-  agent.AuthorizeService(phone, NAVDY_UUID, owner)
+  objects[phone][PAIRING.device]["Paired"] = True
+  agent.AuthorizeService(phone, WIRE.uuid, owner)
   with pytest.raises(DBusError):
     agent.AuthorizeService(phone, "other", owner)
   agent.remember(phone)
@@ -92,18 +91,18 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   assert not settings["Discoverable"] and not settings["Pairable"]
   assert (settings["PairableTimeout"], settings["DiscoverableTimeout"]) == (0, 180)
   agent.close()
-  manager.UnregisterAgent.assert_called_once_with(AGENT_PATH)
+  manager.UnregisterAgent.assert_called_once_with(PAIRING.agent_path)
 
   restarted = start_navdy_pairing(bus, owner, dbus, glib)
   assert not settings["Discoverable"] and not settings["Pairable"]
-  restarted.AuthorizeService(phone, NAVDY_UUID, owner)
+  restarted.AuthorizeService(phone, WIRE.uuid, owner)
   with pytest.raises(DBusError):
     restarted.RequestAuthorization(phone, owner)
   restarted.close()
 
 
 def test_expired_touch_confirmation_is_hidden_and_cannot_be_answered(monkeypatch, tmp_path):
-  monkeypatch.setattr(confirmation, "RUNTIME_DIR", tmp_path)
+  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
   now = 123.0
   monkeypatch.setattr(confirmation.time, "monotonic", lambda: now)
   token, deadline = confirmation.new_pairing_prompt(1234)

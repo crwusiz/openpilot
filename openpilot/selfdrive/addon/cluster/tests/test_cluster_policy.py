@@ -59,6 +59,14 @@ def test_network_keeps_running_with_egpu(policy):
   policy.usb_devices.assert_not_called()
 
 
+def test_unknown_transport_does_not_disable_saved_toggle(policy):
+  params = make_params("invalid", ChestnutActive=True)
+  assert not policy.enforce_cluster_transport(params)
+  assert params.state["ClusterEnable"]
+  params.put_bool.assert_not_called()
+  policy.usb_devices.assert_not_called()
+
+
 def test_hotplug_disables_usb_without_reenabling_on_disconnect(policy, monkeypatch):
   enumerated = Mock(return_value=False)
   monkeypatch.setattr(policy, "_chestnut_enumerated", enumerated)

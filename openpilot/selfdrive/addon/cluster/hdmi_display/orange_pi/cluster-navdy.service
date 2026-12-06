@@ -10,7 +10,7 @@ Type=simple
 StateDirectory=cluster-navdy
 StateDirectoryMode=0700
 ExecStartPre=-/sbin/modprobe rfcomm
-ExecStart=/usr/bin/python3 /opt/cluster-receiver/navi_tbt_bridge.py --comma-host-file /run/cluster-receiver/c4-address --pair-on-first-boot
+ExecStart=/usr/bin/python3.14 /opt/cluster-receiver/navi_tbt_bridge.py --comma-host-file /run/cluster-receiver/c4-address --pair-on-first-boot
 Environment=PYTHONUNBUFFERED=1
 Restart=on-failure
 RestartSec=15

@@ -41,7 +41,7 @@ def test_pi_report_does_not_duplicate_c4_crash_files_uploaded_separately(state, 
 
 
 def test_remote_snapshot_checks_asset_access_as_receiver_user():
-  script = collector.REMOTE_SCRIPT
+  script = collector.REMOTE.script
   assert "NRestarts,User,Group" in script
   assert "/opt/cluster-receiver/assets/fonts" in script and "stat -c" in script
   assert 'runuser -u "$receiver_user" -- /usr/bin/python3 /opt/cluster-receiver/receiver_build.py' in script
@@ -65,7 +65,7 @@ def test_invalid_explicit_address_does_not_fall_back_or_start_ssh(state, host):
 
 def test_disconnected_upload_uses_last_valid_peer_in_bounded_log_tail(state):
   log, _ = state
-  log.write_text("x" * collector.MAX_C4_LOG_BYTES + "\n"
+  log.write_text("x" * collector.COLLECTION.max_c4_log_bytes + "\n"
                  + "[CLUSTER_NETWORK_SUCCESS] Orange Pi connected from 192.168.0.91:50000.\n"
                  + "[CLUSTER_NETWORK_SUCCESS] Orange Pi connected from 999.1.1.1:50000.\n", encoding="utf-8")
   assert collector.resolve_host(log, {}) == ("192.168.0.91", "last peer in C4 log")
@@ -82,15 +82,15 @@ def test_disconnected_long_drive_finds_connection_older_than_one_megabyte(state)
 def test_connection_record_split_at_backwards_chunk_boundary_is_found(state):
   log, _ = state
   record = b"[CLUSTER_NETWORK_SUCCESS] Orange Pi connected from 192.168.0.92:50000.\n"
-  log.write_bytes(record + b"x" * (collector.C4_LOG_CHUNK_BYTES - 20))
+  log.write_bytes(record + b"x" * (collector.COLLECTION.c4_log_chunk_bytes - 20))
   assert collector.resolve_host(log, {}) == ("192.168.0.92", "last peer in C4 log")
 
 
 def test_address_scan_honors_byte_limit_and_shared_collection_deadline(state, monkeypatch):
   log, output = state
   with log.open("ab") as file:
-    file.write(b"x" * (3 * collector.C4_LOG_CHUNK_BYTES))
-  monkeypatch.setattr(collector, "MAX_C4_LOG_BYTES", 2 * collector.C4_LOG_CHUNK_BYTES)
+    file.write(b"x" * (3 * collector.COLLECTION.c4_log_chunk_bytes))
+  monkeypatch.setattr(collector.COLLECTION, "max_c4_log_bytes", 2 * collector.COLLECTION.c4_log_chunk_bytes)
   with pytest.raises(ValueError, match="No Orange Pi address"):
     collector.resolve_host(log, {})
   ticks = iter([100.0, 126.0, 126.0])
@@ -162,7 +162,7 @@ def test_success_uses_9122_and_private_askpass_without_password_in_file_or_comma
   assert command[command.index("-p") + 1] == "9122"
   assert command[command.index("-l") + 1] == "root"
   assert command[-2] == "192.168.0.84"
-  assert command[-1] == collector.REMOTE_COMMAND
+  assert command[-1] == collector.REMOTE.command
   assert "StrictHostKeyChecking=accept-new" in command
   assert not Path(environ["SSH_ASKPASS"]).exists()
   content = output.read_text(encoding="utf-8")
@@ -274,7 +274,7 @@ def test_authenticated_partial_collection_retries_same_port_and_keeps_attempts_s
 
 def test_retry_of_interrupted_remote_is_bounded_and_does_not_fall_back_to_22(state):
   log, output = state
-  responses = iter([collector.SSHResult(255, collector.REMOTE_STARTED_MARKER + "\npartial", ""),
+  responses = iter([collector.SSHResult(255, collector.REMOTE.started_marker + "\npartial", ""),
                     collector.SSHResult(255, "", "ssh: connect to host pi port 9122: Connection refused\n")])
   calls = []
 
@@ -290,7 +290,7 @@ def test_retry_of_interrupted_remote_is_bounded_and_does_not_fall_back_to_22(sta
 def test_interrupted_collection_on_fallback_port_retries_that_port_only(state):
   log, output = state
   responses = iter([collector.SSHResult(255, "", "ssh: connect to host pi port 9122: Connection refused\n"),
-                    collector.SSHResult(255, collector.REMOTE_STARTED_MARKER + "\npartial", ""),
+                    collector.SSHResult(255, collector.REMOTE.started_marker + "\npartial", ""),
                     collector.SSHResult(0, "complete", "")])
   calls = []
 
@@ -310,7 +310,7 @@ def test_interrupted_collection_on_fallback_port_retries_that_port_only(state):
 ])
 def test_authentication_and_deadline_failures_never_retry_even_with_partial_output(state, error, timed_out):
   log, output = state
-  runner = Mock(return_value=collector.SSHResult(255, collector.REMOTE_STARTED_MARKER + "\npartial", error,
+  runner = Mock(return_value=collector.SSHResult(255, collector.REMOTE.started_marker + "\npartial", error,
                                                timed_out=timed_out))
   assert not collector.collect_pi_log(log, output, {}, runner)
   assert runner.call_count == 1
@@ -326,7 +326,7 @@ def test_partial_retry_uses_only_remaining_collection_budget(state, monkeypatch,
 
   def runner(_command, _env, timeout):
     budgets.append(timeout)
-    return (collector.SSHResult(255, collector.REMOTE_STARTED_MARKER + "\npartial", "") if len(budgets) == 1
+    return (collector.SSHResult(255, collector.REMOTE.started_marker + "\npartial", "") if len(budgets) == 1
             else collector.SSHResult(0, "complete", ""))
 
   assert collector.collect_pi_log(log, output, {}, runner) is not expires
@@ -345,9 +345,9 @@ def test_interrupted_output_is_redacted_before_utf8_truncation():
 def test_report_redacts_password_and_bounds_actual_utf8_file_size(state):
   log, output = state
   password = "secret-value"
-  result = collector.SSHResult(0, "가" * collector.MAX_OUTPUT_BYTES + password, password, truncated=True)
+  result = collector.SSHResult(0, "가" * collector.COLLECTION.max_output_bytes + password, password, truncated=True)
   assert collector.collect_pi_log(log, output, {"CLUSTER_PI_PASSWORD": password}, Mock(return_value=result))
-  assert output.stat().st_size <= collector.MAX_OUTPUT_BYTES
+  assert output.stat().st_size <= collector.COLLECTION.max_output_bytes
   content = output.read_text(encoding="utf-8")
   assert password not in content
   assert "<redacted>" in content
@@ -379,9 +379,9 @@ def test_capture_drops_over_limit_data_but_drains_stdout():
 
 
 def test_readonly_command_collects_journal_clock_renderer_and_filtered_wifi():
-  command = collector.REMOTE_SCRIPT
-  assert collector.REMOTE_JOURNAL_SCRIPT == shlex.split(command)[-1]
-  assert "'--utc', '--no-pager', '--output=short-iso', '--reverse'" in collector.REMOTE_JOURNAL_SCRIPT
+  command = collector.REMOTE.script
+  assert collector.REMOTE.journal_script == shlex.split(command)[-1]
+  assert "'--utc', '--no-pager', '--output=short-iso', '--reverse'" in collector.REMOTE.journal_script
   assert "cat /proc/sys/kernel/random/boot_id" in command
   assert " -b " not in command and "--since" not in command
   assert "date -u" in command and "cat /proc/uptime" in command
@@ -399,14 +399,14 @@ def remote_journal():
   # Exercise the exact standalone program sent to the Pi, without SSH or a
   # separate implementation of its filters in the tests.
   namespace = {"__name__": "remote_journal_test"}
-  exec(collector.REMOTE_JOURNAL_SCRIPT, namespace)
+  exec(collector.REMOTE.journal_script, namespace)
   return SimpleNamespace(**namespace)
 
 
 @pytest.fixture
 def remote_udp():
   namespace = {"__name__": "remote_udp_test"}
-  exec(collector.REMOTE_UDP_SCRIPT, namespace)
+  exec(collector.REMOTE.udp_script, namespace)
   return SimpleNamespace(**namespace)
 
 
@@ -546,7 +546,7 @@ def test_udp_snapshot_reads_stack_errors_and_limits_without_host_addresses(tmp_p
     core.mkdir(parents=True)
     (core / "rmem_default").write_text("212992\n", encoding="ascii")
     (core / "rmem_max").write_text("4194304\n", encoding="ascii")
-  script = collector.REMOTE_SCRIPT
+  script = collector.REMOTE.script
   begin = script.index("printf '\\n--- UDP stack counters")
   end = script.index("python3 -c", begin)
   fragment = script[begin:end].replace("/proc/net/snmp6", '"$CLUSTER_TEST_PROC/net/snmp6"')
@@ -630,6 +630,17 @@ def test_remote_journal_compacts_exact_decoder_runs_with_time_ranges_and_order(r
   assert suppressed == 3
 
 
+def test_remote_journal_compacts_current_aiortc_warning_and_preserves_distinct_errors(remote_journal):
+  legacy = decoder_warning()
+  current = legacy.replace("aiortc.codecs.h264: H264Decoder() failed to decode, skipping package",
+                           "aiortc.rtcrtpreceiver: RTCRtpReceiver(video) failed to decode H264 frame")
+  vp8 = current.replace("decode H264 frame", "decode VP8 frame")
+  output, _ = remote_journal.compact_journal([legacy, current, current, vp8, current])
+  assert output[:2] == [legacy, current]
+  assert "decoder_warning_total=2" in output[2]
+  assert output[3:] == [vp8, current]
+
+
 def test_remote_journal_section_cap_keeps_complete_utf8_records_and_explicit_limits(remote_journal, capsys):
   remote_journal.emit_section("test", ["가나다", "last record"], 10, raw_limited=True, suppressed=3)
   output = capsys.readouterr().out
@@ -679,7 +690,7 @@ def test_remote_journal_reserves_startup_before_long_performance_tail(remote_jou
   assert "camera_display_fps=17" in output and "decoder_warning_total=1000" in output
   assert "session opened" not in output and "COMMAND=/usr/bin/head" not in output
   assert "JOURNAL SECTION LIMITED" in output
-  assert len(output.encode()) < collector.MAX_OUTPUT_BYTES - 48 * 1024
+  assert len(output.encode()) < collector.COLLECTION.max_output_bytes - 48 * 1024
   assert calls == [(["--grep=" + remote_journal.STARTUP_PATTERN, "-n", "40"], 128 * 1024),
                    (["--grep=" + remote_journal.SLOW_FRAME_PATTERN, "-n", "20"], 32 * 1024),
                    (["--grep=" + remote_journal.LIFECYCLE_PATTERN, "-n", "160"], 256 * 1024),
@@ -730,7 +741,7 @@ def test_remote_slow_frame_reservation_has_separate_row_and_byte_limits(remote_j
   else:
     assert section.count("[CLUSTER_H264_SLOW_FRAME]") == 20
     assert "index=20 |" not in section
-  assert len(output.encode()) < collector.MAX_OUTPUT_BYTES
+  assert len(output.encode()) < collector.COLLECTION.max_output_bytes
 
 
 def test_subprocess_timeout_kills_detached_session_and_preserves_bounded_partial_output(monkeypatch):
@@ -798,7 +809,7 @@ def test_c4_wifi_uses_route_device_and_rebuilds_only_private_numeric_fields(loca
     assert expected in text
   for excluded in (private, "AB:CD", "192.168.", "prefsrc", "sensitive", "bad-sensitive-value"):
     assert excluded not in text
-  assert len(text.encode()) <= collector.MAX_LOCAL_WIFI_BYTES
+  assert len(text.encode()) <= collector.COLLECTION.max_local_wifi_bytes
 
 
 @pytest.mark.parametrize("interface", ["../private", "wlan0/../../secret", "--help", "wlan0;id", "x" * 16, None])
@@ -866,20 +877,20 @@ def test_c4_wifi_command_and_platform_failures_are_nonfatal(local_wifi, monkeypa
 def test_c4_wifi_metadata_precedes_pi_journal_and_survives_report_cap(state, monkeypatch):
   log, output = state
   monkeypatch.setattr(collector, "collect_c4_wifi", lambda _host, _env, _deadline: "power_save=off\nstation_1_tx_retries=10")
-  runner = Mock(return_value=collector.SSHResult(0, "journal\n" * collector.MAX_OUTPUT_BYTES, ""))
+  runner = Mock(return_value=collector.SSHResult(0, "journal\n" * collector.COLLECTION.max_output_bytes, ""))
   assert collector.collect_pi_log(log, output, {}, runner)
   text = output.read_text(encoding="utf-8")
   assert text.index("C4 Wi-Fi snapshot") < text.index("Orange Pi diagnostics ---")
   assert "power_save=off" in text and "station_1_tx_retries=10" in text
-  assert output.stat().st_size <= collector.MAX_OUTPUT_BYTES
+  assert output.stat().st_size <= collector.COLLECTION.max_output_bytes
 
 
 def test_local_command_capture_has_small_limits(monkeypatch):
-  process = SimpleNamespace(pid=123456, stdout=BytesIO(b"a" * (collector.MAX_LOCAL_COMMAND_BYTES + 99)),
+  process = SimpleNamespace(pid=123456, stdout=BytesIO(b"a" * (collector.COLLECTION.max_local_command_bytes + 99)),
                             stderr=BytesIO(b"private" * 200), returncode=0, wait=Mock(return_value=0))
   monkeypatch.setattr(collector.subprocess, "Popen", Mock(return_value=process))
   result = collector._run_local(["mock-iw"], {}, 0.4)
-  assert len(result.stdout) == collector.MAX_LOCAL_COMMAND_BYTES
+  assert len(result.stdout) == collector.COLLECTION.max_local_command_bytes
   assert len(result.stderr) == 1024 and result.truncated
 
 

@@ -7,9 +7,7 @@ import numpy as np
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_receiver, h264_scene, hdmi_display
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import (
-  DEFAULT_HDMI_PROFILE, HDMI_PROFILES, normalize_hdmi_profile,
-)
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import PROFILE, normalize_hdmi_profile
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -18,7 +16,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles impo
 ])
 def test_saved_profile_values_have_a_compatible_default(value, expected):
   assert normalize_hdmi_profile(value) == expected
-  assert DEFAULT_HDMI_PROFILE == "1920x480"
+  assert PROFILE.default == "1920x480"
 
 
 def _display():
@@ -120,7 +118,7 @@ def test_closed_display_can_poll_during_profile_recovery_without_accessing_sdl_e
 def test_receiver_applies_profile_on_owner_before_allocating_scene_and_starting_worker(monkeypatch, profile):
   owner = threading.get_ident()
   events = []
-  height = HDMI_PROFILES[profile]["height"] if profile is not None else 480
+  height = PROFILE.sizes[profile]["height"] if profile is not None else 480
   hello = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": height, "fps": 20}
   if profile is not None:
     hello["display_profile"] = profile

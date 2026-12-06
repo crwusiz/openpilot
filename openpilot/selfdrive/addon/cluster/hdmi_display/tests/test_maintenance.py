@@ -73,7 +73,7 @@ def test_car_is_parked_requires_latest_valid_car_state(monkeypatch, valid, servi
   messaging.recv_one.assert_called_once_with(socket)
 
 
-@pytest.mark.parametrize("action", maintenance.PARK_ACTIONS)
+@pytest.mark.parametrize("action", maintenance.ACTION.park_actions)
 def test_park_upload_cannot_run_without_fresh_gear_or_connected_pi(actions, action):
   async def run():
     with pytest.raises(PermissionError, match="Connected Orange Pi required"):
@@ -103,7 +103,7 @@ def test_segment_upload_uses_current_route_targets_logs_only_and_reports_result(
     paths, _ = actions.segment_targets.return_value
     actions.segment_targets.return_value = paths, skipped
     actions.runner.return_value = exit_code, "command output"
-    action = maintenance.SEGMENT_UPLOAD_ACTION
+    action = maintenance.ACTION.segment_upload
     first = actions.submit(action, PEER, "a" * 32, PEER)
     assert actions.submit(action, PEER, "a" * 32, None) == first
     await asyncio.gather(*actions.tasks)
@@ -122,7 +122,7 @@ def test_segment_upload_requires_current_route_and_closed_segments(actions, rout
       actions.segment_targets.return_value = (), 1
     else:
       actions.segment_targets.side_effect = ValueError("Invalid current route")
-    actions.submit(maintenance.SEGMENT_UPLOAD_ACTION, PEER, "a" * 32, PEER)
+    actions.submit(maintenance.ACTION.segment_upload, PEER, "a" * 32, PEER)
     await asyncio.gather(*actions.tasks)
     result = actions.status(PEER, PEER)
     assert result["state"] == "failed" and result["reason"] == ("no_closed_segments" if route_known else "no_current_route")
@@ -130,20 +130,34 @@ def test_segment_upload_requires_current_route_and_closed_segments(actions, rout
   asyncio.run(run())
 
 
-@pytest.mark.parametrize(("output", "state"), [
-  ("uploaded", "succeeded"), ("CLUSTER_PI_LOG_WARNING: retry", "warning"), ("CLUSTER_LOG_WARNING: retry", "warning"),
+@pytest.mark.parametrize(("output", "state", "reason"), [
+  ("uploaded", "succeeded", None), ("CLUSTER_PI_LOG_WARNING: retry", "warning", "pi_log_warning"),
+  ("CLUSTER_LOG_WARNING: retry", "warning", None),
 ])
-def test_park_upload_uses_fixed_cluster_log_and_deduplicates_retries(actions, output, state):
+def test_park_upload_uses_fixed_cluster_log_and_deduplicates_retries(actions, output, state, reason):
   async def run():
-    action = maintenance.PARK_UPLOAD_ACTION
+    action = maintenance.ACTION.park_upload
     actions.runner.return_value = 0, output
     job = actions.submit(action, PEER, "a" * 32, PEER)
     assert actions.submit(action, PEER, "a" * 32, PEER) == job
     await asyncio.gather(*actions.tasks)
     actions.park_check.assert_called_once_with()
     actions.runner.assert_awaited_once_with(["bash", str(actions.scripts / "log_upload.sh"), str(actions.log_file)], 240.0)
-    assert actions.status(PEER, PEER)["state"] == state
+    result = actions.status(PEER, PEER)
+    assert result["state"] == state and result.get("reason") == reason
 
+  asyncio.run(run())
+
+
+def test_park_upload_runs_snapshot_retries_even_when_the_live_log_is_missing(actions):
+  async def run():
+    actions.log_file.unlink()
+    actions.runner.return_value = 1, "Log file not found"
+    actions.submit(maintenance.ACTION.park_upload, PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    actions.park_check.assert_called_once_with()
+    actions.runner.assert_awaited_once_with(["bash", str(actions.scripts / "log_upload.sh"), str(actions.log_file)], 240.0)
+    assert actions.status(PEER, PEER)["state"] == "failed"
   asyncio.run(run())
 
 
@@ -219,7 +233,7 @@ def test_command_output_is_bounded_while_the_pipe_is_fully_drained(monkeypatch):
     create = AsyncMock(return_value=process)
     monkeypatch.setattr(maintenance.asyncio, "create_subprocess_exec", create)
     code, output = await maintenance.run_command(["bash", "log_upload.sh"], 1.0)
-    assert code == 0 and len(output) == maintenance.MAX_OUTPUT
+    assert code == 0 and len(output) == maintenance.ACTION.max_output_bytes
     assert output.endswith("latest error")
     assert process.stdout.read.await_count == len(chunks)
     assert create.call_args.kwargs["stderr"] == asyncio.subprocess.STDOUT

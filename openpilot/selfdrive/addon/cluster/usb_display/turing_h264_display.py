@@ -1,24 +1,55 @@
 """Bounded, live Annex-B H.264 transport for the TURZX 9.2 inch panel."""
 
 import binascii
+import errno
+from functools import lru_cache
 import struct
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import zlib
 
 import usb.core
 import usb.util
 
+from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, USB
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-VENDOR_ID = 0x1CBE
-PRODUCT_ID = 0x0092
-CHUNK_SIZE = 32 * 1024
-MAX_ACCESS_UNIT_BYTES = 1024 * 1024
-SETUP_GAPS = (0.020, 0.020, 0.080, 0.125, 0.360, 0.025)
+PANEL = SimpleNamespace(
+  vendor_id=0x1CBE,
+  product_id=0x0092,
+  overlay_width=464,
+  overlay_height=1920,
+  chunk_bytes=32 * 1024,
+  max_access_unit_bytes=1024 * 1024,
+  min_frame_age_s=0.05,
+  max_write_timeout_ms=1000,
+  chunk_timeout_ms=250,
+  chunk_gap_s=0.002,
+  drain_attempts=8,
+  max_queue_depth=3,
+  status_timeout_ms=20,
+  busy_poll_s=0.05,
+  status_poll_s=1.0,
+  shutdown_timeout_ms=100,
+)
+
+COMMAND = SimpleNamespace(
+  stop=123,
+  status=122,
+  write_h264=121,
+  overlay=102,
+  set_fps=15,
+  # Firmware setup order, header fields and post-write settling time.
+  setup=((10, None, 0.020), (111, None, 0.020), (112, None, 0.080),
+         (13, {8: 0}, 0.125), (14, {8: 102}, 0.360), (52, None, 0.025)),
+  overlay_gap_s=0.070,
+  fps_gap_s=0.015,
+)
 
 
+@lru_cache(maxsize=2)
 def _overlay_png(alpha):
   # Match the controller's macroblock-aligned image layer. The encoded SPS
   # retains the actual 462x1920 display crop; its coded width is 464 pixels.
@@ -27,8 +58,8 @@ def _overlay_png(alpha):
 
   return b"".join((
     b"\x89PNG\r\n\x1a\n",
-    chunk(b"IHDR", struct.pack(">IIBBBBB", 464, 1920, 8, 6, 0, 0, 0)),
-    chunk(b"IDAT", zlib.compress((b"\x00" + bytes((0, 0, 0, alpha)) * 464) * 1920, 4)),
+    chunk(b"IHDR", struct.pack(">IIBBBBB", PANEL.overlay_width, PANEL.overlay_height, 8, 6, 0, 0, 0)),
+    chunk(b"IDAT", zlib.compress((b"\x00" + bytes((0, 0, 0, alpha)) * PANEL.overlay_width) * PANEL.overlay_height, 4)),
     chunk(b"IEND", b""),
   ))
 
@@ -48,15 +79,15 @@ class TuringH264Display:
     self.device = None
     self.product_id = None
     self._ep_out = self._ep_in = None
-    self._build_header = self._encrypt = self._resp_ok = None
+    self._protocol = None
     self._lock = threading.RLock()
-    self.chunk_size = CHUNK_SIZE
+    self.chunk_size = PANEL.chunk_bytes
     self.frame_count = 0
-    self.max_frame_age = max(0.05, float(getattr(config, "usb_max_frame_age", 0.25)))
+    self.max_frame_age = max(PANEL.min_frame_age_s, float(getattr(config, "usb_max_frame_age", USB.max_frame_age_s)))
     # No-ACK matches carrot-wip's tested live H264 path. Some firmware only
     # acknowledges status commands; waiting for every 121 chunk would stall it.
     self.wait_ack = bool(getattr(config, "usb_h264_wait_ack", False))
-    self.timeout_ms = min(1000, max(1, int(getattr(config, "usb_write_timeout_ms", 1000))))
+    self.timeout_ms = min(PANEL.max_write_timeout_ms, max(1, int(getattr(config, "usb_write_timeout_ms", USB.write_timeout_ms))))
     self._queue_depth = None
     self._next_status_at = 0.0
     self._status_misses = 0
@@ -68,7 +99,7 @@ class TuringH264Display:
 
   @staticmethod
   def _is_timeout(error):
-    return isinstance(error, usb.core.USBTimeoutError) or getattr(error, "errno", None) == 110 or "timed out" in str(error).lower()
+    return isinstance(error, usb.core.USBTimeoutError) or getattr(error, "errno", None) == errno.ETIMEDOUT or "timed out" in str(error).lower()
 
   def _disconnect(self):
     device, self.device = self.device, None
@@ -82,12 +113,12 @@ class TuringH264Display:
       except Exception:
         pass
 
-  def _drain_input(self, attempts=8):
+  def _drain_input(self, attempts=PANEL.drain_attempts):
     # Consume unsolicited/late ACKs even in no-ACK mode: the panel's IN queue
     # must never fill. This is bounded; do not use the vendor's 100ms flush.
     for _ in range(attempts):
       try:
-        response = bytes(self._ep_in.read(512, timeout=1))
+        response = bytes(self._ep_in.read(self._protocol.PACKET.wire_bytes, timeout=1))
       except usb.core.USBError as error:
         if self._is_timeout(error):
           return
@@ -97,7 +128,7 @@ class TuringH264Display:
       self._drained_acks += 1
 
   def _payload(self, command, data=b"", fields=None):
-    header = self._build_header(command)
+    header = self._protocol.build_command_packet_header(command)
     if data:
       header[8:12] = len(data).to_bytes(4, "big")
     if fields:
@@ -105,28 +136,34 @@ class TuringH264Display:
         header[index] = value
     # In a live stream byte 12 stays zero, including the final chunk of each
     # access unit. Setting it means end-of-stream, rather than end-of-frame.
-    return bytes(self._encrypt(header)) + data
+    return bytes(self._protocol.encrypt_command_packet(header)) + data
 
   def _write(self, payload, timeout_ms):
     written = self._ep_out.write(payload, timeout=timeout_ms)
     if written != len(payload):
       raise usb.core.USBError(f"Incomplete H264 USB write: {written}/{len(payload)} bytes")
 
+  @staticmethod
+  def _chunk_timeout(deadline):
+    remaining_ms = int((deadline - time.monotonic()) * 1000)
+    if remaining_ms <= 0:
+      raise usb.core.USBTimeoutError("H264 access-unit upload timed out", errno=errno.ETIMEDOUT)
+    return min(PANEL.chunk_timeout_ms, remaining_ms)
+
   def _setup(self):
     # Stop any prior stream without resetting the device or hub.
-    self._write(self._payload(123), self.timeout_ms)
+    self._write(self._payload(COMMAND.stop), self.timeout_ms)
     self._drain_input()
-    setup = ((10, None), (111, None), (112, None), (13, {8: 0}), (14, {8: 102}), (52, None))
-    for (command, fields), gap in zip(setup, SETUP_GAPS, strict=True):
+    for command, fields, gap in COMMAND.setup:
       self._write(self._payload(command, fields=fields), self.timeout_ms)
       time.sleep(gap)
       self._drain_input()
-    self._write(self._payload(102, transparent_overlay_png()), self.timeout_ms)
-    time.sleep(0.070)
+    self._write(self._payload(COMMAND.overlay, transparent_overlay_png()), self.timeout_ms)
+    time.sleep(COMMAND.overlay_gap_s)
     self._drain_input()
-    fps = min(60, max(1, int(getattr(self.config, "usb_h264_fps", getattr(self.config, "usb_fps", 20)))))
-    self._write(self._payload(15, fields={8: fps}), self.timeout_ms)
-    time.sleep(0.015)
+    fps = min(60, max(1, int(getattr(self.config, "usb_h264_fps", getattr(self.config, "usb_fps", USB.h264_fps)))))
+    self._write(self._payload(COMMAND.set_fps, fields={8: fps}), self.timeout_ms)
+    time.sleep(COMMAND.fps_gap_s)
     self._drain_input()
 
   def open(self):
@@ -135,15 +172,15 @@ class TuringH264Display:
         return True
       self._disconnect()
       try:
-        from openpilot.selfdrive.addon.cluster.usb_display.turing_protocol import build_command_packet_header, encrypt_command_packet, response_ok
+        from openpilot.selfdrive.addon.cluster.usb_display import turing_protocol
 
-        self._build_header, self._encrypt, self._resp_ok = build_command_packet_header, encrypt_command_packet, response_ok
-        self.device = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
+        self._protocol = turing_protocol
+        self.device = usb.core.find(idVendor=PANEL.vendor_id, idProduct=PANEL.product_id)
         if self.device is None:
           flog("[CLUSTER_USB_H264_ERROR] TURZX 9.2 inch display not found.")
           return False
-        self.product_id = getattr(self.device, "idProduct", PRODUCT_ID)
-        if self.product_id != PRODUCT_ID:
+        self.product_id = getattr(self.device, "idProduct", PANEL.product_id)
+        if self.product_id != PANEL.product_id:
           raise usb.core.USBError("Unsupported H264 USB display product ID")
         # Detach before configure/claim. Never issue device/hub resets: C4's
         # driving model can share the same xHCI controller through an eGPU.
@@ -152,7 +189,7 @@ class TuringH264Display:
             if self.device.is_kernel_driver_active(0):
               self.device.detach_kernel_driver(0)
           except usb.core.USBError as error:
-            if error.errno != 2:
+            if error.errno != errno.ENOENT:
               raise
         self.device.set_configuration()
         usb.util.claim_interface(self.device, 0)
@@ -182,9 +219,9 @@ class TuringH264Display:
     if now < self._next_status_at:
       return
     self._drain_input()
-    self._write(self._payload(122), min(20, self.timeout_ms))
+    self._write(self._payload(COMMAND.status), min(PANEL.status_timeout_ms, self.timeout_ms))
     try:
-      response = bytes(self._ep_in.read(512, timeout=min(20, self.timeout_ms)))
+      response = bytes(self._ep_in.read(self._protocol.PACKET.wire_bytes, timeout=min(PANEL.status_timeout_ms, self.timeout_ms)))
     except usb.core.USBError as error:
       if not self._is_timeout(error):
         raise
@@ -193,21 +230,22 @@ class TuringH264Display:
     # at byte 8 is not a queue measurement. Missing status is optional on the
     # live firmware and must not trigger an endless reconnect cycle.
     previous_depth = self._queue_depth
-    if len(response) > 8 and response[1] == 0xC8 and response[8] != 0xC8:
+    if len(response) > 8 and response[1] == self._protocol.PACKET.ack and response[8] != self._protocol.PACKET.ack:
       self._queue_depth = response[8]
     else:
       self._queue_depth = None
       self._status_misses += 1
-    if self._queue_depth is not None and self._queue_depth > 3 and self._queue_depth != previous_depth:
+    busy = self._queue_depth is not None and self._queue_depth > PANEL.max_queue_depth
+    if busy and self._queue_depth != previous_depth:
       flog(f"[CLUSTER_USB_H264_BACKPRESSURE] queue={self._queue_depth}; skipping independent frames until the queue drains.")
-    self._next_status_at = now + (0.05 if self._queue_depth is not None and self._queue_depth > 3 else 1.0)
+    self._next_status_at = now + (PANEL.busy_poll_s if busy else PANEL.status_poll_s)
 
   def send_access_unit(self, data, *, created_at=None, keyframe=True):
     """Submit one independent Annex-B frame; None means skipped before write."""
     with self._lock:
       if not self.connected or self.device is None or not data:
         return False
-      if not keyframe or len(data) > MAX_ACCESS_UNIT_BYTES:
+      if not keyframe or len(data) > PANEL.max_access_unit_bytes:
         flog("[CLUSTER_USB_H264_ERROR] Expected an independent H264 frame no larger than 1 MiB.")
         return False
       started = time.monotonic()
@@ -216,7 +254,7 @@ class TuringH264Display:
         return None
       try:
         self._poll_status(started)
-        if self._queue_depth is not None and self._queue_depth > 3:
+        if self._queue_depth is not None and self._queue_depth > PANEL.max_queue_depth:
           self._skipped += 1
           return None
         # Polling can consume the freshness budget; never start a stale AU.
@@ -226,15 +264,12 @@ class TuringH264Display:
         deadline = started + self.timeout_ms / 1000.0
         chunks = 0
         for offset in range(0, len(data), self.chunk_size):
-          remaining_ms = int((deadline - time.monotonic()) * 1000)
-          if remaining_ms <= 0:
-            raise usb.core.USBTimeoutError("H264 access-unit upload timed out", errno=110)
           self._drain_input()
-          self._write(self._payload(121, data[offset:offset + self.chunk_size]), min(250, remaining_ms))
+          payload = self._payload(COMMAND.write_h264, data[offset:offset + self.chunk_size])
+          self._write(payload, self._chunk_timeout(deadline))
           if self.wait_ack:
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            response = bytes(self._ep_in.read(512, timeout=min(250, remaining_ms)))
-            if len(response) <= 8 or not self._resp_ok(response):
+            response = bytes(self._ep_in.read(self._protocol.PACKET.wire_bytes, timeout=self._chunk_timeout(deadline)))
+            if not self._protocol.response_ok(response):
               raise usb.core.USBError("H264 chunk was not acknowledged")
           else:
             self._drain_input()
@@ -242,7 +277,7 @@ class TuringH264Display:
           # Keep individual OUT bursts small for the shared eGPU bus. No sleep
           # after the final chunk, and no sleeping on queue-depth backpressure.
           if offset + self.chunk_size < len(data):
-            time.sleep(0.002)
+            time.sleep(PANEL.chunk_gap_s)
         self.frame_count += 1
         self._record_perf(started, len(data), chunks)
         return True
@@ -261,7 +296,7 @@ class TuringH264Display:
     self._perf_chunks += chunks
     self._perf_bytes += size
     self._perf_usb_time += now - started
-    interval = max(1.0, float(getattr(self.config, "status_interval_s", 10.0)))
+    interval = max(1.0, float(getattr(self.config, "status_interval_s", DISPLAY.status_interval_s)))
     if self.frame_count == 1:
       flog(f"[CLUSTER_USB_H264_TX] frame#1 | Size: {size / 1024:.1f}KB | chunks={chunks} | usb={now - started:.3f}s")
     if now - self._perf_started >= interval:
@@ -284,8 +319,8 @@ class TuringH264Display:
         # the image layer with opaque black; a transparent overlay would expose
         # that old frame. This does not need a running encoder at shutdown.
         black = black_overlay_png()
-        deadline = time.monotonic() + min(100, self.timeout_ms) / 1000.0
-        for command, data in ((123, b""), (102, black)):
+        deadline = time.monotonic() + min(PANEL.shutdown_timeout_ms, self.timeout_ms) / 1000.0
+        for command, data in ((COMMAND.stop, b""), (COMMAND.overlay, black)):
           remaining_ms = int((deadline - time.monotonic()) * 1000)
           if remaining_ms <= 0:
             flog("[CLUSTER_USB_H264_WARN] Display shutdown deadline reached.")

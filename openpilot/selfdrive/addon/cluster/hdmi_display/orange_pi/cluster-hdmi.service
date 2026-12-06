@@ -13,7 +13,7 @@ User=orangepi
 Group=orangepi
 SupplementaryGroups=video render input
 WorkingDirectory=/opt/cluster-receiver
-ExecStart=/usr/bin/python3 /opt/cluster-receiver/cluster_receiver.py --interface wlan0 --port 9200 --width 480 --height 1920 --rotation 90
+ExecStart=/usr/bin/python3.14 /opt/cluster-receiver/cluster_receiver.py --interface wlan0 --port 9200 --width 480 --height 1920 --rotation 90
 Restart=on-failure
 RestartSec=2
 Environment=PYTHONUNBUFFERED=1

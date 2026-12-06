@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
+from types import SimpleNamespace
 import logging
 import time
 
@@ -12,10 +13,66 @@ from openpilot.common.constants import UnitConverter
 from openpilot.common.logging_extra import queued_file_logging
 
 
-TRAFFIC_DEBUG_LOG = "/data/log/traffic_debug.log"
-TRAFFIC_DEBUG_LOG_MAX_BYTES = 10 * 1024 * 1024
-TRAFFIC_DEBUG_LOG_INTERVAL_S = 0.5
-_STOP_LINE_BUFFER_M = 1.0
+DEBUG = SimpleNamespace(
+  log_path="/data/log/traffic_debug.log",
+  max_bytes=10 * 1024 * 1024,
+  backup_count=2,
+  interval_s=0.5,
+)
+
+MOTION = SimpleNamespace(
+  terminal_speed_filter_window=10,
+  stop_confirm_s=0.2,
+  go_confirm_s=1.0,
+  evidence_decay_rate=2.0,
+  standstill_speed_kph=1.0,
+  lead_margin_m=3.0,
+  standstill_stop_distance_m=20.0,
+  standstill_terminal_speed_ms=10.0,
+  max_stop_detection_speed_kph=82.0,
+  stop_distance_speed_bp_ms=(UnitConverter.kph_to_ms(60.0), UnitConverter.kph_to_ms(80.0)),
+  stop_distance_thresholds_m=(120.0, 150.0),
+  stop_terminal_speed_ms=3.0,
+  stop_speed_ratio=0.7,
+  max_lateral_offset_m=5.0,
+  go_distance_m=20.0,
+  go_terminal_speed_ms=5.0,
+  go_speed_increase_ms=2.0,
+)
+
+STOP_DISTANCE = SimpleNamespace(
+  model_position_index=31,
+  sample_count=8,  # 0.4 s at the 20 Hz model rate
+  advance_speed_bp_kph=(0.0, 100.0),
+  advance_distance_ratios=(1.0, 0.7),
+  fade_distance_bp_m=(0.0, 50.0),
+  line_buffer_m=1.0,
+  inactive_distance_m=1000.0,
+)
+
+STOP_CONTROL = SimpleNamespace(
+  max_entry_steering_angle_deg=50.0,
+  entry_suppression_s=10.0,
+  moving_release_min_speed_kph=5.0,
+  moving_release_confirm_s=1.0,
+  state_transition_speed_kph=5.0,
+  initial_prepare_stop_distance_m=5.0,
+  adjusted_stop_distance_min_m=10.0,
+  lead_near_stop_margin_m=2.0,
+  stopped_speed_ms=0.3,
+  stopped_hold_s=0.5,
+)
+
+BRAKING = SimpleNamespace(
+  # Positive deceleration magnitudes, from comfortable to maximum braking.
+  soft_decel_mps2=2.2,
+  max_decel_mps2=4.0,
+  urgency_bp_mps2=(4.0, 5.0),
+  response_time_s=0.5,
+  distance_uncertainty_m=5.0,
+  decel_safety_buffer_mps2=0.2,
+  mpc_sources=("cruise", "e2e"),
+)
 
 traffic_log = logging.getLogger("traffic")
 traffic_log.setLevel(logging.DEBUG)
@@ -24,7 +81,7 @@ traffic_log.addHandler(logging.NullHandler())
 
 
 def traffic_debug_logging():
-  return queued_file_logging(traffic_log, TRAFFIC_DEBUG_LOG, mode="a", max_bytes=TRAFFIC_DEBUG_LOG_MAX_BYTES, backup_count=2)
+  return queued_file_logging(traffic_log, DEBUG.log_path, mode="a", max_bytes=DEBUG.max_bytes, backup_count=DEBUG.backup_count)
 
 
 class XState(Enum):
@@ -92,18 +149,9 @@ class _StreamingMovingAverage:
 class TrafficMotionDetector:
   """Convert model trajectory endpoints into time-qualified stop/go evidence."""
 
-  _TERMINAL_SPEED_FILTER_WINDOW = 10
-  _STOP_CONFIRM_S = 0.2
-  _GO_CONFIRM_S = 1.0
-  _EVIDENCE_DECAY_RATE = 2.0
-  _STOP_DISTANCE_SPEED_BP_MS = (
-    UnitConverter.kph_to_ms(60.0),
-    UnitConverter.kph_to_ms(80.0),
-  )
-
   def __init__(self, dt: float):
     self.dt = float(dt)
-    self._terminal_speed_filter = _StreamingMovingAverage(self._TERMINAL_SPEED_FILTER_WINDOW)
+    self._terminal_speed_filter = _StreamingMovingAverage(MOTION.terminal_speed_filter_window)
     self.motion = ModelMotion.unknown
     self.stop_evidence_time = 0.0
     self.go_evidence_time = 0.0
@@ -135,33 +183,33 @@ class TrafficMotionDetector:
       return self._invalid_observation()
 
     filtered_terminal_speed_ms = self._terminal_speed_filter.process(terminal_speed_ms)
-    is_stopped = v_ego_kph < 1.0
-    stop_before_lead = terminal_distance < lead_distance - 3.0
+    is_stopped = v_ego_kph < MOTION.standstill_speed_kph
+    stop_before_lead = terminal_distance < lead_distance - MOTION.lead_margin_m
 
     stop_evidence = False
     if is_stopped:
       stop_evidence = (stop_before_lead and
-                       terminal_distance < 20.0 and
-                       filtered_terminal_speed_ms < 10.0)
-    elif v_ego_kph < 82.0:
+                       terminal_distance < MOTION.standstill_stop_distance_m and
+                       filtered_terminal_speed_ms < MOTION.standstill_terminal_speed_ms)
+    elif v_ego_kph < MOTION.max_stop_detection_speed_kph:
       stop_distance_threshold = np.interp(
         initial_speed_ms,
-        self._STOP_DISTANCE_SPEED_BP_MS,
-        (120.0, 150.0),
+        MOTION.stop_distance_speed_bp_ms,
+        MOTION.stop_distance_thresholds_m,
       )
       stop_evidence = (stop_before_lead and
                        terminal_distance < stop_distance_threshold and
-                       (filtered_terminal_speed_ms < 3.0 or
-                        filtered_terminal_speed_ms < initial_speed_ms * 0.7) and
-                       abs(lateral_offset) < 5.0)
+                       (filtered_terminal_speed_ms < MOTION.stop_terminal_speed_ms or
+                        filtered_terminal_speed_ms < initial_speed_ms * MOTION.stop_speed_ratio) and
+                       abs(lateral_offset) < MOTION.max_lateral_offset_m)
 
     if is_stopped:
-      go_speed_evidence = filtered_terminal_speed_ms > 5.0
+      go_speed_evidence = filtered_terminal_speed_ms > MOTION.go_terminal_speed_ms
     else:
-      go_speed_evidence = (filtered_terminal_speed_ms > 5.0 or
-                           filtered_terminal_speed_ms > initial_speed_ms + 2.0)
+      go_speed_evidence = (filtered_terminal_speed_ms > MOTION.go_terminal_speed_ms or
+                           filtered_terminal_speed_ms > initial_speed_ms + MOTION.go_speed_increase_ms)
     go_evidence = (not stop_evidence and
-                   terminal_distance >= 20.0 and
+                   terminal_distance >= MOTION.go_distance_m and
                    go_speed_evidence)
 
     observation = TrafficModelObservation(
@@ -184,17 +232,17 @@ class TrafficMotionDetector:
     self.stop_evidence_time = self._update_evidence_time(
       self.stop_evidence_time,
       observation.stop_evidence,
-      self._STOP_CONFIRM_S,
+      MOTION.stop_confirm_s,
     )
     self.go_evidence_time = self._update_evidence_time(
       self.go_evidence_time,
       observation.go_evidence,
-      self._GO_CONFIRM_S,
+      MOTION.go_confirm_s,
     )
 
-    if self.stop_evidence_time >= self._STOP_CONFIRM_S:
+    if self.stop_evidence_time >= MOTION.stop_confirm_s:
       self.motion = ModelMotion.stopping
-    elif self.go_evidence_time >= self._GO_CONFIRM_S:
+    elif self.go_evidence_time >= MOTION.go_confirm_s:
       self.motion = ModelMotion.starting
     elif self.stop_evidence_time == 0.0 and self.go_evidence_time == 0.0:
       self.motion = ModelMotion.unknown
@@ -202,13 +250,13 @@ class TrafficMotionDetector:
   def _update_evidence_time(self, current: float, active: bool, maximum: float) -> float:
     if active:
       return min(maximum, current + self.dt)
-    return max(0.0, current - self.dt * self._EVIDENCE_DECAY_RATE)
+    return max(0.0, current - self.dt * MOTION.evidence_decay_rate)
 
 
 class TrafficStopDistanceTracker:
   """Hold transient near stop-line estimates while accounting for ego motion."""
 
-  def __init__(self, sample_count: int = 8):  # 0.4 s at the 20 Hz model rate
+  def __init__(self, sample_count: int = STOP_DISTANCE.sample_count):
     self._sample_count = max(1, int(sample_count))
     self._world_candidates = deque(maxlen=self._sample_count)
     self._distance_traveled = 0.0
@@ -236,7 +284,7 @@ class TrafficStopDistanceTracker:
 
 def is_traffic_stop_entry_allowed(steering_angle_deg: float) -> bool:
   """Allow steering angle to suppress only entry into a new signal stop."""
-  return abs(float(steering_angle_deg)) < 50.0
+  return abs(float(steering_angle_deg)) < STOP_CONTROL.max_entry_steering_angle_deg
 
 
 def get_traffic_stop_reference_speed(v_ego_kph: float, previous_reference_kph: float | None) -> float:
@@ -249,16 +297,16 @@ def get_virtual_traffic_stop_distance(model_distance: float, v_ego_kph: float) -
   model_distance = max(0.0, float(model_distance))
   v_ego_kph = max(0.0, float(v_ego_kph))
 
-  # Advance the virtual line at speed, then fade the correction inside 50 m so
+  # Advance the virtual line at speed, then fade the correction near the line so
   # the final stopping position remains model-based.
   distance_ratio = float(np.interp(
     v_ego_kph,
-    (0.0, 100.0),
-    (1.0, 0.7),
+    STOP_DISTANCE.advance_speed_bp_kph,
+    STOP_DISTANCE.advance_distance_ratios,
   ))
   applied_ratio = float(np.interp(
     model_distance,
-    (0.0, 50.0),
+    STOP_DISTANCE.fade_distance_bp_m,
     (1.0, distance_ratio),
   ))
   return max(0.0, model_distance * applied_ratio)
@@ -266,50 +314,42 @@ def get_virtual_traffic_stop_distance(model_distance: float, v_ego_kph: float) -
 
 def get_traffic_stop_obstacle_distance(stop_distance: float, mpc_stop_distance: float) -> float:
   """Convert an ego stop target to an MPC obstacle while retaining a small stop-line buffer."""
-  obstacle_offset = max(0.0, float(mpc_stop_distance) - _STOP_LINE_BUFFER_M)
+  obstacle_offset = max(0.0, float(mpc_stop_distance) - STOP_DISTANCE.line_buffer_m)
   return max(0.0, float(stop_distance) + obstacle_offset)
 
 
 def get_traffic_stop_accel_floor(v_ego: float, raw_stop_distance: float, stop_distance: float) -> float:
   """Hold comfortable signal braking until the remaining distance becomes safety-critical."""
-  # Positive deceleration magnitudes in m/s².
-  soft_decel = 2.2
-  max_decel = 4.0
-  response_time_s = 0.5
-  distance_uncertainty_m = 5.0
-  decel_safety_buffer = 0.2
-  decel_urgency_range = (4.0, 5.0)
-
   values = (v_ego, raw_stop_distance, stop_distance)
   if not all(np.isfinite(value) for value in values):
-    return -max_decel
+    return -BRAKING.max_decel_mps2
 
   v_ego = max(0.0, float(v_ego))
   available_distance = (
     float(raw_stop_distance)
     - max(0.0, float(stop_distance))
-    - v_ego * response_time_s
-    - distance_uncertainty_m
+    - v_ego * BRAKING.response_time_s
+    - BRAKING.distance_uncertainty_m
   )
   if available_distance <= 0.0:
-    return -max_decel
+    return -BRAKING.max_decel_mps2
 
-  buffered_required_decel = v_ego ** 2 / (2.0 * available_distance) + decel_safety_buffer
+  buffered_required_decel = v_ego ** 2 / (2.0 * available_distance) + BRAKING.decel_safety_buffer_mps2
   # position.x[-1] is a predicted trajectory endpoint, not a measured stop-line
   # distance. Do not increase braking continuously as that prediction contracts.
   # Keep the comfort floor through the normal margin range, then blend quickly
   # to the full safety limit only when the required decel is genuinely high.
   allowed_decel = np.interp(
     buffered_required_decel,
-    decel_urgency_range,
-    (soft_decel, max_decel),
+    BRAKING.urgency_bp_mps2,
+    (BRAKING.soft_decel_mps2, BRAKING.max_decel_mps2),
   )
   return -float(allowed_decel)
 
 
 def should_limit_traffic_stop_accel(signal_stop_active: bool, mpc_source: str) -> bool:
   """Limit signal braking unless a real lead obstacle is the active MPC source."""
-  return bool(signal_stop_active) and mpc_source in ("cruise", "e2e")
+  return bool(signal_stop_active) and mpc_source in BRAKING.mpc_sources
 
 
 class TrafficStopController:
@@ -326,17 +366,6 @@ class TrafficStopController:
   reference_speed_kph: float | None
   moving_release_confirmation_time: float
   _last_debug_log_time: float
-
-  _INACTIVE_STOP_DISTANCE_M = 1000.0
-  _STOP_ENTRY_SUPPRESSION_S = 10.0
-  _MOVING_RELEASE_MIN_SPEED_KPH = 5.0
-  _MOVING_RELEASE_CONFIRM_S = 1.0
-  _STATE_TRANSITION_SPEED_KPH = 5.0
-  _INITIAL_PREPARE_STOP_DISTANCE_M = 5.0
-  _ADJUSTED_STOP_DISTANCE_MIN_M = 10.0
-  _LEAD_NEAR_STOP_MARGIN_M = 2.0
-  _STOPPED_SPEED_MS = 0.3
-  _STOPPED_HOLD_S = 0.5
 
   def __init__(self, dt: float):
     self.dt = float(dt)
@@ -372,15 +401,15 @@ class TrafficStopController:
       self.moving_release_confirmation_time = 0.0
       return False
 
-    if v_ego_kph < self._MOVING_RELEASE_MIN_SPEED_KPH:
+    if v_ego_kph < STOP_CONTROL.moving_release_min_speed_kph:
       self.moving_release_confirmation_time = 0.0
       return True
 
     self.moving_release_confirmation_time = min(
-      self._MOVING_RELEASE_CONFIRM_S,
+      STOP_CONTROL.moving_release_confirm_s,
       self.moving_release_confirmation_time + self.dt,
     )
-    return self.moving_release_confirmation_time >= self._MOVING_RELEASE_CONFIRM_S
+    return self.moving_release_confirmation_time >= STOP_CONTROL.moving_release_confirm_s
 
   def _update_signal_stop_latch(self, observation: TrafficModelObservation, v_ego_kph: float,
                                 gas_pressed: bool, left_blinker: bool, entry_allowed: bool) -> None:
@@ -388,7 +417,7 @@ class TrafficStopController:
     if gas_pressed:
       self.signal_stop_latched = False
       self.moving_release_confirmation_time = 0.0
-      self.stop_entry_suppression_time = self._STOP_ENTRY_SUPPRESSION_S
+      self.stop_entry_suppression_time = STOP_CONTROL.entry_suppression_s
     elif (observation.valid and
           self.motion_detector.motion == ModelMotion.stopping and
           self.stop_entry_suppression_time == 0.0 and
@@ -418,7 +447,7 @@ class TrafficStopController:
                       v_ego: float, v_ego_kph: float, gas_pressed: bool) -> float:
     filtered_stop_distance = self.x_stop
     lead_near_stop = (lead_present and
-                      lead_distance - filtered_stop_distance < self._LEAD_NEAR_STOP_MARGIN_M)
+                      lead_distance - filtered_stop_distance < STOP_CONTROL.lead_near_stop_margin_m)
 
     if self.x_state == XState.e2eStopped:
       self.stopped_hold_time = max(0.0, self.stopped_hold_time - self.dt)
@@ -441,20 +470,20 @@ class TrafficStopController:
         reference_speed_kph = get_traffic_stop_reference_speed(v_ego_kph, self.reference_speed_kph)
         self.reference_speed_kph = reference_speed_kph
         stop_distance = get_virtual_traffic_stop_distance(self.x_stop, reference_speed_kph)
-        if stop_distance > self._ADJUSTED_STOP_DISTANCE_MIN_M:
+        if stop_distance > STOP_CONTROL.adjusted_stop_distance_min_m:
           self.adjusted_stop_distance = stop_distance
         filtered_stop_distance = 0.0
-        if v_ego < self._STOPPED_SPEED_MS:
-          self.stopped_hold_time = self._STOPPED_HOLD_S
+        if v_ego < STOP_CONTROL.stopped_speed_ms:
+          self.stopped_hold_time = STOP_CONTROL.stopped_hold_s
           self.x_state = XState.e2eStopped
 
     elif self.x_state == XState.e2ePrepare:
       if lead_present:
         self.x_state = XState.lead
-      elif v_ego_kph < self._STATE_TRANSITION_SPEED_KPH and self.signal_stop_latched:
+      elif v_ego_kph < STOP_CONTROL.state_transition_speed_kph and self.signal_stop_latched:
         self.x_state = XState.e2eStop
-        self.adjusted_stop_distance = self._INITIAL_PREPARE_STOP_DISTANCE_M
-      elif v_ego_kph > self._STATE_TRANSITION_SPEED_KPH:
+        self.adjusted_stop_distance = STOP_CONTROL.initial_prepare_stop_distance_m
+      elif v_ego_kph > STOP_CONTROL.state_transition_speed_kph:
         self.x_state = XState.e2eCruise
 
     else:  # XState.lead, XState.cruise, XState.e2eCruise
@@ -481,14 +510,14 @@ class TrafficStopController:
     signal_stop_active = self.signal_stop_latched
     if not signal_stop_active:
       self.signal_stop_hold = False
-      filtered_stop_distance = self._INACTIVE_STOP_DISTANCE_M
+      filtered_stop_distance = STOP_DISTANCE.inactive_distance_m
       self.adjusted_stop_distance = 0.0
       self.reference_speed_kph = None
     else:
       if self.reference_speed_kph is not None or self.adjusted_stop_distance > 0.0:
         filtered_stop_distance = 0.0
-      stopped_in_line_buffer = (self.x_state == XState.lead and v_ego < self._STOPPED_SPEED_MS and
-                                filtered_stop_distance + self.adjusted_stop_distance <= _STOP_LINE_BUFFER_M)
+      stopped_in_line_buffer = (self.x_state == XState.lead and v_ego < STOP_CONTROL.stopped_speed_ms and
+                                filtered_stop_distance + self.adjusted_stop_distance <= STOP_DISTANCE.line_buffer_m)
       if self.x_state == XState.e2eStopped or stopped_in_line_buffer:
         self.signal_stop_hold = True
       if self.signal_stop_hold:
@@ -510,10 +539,10 @@ class TrafficStopController:
     raw_stop_distance = self.x_stop
 
     lead_present = bool(radar_state.leadOne.present)
-    lead_distance = float(radar_state.leadOne.dRel) if lead_present else self._INACTIVE_STOP_DISTANCE_M
+    lead_distance = float(radar_state.leadOne.dRel) if lead_present else STOP_DISTANCE.inactive_distance_m
     if not np.isfinite(lead_distance):
       lead_present = False
-      lead_distance = self._INACTIVE_STOP_DISTANCE_M
+      lead_distance = STOP_DISTANCE.inactive_distance_m
 
     observation = self._update_motion_detector(model, v_ego_kph, lead_distance)
     self.stop_entry_suppression_time = max(0.0, self.stop_entry_suppression_time - self.dt)
@@ -555,7 +584,7 @@ class TrafficStopController:
   @staticmethod
   def _get_model_stop_distance(model) -> float:
     try:
-      return float(model.position.x[31])
+      return float(model.position.x[STOP_DISTANCE.model_position_index])
     except (AttributeError, IndexError, TypeError, ValueError):
       return np.nan
 
@@ -580,7 +609,7 @@ class TrafficStopController:
                      self.motion_detector.stop_evidence_time > 0.0 or
                      self.motion_detector.go_evidence_time > 0.0 or
                      not observation.valid)
-    if not state_changed and (not should_sample or now - self._last_debug_log_time < TRAFFIC_DEBUG_LOG_INTERVAL_S):
+    if not state_changed and (not should_sample or now - self._last_debug_log_time < DEBUG.interval_s):
       return
 
     self._last_debug_log_time = now

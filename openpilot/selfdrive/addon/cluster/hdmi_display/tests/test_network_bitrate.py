@@ -15,11 +15,11 @@ class Params:
     self.writes = []
 
   def get(self, key):
-    assert key == budget.BITRATE_PARAM
+    assert key == budget.BITRATE.param
     return self.value
 
   def put(self, key, value, *, block):
-    assert key == budget.BITRATE_PARAM and block is False
+    assert key == budget.BITRATE.param and block is False
     self.writes.append(value)
     if not self.deferred:
       self.value = value
@@ -319,8 +319,8 @@ def test_persistent_pressure_has_a_floor_and_never_raises_a_lower_existing_cap(c
   controller = budget.ClusterBitrateController(params)
   for second in range(60):
     controller.sample(second, report(second, 142), 1600)
-  assert controller.current == min(ceiling, budget.MIN_BITRATE)
-  assert all(min(ceiling, budget.MIN_BITRATE) <= value <= ceiling for value in params.writes)
+  assert controller.current == min(ceiling, budget.BITRATE.minimum_bps)
+  assert all(min(ceiling, budget.BITRATE.minimum_bps) <= value <= ceiling for value in params.writes)
 
 
 @pytest.mark.parametrize("interrupt", ["no_report", "repeat_report", "loss", "degraded", "video_pressure"])
@@ -525,7 +525,7 @@ def test_repeated_failed_probes_wait_longer_without_delaying_congestion_reductio
                       drain_age_s=1.0 if cause == "tcp_backpressure" else 0.5,
                       send_pressure_age_s=0.35 if cause == "video_tcp_backpressure" else None,
                       receiver_stalled=cause == "receiver_tcp_backpressure")
-    assert controller.current == max(budget.MIN_BITRATE, previous * 3 // 4)
+    assert controller.current == max(budget.BITRATE.minimum_bps, previous * 3 // 4)
     assert controller.recovery_wait_s == wait and controller.probe_failures == failures
     assert controller.probe_at is None
     writes = len(params.writes)
@@ -680,7 +680,7 @@ def test_backoff_reduces_overshooting_probes_in_a_synthetic_nine_hundred_second_
       # Baseline: the same existing loss/down/quality rules, with the old
       # fixed20s recovery and no memory of a failed higher-rate probe.
       self.probe_at = None
-      self.recovery_wait_s = budget.RECOVERY_SECONDS
+      self.recovery_wait_s = budget.BITRATE.recovery_s
 
   def replay(controller_type):
     params = Params()
@@ -694,7 +694,7 @@ def test_backoff_reduces_overshooting_probes_in_a_synthetic_nine_hundred_second_
       increases += value > previous
       decreases += value < previous
       previous = value
-    assert budget.MIN_BITRATE <= controller.current <= controller.ceiling
+    assert budget.BITRATE.minimum_bps <= controller.current <= controller.ceiling
     return increases, decreases
 
   fixed, adaptive = replay(FixedRecoveryController), replay(budget.ClusterBitrateController)

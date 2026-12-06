@@ -79,6 +79,49 @@ def _wait_for(predicate, timeout=1.0):
   return predicate()
 
 
+def test_close_after_partial_worker_start_joins_the_running_thread(monkeypatch):
+  pipeline = ClusterDisplayPipeline(OverlapDisplay())
+  start = threading.Thread.start
+
+  def start_first_only(thread):
+    if thread.name == "cluster-display-sender":
+      raise RuntimeError("cannot start sender")
+    start(thread)
+
+  monkeypatch.setattr(threading.Thread, "start", start_first_only)
+  with pytest.raises(RuntimeError, match="cannot start sender"):
+    pipeline.start()
+  encoder = pipeline.encoder_thread
+  assert not pipeline.has_render_capacity()
+  assert pipeline.close()
+  assert not encoder.is_alive()
+
+
+def test_timed_out_close_keeps_old_workers_isolated_from_restart(monkeypatch):
+  from openpilot.selfdrive.addon.cluster.cluster_display_pipeline import PIPELINE
+
+  monkeypatch.setattr(PIPELINE, "shutdown_timeout_s", 0.01)
+  display = OverlapDisplay()
+  pipeline = ClusterDisplayPipeline(display)
+  pipeline.start()
+  try:
+    pipeline.push("first")
+    assert display.send_started.wait(1)
+    assert not pipeline.close()
+    with pytest.raises(RuntimeError, match="previous display pipeline"):
+      pipeline.start()
+  finally:
+    display.release_send.set()
+    assert _wait_for(lambda: not pipeline.sender_thread.is_alive())
+    assert pipeline.close()
+  pipeline.start()
+  try:
+    pipeline.push("next")
+    assert _wait_for(lambda: pipeline.get_stats()["sent"] == 1)
+  finally:
+    assert pipeline.close()
+
+
 def test_async_encoder_hook_preserves_the_output_render_time_instead_of_current_submission():
   sent = []
   output = SimpleNamespace(created_at=7.0, data=b"independent hardware frame")

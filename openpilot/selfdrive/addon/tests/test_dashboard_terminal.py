@@ -53,6 +53,11 @@ class TestDashboardTerminal(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(page.javascript.call_count, 1)
       await page.tick()
       self.assertEqual(capture.await_count, 2)
+      self.assertEqual(page.javascript.call_count, 1)
+      capture.side_effect = None
+      capture.return_value = 'new terminal output'
+      await page.tick()
+      self.assertIn('new terminal output', page.viewer.content)
       self.assertEqual(page.javascript.call_count, 2)
 
   async def test_capture_errors_are_visible_and_allow_retry(self):

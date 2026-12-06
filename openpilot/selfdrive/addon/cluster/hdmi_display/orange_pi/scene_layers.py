@@ -9,6 +9,7 @@ import logging
 import os
 import time
 from time import thread_time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -16,11 +17,11 @@ from PIL import Image
 
 try:
   from openpilot.selfdrive import model_render_support
-  from openpilot.selfdrive.addon.cluster.cluster_renderer import GRADIENT_BANDS, ClusterRenderer, ColorBlendWorkspace, TextGlyph
+  from openpilot.selfdrive.addon.cluster.cluster_renderer import PATH_DRAW, SPEED, ClusterRenderer, ColorBlendWorkspace, TextGlyph
   from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors, colors_alpha
 except ImportError:
   import model_render_support
-  from cluster_renderer import GRADIENT_BANDS, ClusterRenderer, ColorBlendWorkspace, TextGlyph
+  from cluster_renderer import PATH_DRAW, SPEED, ClusterRenderer, ColorBlendWorkspace, TextGlyph
   from cluster_render_support import Colors, colors_alpha
 
 
@@ -30,13 +31,18 @@ except ImportError:
   from path_worker import LatestPathWorker, PathRequest
 
 
-PATH_MAX_AGE_SECONDS = 0.5
+LAYER = SimpleNamespace(
+  path_max_age_s=0.5,
+  palette_cache_size=128,
+  max_lead_text_bytes=2 * 1024 * 1024,
+  max_lead_text_entries=64,
+)
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=LAYER.palette_cache_size)
 def _gradient_palette(y0, height, image_height, colors, stops):
   """Cache only the eight band positions and inks, never image-sized buffers."""
-  band_height = max(1, (height + GRADIENT_BANDS - 1) // GRADIENT_BANDS)
+  band_height = max(1, (height + PATH_DRAW.gradient_bands - 1) // PATH_DRAW.gradient_bands)
   starts = np.arange(0, height, band_height)
   ends = np.minimum(starts + band_height, height)
   positions = 1.0 - (y0 + (starts + ends - 1) * 0.5) / max(image_height - 1, 1)
@@ -193,7 +199,7 @@ class LayeredRenderer(ClusterRenderer):
       self._path_executor = None
     logging.getLogger("cluster_receiver").info(
       "[CLUSTER_PATH_PIPELINE] mode=latest_completed | max_age_ms=%.0f | expiry=source_deadline | "
-      + "style=retain_until_ready | workers=1 | queued_frames=0 | sdl=owner", PATH_MAX_AGE_SECONDS * 1000)
+      + "style=retain_until_ready | workers=1 | queued_frames=0 | sdl=owner", LAYER.path_max_age_s * 1000)
 
   def _paint_path_request(self, request):
     if request.epoch != self._painter_epoch:
@@ -217,10 +223,10 @@ class LayeredRenderer(ClusterRenderer):
     glyph = self._lead_text_cache.get(label)
     if glyph is None:
       glyph = TextGlyph(label, self._lead_font, 2, anchor="ms")
-      if glyph.byte_size <= 2 * 1024 * 1024:
+      if glyph.byte_size <= LAYER.max_lead_text_bytes:
         self._lead_text_cache[label] = glyph
         self._lead_text_bytes += glyph.byte_size
-        while len(self._lead_text_cache) > 64 or self._lead_text_bytes > 2 * 1024 * 1024:
+        while len(self._lead_text_cache) > LAYER.max_lead_text_entries or self._lead_text_bytes > LAYER.max_lead_text_bytes:
           _, old = self._lead_text_cache.popitem(last=False)
           self._lead_text_bytes -= old.byte_size
     else:
@@ -349,7 +355,7 @@ class LayeredRenderer(ClusterRenderer):
       if self._path_worker is not None:
         self._path_worker.invalidate()
     received_at = clock() if received_at is None else received_at
-    deadline = received_at + PATH_MAX_AGE_SECONDS if valid_until is None else min(valid_until, received_at + PATH_MAX_AGE_SECONDS)
+    deadline = received_at + LAYER.path_max_age_s if valid_until is None else min(valid_until, received_at + LAYER.path_max_age_s)
     request = PathRequest(path, hud, self._source_to_panel.copy(), bool(self.config.is_metric), key,
                           self._path_epoch, deadline, received_at)
     path_reason = "invalid"
@@ -475,7 +481,7 @@ class LayeredRenderer(ClusterRenderer):
       x, y = map(int, lead.bar[[0, 3]].mean(axis=0) - offset)
       speed = max(0.0, float(hud_data.get("v_ego", 0) or 0) + float(info.get("v_rel", 0) or 0))
       metric = getattr(self.config, "is_metric", True)
-      labels = (f"{float(info.get('d_rel', 0)):.0f} m", f"{speed * (3.6 if metric else 2.236936):.0f} {'km/h' if metric else 'mph'}")
+      labels = (f"{float(info.get('d_rel', 0)):.0f} m", f"{speed * (SPEED.mps_to_kph if metric else SPEED.mps_to_mph):.0f} {'km/h' if metric else 'mph'}")
       for label, baseline in zip(labels, (y - 13, y + 27), strict=True):
         glyph = self._lead_glyph(label)
         sprite = glyph.colored(Colors.WHITE, Colors.BLACK).copy()

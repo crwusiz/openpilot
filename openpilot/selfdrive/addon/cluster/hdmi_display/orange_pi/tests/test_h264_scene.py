@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from openpilot.selfdrive.addon.cluster.cluster_renderer import ClusterRenderer, REQUIRED_ICON_PATHS
+from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 
 
@@ -41,12 +41,12 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
   assert scene.renderer.font_unit.size == 20
   for name in ("speed", "current_speed", "value", "unit", "current_unit", "small", "label", "warning"):
     assert Path(getattr(scene.renderer, f"font_{name}").path).name == "NotoSansKR-Bold.ttf"
-  assert set(scene.renderer.icons) == set(REQUIRED_ICON_PATHS)
+  assert set(scene.renderer.icons) == set(ICONS.paths)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   assert set(manifest.read_text().splitlines()) == {
     "assets/fonts/NotoSansKR-Bold.ttf",
     "assets/icons/ioniq5_park.png",
-    *(f"assets/{path}" for path in REQUIRED_ICON_PATHS.values()),
+    *(f"assets/{path}" for path in ICONS.paths.values()),
   }
 
 
@@ -71,7 +71,7 @@ def test_cluster_pedal_cell_shows_auto_hold_with_priority(scene, monkeypatch, pe
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_incomplete_assets_reject_h264_instead_of_showing_tiny_fonts_or_missing_icons(tmp_path, relative, corrupt):
   assets = tmp_path / "assets"
-  for name in ("fonts/NotoSansKR-Bold.ttf", *REQUIRED_ICON_PATHS.values()):
+  for name in ("fonts/NotoSansKR-Bold.ttf", *ICONS.paths.values()):
     destination = assets / name
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ASSETS / name, destination)
@@ -90,7 +90,7 @@ def test_incomplete_assets_reject_h264_instead_of_showing_tiny_fonts_or_missing_
   shutil.copyfile(ASSETS / relative, path)
   repaired = H264Scene(assets)
   assert repaired.renderer.font_current_speed.size == 92
-  assert set(repaired.renderer.icons) == set(REQUIRED_ICON_PATHS)
+  assert set(repaired.renderer.icons) == set(ICONS.paths)
 
 
 def test_raw_sensor_crop_matches_existing_even_nv12_geometry():
@@ -213,11 +213,17 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   assert received_hud["park_utc_offset_s"] == 32400
   assert received_hud["park_weather"] == {"code": 2, "temperature_c": 16, "max_c": None, "min_c": None, "dust_grade": 1}
 
+  scene.set_park_upload_status(True, "park_upload_logs", "failed", "update_c4")
+  scene.render(now=10.0)
+  received_hud = parked_renderer.call_args.args[0]
+  assert received_hud["park_log_upload_reason"] == "update_c4" and received_hud["park_segment_upload_reason"] is None
+
   scene.set_park_upload_status(False, "upload_segments", "warning", "open_segment_skipped")
   scene.render(now=10.0)
   received_hud = parked_renderer.call_args.args[0]
   assert not received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] is None
   assert received_hud["park_segment_upload_state"] == "warning"
+  assert received_hud["park_log_upload_reason"] is None
   assert received_hud["park_segment_upload_reason"] == "open_segment_skipped"
 
   scene.set_video(np.zeros((720, 1280, 3), np.uint8))

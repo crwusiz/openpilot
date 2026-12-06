@@ -7,9 +7,7 @@ import pytest
 
 from openpilot.common.logging_extra import SwagFormatter
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
-from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import (
-  MAX_MODELD_RECORD_BYTES, MAX_MODELD_TRACEBACK_BYTES, MODELD_FAILURES, parse_modeld_failure,
-)
+from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import MODELD, parse_modeld_failure
 
 
 def modeld_record(message="big model failed, fall back to small", **fields):
@@ -17,7 +15,7 @@ def modeld_record(message="big model failed, fall back to small", **fields):
                      "process": 52780, "created": 1794967714.5, **fields}, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("message,kind", MODELD_FAILURES.items())
+@pytest.mark.parametrize("message,kind", MODELD.failures.items())
 def test_known_failures_preserve_only_fixed_message_origin_and_valid_identity(message, kind):
   parsed = parse_modeld_failure(modeld_record(message, pathname="private path", host="private host", threadName="private thread"))
   assert parsed == {"event": "modeld_failure", "failure_kind": kind, "message": message,
@@ -40,14 +38,14 @@ def test_unknown_message_or_foreign_origin_is_never_copied(fields):
 
 @pytest.mark.parametrize("record", [None, b"big model load failed", "broken big model", "[] big model", "42", "{}",
                                    '{"msg":"big model load failed", "bad": NaN',
-                                   pytest.param("big model" + "x" * MAX_MODELD_RECORD_BYTES, id="oversized")])
+                                   pytest.param("big model" + "x" * MODELD.max_record_bytes, id="oversized")])
 def test_invalid_json_and_non_string_records_are_ignored(record):
   assert parse_modeld_failure(record) is None
 
 
 def test_raw_limit_is_utf8_bytes_and_deep_json_does_not_escape_the_parser():
-  oversized = modeld_record(padding="한" * (MAX_MODELD_RECORD_BYTES // 3))
-  assert len(oversized) < MAX_MODELD_RECORD_BYTES and len(oversized.encode()) > MAX_MODELD_RECORD_BYTES
+  oversized = modeld_record(padding="한" * (MODELD.max_record_bytes // 3))
+  assert len(oversized) < MODELD.max_record_bytes and len(oversized.encode()) > MODELD.max_record_bytes
   assert parse_modeld_failure(oversized) is None
   deep = '{"msg":"big model load failed", "deep":' + "[" * 2000 + "0" + "]" * 2000 + "}"
   assert parse_modeld_failure(deep) is None
@@ -83,7 +81,7 @@ def test_long_chained_traceback_retains_utf8_failure_tail_with_an_explicit_limit
   assert event["exception_type"] == "RuntimeError" and event["traceback_truncated"]
   assert "Earlier traceback omitted" in event["traceback"]
   assert event["traceback"].endswith("RuntimeError: final GPU failure 한글\n")
-  assert len(event["traceback"].encode()) <= MAX_MODELD_TRACEBACK_BYTES
+  assert len(event["traceback"].encode()) <= MODELD.max_traceback_bytes
 
 
 @pytest.mark.parametrize("exception", [None, False, {}, [], "private unrelated payload", "RuntimeError: private raw payload"])

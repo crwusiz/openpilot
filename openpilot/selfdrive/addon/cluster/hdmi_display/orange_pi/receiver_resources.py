@@ -8,15 +8,21 @@ import sys
 import threading
 import time
 import weakref
+from types import SimpleNamespace
 
 
-MAX_SENSOR_ENTRIES = 32
-MAX_STATUS_BYTES = 16384
-MAX_SENSOR_BYTES = 128
-MAX_CPU_LINE_BYTES = 512
-MAX_UDP_TRANSPORTS = 8
-UDP_METRIC_NAMES = ("udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes")
-_SOCKET_MEMINFO = struct.Struct("=9I")
+SAMPLE = SimpleNamespace(
+  max_sensor_entries=32,
+  max_status_bytes=16384,
+  max_sensor_bytes=128,
+  max_cpu_line_bytes=512,
+)
+
+UDP = SimpleNamespace(
+  max_transports=8,
+  metric_names=("udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes"),
+  socket_meminfo=struct.Struct("=9I"),
+)
 
 
 class ResourceSampleWorker:
@@ -91,7 +97,7 @@ class ReceiverUDPSampler:
 
   @staticmethod
   def empty_snapshot(socket_count=None):
-    return dict.fromkeys(UDP_METRIC_NAMES) | {"udp_sockets": socket_count}
+    return dict.fromkeys(UDP.metric_names) | {"udp_sockets": socket_count}
 
   def _active(self):
     active = []
@@ -109,7 +115,7 @@ class ReceiverUDPSampler:
     active = self._active()
     if any(reference() is transport for _, reference in active):
       return True
-    if len(active) >= MAX_UDP_TRANSPORTS:
+    if len(active) >= UDP.max_transports:
       self._complete = False  # Untracked sockets make aggregate coverage unknown.
       return False
     try:
@@ -135,7 +141,7 @@ class ReceiverUDPSampler:
       try:
         sock = transport.get_extra_info("socket")
         # Linux SO_MEMINFO returns the native-endian u32 SK_MEMINFO_* array.
-        values = _SOCKET_MEMINFO.unpack(sock.getsockopt(self._level, self._option, _SOCKET_MEMINFO.size))
+        values = UDP.socket_meminfo.unpack(sock.getsockopt(self._level, self._option, UDP.socket_meminfo.size))
         current[(token, id(sock))] = values[8]
         allocated += values[0]
         capacity += values[1]
@@ -152,7 +158,7 @@ class ReceiverUDPSampler:
     return result
 
 
-def _read(path, limit=MAX_SENSOR_BYTES):
+def _read(path, limit=SAMPLE.max_sensor_bytes):
   try:
     with path.open("rb") as source:
       value = source.read(limit + 1)
@@ -170,22 +176,22 @@ def _integer(path):
 
 def _paths(root, pattern):
   try:
-    return list(islice(root.glob(pattern), MAX_SENSOR_ENTRIES))
+    return list(islice(root.glob(pattern), SAMPLE.max_sensor_entries))
   except OSError:
     return []
 
 
-def _cpu_times(proc):
+def read_cpu_times(proc, *, include_cores=True):
   """Read only the bounded CPU prefix; /proc/stat's IRQ tail can be very large."""
   counters = {}
   try:
     with (proc / "stat").open("rb") as source:
-      for _ in range(MAX_SENSOR_ENTRIES + 1):
-        line = source.readline(MAX_CPU_LINE_BYTES + 1)
-        if len(line) > MAX_CPU_LINE_BYTES:
+      for _ in range(SAMPLE.max_sensor_entries + 1 if include_cores else 1):
+        line = source.readline(SAMPLE.max_cpu_line_bytes + 1)
+        if len(line) > SAMPLE.max_cpu_line_bytes:
           break
         fields = line.decode("ascii").split()
-        if not fields or not (fields[0] == "cpu" or fields[0].startswith("cpu") and fields[0][3:].isdigit()):
+        if not fields or not (fields[0] == "cpu" or (fields[0].startswith("cpu") and fields[0][3:].isdigit())):
           break
         try:
           # guest/guest_nice (fields 9/10) are already included in user/nice.
@@ -199,8 +205,8 @@ def _cpu_times(proc):
   return counters
 
 
-def _cpu_percent(current, previous):
-  if previous is None:
+def cpu_percent(current, previous):
+  if current is None or previous is None:
     return None
   total, idle = current[0] - previous[0], current[1] - previous[1]
   if total <= 0 or not 0 <= idle <= total:
@@ -226,13 +232,13 @@ class ReceiverResourceSampler:
         cpu_pct = 100 * cpu_elapsed / elapsed
     self.previous = (now, cpu_now) if math.isfinite(now) and math.isfinite(cpu_now) else None
 
-    cpu_times = _cpu_times(self.proc)
-    cpu_usage = {name: _cpu_percent(counters, self.previous_cpu_times.get(name)) for name, counters in cpu_times.items()}
+    cpu_times = read_cpu_times(self.proc)
+    cpu_usage = {name: cpu_percent(counters, self.previous_cpu_times.get(name)) for name, counters in cpu_times.items()}
     self.previous_cpu_times = cpu_times
     core_usage = {name: value for name, value in cpu_usage.items() if name != "cpu" and value is not None}
 
     rss_mb, threads = None, None
-    for line in (_read(self.proc / "self/status", MAX_STATUS_BYTES) or "").splitlines():
+    for line in (_read(self.proc / "self/status", SAMPLE.max_status_bytes) or "").splitlines():
       fields = line.split()
       if len(fields) < 2:
         continue

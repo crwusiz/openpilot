@@ -6,30 +6,36 @@ import logging
 import os
 import subprocess
 import time
+from types import SimpleNamespace
 
 try:
-  from .hdmi_profiles import HDMI_PROFILES
-  from .display_controls import DEFAULT_BRIGHTNESS, DisplayControls, cluster_font_path
+  from .hdmi_profiles import PROFILE
+  from .display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
   from .navdy_confirmation import read_pairing_prompt
   from .texture_presenter import TexturePresenter
   from .touch_status import TouchWorker
 except ImportError:
-  from hdmi_profiles import HDMI_PROFILES
-  from display_controls import DEFAULT_BRIGHTNESS, DisplayControls, cluster_font_path
+  from hdmi_profiles import PROFILE
+  from display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
   from navdy_confirmation import read_pairing_prompt
   from texture_presenter import TexturePresenter
   from touch_status import TouchWorker
 
 
 LOG = logging.getLogger("cluster_receiver.hdmi")
-NETWORK_REFRESH_SECONDS = 2.0
+REFRESH = SimpleNamespace(
+  network_s=2.0,
+  nmcli_timeout_s=1.0,
+  fps_window_s=2.0,
+  panel_s=1.0,
+)
 
 
 def _run_nmcli(*args):
   return subprocess.run(
     ["nmcli", "--terse", "--escape", "no", "--colors", "no", *args],
     check=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-    timeout=1.0, env={**os.environ, "LC_ALL": "C"},
+    timeout=REFRESH.nmcli_timeout_s, env={**os.environ, "LC_ALL": "C"},
   ).stdout
 
 
@@ -87,7 +93,7 @@ class HdmiDisplay:
   def __init__(self, width=1920, height=480, display_index=0, fullscreen=True,
                show_cursor=False, touch_handler=None, pygame_module=None,
                rotation=0, touch_rotation=None, log_touch=False, network_interface="wlan0",
-               brightness=DEFAULT_BRIGHTNESS, renderer_mode="auto"):
+               brightness=BRIGHTNESS.default, renderer_mode="auto"):
     self.size = (max(1, int(width)), max(1, int(height)))
     self.rotation = int(rotation)
     self._touch_rotation_override = touch_rotation
@@ -165,7 +171,7 @@ class HdmiDisplay:
     return (False, None, None, None) if self.controls is None else self.controls.park_upload_status()
 
   def _display_fps(self, now):
-    while self._frame_times and self._frame_times[0] < now - 2.0:
+    while self._frame_times and self._frame_times[0] < now - REFRESH.fps_window_s:
       self._frame_times.popleft()
     if len(self._frame_times) < 2 or now - self._frame_times[-1] >= 0.5:
       return 0.0
@@ -199,7 +205,7 @@ class HdmiDisplay:
         self._panel_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cluster-panel")
       self._panel_future = self._panel_executor.submit(self._panel_worker.exchange, self._c4_host, controls.take_action(),
                                                        park_allowed=controls.park_touch_active, check_updates=controls.menu_visible)
-      self._panel_next_check = now + 1.0
+      self._panel_next_check = now + REFRESH.panel_s
 
   @property
   def screen_off(self):
@@ -216,9 +222,9 @@ class HdmiDisplay:
 
   def apply_profile(self, profile_name):
     """Apply a C4 monitor selection on SDL's owner thread, preserving controls."""
-    if not isinstance(profile_name, str) or profile_name not in HDMI_PROFILES:
+    if not isinstance(profile_name, str) or profile_name not in PROFILE.sizes:
       raise ValueError("Unsupported HDMI display profile")
-    profile = HDMI_PROFILES[profile_name]
+    profile = PROFILE.sizes[profile_name]
     size = profile["output_width"], profile["output_height"]
     rotation = profile["rotation"]
     touch_rotation = (-rotation) % 360 if self._touch_rotation_override is None else int(self._touch_rotation_override)
@@ -669,7 +675,7 @@ class HdmiDisplay:
       if self._network_executor is None:
         self._network_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cluster-network")
       self._network_future = self._network_executor.submit(get_network_status, self.network_interface)
-      self._network_next_check = now + NETWORK_REFRESH_SECONDS
+      self._network_next_check = now + REFRESH.network_s
 
   def show_waiting(self):
     """Replace an unavailable C4 image with a local, correctly rotated status."""

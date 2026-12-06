@@ -12,47 +12,59 @@ import sys
 import tempfile
 import time
 import uuid
+from types import SimpleNamespace
 
 try:
   from .receiver_build import ReceiverVersion
+  from .receiver_resources import cpu_percent, read_cpu_times
 except ImportError:
   from receiver_build import ReceiverVersion
+  from receiver_resources import cpu_percent, read_cpu_times
 
-ACTION_PATH = "/api/cluster/actions"
-PARK_UPLOAD_ACTIONS = ("park_upload_logs", "upload_segments")
-DASHBOARD_PORT = 7000
-MAX_SENSOR_BYTES = 4096
-GPU_PERMISSION_RETRY_SECONDS = 60
-GPU_RULE_MARKER = "# Managed by cluster receiver GPU telemetry.\n"
+DASHBOARD = SimpleNamespace(
+  action_path="/api/cluster/actions",
+  park_upload_actions=("park_upload_logs", "upload_segments"),
+  port=7000,
+  max_response_bytes=4096,
+)
+
+SENSOR = SimpleNamespace(
+  max_bytes=4096,
+  max_entries=32,
+  cpu_sample_gap_s=3.0,
+  gpu_permission_retry_s=60,
+  gpu_rule_marker="# Managed by cluster receiver GPU telemetry.\n",
+)
 LOG = logging.getLogger("cluster_receiver.touch")
 
 
 def _integer(path):
   try:
-    return int(path.read_text(encoding="ascii").strip())
-  except (OSError, UnicodeError, ValueError):
+    value = _read_sensor(path)
+    return int(value) if value is not None else None
+  except ValueError:
     return None
 
 
 def _read_sensor(path):
   try:
     with path.open("rb") as source:
-      value = source.read(MAX_SENSOR_BYTES + 1)
-    return value.decode("ascii").strip() if len(value) <= MAX_SENSOR_BYTES else None
+      value = source.read(SENSOR.max_bytes + 1)
+    return value.decode("ascii").strip() if len(value) <= SENSOR.max_bytes else None
   except (OSError, UnicodeError):
     return None
 
 
 def _pwm_fan_status(sysfs):
   partial = (None, None)
-  for hwmon in islice((sysfs / "class/hwmon").glob("hwmon*"), 32):
+  for hwmon in islice((sysfs / "class/hwmon").glob("hwmon*"), SENSOR.max_entries):
     if _read_sensor(hwmon / "name") not in ("pwmfan", "pwm-fan"):
       continue
     duty = _integer(hwmon / "pwm1")
     pwm = round(duty * 100 / 255) if duty is not None and 0 <= duty <= 255 else None
     rpm = None
     # The kernel exports fanN_input only for configured tachometer channels.
-    channels = sorted(islice(hwmon.glob("fan[1-9]*_input"), 32), key=lambda path: (len(path.name), path.name))
+    channels = sorted(islice(hwmon.glob("fan[1-9]*_input"), SENSOR.max_entries), key=lambda path: (len(path.name), path.name))
     for channel in channels:
       if re.fullmatch(r"fan[1-9][0-9]*_input", channel.name):
         speed = _integer(channel)
@@ -69,7 +81,7 @@ def _pwm_fan_status(sysfs):
 
 def _privileged_gpu_read():
   try:
-    result = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/bin/head", "-c", str(MAX_SENSOR_BYTES + 1), "--",
+    result = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/bin/head", "-c", str(SENSOR.max_bytes + 1), "--",
                              "/sys/kernel/debug/pvr/status"],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.5, check=False)
     return result.stdout if result.returncode == 0 else None
@@ -80,7 +92,7 @@ def _privileged_gpu_read():
 def _gpu_usage(sysfs, privileged_read=None):
   # Only GPU devfreq devices qualify: a DDR/NPU load is not GPU utilisation.
   try:
-    devices = list(islice((sysfs / "class/devfreq").glob("*"), 32))
+    devices = list(islice((sysfs / "class/devfreq").glob("*"), SENSOR.max_entries))
   except OSError:
     devices = []
   for device in devices:
@@ -103,7 +115,7 @@ def _gpu_usage(sysfs, privileged_read=None):
   status = sysfs / "kernel/debug/pvr/status"
   try:
     with status.open("rb") as source:
-      raw = source.read(MAX_SENSOR_BYTES + 1)
+      raw = source.read(SENSOR.max_bytes + 1)
   except PermissionError:
     raw = b""
     if status == Path("/sys/kernel/debug/pvr/status"):
@@ -112,7 +124,7 @@ def _gpu_usage(sysfs, privileged_read=None):
       raw = (privileged_read or _privileged_gpu_read)() or b""
   except OSError:
     raw = b""
-  if len(raw) > MAX_SENSOR_BYTES:
+  if len(raw) > SENSOR.max_bytes:
     return None
   try:
     values = re.findall(r"^\s*GPU Utili[sz]ation\s*:\s*(\d+(?:\.\d+)?)\s*%\s*$",
@@ -136,45 +148,30 @@ class PiStatus:
       return None
     value = _privileged_gpu_read()
     if value is None:
-      self._gpu_retry_at = now + GPU_PERMISSION_RETRY_SECONDS
+      self._gpu_retry_at = now + SENSOR.gpu_permission_retry_s
       LOG.warning("GPU load read unavailable; retrying in %ds. Pi Update installs the scoped GPU reader permission.",
-                  GPU_PERMISSION_RETRY_SECONDS)
+                  SENSOR.gpu_permission_retry_s)
     return value
 
   def sample(self):
-    cpu = None
     now = self.clock()
-    if self.sampled_at is not None and now - self.sampled_at > 3.0:
+    if self.sampled_at is not None and now - self.sampled_at > SENSOR.cpu_sample_gap_s:
       self.previous_cpu = None
     self.sampled_at = now
-    try:
-      fields = (self.proc / "stat").read_text(encoding="ascii").splitlines()[0].split()
-      if fields[0] != "cpu" or len(fields) < 5:
-        raise ValueError("Invalid CPU counters")
-      # guest/guest_nice are already included in user/nice. iowait is idle.
-      values = [int(value) for value in fields[1:9]]
-      total, idle = sum(values), values[3] + (values[4] if len(values) > 4 else 0)
-      if self.previous_cpu is not None:
-        delta, idle_delta = total - self.previous_cpu[0], idle - self.previous_cpu[1]
-        if delta > 0 and 0 <= idle_delta <= delta:
-          cpu = 100.0 * (delta - idle_delta) / delta
-      self.previous_cpu = total, idle
-    except (OSError, UnicodeError, ValueError, IndexError):
-      self.previous_cpu = None
+    current = read_cpu_times(self.proc, include_cores=False).get("cpu")
+    cpu = cpu_percent(current, self.previous_cpu)
+    self.previous_cpu = current
 
     temperatures, gpu_temperatures = [], []
-    for zone in (self.sysfs / "class/thermal").glob("thermal_zone*"):
+    for zone in islice((self.sysfs / "class/thermal").glob("thermal_zone*"), SENSOR.max_entries):
       temperature = _integer(zone / "temp")
       if temperature is None or not -40000 <= temperature <= 150000:
         continue
-      try:
-        kind = (zone / "type").read_text(encoding="ascii").lower()
-        if "gpu" in kind:
-          gpu_temperatures.append(temperature / 1000)
-        elif "cpu" in kind or "soc" in kind:
-          temperatures.append(temperature / 1000)
-      except (OSError, UnicodeError):
-        pass
+      kind = (_read_sensor(zone / "type") or "").lower()
+      if "gpu" in kind:
+        gpu_temperatures.append(temperature / 1000)
+      elif "cpu" in kind or "soc" in kind:
+        temperatures.append(temperature / 1000)
 
     pwm, rpm = _pwm_fan_status(self.sysfs)
     return {"cpu": cpu, "temperature": max(temperatures, default=None), "gpu": _gpu_usage(self.sysfs, self._privileged_gpu_status),
@@ -189,21 +186,21 @@ class ActionHTTPError(RuntimeError):
 
 def request_action(host, payload=None):
   host = str(ipaddress.IPv4Address(host))
-  connection = http.client.HTTPConnection(host, DASHBOARD_PORT, timeout=1.0)
+  connection = http.client.HTTPConnection(host, DASHBOARD.port, timeout=1.0)
   try:
     body = None if payload is None else json.dumps(payload).encode("ascii")
-    connection.request("GET" if body is None else "POST", ACTION_PATH, body=body,
+    connection.request("GET" if body is None else "POST", DASHBOARD.action_path, body=body,
                        headers={"Content-Type": "application/json", "Connection": "close"})
     response = connection.getresponse()
     if response.status not in (200, 202):
       raise ActionHTTPError(response.status)
-    data = response.read(4097)
-    if len(data) > 4096:
+    data = response.read(DASHBOARD.max_response_bytes + 1)
+    if len(data) > DASHBOARD.max_response_bytes:
       raise ValueError("Oversized C4 action response")
     result = json.loads(data)
     if not isinstance(result, dict) or result.get("state") not in ("idle", "running", "succeeded", "warning", "failed"):
       raise ValueError("Invalid C4 action response")
-    if result["state"] != "idle" and (result.get("action") not in ("pi_update", "upload_logs", "commit_check", "git_pull", *PARK_UPLOAD_ACTIONS)
+    if result["state"] != "idle" and (result.get("action") not in ("pi_update", "upload_logs", "commit_check", "git_pull", *DASHBOARD.park_upload_actions)
                                        or not isinstance(result.get("request_id"), str)):
       raise ValueError("Invalid C4 action identity")
     if payload is not None and (result.get("request_id") != payload["request_id"] or result.get("action") != payload["action"]):
@@ -238,7 +235,7 @@ class TouchWorker:
 
   def exchange(self, host, action=None, *, park_allowed=False, check_updates=True):
     """One serialized worker call; no pygame objects cross this boundary."""
-    if action not in (None, "pi_update", "git_pull", *PARK_UPLOAD_ACTIONS):
+    if action not in (None, "pi_update", "git_pull", *DASHBOARD.park_upload_actions):
       raise ValueError("Unsupported touch action")
     stats = self.sampler.sample()
     version = self.versions.sample()
@@ -246,11 +243,11 @@ class TouchWorker:
       self.host, self.pending, self.job = host, None, None
       self._next_check = 0.0
     if not park_allowed:
-      if self.pending is not None and self.pending["action"] in PARK_UPLOAD_ACTIONS:
+      if self.pending is not None and self.pending["action"] in DASHBOARD.park_upload_actions:
         # A reply may have been lost. Poll the server without repeating the
         # POST after P is no longer confirmed.
         self.pending = None
-      if action in PARK_UPLOAD_ACTIONS:
+      if action in DASHBOARD.park_upload_actions:
         return stats, self._version_status({"action": action, "state": "failed", "reason": "park_required"}, version)
     if action is not None:
       self.pending = {"action": action, "request_id": uuid.uuid4().hex}
@@ -278,7 +275,7 @@ class TouchWorker:
     except ActionHTTPError as error:
       if self.pending is not None:
         reason = {403: "not_connected", 404: "update_c4", 409: "busy"}.get(error.status, "connection")
-        if error.status == 400 and self.pending["action"] == "upload_segments":
+        if error.status == 400 and self.pending["action"] in DASHBOARD.park_upload_actions:
           reason = "update_c4"
         self.job = {**self.pending, "state": "failed",
                     "reason": reason}
@@ -319,12 +316,12 @@ def install_gpu_access(account=None, directory=Path("/etc/sudoers.d"), run=subpr
   if os.name == "posix" and (info.st_uid != 0 or info.st_mode & 0o022):
     raise PermissionError("GPU reader sudoers directory must be root-owned and protected")
   target = directory / "cluster-gpu-status"
-  if target.is_symlink() or target.exists() and not target.is_file():
+  if target.is_symlink() or (target.exists() and not target.is_file()):
     raise OSError("GPU reader rule path is unsafe")
-  if target.exists() and not target.read_text(encoding="ascii").startswith(GPU_RULE_MARKER):
+  if target.exists() and not target.read_text(encoding="ascii").startswith(SENSOR.gpu_rule_marker):
     raise OSError("GPU reader rule is not managed by cluster; keeping the existing file")
-  rule = (GPU_RULE_MARKER + f"{account} ALL=(root) NOPASSWD: "
-          + "/usr/bin/head -c 4097 -- /sys/kernel/debug/pvr/status\n")
+  rule = (SENSOR.gpu_rule_marker + f"{account} ALL=(root) NOPASSWD: "
+          + f"/usr/bin/head -c {SENSOR.max_bytes + 1} -- /sys/kernel/debug/pvr/status\n")
   temporary = None
   try:
     # Dotted files are ignored by sudo's includedir. Validate before publishing

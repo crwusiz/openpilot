@@ -7,6 +7,7 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
   exit 0
 fi
 require_root
+require_pi_python
 card=${SDL_KMSDRM_DEVICE_INDEX:-}
 if [[ -z "$card" ]]; then
   card=$(hdmi_card_index) || fail 'No connected HDMI connector found; run scripts/diagnose.sh.'

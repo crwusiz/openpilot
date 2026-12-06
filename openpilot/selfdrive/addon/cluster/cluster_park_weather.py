@@ -3,13 +3,26 @@ import math
 import threading
 import time
 from http.client import HTTPException
+from types import SimpleNamespace
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 
-WEATHER_REFRESH_S = 600.0
-WEATHER_RETRY_S = 120.0
-WEATHER_MAX_AGE_S = 3600.0
+WEATHER = SimpleNamespace(
+  refresh_s=600.0,
+  retry_s=120.0,
+  max_age_s=3600.0,
+  request_timeout_s=5.0,
+  max_response_bytes=64 * 1024,
+  coordinate_decimals=2,
+  nearby_degrees=0.05,
+  min_temperature_c=-100,
+  max_temperature_c=100,
+  max_weather_code=99,
+  forecast_url='https://api.open-meteo.com/v1/forecast',
+  air_quality_url='https://air-quality-api.open-meteo.com/v1/air-quality',
+  dust_thresholds=(('pm10', (30, 80, 150)), ('pm2_5', (15, 35, 75))),
+)
 
 
 def _number(value):
@@ -24,7 +37,7 @@ def weather_position(gps):
   if latitude is None or longitude is None or not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
     return None
   # Weather needs an approximate location, so keep and send only two decimal places.
-  return round(latitude, 2), round(longitude, 2)
+  return round(latitude, WEATHER.coordinate_decimals), round(longitude, WEATHER.coordinate_decimals)
 
 
 def _section(response, key):
@@ -34,7 +47,7 @@ def _section(response, key):
 
 def _temperature(value):
   value = _number(value)
-  return value if value is not None and -100 <= value <= 100 else None
+  return value if value is not None and WEATHER.min_temperature_c <= value <= WEATHER.max_temperature_c else None
 
 
 def _daily_temperature(data, key):
@@ -48,13 +61,13 @@ def weather_from_response(forecast, air):
   code = current.get('weather_code')
   air_now = _section(air, 'current')
   grades = []
-  for pollutant, thresholds in (('pm10', (30, 80, 150)), ('pm2_5', (15, 35, 75))):
+  for pollutant, thresholds in WEATHER.dust_thresholds:
     value = _number(air_now.get(pollutant))
     if value is not None and value >= 0:
       grades.append(sum(value > threshold for threshold in thresholds))
 
   result = {
-    'code': code if type(code) is int and 0 <= code <= 99 else None,
+    'code': code if type(code) is int and 0 <= code <= WEATHER.max_weather_code else None,
     'temperature_c': _temperature(current.get('temperature_2m')),
     'max_c': _daily_temperature(daily, 'temperature_2m_max'),
     'min_c': _daily_temperature(daily, 'temperature_2m_min'),
@@ -65,14 +78,18 @@ def weather_from_response(forecast, air):
 
 def _get_json(url):
   try:
-    with urlopen(url, timeout=5.0) as response:
-      return json.loads(response.read(65536))
-  except (HTTPException, OSError, ValueError):
+    with urlopen(url, timeout=WEATHER.request_timeout_s) as response:
+      data = response.read(WEATHER.max_response_bytes + 1)
+      if len(data) > WEATHER.max_response_bytes:
+        return None
+      result = json.loads(data)
+      return result if isinstance(result, dict) else None
+  except (HTTPException, OSError, ValueError, RecursionError):
     return None
 
 
 def _nearby(position, other):
-  return other is not None and all(abs(a - b) < 0.05 for a, b in zip(position, other, strict=True))
+  return other is not None and all(abs(a - b) < WEATHER.nearby_degrees for a, b in zip(position, other, strict=True))
 
 
 class ParkWeather:
@@ -97,9 +114,9 @@ class ParkWeather:
         except RuntimeError:
           self._in_flight = False
           self._attempt_position = position
-          self._next_fetch = now + WEATHER_RETRY_S
+          self._next_fetch = now + WEATHER.retry_s
       nearby = position is None or _nearby(position, self._sample_position)
-      return self._sample if nearby and now - self._sample_at <= WEATHER_MAX_AGE_S else None
+      return self._sample if nearby and now - self._sample_at <= WEATHER.max_age_s else None
 
   def _fetch(self, position):
     sample = None
@@ -108,13 +125,13 @@ class ParkWeather:
       if position is None:
         return
       latitude, longitude = position
-      coordinates = {'latitude': f'{latitude:.2f}', 'longitude': f'{longitude:.2f}'}
+      coordinates = {'latitude': f'{latitude:.{WEATHER.coordinate_decimals}f}', 'longitude': f'{longitude:.{WEATHER.coordinate_decimals}f}'}
       forecast_query = urlencode({**coordinates, 'timezone': 'auto', 'forecast_days': 1,
                                   'current': 'temperature_2m,weather_code',
                                   'daily': 'temperature_2m_max,temperature_2m_min'})
       air_query = urlencode({**coordinates, 'current': 'pm10,pm2_5'})
-      forecast = _get_json(f'https://api.open-meteo.com/v1/forecast?{forecast_query}')
-      air = _get_json(f'https://air-quality-api.open-meteo.com/v1/air-quality?{air_query}')
+      forecast = _get_json(f'{WEATHER.forecast_url}?{forecast_query}')
+      air = _get_json(f'{WEATHER.air_quality_url}?{air_query}')
       sample = weather_from_response(forecast, air)
     finally:
       with self._lock:
@@ -122,6 +139,6 @@ class ParkWeather:
         if sample is not None:
           self._sample, self._sample_at, self._sample_position = sample, now, position
         complete = sample is not None and all(value is not None for value in sample.values())
-        self._next_fetch = now + (WEATHER_REFRESH_S if complete else WEATHER_RETRY_S)
+        self._next_fetch = now + (WEATHER.refresh_s if complete else WEATHER.retry_s)
         self._attempt_position = position
         self._in_flight = False

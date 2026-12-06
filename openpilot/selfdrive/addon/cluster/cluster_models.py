@@ -1,7 +1,9 @@
 import math
 from collections import deque
+from itertools import islice
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -13,31 +15,52 @@ from openpilot.common.params import Params
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
-from openpilot.selfdrive.addon.cluster.cluster_health_guard import DRIVING_FAULT_ALERTS, parse_comm_issue
+from openpilot.selfdrive.addon.cluster.cluster_health_guard import GUARD, parse_comm_issue
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import parse_modeld_failure
 from openpilot.selfdrive.addon.cluster.cluster_park_weather import ParkWeather, weather_position
-from openpilot.selfdrive.addon.navi_helpers import camera_limit_active, camera_limit_distance
+from openpilot.selfdrive.addon.cluster.cluster_render_support import CALIBRATION
+from openpilot.selfdrive.addon.navi_helpers import ROAD_EVENT, camera_limit_active, camera_limit_distance
 from openpilot.selfdrive.hud_render_support import is_cruise_speed_set, select_vehicle_speed
 
 GearShifter = structs.CarState.GearShifter
-CAR_STATE_FRESH_S = 0.5
-HEALTH_AGE_SERVICES = {
-  'modelV2': 'model_age_ms',
-  'deviceMotion': 'device_motion_age_ms',
-  'carState': 'car_state_age_ms',
-  'selfdriveState': 'selfdrive_state_age_ms',
-  'managerState': 'manager_age_ms',
-}
-RENDER_SERVICES = frozenset({
-  'carState', 'selfdriveState', 'carParams', 'carControl', 'deviceState',
-  'narrowRoadCameraState', 'extrinsicsCalibration', 'gpsLocationExternal',
-  'naviData', 'longitudinalPlan', 'modelV2', 'radarState',
-})
-PANDA_CAN_COUNTER_FIELDS = (
-  ('rx', 'totalRxCnt'), ('fwd_attempts', 'totalFwdCnt'), ('tx_fifo', 'totalTxCnt'),
-  ('tx_lost', 'totalTxLostCnt'), ('errors', 'totalErrorCnt'), ('core_resets', 'canCoreResetCnt'),
+INPUT = SimpleNamespace(
+  services=(
+    'modelV2', 'carState', 'selfdriveState', 'controlsState', 'carControl', 'carParams', 'deviceState',
+    'gpsLocationExternal', 'gpsLocation', 'naviData', 'naviTbt', 'longitudinalPlan', 'extrinsicsCalibration',
+    'narrowRoadCameraState', 'radarState', 'deviceMotion', 'managerState', 'errorLogMessage', 'pandaStates',
+  ),
+  render_services=frozenset({
+    'carState', 'selfdriveState', 'carParams', 'carControl', 'deviceState',
+    'narrowRoadCameraState', 'extrinsicsCalibration', 'gpsLocationExternal',
+    'naviData', 'longitudinalPlan', 'modelV2', 'radarState',
+  }),
+  poll_interval_s=0.01,
+  shutdown_timeout_s=1.0,
+  car_state_fresh_s=0.5,
 )
-PANDA_TX_DIAG_INTERVAL_S = 1.0
+
+MODEL = SimpleNamespace(
+  lane_count=4,
+  lead_probability=0.5,
+  max_distance_bars=4,
+)
+
+DIAGNOSTICS = SimpleNamespace(
+  age_services={
+    'modelV2': 'model_age_ms', 'deviceMotion': 'device_motion_age_ms', 'carState': 'car_state_age_ms',
+    'selfdriveState': 'selfdrive_state_age_ms', 'managerState': 'manager_age_ms',
+  },
+  event_capacity=16,
+  max_alert_chars=160,
+  model_lag_threshold_pct=2,
+  manager_processes=frozenset({'modeld', 'locationd', 'selfdrived', 'controlsd', 'camerad', 'stream_encoderd', 'plannerd', 'radard'}),
+  pid_processes=('modeld', 'locationd', 'selfdrived'),
+  panda_tx_interval_s=1.0,
+  can_counter_fields=(
+    ('rx', 'totalRxCnt'), ('fwd_attempts', 'totalFwdCnt'), ('tx_fifo', 'totalTxCnt'),
+    ('tx_lost', 'totalTxLostCnt'), ('errors', 'totalErrorCnt'), ('core_resets', 'canCoreResetCnt'),
+  ),
+)
 
 
 def _enum_value(value):
@@ -83,14 +106,7 @@ class ClusterModels:
   def __init__(self, defer_render_updates=False):
     cloudlog.info("Initializing ClusterModels ...")
 
-    self.sm = messaging.SubMaster([
-      'modelV2', 'carState', 'selfdriveState', 'controlsState', 'carControl',
-      'carParams', 'deviceState', 'gpsLocationExternal', 'gpsLocation', 'naviData',
-      'naviTbt',
-      'longitudinalPlan', 'vehicleParameters', 'extrinsicsCalibration',
-      'narrowRoadCameraState', 'radarState', 'deviceMotion',
-      'managerState', 'errorLogMessage', 'pandaStates',
-    ])
+    self.sm = messaging.SubMaster(list(INPUT.services))
 
     self.v_ego = 0.0  # m/s 단위 속도
     self.v_ego_cluster_seen = False
@@ -155,15 +171,15 @@ class ClusterModels:
     self._defer_render_updates = defer_render_updates
     self._pending_render_services = set()
     self._health_data = _initial_health_data()
-    self._health_received_at = dict.fromkeys(HEALTH_AGE_SERVICES)
-    self._diagnostic_events = deque(maxlen=16)
+    self._health_received_at = dict.fromkeys(DIAGNOSTICS.age_services)
+    self._diagnostic_events = deque(maxlen=DIAGNOSTICS.event_capacity)
     self._manager_snapshot = None
     self._panda_tx_latest = self._panda_tx_start = None
     self._panda_tx_reported_at = -math.inf
     self.conv = UnitConverter()
 
     try:
-      personality = min(max(int(Params().get("LongitudinalPersonality") or 0), 0), 3)
+      personality = min(max(int(Params().get("LongitudinalPersonality") or 0), 0), MODEL.max_distance_bars - 1)
       self.distance_level = personality + 1
     except (TypeError, ValueError):
       self.distance_level = 1
@@ -184,7 +200,7 @@ class ClusterModels:
     self.road_edges = []
     self.road_edge_stds = []
     self.leads = []
-    self.camera_height = 1.22
+    self.camera_height = CALIBRATION.default_camera_height_m
     self.camera_intrinsics = None
     self.view_from_calib = view_frame_from_device_frame.copy()
     self.device_type = "unknown"
@@ -198,7 +214,7 @@ class ClusterModels:
     self.sm.update(0)
     self._update_health_data()
     self._update_park_data()
-    updated = {service for service in RENDER_SERVICES if self.sm.updated[service]}
+    updated = {service for service in INPUT.render_services if self.sm.updated[service]}
     if self._defer_render_updates:
       # Keep polling/diagnostics at the input rate, but derive display state
       # only when requested. Each service has one latest SubMaster message;
@@ -262,7 +278,7 @@ class ClusterModels:
     if self._trip_sample is not None:
       previous_at, previous_speed = self._trip_sample
       dt = sample_at - previous_at
-      if 0 < dt <= CAR_STATE_FRESH_S:
+      if 0 < dt <= INPUT.car_state_fresh_s:
         self._trip_distance_m += (previous_speed + abs(speed)) * 0.5 * dt
         self._trip_duration_s += dt
     self._trip_sample = None if self._parked else (sample_at, abs(speed))
@@ -365,7 +381,7 @@ class ClusterModels:
       self.section_left_dist = getattr(navi_data, 'sectionLeftDist', 0.0)
       in_camera_zone = self.cam_limit_active
       in_section_zone = self.section_limit_speed > 0 and self.section_left_dist > 0
-      self._navi_speed_bump = self.cam_type == 22 and in_camera_zone
+      self._navi_speed_bump = self.cam_type == ROAD_EVENT.speed_bump and in_camera_zone
       self._navi_speed_camera = (in_camera_zone or in_section_zone) and not self._navi_speed_bump
       self._update_navi_school_zone(navi_data)
       self._refresh_stock_road_events()
@@ -378,10 +394,10 @@ class ClusterModels:
     if 'modelV2' in updated:
       model = self.sm['modelV2']
 
-      if len(model.position.x) > 0:
-        self.path_x = list(model.position.x)
-        self.path_y = list(model.position.y)
-        self.path_z = list(model.position.z)
+      position = model.position
+      x, y, z = position.x, position.y, position.z
+      if 0 < len(x) == len(y) == len(z):
+        self.path_x, self.path_y, self.path_z = list(x), list(y), list(z)
         self.model_frame_id = getattr(model, 'frameId', None)
         velocity_x = list(getattr(getattr(model, 'velocity', None), 'x', ()))
         self.velocity_x = velocity_x if len(velocity_x) == len(self.path_x) and all(map(math.isfinite, velocity_x)) else []
@@ -391,16 +407,17 @@ class ClusterModels:
       else:
         self.model_valid = False
 
-      if len(model.laneLines) == 4:
+      if len(model.laneLines) == MODEL.lane_count:
         self.lane_lines = [
           (list(line.x), list(line.y), list(line.z)) for line in model.laneLines
         ]
         self.lane_line_probs = list(model.laneLineProbs)
-        self.left_lane_x = list(model.laneLines[1].x)
-        self.left_lane_y = list(model.laneLines[1].y)
-
-        self.right_lane_x = list(model.laneLines[2].x)
-        self.right_lane_y = list(model.laneLines[2].y)
+        self.left_lane_x, self.left_lane_y, _ = self.lane_lines[1]
+        self.right_lane_x, self.right_lane_y, _ = self.lane_lines[2]
+      elif self.lane_lines:
+        self.lane_lines, self.lane_line_probs = [], []
+        self.left_lane_x, self.left_lane_y = [], []
+        self.right_lane_x, self.right_lane_y = [], []
 
       self.road_edges = [
         (list(edge.x), list(edge.y), list(edge.z)) for edge in model.roadEdges
@@ -416,10 +433,10 @@ class ClusterModels:
     # Preserve valid bars even if a later message has zero bars. Process each
     # input cycle's personality first, then its valid HUD override, as before.
     if 'selfdriveState' in updated:
-      self.distance_level = min(max(_enum_value(self.sm['selfdriveState'].personality) + 1, 1), 4)
+      self.distance_level = min(max(_enum_value(self.sm['selfdriveState'].personality) + 1, 1), MODEL.max_distance_bars)
     if 'carControl' in updated:
       distance_bars = int(self.sm['carControl'].hudControl.leadDistanceBars)
-      if 1 <= distance_bars <= 4:
+      if 1 <= distance_bars <= MODEL.max_distance_bars:
         self.distance_level = distance_bars
 
   def _update_calibration(self, calib):
@@ -436,7 +453,7 @@ class ClusterModels:
     # cannot miss a short locationd error followed by a healthy message.
     health = self._health_data
     received_at = time.monotonic()
-    for service in HEALTH_AGE_SERVICES:
+    for service in DIAGNOSTICS.age_services:
       if self.sm.updated.get(service, False):
         self._health_received_at[service] = received_at
     if self.sm.updated.get('carState', False):
@@ -445,13 +462,13 @@ class ClusterModels:
     if self.sm.updated.get('selfdriveState', False):
       state = self.sm['selfdriveState']
       alert = str(getattr(state, 'alertType', ''))
-      fault = alert if alert.split('/', 1)[0] in DRIVING_FAULT_ALERTS else ''
+      fault = alert if alert.split('/', 1)[0] in GUARD.fault_alerts else ''
       if fault != health['drive_fault_alert']:
         health['drive_fault_alert'] = fault
         self._diagnostic_events.append({
           'event': 'drivingAlert', 'alert_type': fault, 'mono': received_at,
-          'text1': str(getattr(state, 'alertText1', ''))[:160],
-          'text2': str(getattr(state, 'alertText2', ''))[:160],
+          'text1': str(getattr(state, 'alertText1', ''))[:DIAGNOSTICS.max_alert_chars],
+          'text2': str(getattr(state, 'alertText2', ''))[:DIAGNOSTICS.max_alert_chars],
         })
 
     if self.sm.updated.get('errorLogMessage', False):
@@ -471,9 +488,9 @@ class ClusterModels:
       selected = []
       for process in self.sm['managerState'].processes:
         name = str(process.name)
-        if name in ('modeld', 'locationd', 'selfdrived', 'controlsd', 'camerad', 'stream_encoderd', 'plannerd', 'radard'):
+        if name in DIAGNOSTICS.manager_processes:
           selected.append((name, int(process.pid), bool(process.running), bool(process.shouldBeRunning), int(process.exitCode)))
-          if name in ('modeld', 'locationd', 'selfdrived'):
+          if name in DIAGNOSTICS.pid_processes:
             health[name + '_pid'] = int(process.pid)
       snapshot = tuple(sorted(selected))
       if snapshot != self._manager_snapshot:
@@ -490,7 +507,7 @@ class ClusterModels:
       if dropped is not None:
         previous_peak = health["model_drop_peak_perc"]
         health["model_drop_peak_perc"] = max(previous_peak, dropped) if previous_peak is not None else dropped
-        if dropped > 2:
+        if dropped > DIAGNOSTICS.model_lag_threshold_pct:
           health["model_lagging_update_total"] += 1
 
     if self.sm.updated.get('deviceMotion', False):
@@ -532,7 +549,7 @@ class ClusterModels:
       'identity': (_enum_value(panda.pandaType), _enum_value(panda.harnessStatus)),
       'uptime': int(panda.uptime),
       'overflow': int(panda.txBufferOverflow),
-      'controllers': [{name: int(getattr(controller, field)) for name, field in PANDA_CAN_COUNTER_FIELDS}
+      'controllers': [{name: int(getattr(controller, field)) for name, field in DIAGNOSTICS.can_counter_fields}
                       for controller in can_states],
     }
     previous, self._panda_tx_latest = self._panda_tx_latest, current
@@ -546,7 +563,7 @@ class ClusterModels:
     if current['overflow'] > previous['overflow'] and self._panda_tx_start is None:
       self._panda_tx_start = previous
     start = self._panda_tx_start
-    if start is None or now - self._panda_tx_reported_at < PANDA_TX_DIAG_INTERVAL_S:
+    if start is None or now - self._panda_tx_reported_at < DIAGNOSTICS.panda_tx_interval_s:
       return
 
     # Panda publishes counts per FDCAN controller. Orientation can swap bus
@@ -573,7 +590,7 @@ class ClusterModels:
       # Local receive age remains unknown until the service updates. Reading a
       # stale snapshot must not refresh its age or imply the source is healthy.
       now = time.monotonic()
-      for service, label in HEALTH_AGE_SERVICES.items():
+      for service, label in DIAGNOSTICS.age_services.items():
         received_at = self._health_received_at[service]
         snapshot[label] = max(0.0, (now - received_at) * 1000) if received_at is not None else None
       self._health_data["model_drop_peak_perc"] = self._health_data["model_drop_perc"]
@@ -585,16 +602,20 @@ class ClusterModels:
     plan = self.sm['longitudinalPlan']
     model = self.sm['modelV2']
     if plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e and len(model.leadsV3) > 1:
-      self.leads = [
-        {
-          "present": bool(lead.prob > 0.5),
-          "d_rel": float(lead.x[0]),
-          "d_camera": float(lead.x[0]),
+      leads = []
+      for lead in islice(model.leadsV3, 2):
+        if not len(lead.x) or not len(lead.y) or not len(lead.v):
+          leads.append({"present": False})
+          continue
+        distance = float(lead.x[0])
+        leads.append({
+          "present": bool(lead.prob > MODEL.lead_probability),
+          "d_rel": distance,
+          "d_camera": distance,
           "y_rel": float(-lead.y[0]),
           "v_rel": float(lead.v[0] - self.sm['carState'].vEgo),
-        }
-        for lead in list(model.leadsV3)[:2]
-      ]
+        })
+      self.leads = leads
     else:
       radar_state = self.sm['radarState']
       self.leads = [
@@ -624,9 +645,9 @@ class ClusterModels:
       return
 
     cam_type = int(getattr(navi_data, 'camType', 0) or 0)
-    if cam_type == 20:
+    if cam_type == ROAD_EVENT.school_zone_start:
       self._navi_school_zone = True
-    elif cam_type == 21:
+    elif cam_type == ROAD_EVENT.school_zone_end:
       self._navi_school_zone = False
 
     current_road_name = str(getattr(navi_data, 'currentRoadName', '') or '')
@@ -635,7 +656,7 @@ class ClusterModels:
         self._navi_last_road_name and current_road_name and
         current_road_name != self._navi_last_road_name
       )
-      new_camera_event = cam_type not in (20, 21) and camera_limit_active(navi_data)
+      new_camera_event = cam_type not in (ROAD_EVENT.school_zone_start, ROAD_EVENT.school_zone_end) and camera_limit_active(navi_data)
       if road_changed or new_camera_event:
         self._navi_school_zone = False
 
@@ -668,12 +689,12 @@ class ClusterModels:
           self._update_once()
       except Exception as e:
         cloudlog.error(f"ClusterModels update error: {e}")
-      time.sleep(0.01)
+      time.sleep(INPUT.poll_interval_s)
 
   def close(self):
     self._running = False
     if self._thread is not None:
-      self._thread.join(timeout=1.0)
+      self._thread.join(timeout=INPUT.shutdown_timeout_s)
 
   def is_valid(self):
     with self._state_lock:
@@ -693,7 +714,7 @@ class ClusterModels:
 
   def _get_hud_data_unlocked(self):
     car_state_age = time.monotonic() - self.sm.logMonoTime['carState'] / 1e9
-    parked = self._parked and self.sm.alive['carState'] and 0 <= car_state_age <= CAR_STATE_FRESH_S
+    parked = self._parked and self.sm.alive['carState'] and 0 <= car_state_age <= INPUT.car_state_fresh_s
     plan = self.sm['longitudinalPlan'] if self.sm.alive['longitudinalPlan'] and self.sm.valid['longitudinalPlan'] else None
     lead_present = bool(getattr(plan, 'hasLead', False))
     lead_e2e = lead_present and plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e

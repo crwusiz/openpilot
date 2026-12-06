@@ -11,37 +11,45 @@ import signal
 import socket
 import threading
 import time
+from types import SimpleNamespace
 
 from openpilot.common.cluster_connection import publish_cluster_connection
+from openpilot.selfdrive.addon.cluster.cluster_config import IMAGE, selected_transport
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog, record_shutdown_stage
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics
-from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import (
-  ClusterBitrateController, MIN_BITRATE, SAMPLE_INTERVAL, VIDEO_TCP_PRESSURE_SECONDS,
-)
+from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRATE, ClusterBitrateController
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  ANSWER, CONTROL_HEADER, ERROR, FEEDBACK, HELLO, OFFER, PARK_WEATHER_FIELDS, PATH_KEYS, PREPARE,
+  CONTROL, KIND, SCENE,
   decode_payload, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
-STATE_DRAIN_WARN_S = VIDEO_TCP_PRESSURE_SECONDS
-STATE_DRAIN_TIMEOUT_S = 5.0
-STATE_SEND_BUFFER_BYTES = 16 * 1024
-STATE_INVALID_LOG_INTERVAL_S = 5.0
-STATE_CONGESTION_HZ = 10
-STATE_CONGESTION_HOLD_S = 4.0
-KEYFRAME_REQUEST_INTERVAL = 1.0
-# Pi requests video_stale recovery after 350ms without a decoded picture.
-RECEIVER_STALL_MIN_MS = 350
-RECEIVER_STALL_MAX_MS = 2000
-RECEIVER_STALL_FEEDBACK_TTL_S = 0.75
-# Two camera periods at 20 Hz. An older source or RTP packet leaves the
-# decoder warning ambiguous when deciding whether to lower the shared bitrate.
-DECODER_ERROR_MEDIA_MAX_AGE_MS = 100
-INITIAL_OFFER_TIMEOUT_S = 30.0
-SCENE_PREPARATION_TIMEOUT_S = 90.0
+STATE = SimpleNamespace(
+  drain_warn_s=BITRATE.video_tcp_pressure_s,
+  drain_timeout_s=5.0,
+  send_buffer_bytes=16 * 1024,
+  invalid_log_interval_s=5.0,
+  congestion_hz=10,
+  congestion_hold_s=4.0,
+)
+
+VIDEO = SimpleNamespace(
+  keyframe_request_interval_s=1.0,
+  # Pi requests video_stale recovery after 350ms without a decoded picture.
+  receiver_stall_min_ms=350,
+  receiver_stall_max_ms=2000,
+  receiver_stall_feedback_ttl_s=0.75,
+  # Two camera periods at 20 Hz. An older source or RTP packet leaves the
+  # decoder warning ambiguous when deciding whether to lower the shared bitrate.
+  decoder_error_media_max_age_ms=100,
+)
+
+SESSION = SimpleNamespace(
+  initial_offer_timeout_s=30.0,
+  scene_preparation_timeout_s=90.0,
+)
 
 
 def configure_state_transport(writer):
@@ -51,7 +59,7 @@ def configure_state_transport(writer):
   sock = writer.get_extra_info("socket")
   if sock is not None:
     try:
-      sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, STATE_SEND_BUFFER_BYTES)
+      sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, STATE.send_buffer_bytes)
     except OSError as error:
       flog(f"[CLUSTER_H264_STATE_WARN] Cannot bound TCP send buffer: {error}")
 
@@ -61,15 +69,15 @@ async def drain_state(writer, *, on_backpressure=None):
   started = time.monotonic()
   pending = asyncio.create_task(writer.drain())
   try:
-    done, _ = await asyncio.wait({pending}, timeout=STATE_DRAIN_WARN_S)
+    done, _ = await asyncio.wait({pending}, timeout=STATE.drain_warn_s)
     if not done:
       if on_backpressure is not None:
         on_backpressure(time.monotonic())
       flog(f"[CLUSTER_H264_STATE_BACKPRESSURE] action=keep_video | queued_bytes={writer.transport.get_write_buffer_size()}")
       try:
-        await asyncio.wait_for(pending, max(0.001, STATE_DRAIN_TIMEOUT_S - (time.monotonic() - started)))
+        await asyncio.wait_for(pending, max(0.001, STATE.drain_timeout_s - (time.monotonic() - started)))
       except TimeoutError as error:
-        raise TimeoutError(f"Scene TCP write stalled for {STATE_DRAIN_TIMEOUT_S:g} seconds") from error
+        raise TimeoutError(f"Scene TCP write stalled for {STATE.drain_timeout_s:g} seconds") from error
       flog(f"[CLUSTER_H264_STATE_RECOVERED] wait_ms={(time.monotonic() - started) * 1000:.1f} | next=latest_state")
     else:
       pending.result()  # Propagate an actual socket failure immediately.
@@ -124,12 +132,12 @@ def scene_snapshot(config, models, health, degraded=False):
       hud["park_utc_offset_s"] = utc_offset
     if weather is not None:
       # Older Pi receivers accept additional scalar HUD fields.
-      hud.update({f"park_weather_{key}": weather.get(key) for key in PARK_WEATHER_FIELDS})
+      hud.update({f"park_weather_{key}": weather.get(key) for key in SCENE.park_weather_fields})
   source_size = models.get_camera_source_size()
   scene = {
     "model_valid": bool(valid and not degraded and source_size is not None),
     "hud": hud, "path": {} if degraded else {
-      key: _plain(path[key], 6 if key == "calib_transform" else 3) for key in PATH_KEYS if key in path},
+      key: _plain(path[key], 6 if key == "calib_transform" else 3) for key in SCENE.path_keys if key in path},
     "source_size": source_size, "is_metric": bool(config.is_metric),
     "rotate_180": bool(config.rotate_180), "camera_contrast": float(config.camera_contrast),
     "model_age_ms": health.get("model_age_ms"),
@@ -164,7 +172,7 @@ def invalid_scene_fallback(scene):
       if key.endswith("_age_ms") and value is not None and (
           type(value) not in (int, float) or not 0 <= value <= 1e30 or not math.isfinite(value)):
         raise ValueError("Invalid source age")
-      if key == "camera_contrast" and (type(value) not in (int, float) or not 0.5 <= value <= 2.0):
+      if key == "camera_contrast" and (type(value) not in (int, float) or not IMAGE.min_contrast <= value <= IMAGE.max_contrast):
         raise ValueError("Invalid camera contrast")
       if key in ("state_created_mono_ns", "video_frame_id", "video_timestamp_eof", "state_seq") and value is not None and (
           type(value) is not int or not 0 <= value <= 1e30):
@@ -196,18 +204,18 @@ def invalid_scene_fallback(scene):
 
 async def read_control(reader, budget_s=8.0):
   async def read():
-    kind, sequence, size = unpack_control_header(await reader.readexactly(CONTROL_HEADER.size))
+    kind, sequence, size = unpack_control_header(await reader.readexactly(CONTROL.header.size))
     return kind, sequence, decode_payload(await reader.readexactly(size))
   return await asyncio.wait_for(read(), budget_s)
 
 
 async def read_initial_offer(reader):
   started = time.monotonic()
-  message = await read_control(reader, budget_s=INITIAL_OFFER_TIMEOUT_S)
-  if message[0] == PREPARE:
+  message = await read_control(reader, budget_s=SESSION.initial_offer_timeout_s)
+  if message[0] == KIND.prepare:
     if message[2] != {"phase": "scene"}:
       raise ValueError("Invalid H.264 scene preparation declaration")
-    remaining = SCENE_PREPARATION_TIMEOUT_S - (time.monotonic() - started)
+    remaining = SESSION.scene_preparation_timeout_s - (time.monotonic() - started)
     if remaining <= 0:
       raise TimeoutError("H.264 scene preparation deadline exceeded")
     flog(f"[CLUSTER_H264_PREPARE] phase=scene | remaining_s={remaining:.1f}")
@@ -216,7 +224,7 @@ async def read_initial_offer(reader):
     try:
       message = await read_control(reader, budget_s=remaining)
     except TimeoutError as error:
-      raise TimeoutError(f"Pi scene preparation exceeded {SCENE_PREPARATION_TIMEOUT_S:g} second startup deadline") from error
+      raise TimeoutError(f"Pi scene preparation exceeded {SESSION.scene_preparation_timeout_s:g} second startup deadline") from error
   return message
 
 
@@ -299,7 +307,7 @@ def create_camera_stream(offer_sdp):
         if self._stopped:
           return
       now = time.monotonic()
-      if self._keyframe_at is not None and now - self._keyframe_at < KEYFRAME_REQUEST_INTERVAL:
+      if self._keyframe_at is not None and now - self._keyframe_at < VIDEO.keyframe_request_interval_s:
         self.keyframe_coalesced += 1
         # An IDR already pending fulfills overlapping requests. A new request
         # after its acknowledgement must survive the cooldown and be retried
@@ -399,7 +407,7 @@ def create_camera_stream(offer_sdp):
             # A stale frame can also lack an IDR, but it would be rejected
             # even if it were a keyframe. Count it under staleness only.
             window["source_idr_wait_frames"] += not stale
-            if self._keyframe_at is None or now - self._keyframe_at >= KEYFRAME_REQUEST_INTERVAL:
+            if self._keyframe_at is None or now - self._keyframe_at >= VIDEO.keyframe_request_interval_s:
               self.request_keyframe()
             await asyncio.sleep(0)
             continue
@@ -411,7 +419,7 @@ def create_camera_stream(offer_sdp):
           if not base_ack_pending:
             self.params.put("LivestreamRequestKeyframe", False, block=False)
           self._keyframe_requested = False
-        if self._keyframe_deferred and now - self._keyframe_at >= KEYFRAME_REQUEST_INTERVAL:
+        if self._keyframe_deferred and now - self._keyframe_at >= VIDEO.keyframe_request_interval_s:
           # Run after the current frame's acknowledgement: an IDR captured
           # before this retry must not acknowledge the new encoder request.
           self._request_keyframe_on_loop()
@@ -474,17 +482,17 @@ class H264NetworkServer:
     record_shutdown_stage("network_close_end")
 
   def _receiver_stalled(self, now):
-    return self.receiver_stall_at is not None and 0 <= now - self.receiver_stall_at <= RECEIVER_STALL_FEEDBACK_TTL_S
+    return self.receiver_stall_at is not None and 0 <= now - self.receiver_stall_at <= VIDEO.receiver_stall_feedback_ttl_s
 
   def _state_hz(self, now):
     if self.degraded or self.screen_off:
       return 5
-    return min(self.config.fps, STATE_CONGESTION_HZ if now < self.state_congestion_until else 20)
+    return min(self.config.fps, STATE.congestion_hz if now < self.state_congestion_until else 20)
 
   def _request_bitrate_sample(self, now):
     # Notify once either the TCP drain threshold or stale Pi feedback arrives
     # second. Their overlap can end before the next regular bitrate sample.
-    if (self.state_drain_started is not None and now - self.state_drain_started >= VIDEO_TCP_PRESSURE_SECONDS
+    if (self.state_drain_started is not None and now - self.state_drain_started >= BITRATE.video_tcp_pressure_s
         and self._receiver_stalled(now)):
       self._bitrate_sample_requested.set()
 
@@ -492,7 +500,7 @@ class H264NetworkServer:
     self.bitrate.reset_connection()
     try:
       loop = asyncio.get_running_loop()
-      next_poll = loop.time() + SAMPLE_INTERVAL
+      next_poll = loop.time() + BITRATE.sample_interval_s
       while True:
         if self.bitrate.disabled:
           await asyncio.Future()  # Stay supervised until normal cancellation.
@@ -506,7 +514,7 @@ class H264NetworkServer:
         self._bitrate_sample_requested.clear()
         report = None
         if regular_sample:
-          next_poll = loop.time() + SAMPLE_INTERVAL
+          next_poll = loop.time() + BITRATE.sample_interval_s
           get_reports = getattr(stream, "get_receiver_report_stats", None)
           if callable(get_reports):
             report = get_reports().get("road")
@@ -516,7 +524,7 @@ class H264NetworkServer:
         receiver_stalled = self._receiver_stalled(now)
         queued_bytes = writer.transport.get_write_buffer_size()
         shared_pressure = (receiver_stalled and queued_bytes > 0 and drain_age is not None
-                           and drain_age >= VIDEO_TCP_PRESSURE_SECONDS)
+                           and drain_age >= BITRATE.video_tcp_pressure_s)
         if not regular_sample and not shared_pressure:
           continue
         get_send_pressure = getattr(stream, "get_send_pressure_age", None)
@@ -527,9 +535,9 @@ class H264NetworkServer:
         # At the video bitrate floor, scene traffic still competes with RTP.
         # Slow only snapshot production when both paths show pressure.
         if (shared_pressure and not self.degraded and not self.screen_off and not self.bitrate.disabled
-            and self.bitrate.current <= min(MIN_BITRATE, self.bitrate.ceiling)):
+            and self.bitrate.current <= min(BITRATE.minimum_bps, self.bitrate.ceiling)):
           already_limited = now < self.state_congestion_until
-          self.state_congestion_until = now + STATE_CONGESTION_HOLD_S
+          self.state_congestion_until = now + STATE.congestion_hold_s
           if not already_limited:
             flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason=receiver_tcp_at_bitrate_floor")
         self.receiver_stall_pending = False
@@ -547,13 +555,13 @@ class H264NetworkServer:
     last_keyframe_request = None
     while True:
       kind, _sequence, payload = await read_control(reader)
-      if kind != FEEDBACK:
+      if kind != KIND.feedback:
         raise ValueError("Expected H.264 receiver feedback")
       self.screen_off = payload.get("screen_off") is True
       video_age_ms = payload.get("video_age_ms")
       decoded_fps = payload.get("decoded_fps")
       if self.screen_off or (type(decoded_fps) in (int, float) and 0 < decoded_fps <= 1e9
-                             and type(video_age_ms) in (int, float) and 0 <= video_age_ms < RECEIVER_STALL_MIN_MS):
+                             and type(video_age_ms) in (int, float) and 0 <= video_age_ms < VIDEO.receiver_stall_min_ms):
         self.receiver_stall_at = None
       # Transport negotiation alone does not confirm the Pi is showing its HUD.
       # Recovery requests can arrive between regular display reports.
@@ -570,7 +578,7 @@ class H264NetworkServer:
         # A fast good report clears active pressure, but recovery must still
         # account for the stall even if both reports arrived between samples.
         if (not self.screen_off and recovery_reason == "video_stale"
-            and type(video_age_ms) in (int, float) and RECEIVER_STALL_MIN_MS <= video_age_ms <= RECEIVER_STALL_MAX_MS):
+            and type(video_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= video_age_ms <= VIDEO.receiver_stall_max_ms):
           self.receiver_stall_at = now
           self.receiver_stall_pending = True
           self._request_bitrate_sample(now)
@@ -596,8 +604,8 @@ class H264NetworkServer:
           fields.append(f"video_track_age_ms={track_age_ms:.2f}")
           rtp_age_ms = payload.get("latest_rtp_age_ms")
           if (recovery_reason == "decoder_error" and payload.get("screen_off") is False
-              and track_age_ms <= DECODER_ERROR_MEDIA_MAX_AGE_MS
-              and type(rtp_age_ms) in (int, float) and 0 <= rtp_age_ms <= DECODER_ERROR_MEDIA_MAX_AGE_MS):
+              and track_age_ms <= VIDEO.decoder_error_media_max_age_ms
+              and type(rtp_age_ms) in (int, float) and 0 <= rtp_age_ms <= VIDEO.decoder_error_media_max_age_ms):
             self.bitrate.note_decoder_error(now, payload.get("decoder_errors"))
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
@@ -637,7 +645,7 @@ class H264NetworkServer:
         packet = pack_scene(fallback, sequence, compression=compression)
         invalid_total += 1
         invalid_streak += 1
-        if last_invalid_log is None or before - last_invalid_log >= STATE_INVALID_LOG_INTERVAL_S:
+        if last_invalid_log is None or before - last_invalid_log >= STATE.invalid_log_interval_s:
           fields = json.dumps(dropped[:8], ensure_ascii=True, separators=(",", ":"))
           flog(f"[CLUSTER_H264_STATE_INVALID] action=omit_path_keep_video | rejected={str(error)[:160]}"
                + f" | dropped={fields} | dropped_fields={len(dropped)} | total={invalid_total}")
@@ -688,10 +696,13 @@ class H264NetworkServer:
             elif value is None and name == "nack_distance_max":
               report_details += " | rtcp_nack_distance_max=none"
         params = getattr(track, "params", None)
-        bitrate = params.get("LivestreamEncoderBitrate") if params is not None else None
-        bitrate = str(bitrate) if bitrate else "encoder_default"
-        if bitrate != "encoder_default" and (not bitrate.isdigit() or len(bitrate) > 9):
-          bitrate = "unknown"
+        try:
+          value = params.get(BITRATE.param) if params is not None else None
+          bitrate = str(value) if value else "encoder_default"
+          if value and (not bitrate.isdigit() or len(bitrate) > 9):
+            bitrate = "unknown"
+        except (OSError, RuntimeError, ValueError, TypeError):
+          bitrate = "unavailable"
         flog(f"[CLUSTER_H264_PERF] codec=h264 | transport=webrtc | video_fps={(track.video_frames - last_frames) / elapsed:.2f}"
              + f" | video_payload_kbps={(track.video_bytes - last_video_bytes) * 8 / (1000 * elapsed):.1f}"
              + f" | state_fps={state_frames / elapsed:.2f} | state_target_hz={hz} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
@@ -714,7 +725,7 @@ class H264NetworkServer:
     phase = "hello"
     try:
       if not owns:
-        await write_control(writer, ERROR, {"error": "h264_cluster_busy"})
+        await write_control(writer, KIND.error, {"error": "h264_cluster_busy"})
         return
       self.active = task
       self.screen_off = False
@@ -723,7 +734,7 @@ class H264NetworkServer:
       self.peer_ip, self.status_updated = peer[0], time.monotonic()
       publish_status(peer[0])
       flog(f"[CLUSTER_NETWORK_SUCCESS] Orange Pi connected from {peer[0]}:{peer[1]}.")
-      await write_control(writer, HELLO, {"protocol": 1, "codec": "h264", "transport": "webrtc", "camera": "road",
+      await write_control(writer, KIND.hello, {"protocol": CONTROL.version, "codec": "h264", "transport": "webrtc", "camera": "road",
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
                                         "state_hz": 20, "state_compression": "zlib", "scene_prepare": True}, budget_s=2)
@@ -732,9 +743,9 @@ class H264NetworkServer:
       # sending the first offer. Keep this cold-start allowance separate
       # from live control/video watchdogs and later negotiation deadlines.
       kind, _sequence, offer = await read_initial_offer(reader)
-      if kind == ERROR:
+      if kind == KIND.error:
         raise RuntimeError(f"Pi H.264 unavailable: {offer.get('error', 'unknown')} | {str(offer.get('detail', ''))[:512]}")
-      if kind != OFFER or offer.get("type") != "offer" or not isinstance(offer.get("sdp"), str) or not offer["sdp"].startswith("v=0"):
+      if kind != KIND.offer or offer.get("type") != "offer" or not isinstance(offer.get("sdp"), str) or not offer["sdp"].startswith("v=0"):
         raise ValueError("Expected a WebRTC H.264 offer")
       compression = "zlib" if offer.get("state_compression") == "zlib" else None
       phase = "start_stream"
@@ -744,11 +755,11 @@ class H264NetworkServer:
       response = {"sdp": answer.sdp, "type": answer.type}
       if compression is not None:
         response["state_compression"] = compression
-      await write_control(writer, ANSWER, response, budget_s=2)
+      await write_control(writer, KIND.answer, response, budget_s=2)
       phase = "connect"
       await asyncio.wait_for(stream.wait_for_connection(), 15)
       flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only")
-      flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes=65536")
+      flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes={CONTROL.max_size}")
       workers = [asyncio.create_task(self._states(writer, track, stream, compression=compression), name="scene_state"),
                  asyncio.create_task(self._network_budget(writer, stream), name="network_budget"),
                  asyncio.create_task(self._feedback(reader, track), name="receiver_feedback"),
@@ -763,7 +774,7 @@ class H264NetworkServer:
     except Exception as e:
       flog(f"[CLUSTER_H264_ERROR] codec=h264 | phase={phase} | {type(e).__name__}: {e}")
       with contextlib.suppress(Exception):
-        await write_control(writer, ERROR, {"error": type(e).__name__, "detail": str(e)[:512]}, budget_s=0.25)
+        await write_control(writer, KIND.error, {"error": type(e).__name__, "detail": str(e)[:512]}, budget_s=0.25)
     finally:
       for worker in workers:
         worker.cancel()
@@ -815,7 +826,7 @@ async def serve_h264(config, models):
     while True:
       if not enforce_cluster_transport(config.params, config.display_transport):
         break
-      if config.params.get("ClusterDisplayTransport") != "network":
+      if selected_transport(config.params) != config.display_transport:
         flog("[CLUSTER_H264_RESTART] Transport changed; restarting cluster.")
         break
       if normalize_hdmi_profile(config.params.get("ClusterHdmiProfile")) != config.hdmi_profile:

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import NamedTuple
 
 try:
@@ -22,37 +23,44 @@ except ImportError:
   from network_status import get_connected_pi_ip
 
 
-COLLECTION_TIMEOUT = 25.0
-MAX_OUTPUT_BYTES = 512 * 1024
-MAX_STDERR_BYTES = 16 * 1024
-MAX_INTERRUPTED_OUTPUT_BYTES = 16 * 1024
-LOCAL_WIFI_TIMEOUT = 2.0
-MAX_LOCAL_WIFI_BYTES = 4 * 1024
-MAX_LOCAL_COMMAND_BYTES = 16 * 1024
-MAX_C4_LOG_BYTES = 32 * 1024 * 1024
-C4_LOG_CHUNK_BYTES = 64 * 1024
-C4_LOG_OVERLAP_BYTES = 256
-PEER_PATTERN = re.compile(r"\[CLUSTER_NETWORK_SUCCESS\] Orange Pi connected from ([0-9.]+):[0-9]+\.")
-NETWORK_EVIDENCE = re.compile(r"\[CLUSTER_NETWORK_|\bTransport:\s*network\b", re.IGNORECASE)
-USB_EVIDENCE = re.compile(r"\[CLUSTER_USB(?:_|\])|\bTransport:\s*usb\b", re.IGNORECASE)
-TRANSPORT_ERRORS = re.compile(
-  r"^ssh: connect to host .* port 9122: (?:Connection refused|Connection timed out|Operation timed out|"
-  + r"No route to host|Network is unreachable)|^Connection to .* port 9122 timed out$|"
-  + r"^Connection (?:closed|reset) by .* port 9122$", re.MULTILINE,
+COLLECTION = SimpleNamespace(
+  timeout_s=25.0,
+  max_output_bytes=512 * 1024,
+  max_stderr_bytes=16 * 1024,
+  max_interrupted_output_bytes=16 * 1024,
+  local_wifi_timeout_s=2.0,
+  max_local_wifi_bytes=4 * 1024,
+  max_local_command_bytes=16 * 1024,
+  max_c4_log_bytes=32 * 1024 * 1024,
+  c4_log_chunk_bytes=64 * 1024,
+  c4_log_overlap_bytes=256,
 )
-AUTH_ERRORS = re.compile(r"Permission denied|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|"
-                         + r"Too many authentication failures", re.IGNORECASE)
-REMOTE_STARTED_MARKER = "--- Pi UTC wall clock ---"
-ASKPASS_SCRIPT = """#!/bin/sh
+
+EVIDENCE = SimpleNamespace(
+  peer_pattern=re.compile(r"\[CLUSTER_NETWORK_SUCCESS\] Orange Pi connected from ([0-9.]+):[0-9]+\."),
+  network=re.compile(r"\[CLUSTER_NETWORK_|\bTransport:\s*network\b", re.IGNORECASE),
+  usb=re.compile(r"\[CLUSTER_USB(?:_|\])|\bTransport:\s*usb\b", re.IGNORECASE),
+  transport_errors=re.compile(
+    r"^ssh: connect to host .* port 9122: (?:Connection refused|Connection timed out|Operation timed out|"
+    + r"No route to host|Network is unreachable)|^Connection to .* port 9122 timed out$|"
+    + r"^Connection (?:closed|reset) by .* port 9122$", re.MULTILINE,
+  ),
+  auth_errors=re.compile(r"Permission denied|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|"
+                           + r"Too many authentication failures", re.IGNORECASE),
+)
+
+REMOTE = SimpleNamespace(
+  started_marker="--- Pi UTC wall clock ---",
+  askpass_script="""#!/bin/sh
 case ${1:-} in
   *[Pp]assword:*) printf '%s\\n' "$CLUSTER_PI_PASSWORD";;
   *) exit 1;;
 esac
-"""
-# Run before SSH's byte cap: a long drive's successful GPU-stat reads and
-# identical decoder warnings must not displace the receiver's startup snapshot.
-# This standalone program uses only Python's standard library on the Pi.
-REMOTE_JOURNAL_SCRIPT = r"""import re
+""",
+  # Run before SSH's byte cap: a long drive's successful GPU-stat reads and
+  # identical decoder warnings must not displace the receiver's startup snapshot.
+  # This standalone program uses only Python's standard library on the Pi.
+  journal_script=r"""import re
 import subprocess
 import sys
 
@@ -69,8 +77,9 @@ GPU_OPEN = re.compile(
     r'by (?:[a-z_][a-z0-9_-]*)?\(uid=[0-9]+\)$')
 GPU_CLOSE = 'pam_unix(sudo:session): session closed for user root'
 DECODER = re.compile(
-    r'^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} )?WARNING aiortc\.codecs\.h264: '
-    r"H264Decoder\(\) failed to decode, skipping package: \[Errno 1094995529\] "
+    r'^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} )?WARNING aiortc\.'
+    r'(codecs\.h264: H264Decoder\(\) failed to decode, skipping package|'
+    r'rtcrtpreceiver: RTCRtpReceiver\(video\) failed to decode H264 frame): \[Errno 1094995529\] '
     r"Invalid data found when processing input: 'avcodec_send_packet\(\)'$")
 BASE = ['journalctl', '-u', 'cluster-hdmi.service', '--utc', '--no-pager', '--output=short-iso', '--reverse']
 
@@ -136,10 +145,11 @@ def compact_journal(lines):
     for index, (line, record) in enumerate(zip(lines, records)):
         if index in omitted:
             continue
-        if record and DECODER.fullmatch(record[5]):
-            if pending and any(pending[-1][1][group] != record[group] for group in (2, 3, 4)):
+        decoder = DECODER.fullmatch(record[5]) if record else None
+        if decoder:
+            if pending and (pending[-1][2] != decoder[1] or any(pending[-1][1][group] != record[group] for group in (2, 3, 4))):
                 flush()
-            pending.append((line, record))
+            pending.append((line, record, decoder[1]))
         else:
             flush()
             output.append(line)
@@ -197,8 +207,8 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
-"""
-REMOTE_UDP_SCRIPT = r"""import os
+""",
+  udp_script=r"""import os
 from pathlib import Path
 import re
 import sys
@@ -293,8 +303,8 @@ def snapshot(pid, proc_root='/proc', readlink=os.readlink):
 
 if __name__ == '__main__':
     print('\n'.join(snapshot(sys.argv[1] if len(sys.argv) == 2 else '')))
-"""
-REMOTE_NETWORK_JOURNAL_SCRIPT = r"""from datetime import datetime, timezone
+""",
+  network_journal_script=r"""from datetime import datetime, timezone
 import json
 import os
 import re
@@ -461,8 +471,9 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
-"""
-REMOTE_SCRIPT = r"""export LC_ALL=C SYSTEMD_COLORS=0
+""",
+)
+REMOTE.script = r"""export LC_ALL=C SYSTEMD_COLORS=0
 printf '%s\n' '--- Pi UTC wall clock ---'
 date -u '+%Y-%m-%dT%H:%M:%SZ'
 printf '\n--- Pi monotonic uptime ---\n'
@@ -566,10 +577,10 @@ for field in rmem_default rmem_max; do
     cat "/proc/sys/net/core/$field"
   fi
 done
-""" + "python3 -c " + shlex.quote(REMOTE_UDP_SCRIPT) + ' "$pid"\n' \
-  + "python3 -c " + shlex.quote(REMOTE_NETWORK_JOURNAL_SCRIPT) + "\n" \
-  + "python3 -c " + shlex.quote(REMOTE_JOURNAL_SCRIPT) + "\n"
-REMOTE_COMMAND = "sh -c " + shlex.quote(REMOTE_SCRIPT)
+""" + "python3 -c " + shlex.quote(REMOTE.udp_script) + ' "$pid"\n' \
+  + "python3 -c " + shlex.quote(REMOTE.network_journal_script) + "\n" \
+  + "python3 -c " + shlex.quote(REMOTE.journal_script) + "\n"
+REMOTE.command = "sh -c " + shlex.quote(REMOTE.script)
 
 
 class SSHResult(NamedTuple):
@@ -599,23 +610,23 @@ def resolve_host(c4_log, environ=None, deadline=None):
   with Path(c4_log).open("rb") as file:
     file.seek(0, os.SEEK_END)
     position = file.tell()
-    lower_bound = max(0, position - MAX_C4_LOG_BYTES)
+    lower_bound = max(0, position - COLLECTION.max_c4_log_bytes)
     overlap = b""
     while position > lower_bound:
       if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("Orange Pi diagnostics exceeded the 25 second collection deadline")
-      start = max(lower_bound, position - C4_LOG_CHUNK_BYTES)
+        raise TimeoutError(f"Orange Pi diagnostics exceeded the {COLLECTION.timeout_s:g} second collection deadline")
+      start = max(lower_bound, position - COLLECTION.c4_log_chunk_bytes)
       file.seek(start)
       chunk = file.read(position - start)
       text = (chunk + overlap).decode("utf-8", errors="replace")
-      saw_usb |= USB_EVIDENCE.search(text) is not None
-      saw_network |= NETWORK_EVIDENCE.search(text) is not None
-      for match in reversed(list(PEER_PATTERN.finditer(text))):
+      saw_usb |= EVIDENCE.usb.search(text) is not None
+      saw_network |= EVIDENCE.network.search(text) is not None
+      for match in reversed(list(EVIDENCE.peer_pattern.finditer(text))):
         try:
           return _ipv4(match.group(1)), "last peer in C4 log"
         except ValueError:
           continue
-      overlap = chunk[:C4_LOG_OVERLAP_BYTES]
+      overlap = chunk[:COLLECTION.c4_log_overlap_bytes]
       position = start
     if position == 0 and saw_usb and not saw_network:
       raise USBOnlyLog("C4 log contains only USB transport; Orange Pi diagnostics do not apply")
@@ -639,7 +650,7 @@ class _Capture:
     return self.data.decode("utf-8", errors="replace")
 
 
-def _run_ssh(command, environ, timeout, *, stdout_limit=MAX_OUTPUT_BYTES, stderr_limit=MAX_STDERR_BYTES):
+def _run_ssh(command, environ, timeout, *, stdout_limit=COLLECTION.max_output_bytes, stderr_limit=COLLECTION.max_stderr_bytes):
   process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              env=environ, start_new_session=True)
   stdout, stderr = _Capture(stdout_limit), _Capture(stderr_limit)
@@ -666,7 +677,7 @@ def _run_ssh(command, environ, timeout, *, stdout_limit=MAX_OUTPUT_BYTES, stderr
 
 
 def _run_local(command, environ, timeout):
-  return _run_ssh(command, environ, timeout, stdout_limit=MAX_LOCAL_COMMAND_BYTES, stderr_limit=1024)
+  return _run_ssh(command, environ, timeout, stdout_limit=COLLECTION.max_local_command_bytes, stderr_limit=1024)
 
 
 def _wifi_values(text, prefix=""):
@@ -701,7 +712,7 @@ def collect_c4_wifi(host, environ, deadline, runner=None, sysfs_root=Path("/sys/
   if sys.platform != "linux":
     return "status=unsupported_platform"
   runner = runner or _run_local
-  local_deadline = min(deadline, time.monotonic() + LOCAL_WIFI_TIMEOUT)
+  local_deadline = min(deadline, time.monotonic() + COLLECTION.local_wifi_timeout_s)
   local_env = {"LC_ALL": "C", "PATH": environ.get("PATH", os.defpath)}
   rows = ["scope=collection_time; station peers are anonymous and may not be the Pi"]
 
@@ -720,11 +731,11 @@ def collect_c4_wifi(host, environ, deadline, runner=None, sysfs_root=Path("/sys/
     elif result.returncode != 0:
       rows.append("command_status=unavailable")
     else:
-      return result.stdout[:MAX_LOCAL_COMMAND_BYTES]
+      return result.stdout[:COLLECTION.max_local_command_bytes]
     return None
 
   def finish():
-    return "\n".join(rows).encode("utf-8")[:MAX_LOCAL_WIFI_BYTES].decode("utf-8", errors="ignore")
+    return "\n".join(rows).encode("utf-8")[:COLLECTION.max_local_wifi_bytes].decode("utf-8", errors="ignore")
 
   ip = shutil.which("ip", path=local_env["PATH"])
   if ip is None:
@@ -812,7 +823,7 @@ def collect_pi_log(c4_log, output, environ=None, runner=None):
   environ = dict(os.environ if environ is None else environ)
   runner = runner or _run_ssh
   started = time.monotonic()
-  deadline = started + COLLECTION_TIMEOUT
+  deadline = started + COLLECTION.timeout_s
   report = ["=== Orange Pi cluster diagnostics ===",
             "C4 collection UTC: " + datetime.now(UTC).isoformat(),
             "C4 monotonic uptime: " + f"{started:.3f}s",
@@ -847,7 +858,7 @@ def collect_pi_log(c4_log, output, environ=None, runner=None):
       raise ValueError("CLUSTER_PI_IDENTITY is not an existing key file")
     with tempfile.TemporaryDirectory(prefix="cluster-pi-log.") as directory:
       askpass = Path(directory) / "askpass"
-      askpass.write_text(ASKPASS_SCRIPT, encoding="utf-8", newline="\n")
+      askpass.write_text(REMOTE.askpass_script, encoding="utf-8", newline="\n")
       askpass.chmod(0o700)
       ssh_env = {**environ, "CLUSTER_PI_PASSWORD": password, "SSH_ASKPASS": str(askpass),
                  "SSH_ASKPASS_REQUIRE": "force", "DISPLAY": environ.get("DISPLAY") or ":0", "LC_ALL": "C"}
@@ -855,35 +866,35 @@ def collect_pi_log(c4_log, output, environ=None, runner=None):
       while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-          raise TimeoutError("Orange Pi diagnostics exceeded the 25 second collection deadline")
+          raise TimeoutError(f"Orange Pi diagnostics exceeded the {COLLECTION.timeout_s:g} second collection deadline")
         command = [ssh, "-T", "-p", str(port), "-l", user,
                    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=8",
                    "-o", "ConnectionAttempts=1", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=1",
                    "-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-o", "LogLevel=ERROR"]
         if identity:
           command += ["-i", str(Path(identity).resolve())]
-        command += [host, REMOTE_COMMAND]
+        command += [host, REMOTE.command]
         result = runner(command, ssh_env, remaining)
         report.append(f"SSH attempt: port={port} exit={result.returncode}")
         # The remote command's first stdout marker proves that authentication
         # and command startup succeeded. A later SSH exit 255 may be a brief
         # link interruption, including the empty-stderr failure seen on Nov 12.
-        remote_started |= result.stdout.lstrip("\r\n").startswith(REMOTE_STARTED_MARKER)
+        remote_started |= result.stdout.lstrip("\r\n").startswith(REMOTE.started_marker)
         if (remote_started and not retried_remote and result.returncode == 255 and not result.timed_out
-            and not AUTH_ERRORS.search(result.stderr)):
+            and not EVIDENCE.auth_errors.search(result.stderr)):
           retried_remote = True
           report.append(f"Remote diagnostics interrupted; retrying same port {port} once within collection deadline")
           if result.stdout:
             report += ["\n--- Interrupted remote diagnostics (separate attempt) ---",
-                       _interrupted_output(result.stdout, password, MAX_INTERRUPTED_OUTPUT_BYTES)]
+                       _interrupted_output(result.stdout, password, COLLECTION.max_interrupted_output_bytes)]
           if result.stderr:
             report += ["\n--- Interrupted SSH diagnostics stderr ---",
-                       _interrupted_output(result.stderr, password, MAX_STDERR_BYTES)]
+                       _interrupted_output(result.stderr, password, COLLECTION.max_stderr_bytes)]
           save_progress()
           continue
         if (port == 9122 and not remote_started and result.returncode == 255 and not result.timed_out
-            and not AUTH_ERRORS.search(result.stderr) and (transport_error := TRANSPORT_ERRORS.search(result.stderr))):
-          report.append("SSH transport error (port 9122): " + _interrupted_output(transport_error[0], password, MAX_STDERR_BYTES))
+            and not EVIDENCE.auth_errors.search(result.stderr) and (transport_error := EVIDENCE.transport_errors.search(result.stderr))):
+          report.append("SSH transport error (port 9122): " + _interrupted_output(transport_error[0], password, COLLECTION.max_stderr_bytes))
           report.append("Port 9122 unavailable; retrying port 22")
           save_progress()
           result = None
@@ -915,9 +926,9 @@ def collect_pi_log(c4_log, output, environ=None, runner=None):
   if password:
     content = content.replace(password, "<redacted>")
   encoded = content.encode("utf-8")
-  if len(encoded) > MAX_OUTPUT_BYTES:
+  if len(encoded) > COLLECTION.max_output_bytes:
     marker = b"\n[OUTPUT TRUNCATED: report exceeded its byte limit]\n"
-    content = encoded[:MAX_OUTPUT_BYTES - len(marker)].decode("utf-8", errors="ignore") + marker.decode()
+    content = encoded[:COLLECTION.max_output_bytes - len(marker)].decode("utf-8", errors="ignore") + marker.decode()
   _write_report(output, content)
   return success
 

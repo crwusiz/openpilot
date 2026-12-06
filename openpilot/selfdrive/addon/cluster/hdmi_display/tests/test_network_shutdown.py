@@ -26,12 +26,12 @@ class Models:
         print('models_closed=1', flush=True)
 
 sys.modules['openpilot.selfdrive.addon.cluster.cluster_models'] = SimpleNamespace(ClusterModels=Models)
-cluster_logging.LOG_FILE = sys.argv[1]
-cluster_logging.CRASH_LOG_FILE = str(Path(sys.argv[1]).with_name('cluster_crash.log'))
+cluster_logging.DEBUG.path = sys.argv[1]
+cluster_logging.CRASH.path = str(Path(sys.argv[1]).with_name('cluster_crash.log'))
 
 class InterruptedFile:
     def __init__(self):
-        self.handle = Path(cluster_logging.LOG_FILE).open('a', buffering=1)
+        self.handle = Path(cluster_logging.DEBUG.path).open('a', buffering=1)
         self.delivered = False
 
     def write(self, text):

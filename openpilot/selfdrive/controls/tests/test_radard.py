@@ -91,6 +91,48 @@ class TestRadarDState(unittest.TestCase):
     self.assertEqual(state.mdMonoTime, 2)
     self.assertTrue(state.radarErrors.radarFault)
 
+  def test_missing_geometry_clears_side_leads_until_recovery(self):
+    self.radar.params.get_bool.return_value = True
+    self.radar_data.points = [{'trackId': 201, 'dRel': 30.0, 'yRel': 2.0, 'vRel': 8.0}]
+    xs = [float(i) * 4 for i in range(33)]
+    left = SimpleNamespace(x=xs, y=[-1.8] * 33)
+    right = SimpleNamespace(x=xs, y=[1.8] * 33)
+    lanes = [left, left, right, right]
+    position = SimpleNamespace(x=xs, y=[0.0] * 33, yStd=[])
+    self.model.laneLines, self.model.position = lanes, position
+    self.model.laneLineProbs = [1.0] * 4
+
+    for _ in range(3):
+      self.radar.update(self.sm, self.radar_data.as_reader())
+    self.assertEqual(self.radar.radar_state.leadLeft.radarTrackId, 201)
+
+    for name, bad_lanes, bad_position in (
+      ('missing lanes', [], position),
+      ('short lane', [left, left, SimpleNamespace(x=xs, y=[])], position),
+      ('short path', lanes, SimpleNamespace(x=xs, y=[], yStd=[])),
+    ):
+      with self.subTest(name=name):
+        self.model.laneLines, self.model.position = bad_lanes, bad_position
+        self.radar.update(self.sm, self.radar_data.as_reader())
+        self.assertFalse(self.radar.radar_state.leadLeft.present)
+        self.assertTrue(self.radar.radar_state.leadOne.present)
+        self.assertFalse(self.radar.radar_state.leadOne.radar)
+
+        self.model.laneLines, self.model.position = lanes, position
+        self.radar.update(self.sm, self.radar_data.as_reader())
+        self.assertEqual(self.radar.radar_state.leadLeft.radarTrackId, 201)
+
+  def test_skips_geometry_when_no_radar_tracks_can_be_used(self):
+    with patch.object(radard, 'model_geometry') as geometry:
+      for enabled, points in ((False, [{'trackId': 1}]), (True, [])):
+        with self.subTest(enabled=enabled):
+          self.radar.params.get_bool.return_value = enabled
+          self.radar_data.points = points
+          self.radar.update(self.sm, self.radar_data.as_reader())
+          geometry.assert_not_called()
+          self.assertTrue(self.radar.radar_state.leadOne.present)
+          self.assertFalse(self.radar.radar_state.leadOne.radar)
+
 
 class TestRadarDMain(unittest.TestCase):
   def test_updates_only_on_new_model_frames(self):

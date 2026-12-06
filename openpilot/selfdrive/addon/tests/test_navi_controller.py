@@ -67,19 +67,21 @@ def make_navi_data(cam_type, *, distance=600, is_highway=False, rear=False):
 
 
 def test_speed_limiter_receives_only_latest_navigation_state(monkeypatch, tmp_path):
+  monkeypatch.setattr(navi_controller.time, 'monotonic_ns', lambda: 100_000_000_000)
   active = make_navi_data(20, distance=50)
   active.camLimitSpeed = 30
   inactive = SimpleNamespace(active=0)
   messaging = SimpleNamespace(
     sub_sock=MagicMock(return_value=object()),
-    recv_one_or_none=MagicMock(side_effect=[SimpleNamespace(naviData=active), None, SimpleNamespace(naviData=inactive)]),
+    recv_one_or_none=MagicMock(side_effect=[SimpleNamespace(naviData=active, logMonoTime=100_000_000_000, valid=True),
+                                           None, SimpleNamespace(naviData=inactive, logMonoTime=100_000_000_000, valid=True)]),
   )
   debug_path = tmp_path / 'navi_debug.log'
   conv = UnitConverter.__new__(UnitConverter)
   conv.is_metric = True
   monkeypatch.setattr(navi_controller, 'UnitConverter', lambda: conv)
   monkeypatch.setattr(navi_controller, 'messaging', messaging)
-  monkeypatch.setattr(navi_controller, 'LOG_FILE', debug_path)
+  monkeypatch.setattr(navi_controller.DEBUG, 'log_path', debug_path)
 
   with navi_controller.navi_debug_logging():
     limiter = navi_controller.SpeedLimiter()
@@ -95,6 +97,39 @@ def test_speed_limiter_receives_only_latest_navigation_state(monkeypatch, tmp_pa
     assert messaging.recv_one_or_none.call_count == 3
 
   assert 'first naviData received' in debug_path.read_text()
+
+
+@pytest.mark.parametrize("delivery", ["no_message", "queued_old_message", "receive_error", "invalid_message"])
+def test_stale_publisher_releases_cached_limits_and_recovers(limiter, monkeypatch, delivery):
+  now = 100.0
+  monkeypatch.setattr(navi_controller.time, "monotonic_ns", lambda: int(now * 1e9))
+  active = make_navi_data(20, distance=50)
+  active.camLimitSpeed = 30
+  frame = SimpleNamespace(valid=True, logMonoTime=100_000_000_000, naviData=active)
+  recv = MagicMock(return_value=frame)
+  monkeypatch.setattr(navi_controller.messaging, "recv_one_or_none", recv, raising=False)
+  limiter.recv()
+  limiter.get_max_speed(40)
+  assert limiter.get_in_school_zone()
+
+  if delivery == "invalid_message":
+    frame.valid = False
+  else:
+    now += navi_controller.UDP.timeout_s + 0.1
+    if delivery == "no_message":
+      recv.return_value = None
+    elif delivery == "receive_error":
+      recv.side_effect = OSError()
+  limiter.recv()
+  assert limiter.get_active() == limiter.get_road_limit_speed() == 0
+  assert not limiter.get_in_school_zone()
+  assert not limiter.cam_decel
+
+  recv.side_effect = None
+  recv.return_value = SimpleNamespace(valid=True, logMonoTime=int(now * 1e9), naviData=active)
+  limiter.recv()
+  assert limiter.get_active() == 1
+  assert limiter.get_road_limit_speed() == 70
 
 
 @pytest.mark.parametrize("distance,speed", [(0, 0), (202, 0), (0, 30), (202, 9), (202, 101)])
@@ -292,7 +327,7 @@ def test_udp_diagnostics_report_schema_rejections_and_link_gap(monkeypatch, capl
   receive({"active": 1, "road_limit": {"cam_distance_id": 24}})
   receive({"active": "bad"})
   receive({"active": 1, "road_limit": {}})
-  receive(b"{" * navi_controller.NAVI_UDP_BUFFER_SIZE)
+  receive(b"{" * navi_controller.UDP.buffer_size)
   assert report() == [initial]
 
   now = 105.0
@@ -558,12 +593,96 @@ def test_invalid_rear_update_leaves_last_accepted_data_unchanged(monkeypatch):
   assert server.last_updated == 100.0
 
 
+def test_road_name_must_be_utf8_text():
+  assert navi_controller.NaviServer._valid_road_limit({"current_road_name": "금벽로 🚦"})
+  assert not navi_controller.NaviServer._valid_road_limit({"current_road_name": "\ud800"})
+
+
 def test_sdp_advertises_rear_capable_protocol():
   server = navi_controller.NaviServer(start_broadcast=False)
   server.remote_addr = ("192.0.2.1", 12345)
   sock = MagicMock()
   server.send_sdp(sock)
-  sock.sendto.assert_called_once_with(b"EON:ROAD_LIMIT_SERVICE:v2", ("192.0.2.1", navi_controller.Port.BROADCAST_PORT))
+  sock.sendto.assert_called_once_with(b"EON:ROAD_LIMIT_SERVICE:v2", ("192.0.2.1", navi_controller.UDP.broadcast_port))
+
+
+@pytest.mark.parametrize("payload", [
+  {"traffic_signal": []}, {"traffic_signal": {"isRedLightOn": "yes"}},
+  {"traffic_signal": {"redLightRemainTime": 32768}}, {"traffic_signal": {"distance": 10.5}},
+])
+def test_rejected_packet_preserves_navigation_session(monkeypatch, payload):
+  server = navi_controller.NaviServer(start_broadcast=False)
+  sock = MagicMock()
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+  previous = {"active": 1, "road_limit": {"cam_distance_id": 42}, "traffic_signal": {"isGreenLightOn": True}}
+  peer = ("192.0.2.1", 10000)
+  sock.recvfrom.return_value = json.dumps(previous).encode(), peer
+  assert server.udp_recv(sock)
+  sock.recvfrom.return_value = json.dumps({"active": 0, **payload}).encode(), ("192.0.2.2", 10001)
+  assert not server.udp_recv(sock)
+  assert server.active == 1
+  assert server.remote_addr == peer
+  assert server.source_generation == 1
+  assert server.last_camera_source_id == 42
+  assert server.json_traffic_signal == previous["traffic_signal"]
+  assert server.json_road_limit == previous["road_limit"]
+  sock.sendto.assert_not_called()
+
+
+@pytest.mark.parametrize("field", ["cmd", "echo_cmd", "echo", "unknown"])
+def test_unknown_field_is_ignored_with_or_without_navigation(monkeypatch, field):
+  server = navi_controller.NaviServer(start_broadcast=False)
+  sock = MagicMock()
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+  peer = ("192.0.2.1", 10000)
+  signal = {"isRedLightOn": True}
+  extra = {field: "unused"}
+  sock.recvfrom.side_effect = [
+    (json.dumps({"traffic_signal": signal, **extra}).encode(), peer),
+    (json.dumps(extra).encode(), ("192.0.2.2", 10001)),
+  ]
+
+  assert server.udp_recv(sock)
+  assert not server.udp_recv(sock)
+  assert server.remote_addr == peer
+  assert server.json_traffic_signal == signal
+  assert server.source_generation == 1
+  sock.sendto.assert_not_called()
+
+
+@pytest.mark.parametrize("handoff", ["new_peer", "expired_heartbeat"])
+def test_separate_traffic_updates_and_peer_handoff(monkeypatch, handoff):
+  server = navi_controller.NaviServer(start_broadcast=False)
+  sock = MagicMock()
+  peer = ("192.0.2.1", 10000)
+  now = 100.0
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+  monkeypatch.setattr(navi_controller.time, "monotonic", lambda: now)
+
+  def receive(packet):
+    sock.recvfrom.return_value = json.dumps(packet).encode(), peer
+    assert server.udp_recv(sock)
+
+  signal = {"isRedLightOn": True, "redLightRemainTime": 4.0}
+  receive({"active": 1, "traffic_signal": signal})
+  server.check()
+  assert server.json_traffic_signal == signal
+  now += 4.
+  receive({"active": 1, "road_limit": {"road_limit_speed": 80}})
+  now += 3.
+  server.check()
+  assert server.json_traffic_signal is None
+  assert server.get_limit_val("road_limit_speed") == 80
+  receive({"traffic_signal": signal})
+  if handoff == "new_peer":
+    peer = ("192.0.2.2", 10001)
+  else:
+    now += 2.
+    receive({"road_limit": {"road_limit_speed": 80}})
+    now += 2.  # Heartbeat expired, but the previous session's road data is still recent.
+  receive({"active": 1})
+  assert server.json_road_limit is None
+  assert server.json_traffic_signal is None
 
 
 def test_broadcast_advertises_rear_capable_protocol(monkeypatch):
@@ -577,8 +696,8 @@ def test_broadcast_advertises_rear_capable_protocol(monkeypatch):
   server.broadcast_thread()
   assert sock.sendto.call_count == 254
   assert all(call.args[0] == b"EON:ROAD_LIMIT_SERVICE:v2" for call in sock.sendto.call_args_list)
-  assert sock.sendto.call_args_list[0].args[1] == ("192.0.2.1", navi_controller.Port.BROADCAST_PORT)
-  assert sock.sendto.call_args_list[-1].args[1] == ("192.0.2.254", navi_controller.Port.BROADCAST_PORT)
+  assert sock.sendto.call_args_list[0].args[1] == ("192.0.2.1", navi_controller.UDP.broadcast_port)
+  assert sock.sendto.call_args_list[-1].args[1] == ("192.0.2.254", navi_controller.UDP.broadcast_port)
 
 
 def run_publisher(monkeypatch, road_limit, *, frames=6, after_frame=None):
@@ -802,3 +921,31 @@ def test_udp_reordered_source_id_does_not_replace_current_camera(monkeypatch):
   assert not server.udp_recv(sock)
   assert server.json_road_limit == new_data
   assert server.last_updated == 100.0
+
+
+def test_road_before_first_heartbeat_keeps_sample_order_and_expires(monkeypatch):
+  now = 100.0
+  server = navi_controller.NaviServer(start_broadcast=False)
+  peer = ("192.0.2.1", 12345)
+  sock = MagicMock()
+  monkeypatch.setattr(navi_controller.time, "monotonic", lambda: now)
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+
+  def receive(packet):
+    sock.recvfrom.return_value = json.dumps(packet).encode(), peer
+    return server.udp_recv(sock)
+
+  road = {"cam_distance_id": 50, "road_limit_speed": 80}
+  assert receive({"road_limit": road})
+  now += 1.
+  server.check()
+  assert server.remote_addr == peer
+  assert not receive({"road_limit": {"cam_distance_id": 49}})
+  assert receive({"active": 1})
+  assert server.json_road_limit == road
+
+  now += navi_controller.UDP.timeout_s + 0.1
+  server.check()
+  assert server.remote_addr is None
+  assert server.active == server.last_camera_source_id == 0
+  assert server.json_road_limit is None

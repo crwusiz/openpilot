@@ -47,8 +47,8 @@ def set_go_prediction(model):
 def test_traffic_controller_does_not_wait_for_log_rotation(monkeypatch, tmp_path):
   log_path = tmp_path / 'traffic_debug.log'
   log_path.write_text('Previous traffic diagnostics\n' * 20, encoding='utf-8')
-  monkeypatch.setattr(traffic_module, 'TRAFFIC_DEBUG_LOG', log_path)
-  monkeypatch.setattr(traffic_module, 'TRAFFIC_DEBUG_LOG_MAX_BYTES', 256)
+  monkeypatch.setattr(traffic_module.DEBUG, 'log_path', log_path)
+  monkeypatch.setattr(traffic_module.DEBUG, 'max_bytes', 256)
   rotation_started = Event()
   release_rotation = Event()
   do_rollover = RotatingFileHandler.doRollover
@@ -75,8 +75,8 @@ def test_traffic_controller_does_not_wait_for_log_rotation(monkeypatch, tmp_path
 
 
 def test_traffic_debug_logging_keeps_rotating_backups_and_format(monkeypatch, tmp_path):
-  monkeypatch.setattr(traffic_module, 'TRAFFIC_DEBUG_LOG', tmp_path / 'traffic_debug.log')
-  monkeypatch.setattr(traffic_module, 'TRAFFIC_DEBUG_LOG_MAX_BYTES', 256)
+  monkeypatch.setattr(traffic_module.DEBUG, 'log_path', tmp_path / 'traffic_debug.log')
+  monkeypatch.setattr(traffic_module.DEBUG, 'max_bytes', 256)
   message = 'x' * 150
 
   with traffic_module.traffic_debug_logging():
@@ -318,7 +318,7 @@ def test_stop_at_line_with_lead_preserves_target_until_confirmed_release():
   assert plan.raw_stop_distance == pytest.approx(0.56)
   assert plan.stop_distance == 0.0
 
-  # November 26, 12:15:16–20: the target jumped to 27.77 m before go was confirmed.
+  # November 26, 12:15:16-20: the target jumped to 27.77 m before go was confirmed.
   set_go_prediction(model)
   for _ in range(20):
     plan = controller.update(car_state, model, radar_state, comfort_brake=1.5)

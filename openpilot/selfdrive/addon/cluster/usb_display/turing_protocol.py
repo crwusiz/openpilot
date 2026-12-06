@@ -7,29 +7,42 @@
 
 import struct
 import time
+from types import SimpleNamespace
 
 from Crypto.Cipher import DES
 
+PACKET = SimpleNamespace(
+  header_bytes=500,
+  wire_bytes=512,
+  signature=b"\x1a\x6d",
+  trailer=b"\xa1\x1a",
+  cipher_key=b"slv3tuzx",
+  ack=0xC8,
+)
+
 
 def build_command_packet_header(command):
-  packet = bytearray(500)
+  packet = bytearray(PACKET.header_bytes)
   packet[0] = command
-  packet[2:4] = b"\x1a\x6d"
-  midnight = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+  packet[2:4] = PACKET.signature
   # The panel protocol requires wall-clock milliseconds since local midnight.
-  packet[4:8] = struct.pack("<I", int((time.time() - midnight) * 1000))  # noqa: TID251
+  now = time.time()  # noqa: TID251
+  midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+  packet[4:8] = struct.pack("<I", int((now - midnight) * 1000))
   return packet
 
 
 def encrypt_command_packet(data):
-  key = b"slv3tuzx"
-  padded = bytes(data).ljust((len(data) + 7) // 8 * 8, b"\x00")
+  if len(data) != PACKET.header_bytes:
+    raise ValueError(f"TURZX command header must be {PACKET.header_bytes} bytes")
+  key = PACKET.cipher_key
+  padded = bytes(data) + bytes(-len(data) % DES.block_size)
   encrypted = DES.new(key, DES.MODE_CBC, key).encrypt(padded)
-  packet = bytearray(512)
+  packet = bytearray(PACKET.wire_bytes)
   packet[:len(encrypted)] = encrypted
-  packet[510:512] = b"\xa1\x1a"
+  packet[-len(PACKET.trailer):] = PACKET.trailer
   return packet
 
 
 def response_ok(response):
-  return bool(response) and ((len(response) > 1 and response[1] == 0xC8) or (len(response) > 8 and response[8] == 0xC8))
+  return bool(response) and ((len(response) > 1 and response[1] == PACKET.ack) or (len(response) > 8 and response[8] == PACKET.ack))

@@ -4,21 +4,35 @@ from collections.abc import Mapping
 import json
 import math
 import re
+from types import SimpleNamespace
 
 
-DRIVING_FAULT_ALERTS = frozenset({
-  "commIssue", "commIssueAvgFreq", "selfdrivedLagging", "modeldLagging",
-  "processNotRunning", "cameraMalfunction", "cameraFrameRate",
-})
+GUARD = SimpleNamespace(
+  fault_alerts=frozenset({
+    "commIssue", "commIssueAvgFreq", "selfdrivedLagging", "modeldLagging",
+    "processNotRunning", "cameraMalfunction", "cameraFrameRate",
+  }),
+  degraded_fps=5,
+  recovery_s=1.0,
+  stale_age_ms=500,
+  age_fields=(("model_seen", "model_age_ms", "model_stale"),
+              ("device_motion_seen", "device_motion_age_ms", "motion_stale")),
+)
+COMM_ISSUE = SimpleNamespace(
+  max_record_chars=16384,
+  max_services=32,
+  service_name=re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}"),
+  service_fields=("invalid", "not_alive", "not_freq_ok"),
+)
 
 
 def parse_comm_issue(record):
   """Keep only selfdrived's structured failing-service lists, never raw logs."""
-  if not isinstance(record, str) or len(record) > 16384 or 'commIssue' not in record:
+  if not isinstance(record, str) or len(record) > COMM_ISSUE.max_record_chars or 'commIssue' not in record:
     return None
   try:
     data = json.loads(record)
-  except (ValueError, TypeError):
+  except (ValueError, RecursionError):
     return None
   if not isinstance(data, dict) or not isinstance(data.get("msg"), dict):
     return None
@@ -26,20 +40,20 @@ def parse_comm_issue(record):
   if msg.get("event") != "commIssue":
     return None
   result = {"event": "commIssue"}
-  for key in ("invalid", "not_alive", "not_freq_ok"):
+  for key in COMM_ISSUE.service_fields:
     names = msg.get(key, [])
     if not isinstance(names, list):
       return None
-    result[key] = [name for name in names[:32] if isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", name)]
+    result[key] = [name for name in names[:COMM_ISSUE.max_services] if isinstance(name, str) and COMM_ISSUE.service_name.fullmatch(name)]
   for key in ("created", "process"):
     value = data.get(key)
-    if isinstance(value, (int, float)) and math.isfinite(value):
+    if type(value) is int or (type(value) is float and math.isfinite(value)):
       result[key] = value
   return result
 
 
 class ClusterHealthGuard:
-  def __init__(self, fps=5, recovery_s=1.0):
+  def __init__(self, fps=GUARD.degraded_fps, recovery_s=GUARD.recovery_s):
     self.fps = fps
     self.recovery_s = recovery_s
     self.degraded = False
@@ -52,18 +66,17 @@ class ClusterHealthGuard:
     if not isinstance(health, Mapping) or health.get("onroad_started") is False:
       return []
     reasons = []
-    for seen, age, label in (
-      ("model_seen", "model_age_ms", "model_stale"),
-      ("device_motion_seen", "device_motion_age_ms", "motion_stale"),
-    ):
+    for seen, age, label in GUARD.age_fields:
       value = health.get(age)
-      if health.get(seen) is True and isinstance(value, (int, float)) and math.isfinite(value) and value > 500:
+      if health.get(seen) is True and isinstance(value, (int, float)) and GUARD.stale_age_ms < value < math.inf:
         reasons.append(label)
     if health.get("device_motion_seen") is True and health.get("device_motion_inputs_ok") is False:
       reasons.append("motion_inputs_invalid")
     alert = health.get("drive_fault_alert")
-    if isinstance(alert, str) and alert.split("/", 1)[0] in DRIVING_FAULT_ALERTS:
-      reasons.append(alert.split("/", 1)[0])
+    if isinstance(alert, str):
+      name = alert.split("/", 1)[0]
+      if name in GUARD.fault_alerts:
+        reasons.append(name)
     # A brief alert can be raised and cleared between render-loop samples.
     # Its latched diagnostic still gives the source processes a recovery window.
     events = health.get("diagnostic_events", ())
@@ -72,7 +85,7 @@ class ClusterHealthGuard:
         if not isinstance(event, Mapping):
           continue
         name = 'commIssue' if event.get('event') == 'commIssue' else str(event.get('alert_type', '')).split('/', 1)[0]
-        if name in DRIVING_FAULT_ALERTS and name not in reasons:
+        if name in GUARD.fault_alerts and name not in reasons:
           reasons.append(name)
     return reasons
 

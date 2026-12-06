@@ -11,7 +11,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display import network_status
 def status_file(tmp_path, monkeypatch):
   path = tmp_path / "network-status.json"
   clock = SimpleNamespace(monotonic=Mock(return_value=100.0))
-  monkeypatch.setattr(network_status, "STATUS_FILE", path)
+  monkeypatch.setattr(network_status.STATUS, "path", path)
   monkeypatch.setattr(network_status, "time", clock)
   return path, clock
 
@@ -31,10 +31,11 @@ def test_connection_state_expires_and_clears_on_disconnect(status_file):
 
 
 @pytest.mark.parametrize("contents", [
-  "{", "null", "[]",
+  "{", "null", "[]", "[" * 2000 + "]" * 2000,
   '{"connected":true,"ip":"192.168.0.84"}',
   '{"connected":true,"ip":"192.168.0.84","updated_at":101}',
   '{"connected":true,"ip":"192.168.0.84","updated_at":true}',
+  json.dumps({"connected": True, "ip": "192.168.0.84", "updated_at": 10**500}),
   '{"connected":true,"ip":"192.168.0.84","updated_at":NaN}',
   '{"connected":true,"ip":"192.168.0.84","updated_at":Infinity}',
   '{"connected":1,"ip":"192.168.0.84","updated_at":100}',

@@ -37,12 +37,12 @@ def _native_libraries(calls, failure=None):
   def get_config_attribute(display, config, attribute, pointer):
     # Only ES2 is supported; exclude one pbuffer-only and one wrong-format config.
     attributes = {
-      10: {diagnostic.EGL_NATIVE_VISUAL_ID: diagnostic.GBM_FORMAT_ARGB8888,
-           diagnostic.EGL_SURFACE_TYPE: diagnostic.EGL_WINDOW_BIT, diagnostic.EGL_RENDERABLE_TYPE: diagnostic.EGL_OPENGL_ES2_BIT},
-      11: {diagnostic.EGL_NATIVE_VISUAL_ID: diagnostic.GBM_FORMAT_ARGB8888,
-           diagnostic.EGL_SURFACE_TYPE: 1, diagnostic.EGL_RENDERABLE_TYPE: diagnostic.EGL_OPENGL_BIT},
-      12: {diagnostic.EGL_NATIVE_VISUAL_ID: 0, diagnostic.EGL_SURFACE_TYPE: diagnostic.EGL_WINDOW_BIT,
-           diagnostic.EGL_RENDERABLE_TYPE: diagnostic.EGL_OPENGL_ES2_BIT},
+      10: {diagnostic.EGL.native_visual_id: diagnostic.GBM.format_argb8888,
+           diagnostic.EGL.surface_type: diagnostic.EGL.window_bit, diagnostic.EGL.renderable_type: diagnostic.EGL.opengl_es2_bit},
+      11: {diagnostic.EGL.native_visual_id: diagnostic.GBM.format_argb8888,
+           diagnostic.EGL.surface_type: 1, diagnostic.EGL.renderable_type: diagnostic.EGL.opengl_bit},
+      12: {diagnostic.EGL.native_visual_id: 0, diagnostic.EGL.surface_type: diagnostic.EGL.window_bit,
+           diagnostic.EGL.renderable_type: diagnostic.EGL.opengl_es2_bit},
     }
     _write_int(pointer, attributes[config][attribute])
     return 1
@@ -66,7 +66,7 @@ def test_probe_uses_scanout_surface_and_releases_resources_in_order(monkeypatch,
   _mock_native_access(monkeypatch, calls)
   diagnostic.probe_gbm_egl(0, 480, 1920)
 
-  assert ("gbm_surface_create", (100, 480, 1920, diagnostic.GBM_FORMAT_ARGB8888, 5)) in calls
+  assert ("gbm_surface_create", (100, 480, 1920, diagnostic.GBM.format_argb8888, 5)) in calls
   assert ("eglCreateWindowSurface", (300, 10, 200, None)) in calls
   assert calls[-7:] == [
     ("eglMakeCurrent", (300, None, None, None)), ("eglDestroyContext", (300, 500)),

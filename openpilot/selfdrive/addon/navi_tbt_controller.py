@@ -4,18 +4,32 @@ import asyncio
 import logging
 import time
 from contextlib import suppress
+from types import SimpleNamespace
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
-  BRIDGE_HEARTBEAT, DEFAULT_PORT, FRAME_HEADER, NAVDY_ACTIVE, NAVDY_GUIDANCE, NAVDY_ROUTE, ROUTE_POINT,
-  decode_active, decode_guidance, decode_route, unpack_header,
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_protocol
+
+
+TCP = SimpleNamespace(
+  listen_host="0.0.0.0",
+  backlog=4,
+  frame_timeout_s=10.0,
 )
 
+STATUS = SimpleNamespace(
+  publish_interval_s=0.5,
+  guidance_timeout_s=5.0,
+  unknown_guidance_age_s=-1.0,
+  unknown_turn_type=0,
+  unknown_distance_m=-1,
+)
 
-LOG_FILE = "/data/log/navi_tbt_debug.log"
-FRAME_TIMEOUT = 10.0
-GUIDANCE_TIMEOUT = 5.0
-LOG_INTERVAL = 5.0
-PUBLISH_INTERVAL = 0.5
+DEBUG = SimpleNamespace(
+  log_path="/data/log/navi_tbt_debug.log",
+  interval_s=5.0,
+  max_bytes=1024 * 1024,
+  backup_count=2,
+)
+
 log = logging.getLogger("navi_tbt")
 
 
@@ -35,8 +49,8 @@ class NaviTbtController:
     self.error_log_at = float("-inf")
 
   def receive(self, command: int, payload: bytes, now: float):
-    if command == NAVDY_ACTIVE:
-      active = decode_active(payload)
+    if command == navdy_protocol.COMMAND.active:
+      active = navdy_protocol.decode_active(payload)
       if self.active != active:
         log.info("[NAVDY ACTIVE] active=%d", active)
       self.active = active
@@ -45,38 +59,38 @@ class NaviTbtController:
         if self.route:
           self.route = b""
           log.info("[NAVDY ROUTE] points=0")
-    elif command == NAVDY_GUIDANCE:
-      guidance = decode_guidance(payload)
+    elif command == navdy_protocol.COMMAND.guidance:
+      guidance = navdy_protocol.decode_guidance(payload)
       if guidance is None:
         if self.guidance is not None:
           log.info("[NAVDY TBT] guidance unavailable")
         self.guidance = None
       elif self.active:
-        if guidance != self.guidance or now - self.guidance_log_at >= LOG_INTERVAL:
+        if guidance != self.guidance or now - self.guidance_log_at >= DEBUG.interval_s:
           log.info("[NAVDY TBT] type=%d distance_m=%d", guidance.turn_type, guidance.distance)
           self.guidance_log_at = now
         self.guidance = guidance
         self.guidance_at = now
-    elif command == NAVDY_ROUTE:
+    elif command == navdy_protocol.COMMAND.route:
       if payload != self.route:
-        route = decode_route(payload)
+        route = navdy_protocol.decode_route(payload)
         if route != self.route:
           self.route = route
-          log.info("[NAVDY ROUTE] points=%d", len(route) // ROUTE_POINT.size)
+          log.info("[NAVDY ROUTE] points=%d", len(route) // navdy_protocol.WIRE.route_point.size)
 
   def status(self, now: float) -> dict:
-    age = -1.0 if self.guidance_at is None else max(now - self.guidance_at, 0.0)
+    age = STATUS.unknown_guidance_age_s if self.guidance_at is None else max(now - self.guidance_at, 0.0)
     guidance = self.guidance
-    if guidance is not None and age >= GUIDANCE_TIMEOUT:
+    if guidance is not None and age >= STATUS.guidance_timeout_s:
       log.info("[NAVDY TBT] guidance stale age_s=%.1f", age)
       self.guidance = guidance = None
     return {
       "connected": self.connected,
       "active": self.active,
       "guidanceValid": guidance is not None,
-      "turnType": guidance.turn_type if guidance is not None else 0,
-      "distance": guidance.distance if guidance is not None else -1,
-      "routePoints": len(self.route) // ROUTE_POINT.size,
+      "turnType": guidance.turn_type if guidance is not None else STATUS.unknown_turn_type,
+      "distance": guidance.distance if guidance is not None else STATUS.unknown_distance_m,
+      "routePoints": len(self.route) // navdy_protocol.WIRE.route_point.size,
       "guidanceAge": age,
     }
 
@@ -88,22 +102,23 @@ class NaviTbtController:
     peer = writer.get_extra_info("peername")[0]
     try:
       # Only the relay sends this frame. The phone's stream starts after it.
-      hello = await asyncio.wait_for(reader.readexactly(FRAME_HEADER.size), FRAME_TIMEOUT)
-      if hello != FRAME_HEADER.pack(BRIDGE_HEARTBEAT, 0):
+      hello = await asyncio.wait_for(reader.readexactly(navdy_protocol.WIRE.header.size), TCP.frame_timeout_s)
+      if hello != navdy_protocol.WIRE.header.pack(navdy_protocol.COMMAND.heartbeat, 0):
         return
       self.connected = self.seen_connection = True
       log.info("[NAVDY LINK] connected peer=%s", peer)
       while True:
-        async with asyncio.timeout(FRAME_TIMEOUT):
-          command, size = unpack_header(await reader.readexactly(FRAME_HEADER.size))
+        async with asyncio.timeout(TCP.frame_timeout_s):
+          header = await reader.readexactly(navdy_protocol.WIRE.header.size)
+          command, size = navdy_protocol.unpack_header(header)
           payload = await reader.readexactly(size)
         now = time.monotonic()
-        if command == BRIDGE_HEARTBEAT and not payload:
+        if command == navdy_protocol.COMMAND.heartbeat and not payload:
           continue
         try:
           self.receive(command, payload, now)
         except ValueError as e:
-          if now - self.error_log_at >= LOG_INTERVAL:
+          if now - self.error_log_at >= DEBUG.interval_s:
             log.warning("[NAVDY RX] discarded type=0x%04x reason=%s", command, e)
             self.error_log_at = now
     except (OSError, EOFError, TimeoutError, ValueError) as e:
@@ -120,20 +135,20 @@ class NaviTbtController:
 
 async def run_controller(publish, host: str, port: int):
   receiver = NaviTbtController()
-  server = await asyncio.start_server(receiver.handle_client, host, port, backlog=4)
+  server = await asyncio.start_server(receiver.handle_client, host, port, backlog=TCP.backlog)
   log.info("[NAVDY LINK] listening host=%s port=%d", host, port)
   async with server:
     while True:
       if receiver.seen_connection:
         publish(receiver.status(time.monotonic()))
-      await asyncio.sleep(PUBLISH_INTERVAL)
+      await asyncio.sleep(STATUS.publish_interval_s)
 
 
 def main():
   parser = argparse.ArgumentParser(description="Receive Navdy diagnostics and route from the Orange Pi")
-  parser.add_argument("--listen", default="0.0.0.0")
-  parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-  parser.add_argument("--log-file", default=LOG_FILE)
+  parser.add_argument("--listen", default=TCP.listen_host)
+  parser.add_argument("--port", type=int, default=navdy_protocol.WIRE.port)
+  parser.add_argument("--log-file", default=DEBUG.log_path)
   args = parser.parse_args()
   logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
   log.setLevel(logging.INFO)
@@ -148,7 +163,7 @@ def main():
     msg.naviTbt = status
     pm.send("naviTbt", msg)
 
-  with queued_file_logging(log, args.log_file, mode="a", max_bytes=1024 * 1024, backup_count=2), suppress(KeyboardInterrupt):
+  with queued_file_logging(log, args.log_file, mode="a", max_bytes=DEBUG.max_bytes, backup_count=DEBUG.backup_count), suppress(KeyboardInterrupt):
     asyncio.run(run_controller(publish, args.listen, args.port))
 
 

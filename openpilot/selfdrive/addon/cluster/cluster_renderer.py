@@ -4,6 +4,7 @@ import time
 from collections import OrderedDict
 from functools import lru_cache
 from time import thread_time
+from types import SimpleNamespace
 import cv2
 import numpy as np
 
@@ -20,9 +21,8 @@ except ImportError:
 try:
   from openpilot.common.filter_simple import FirstOrderFilter
   from openpilot.common.swaglog import cloudlog
-  from openpilot.selfdrive.addon.cluster.cluster_config import Colors, colors_alpha
   from openpilot.selfdrive.addon.cluster.cluster_render_support import (
-    park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+    CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
   )
 except ImportError:
   # deploy.sh copies this exact renderer alongside the portable support file.
@@ -30,60 +30,97 @@ except ImportError:
   import logging
   try:
     from .cluster_render_support import (
-      Colors, FirstOrderFilter, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+      CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
+      park_segment_upload_button_bounds, park_upload_button_bounds,
     )
   except ImportError:
     from cluster_render_support import (
-      Colors, FirstOrderFilter, colors_alpha, park_layout, park_segment_upload_button_bounds, park_upload_button_bounds,
+      CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
+      park_segment_upload_button_bounds, park_upload_button_bounds,
     )
   cloudlog = logging.getLogger("cluster_renderer")
 
 
-WIFI_ICONS = {
-  1: "wifi_strength_low",
-  2: "wifi_strength_medium",
-  3: "wifi_strength_high",
-  4: "wifi_strength_full",
-}
-
-WHEEL_ICONS = {
-  "default": "steer",
-  "enabled": "steer_green",
-  "steering": "steer_blue",
-  "critical": "steer_critical",
-}
-
-TRAFFIC_ICONS = {
-  0: "traffic_off",
-  1: "traffic_red",
-  2: "traffic_green",
-}
-
-PANEL_ICON_NAMES = (
-  *WHEEL_ICONS.values(), *WIFI_ICONS.values(),
-  *TRAFFIC_ICONS.values(),
-  "accel_pressed", "brake_pressed", "autohold_active", "autohold_warning", "tpms", "gps", "compass",
-  "speed_bump", "school_zone", "speed_camera",
-  "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
+ICONS = SimpleNamespace(
+  wifi={1: "wifi_strength_low", 2: "wifi_strength_medium", 3: "wifi_strength_high", 4: "wifi_strength_full"},
+  wheel={"default": "steer", "enabled": "steer_green", "steering": "steer_blue", "critical": "steer_critical"},
+  traffic={0: "traffic_off", 1: "traffic_red", 2: "traffic_green"},
+  park_car="ioniq5_park.png",
+  camera_overlay_height=94,
+  pedal_wheel_size=94,
+  connectivity_size=88,
+  inactive_alpha=70,
+  rotation_step_deg=2,
 )
-REQUIRED_ICON_PATHS = {
-  **{name: f"icons/{name}.png" for name in PANEL_ICON_NAMES},
+ICONS.paths = {
+  **{name: f"icons/{name}.png" for name in (
+    *ICONS.wheel.values(), *ICONS.wifi.values(), *ICONS.traffic.values(),
+    "accel_pressed", "brake_pressed", "autohold_active", "autohold_warning", "tpms", "gps", "compass",
+    "speed_bump", "school_zone", "speed_camera", "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
+  )},
   **{name: f"{hud_render_support.LONG_INDICATOR_ASSET_DIR}/{name}.png" for name, _, _ in hud_render_support.LONG_INDICATOR_ICONS},
 }
 
-BLINKER_DRAW_COUNT = 10
-BLINKER_SEQUENCE_MS = 400.0
-BLINKER_PAUSE_MS = 250.0
-CAMERA_OVERLAY_ICON_HEIGHT = 94
-GRADIENT_BANDS = 8
-ALPHA_BLEND_STRIP_HEIGHT = 64
-RADAR_TO_CAMERA = 1.52  # m, matches radard for the standalone renderer
-TEXT_CACHE_MAX_ENTRIES = 256
-TEXT_CACHE_MAX_BYTES = 8 * 1024 * 1024
-ICON_CACHE_MAX_ENTRIES = 256
-PARK_CAR_IMAGE = "ioniq5_park.png"
+CACHE = SimpleNamespace(
+  text_entries=256,
+  text_bytes=8 * 1024 * 1024,
+  icon_entries=256,
+  font_variants=16,
+  alpha_tables=128,
+)
 
-STOCK_PATH_GRADIENT = STOCK_PATH_COLORS
+BLINKER = SimpleNamespace(
+  draw_count=10,
+  sequence_ms=400.0,
+  pause_ms=250.0,
+)
+
+PATH_DRAW = SimpleNamespace(
+  gradient_bands=8,
+  blend_strip_height=64,
+  radar_to_camera_m=1.52,  # Matches radard for the standalone renderer.
+  lead_position_rc=0.2,
+  lead_fade_rc=0.1,
+  min_interval_s=0.001,
+)
+
+SPEED = SimpleNamespace(mps_to_kph=3.6, mps_to_mph=2.236936)
+
+PARK = SimpleNamespace(
+  text=(241, 246, 255),
+  muted=(172, 191, 218),
+  accent=(98, 187, 255),
+  trip_icon_x=1468,
+  trip_label_x=1504,
+  trip_title_y=92,
+  trip_distance_y=181,
+  trip_duration_y=268,
+  trip_label_size=28,
+  dust_grades=(
+    ("좋음", (117, 211, 158)), ("보통", (255, 197, 101)),
+    ("나쁨", (255, 145, 133)), ("매우 나쁨", (210, 157, 255)),
+  ),
+  upload_labels={
+    "checking": "전송 준비 중…",
+    "running": "로그 전송 중…",
+    "succeeded": "로그 전송 완료",
+    "warning": "일부 전송 완료 · 재시도",
+    "failed": "전송 실패 · 다시 시도",
+  },
+  upload_reason_labels={
+    "park_required": "P에서 다시 시도",
+    "not_connected": "C4 연결 확인",
+    "connection": "C4 연결 확인",
+    "busy": "다른 작업 진행 중",
+    "pi_log_warning": "Pi 로그 확인 필요",
+    "no_current_route": "전송할 주행 없음",
+    "no_closed_segments": "완료된 주행구간 없음",
+    "open_segment_skipped": "기록 중 구간 제외",
+    "partial_upload": "일부 전송 완료 · 재시도",
+    "upload_failed": "전송 실패 · 다시 시도",
+    "update_c4": "C4 업데이트 필요",
+  },
+)
 
 
 def _navdy_tbt_text(hud):
@@ -120,12 +157,12 @@ def _acceleration_path_gradient(track_y, sample_indices, acceleration_x, height)
   return colors, stops
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=CACHE.font_variants)
 def _resized_font(font, size):
   return font.font_variant(size=size)
 
 
-@lru_cache(maxsize=128)
+@lru_cache(maxsize=CACHE.alpha_tables)
 def _alpha_blend_lut(color, alpha):
   """Precompute the same uint8 blend without allocating a solid-color image."""
   values = np.arange(256, dtype=np.uint8).reshape(256, 1)
@@ -147,7 +184,7 @@ class ColorBlendWorkspace:
   """Bounded constant-color strips and one output buffer, owned by a renderer."""
 
   def __init__(self, width, channels=3):
-    self._shape = (ALPHA_BLEND_STRIP_HEIGHT, width, channels)
+    self._shape = (PATH_DRAW.blend_strip_height, width, channels)
     self._output = np.empty(self._shape, dtype=np.uint8)
     self._colors = OrderedDict()
 
@@ -166,7 +203,7 @@ class ColorBlendWorkspace:
     key = tuple(color)
     cached = self._colors.get(key)
     if cached is None:
-      if len(self._colors) >= GRADIENT_BANDS + 4:
+      if len(self._colors) >= PATH_DRAW.gradient_bands + 4:
         _, evicted = self._colors.popitem(last=False)
         solid = evicted[0]
       else:
@@ -234,14 +271,14 @@ class TextGlyph:
 class LeadVehicle:
   def __init__(self, fps):
     self.bar = np.empty((0, 2), dtype=np.float32)
-    self.d_filter = FirstOrderFilter(0.0, 0.2, 1 / fps, initialized=False)
-    self.y_filter = FirstOrderFilter(0.0, 0.2, 1 / fps, initialized=False)
-    self.fade_filter = FirstOrderFilter(0.0, 0.1, 1 / fps)
+    self.d_filter = FirstOrderFilter(0.0, PATH_DRAW.lead_position_rc, 1 / fps, initialized=False)
+    self.y_filter = FirstOrderFilter(0.0, PATH_DRAW.lead_position_rc, 1 / fps, initialized=False)
+    self.fade_filter = FirstOrderFilter(0.0, PATH_DRAW.lead_fade_rc, 1 / fps)
 
 
 class StopPoint(model_render_support.PlannedStopTracker):
   def __init__(self, fps):
-    super().__init__(1 / fps, RADAR_TO_CAMERA, FirstOrderFilter)
+    super().__init__(1 / fps, PATH_DRAW.radar_to_camera_m, FirstOrderFilter)
     self.bar = np.empty((0, 2), dtype=np.float32)
     self.model_frame_id = None
 
@@ -267,41 +304,13 @@ def _park_weather_kind(code):
 class ParkScreen:
   """Compose the shared USB and Pi parking view at the display's logical size."""
 
-  TEXT = (241, 246, 255)
-  MUTED = (172, 191, 218)
-  ACCENT = (98, 187, 255)
-  TRIP_ICON_X = 1468
-  TRIP_LABEL_X = 1504
-  TRIP_TITLE_Y = 92
-  TRIP_DISTANCE_Y = 181
-  TRIP_DURATION_Y = 268
-  TRIP_LABEL_SIZE = 28
-  DUST_GRADES = (("좋음", (117, 211, 158)), ("보통", (255, 197, 101)),
-                 ("나쁨", (255, 145, 133)), ("매우 나쁨", (210, 157, 255)))
-  UPLOAD_LABELS = {
-    "checking": "전송 준비 중…",
-    "running": "로그 전송 중…",
-    "succeeded": "로그 전송 완료",
-    "warning": "일부 전송 완료 · 재시도",
-    "failed": "전송 실패 · 다시 시도",
-  }
-  SEGMENT_UPLOAD_LABELS = {
-    "park_required": "P에서 다시 시도",
-    "no_current_route": "전송할 주행 없음",
-    "no_closed_segments": "완료된 주행구간 없음",
-    "open_segment_skipped": "기록 중 구간 제외",
-    "partial_upload": "일부 전송 완료 · 재시도",
-    "upload_failed": "전송 실패 · 다시 시도",
-    "update_c4": "C4 업데이트 필요",
-  }
-
   def __init__(self, size, font_path, asset_path):
     width, height = size
     self.scale, self.left, self.top = park_layout(size)
     self.upload_bounds = park_upload_button_bounds(size)
     self.paired_upload_bounds = park_upload_button_bounds(size, paired=True)
     self.segment_upload_bounds = park_segment_upload_button_bounds(size)
-    self.fonts = {size: self._font(font_path, size) for size in (24, 26, self.TRIP_LABEL_SIZE, 30, 54, 124)}
+    self.fonts = {size: self._font(font_path, size) for size in (24, 26, PARK.trip_label_size, 30, 54, 124)}
     x = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
     y = np.linspace(-1, 1, height, dtype=np.float32)[:, None]
     glow = np.exp(-2.8 * x**2 - 1.15 * (y + 0.35)**2)
@@ -311,7 +320,7 @@ class ParkScreen:
       with Image.open(asset_path) as image:
         car = image.convert("RGBA")
       car.thumbnail((round(850 * self.scale), round(382 * self.scale)), Image.Resampling.LANCZOS)
-      cx, cy = self._point(960, 240)
+      cx, cy = self._point(PARK_LAYOUT.width / 2, PARK_LAYOUT.height / 2)
       self.base.paste(car, (cx - car.width // 2, cy - car.height // 2), car)
     except (OSError, ValueError) as exc:
       cloudlog.error(f"Failed to load parked car image from {asset_path}: {exc}")
@@ -327,7 +336,7 @@ class ParkScreen:
   def _point(self, x, y):
     return round(self.left + x * self.scale), round(self.top + y * self.scale)
 
-  def _text(self, draw, x, y, value, size, color=TEXT, anchor="lt"):
+  def _text(self, draw, x, y, value, size, color=PARK.text, anchor="lt"):
     draw.text(self._point(x, y), value, font=self.fonts[size], fill=color, anchor=anchor)
 
   def _text_width(self, draw, value, size):
@@ -338,14 +347,14 @@ class ParkScreen:
     draw.rounded_rectangle((self._point(1400, 48), self._point(1842, 440 if show_segments else 416)), radius=max(1, round(22 * self.scale)),
                            fill=(15, 26, 47), outline=border, width=max(1, round(2 * self.scale)))
     for y in (136, 225, 302 if show_segments else 310):
-      draw.line((self._point(1434, y), self._point(1808, y)), fill=border, width=max(1, round(self.scale)))
+      draw.line((self._point(PARK_LAYOUT.button_left, y), self._point(PARK_LAYOUT.button_right, y)), fill=border, width=max(1, round(self.scale)))
     for name, label, y, color in (
-      ("trip", "주행 정보", self.TRIP_TITLE_Y, self.TEXT),
-      ("distance", "거리", self.TRIP_DISTANCE_Y, self.MUTED),
-      ("time", "시간", self.TRIP_DURATION_Y, self.MUTED),
+      ("trip", "주행 정보", PARK.trip_title_y, PARK.text),
+      ("distance", "거리", PARK.trip_distance_y, PARK.muted),
+      ("time", "시간", PARK.trip_duration_y, PARK.muted),
     ):
-      self._draw_trip_icon(draw, name, self._point(self.TRIP_ICON_X, y), self.ACCENT, border)
-      self._text(draw, self.TRIP_LABEL_X, y, label, self.TRIP_LABEL_SIZE, color, "lm")
+      self._draw_trip_icon(draw, name, self._point(PARK.trip_icon_x, y), PARK.accent, border)
+      self._text(draw, PARK.trip_label_x, y, label, PARK.trip_label_size, color, "lm")
 
   def _draw_trip_icon(self, draw, name, center, color, border):
     x, y = center
@@ -384,16 +393,16 @@ class ParkScreen:
       line((-9, 3), (-9, 8), (9, 8), (9, 3))
 
   def _draw_upload_button(self, draw, bounds, enabled, label):
-    fill, border, text = ((24, 56, 94), (76, 145, 210), self.TEXT) if enabled else ((30, 44, 64), (53, 72, 99), self.MUTED)
+    fill, border, text = ((24, 56, 94), (76, 145, 210), PARK.text) if enabled else ((30, 44, 64), (53, 72, 99), PARK.muted)
     draw.rounded_rectangle(bounds, radius=max(1, round(11 * self.scale)),
                            fill=fill, outline=border, width=max(1, round(2 * self.scale)))
     _, top, right, bottom = bounds
     center_y = (top + bottom) // 2
-    icon_x = self._point(self.TRIP_ICON_X, 0)[0]
-    label_x = self._point(self.TRIP_LABEL_X, 0)[0]
+    icon_x = self._point(PARK.trip_icon_x, 0)[0]
+    label_x = self._point(PARK.trip_label_x, 0)[0]
     self._draw_trip_icon(draw, "upload", (icon_x, center_y), text, border)
     available = right - label_x - round(12 * self.scale)
-    font = self.fonts[self.TRIP_LABEL_SIZE]
+    font = self.fonts[PARK.trip_label_size]
     if draw.textlength(label, font=font) > available:
       font = self.fonts[24]
     draw.text((label_x, center_y), label, font=font, fill=text, anchor="lm")
@@ -423,13 +432,13 @@ class ParkScreen:
     if kind in ("rain", "snow"):
       for x in (18, 32, 46):
         if kind == "snow":
-          circle(x, 69, 2.5, self.TEXT)
+          circle(x, 69, 2.5, PARK.text)
         else:
-          draw.line((point(x + 2, 65), point(x - 2, 72)), fill=self.ACCENT, width=max(1, round(3 * self.scale)))
+          draw.line((point(x + 2, 65), point(x - 2, 72)), fill=PARK.accent, width=max(1, round(3 * self.scale)))
 
   def _draw_weather(self, draw, center, kind, current, description):
     if kind is None and current == "--":
-      self._text(draw, center, 299, description, 30, self.MUTED, "mt")
+      self._text(draw, center, 299, description, 30, PARK.muted, "mt")
       return
 
     icon_space = 58 + 16 if kind is not None else 0
@@ -452,6 +461,12 @@ class ParkScreen:
     hours, minutes = divmod(int(seconds) // 60, 60)
     return f"{hours}시간 {minutes:02d}분" if hours else f"{minutes}분"
 
+  @staticmethod
+  def _upload_label(state, reason, default):
+    if state in ("warning", "failed") and reason in PARK.upload_reason_labels:
+      return PARK.upload_reason_labels[reason]
+    return PARK.upload_labels.get(state, default)
+
   def render(self, data, *, metric):
     offset = data.get("park_utc_offset_s")
     now = time.localtime() if offset is None else time.gmtime(time.time() + offset)  # noqa: TID251
@@ -471,39 +486,39 @@ class ParkScreen:
     duration = self._duration(data.get("trip_duration_s"))
     upload_enabled = data.get("park_log_upload_enabled") is True
     upload_state = data.get("park_log_upload_state")
+    upload_reason = data.get("park_log_upload_reason")
     show_segments = data.get("park_show_segment_upload") is True
     segment_state = data.get("park_segment_upload_state")
     segment_reason = data.get("park_segment_upload_reason")
     key = (clock, date, kind, description, current, high, low, dust, distance, duration,
-           upload_enabled, upload_state, show_segments, segment_state, segment_reason)
+           upload_enabled, upload_state, upload_reason, show_segments, segment_state, segment_reason)
     if key == self._last_key:
       return self._last_image
 
     image = self.base.copy()
     draw = ImageDraw.Draw(image)
     self._draw_fixed_labels(draw, show_segments)
-    drive_label = self.UPLOAD_LABELS.get(upload_state, "주행 로그 전송" if show_segments else "로그 전송")
+    drive_label = self._upload_label(upload_state, upload_reason, "주행 로그 전송" if show_segments else "로그 전송")
     self._draw_upload_button(draw, self.paired_upload_bounds if show_segments else self.upload_bounds, upload_enabled, drive_label)
     if show_segments:
-      segment_label = self.SEGMENT_UPLOAD_LABELS.get(segment_reason) if segment_state in ("warning", "failed") else None
-      segment_label = segment_label or self.UPLOAD_LABELS.get(segment_state, "주행구간 로그 전송")
+      segment_label = self._upload_label(segment_state, segment_reason, "주행구간 로그 전송")
       self._draw_upload_button(draw, self.segment_upload_bounds, upload_enabled, segment_label)
     temperatures = f"최고 {high}  최저 {low}"
-    grade, grade_color = self.DUST_GRADES[dust] if type(dust) is int and 0 <= dust < len(self.DUST_GRADES) else ("--", self.MUTED)
+    grade, grade_color = PARK.dust_grades[dust] if type(dust) is int and 0 <= dust < len(PARK.dust_grades) else ("--", PARK.muted)
     dust_label = f"미세먼지 {grade}"
     dot_offset = self._text_width(draw, temperatures, 26) + 32
     details_width = dot_offset + 21 + self._text_width(draw, dust_label, 24)
     details_left = min(86, 510 - details_width)
     center = details_left + details_width / 2
-    self._text(draw, center, 92, date, 30, self.MUTED, "mt")
+    self._text(draw, center, 92, date, 30, PARK.muted, "mt")
     self._text(draw, center, 141, clock, 124, anchor="mt")
     self._draw_weather(draw, center, kind, current, description)
-    self._text(draw, details_left, 363, temperatures, 26, self.MUTED)
+    self._text(draw, details_left, 363, temperatures, 26, PARK.muted)
     dot_left = details_left + dot_offset
     draw.ellipse((self._point(dot_left, 369), self._point(dot_left + 11, 380)), fill=grade_color)
-    self._text(draw, dot_left + 21, 363, dust_label, 24, self.MUTED)
-    self._text(draw, 1790, self.TRIP_DISTANCE_Y, distance, self.TRIP_LABEL_SIZE, anchor="rm")
-    self._text(draw, 1790, self.TRIP_DURATION_Y, duration, self.TRIP_LABEL_SIZE, anchor="rm")
+    self._text(draw, dot_left + 21, 363, dust_label, 24, PARK.muted)
+    self._text(draw, 1790, PARK.trip_distance_y, distance, PARK.trip_label_size, anchor="rm")
+    self._text(draw, 1790, PARK.trip_duration_y, duration, PARK.trip_label_size, anchor="rm")
     self._last_key, self._last_image = key, image
     return image
 
@@ -515,23 +530,23 @@ class ClusterRenderer:
 
     self.target_w = config.width
     self.target_h = config.height
-    self.border_size = getattr(config, "border_size", 10)
+    self.border_size = getattr(config, "border_size", LAYOUT.border_px)
     self.content_x = self.border_size
     self.content_y = self.border_size
     self.content_w = self.target_w - self.border_size * 2
     self.content_h = self.target_h - self.border_size * 2
-    self.panel_w = getattr(config, "side_panel_width", self.content_h // 3)
+    self.panel_w = getattr(config, "side_panel_width", self.content_h // LAYOUT.rows)
     self.side_w = self.panel_w
     self.left_panel_x = self.content_x
     self.left_aux_x = self.left_panel_x + self.panel_w
     self.camera_x = self.left_aux_x + self.panel_w
-    self.camera_w = self.content_w - self.panel_w * 4
+    self.camera_w = self.content_w - self.panel_w * LAYOUT.side_columns
     self.camera_y = self.content_y
     self.camera_h = self.content_h
     self.right_aux_x = self.camera_x + self.camera_w
     self.right_panel_x = self.right_aux_x + self.panel_w
-    self.row_h = self.content_h / 3.0
-    self.row_centers = tuple(self.content_y + self.row_h * (row + 0.5) for row in range(3))
+    self.row_h = self.content_h / LAYOUT.rows
+    self.row_centers = tuple(self.content_y + self.row_h * (row + 0.5) for row in range(LAYOUT.rows))
     self._long_indicator = hud_render_support.LongIndicatorState(1 / config.fps, FirstOrderFilter, settle_first=True)
     self._long_indicator_alphas = ()
     indicator_icons = hud_render_support.LONG_INDICATOR_ICONS
@@ -574,8 +589,7 @@ class ClusterRenderer:
     # Keep the NumPy background instead of allocating/copying a full frame at 20 Hz.
     self._frame = self.base_canvas.copy()
     self._color_blender = ColorBlendWorkspace(self.camera_w)
-    self.camera_height = 1.22
-    self.focal_length = 910.0
+    self.camera_height = CALIBRATION.default_camera_height_m
     self.icons = {}
     self._icon_cache = OrderedDict()
     self._rotated_icon_cache = OrderedDict()
@@ -583,13 +597,15 @@ class ClusterRenderer:
     self._text_cache_bytes = 0
     self.last_frame_timings = {}
     self._blink_started_at = None
-    asset_dir = getattr(self.config, "asset_dir", os.path.join(str(self.config.BASEDIR), "selfdrive", "assets"))
+    asset_dir = getattr(self.config, "asset_dir", None)
+    if asset_dir is None:
+      asset_dir = os.path.join(self.config.BASEDIR, "selfdrive", "assets")
     icon_dir = os.path.join(str(asset_dir), "icons")
-    self._park_image_path = os.path.join(icon_dir, PARK_CAR_IMAGE)
+    self._park_image_path = os.path.join(icon_dir, ICONS.park_car)
     self._park_screen = None
     self._park_active = False
     icon_errors = []
-    for name, relative_path in REQUIRED_ICON_PATHS.items():
+    for name, relative_path in ICONS.paths.items():
       try:
         with Image.open(os.path.join(asset_dir, relative_path)) as icon:
           self.icons[name] = icon.convert("RGBA")
@@ -704,9 +720,9 @@ class ClusterRenderer:
     # by using the configured frame interval for every delayed frame.
     previous = self._last_render_at
     self._last_render_at = now
-    dt = 1.0 / self.config.fps if previous is None else max(now - previous, 0.001)
+    dt = 1.0 / self.config.fps if previous is None else max(now - previous, PATH_DRAW.min_interval_s)
     for lead in self._lead_vehicles:
-      for filter_, rc in ((lead.d_filter, 0.2), (lead.y_filter, 0.2), (lead.fade_filter, 0.1)):
+      for filter_, rc in ((lead.d_filter, PATH_DRAW.lead_position_rc), (lead.y_filter, PATH_DRAW.lead_position_rc), (lead.fade_filter, PATH_DRAW.lead_fade_rc)):
         filter_.dt = dt
         filter_.update_alpha(rc)
     self._stop_point.update_dt(dt)
@@ -816,8 +832,8 @@ class ClusterRenderer:
     mask = np.zeros(roi.shape[:2], dtype=np.uint8)
     cv2.fillPoly(mask, [local_polygon], 255)
     table = _alpha_blend_lut(tuple(color), alpha) if blender is None else None
-    for strip_y in range(0, roi.shape[0], ALPHA_BLEND_STRIP_HEIGHT):
-      strip_mask = mask[strip_y:strip_y + ALPHA_BLEND_STRIP_HEIGHT]
+    for strip_y in range(0, roi.shape[0], PATH_DRAW.blend_strip_height):
+      strip_mask = mask[strip_y:strip_y + PATH_DRAW.blend_strip_height]
       strip_x, mask_y, strip_w, strip_h = cv2.boundingRect(strip_mask)
       if strip_w == 0 or strip_h == 0:
         continue
@@ -846,7 +862,7 @@ class ClusterRenderer:
     # bounding temporary memory to one small band. Build the polygon mask once;
     # recreating and rasterizing it for every band dominated the engaged render
     # path on-device.
-    band_height = max(1, (roi.shape[0] + GRADIENT_BANDS - 1) // GRADIENT_BANDS)
+    band_height = max(1, (roi.shape[0] + PATH_DRAW.gradient_bands - 1) // PATH_DRAW.gradient_bands)
     for band_y0 in range(0, roi.shape[0], band_height):
       band_y1 = min(band_y0 + band_height, roi.shape[0])
       band_mask = mask[band_y0:band_y1]
@@ -924,7 +940,7 @@ class ClusterRenderer:
     if style is model_render_support.PathStyle.ACCELERATION:
       colors, stops = model_colors, model_stops
     else:
-      colors = Colors.STEERING_PRESSED if style is model_render_support.PathStyle.STEERING else STOCK_PATH_GRADIENT
+      colors = Colors.STEERING_PRESSED if style is model_render_support.PathStyle.STEERING else STOCK_PATH_COLORS
       stops = [0.0, 0.5, 1.0]
     self._fill_polygon_gradient(camera_region, local_path_poly, colors, stops, blender=blender)
 
@@ -1060,7 +1076,7 @@ class ClusterRenderer:
       x, y = map(int, lead.bar[[0, 3]].mean(axis=0) - offset)
       distance = float(lead_info.get("d_rel", 0.0))
 
-      conversion = 3.6 if getattr(self.config, "is_metric", True) else 2.236936
+      conversion = SPEED.mps_to_kph if getattr(self.config, "is_metric", True) else SPEED.mps_to_mph
       unit = "km/h" if getattr(self.config, "is_metric", True) else "mph"
       lead_speed = max(0.0, (float(hud_data.get("v_ego", 0.0) or 0.0) +
                              float(lead_info.get("v_rel", 0.0) or 0.0)) * conversion)
@@ -1092,13 +1108,12 @@ class ClusterRenderer:
     image = self._icon_cache.get(key)
     if image is None:
       image = source.resize(dimensions, Image.Resampling.LANCZOS)
-      image = image.copy()
-      alpha_scale = opacity if active else opacity * 70 // 255
+      alpha_scale = opacity if active else opacity * ICONS.inactive_alpha // 255
       if alpha_scale < 255:
         alpha = image.getchannel("A").point(lambda p: p * alpha_scale // 255)
         image.putalpha(alpha)
       self._icon_cache[key] = image
-      if len(self._icon_cache) > ICON_CACHE_MAX_ENTRIES:
+      if len(self._icon_cache) > CACHE.icon_entries:
         self._icon_cache.popitem(last=False)
     else:
       self._icon_cache.move_to_end(key)
@@ -1118,7 +1133,7 @@ class ClusterRenderer:
       if rotated is None:
         rotated = icon.rotate(rotation_key, resample=Image.Resampling.BICUBIC, expand=False)
         self._rotated_icon_cache[key] = rotated
-        if len(self._rotated_icon_cache) > 256:
+        if len(self._rotated_icon_cache) > CACHE.icon_entries:
           self._rotated_icon_cache.popitem(last=False)
       else:
         self._rotated_icon_cache.move_to_end(key)
@@ -1131,7 +1146,7 @@ class ClusterRenderer:
 
   @staticmethod
   def _icon_rotation_key(rotation):
-    return int(round(float(rotation) / 2.0) * 2) % 360
+    return int(round(float(rotation) / ICONS.rotation_step_deg) * ICONS.rotation_step_deg) % 360
 
   def _icon_size_for_height(self, name, height):
     source = self.icons.get(name)
@@ -1144,10 +1159,10 @@ class ClusterRenderer:
     cached = self._text_cache.get(key)
     if cached is None:
       cached = TextGlyph(text, font, stroke_width, anchor)
-      if cached.byte_size <= TEXT_CACHE_MAX_BYTES:
+      if cached.byte_size <= CACHE.text_bytes:
         self._text_cache[key] = cached
         self._text_cache_bytes += cached.byte_size
-        while len(self._text_cache) > TEXT_CACHE_MAX_ENTRIES or self._text_cache_bytes > TEXT_CACHE_MAX_BYTES:
+        while len(self._text_cache) > CACHE.text_entries or self._text_cache_bytes > CACHE.text_bytes:
           _, evicted = self._text_cache.popitem(last=False)
           self._text_cache_bytes -= evicted.byte_size
     else:
@@ -1262,13 +1277,13 @@ class ClusterRenderer:
     if self._blink_started_at is None:
       self._blink_started_at = now_ms
 
-    cycle_ms = BLINKER_SEQUENCE_MS + BLINKER_PAUSE_MS
+    cycle_ms = BLINKER.sequence_ms + BLINKER.pause_ms
     phase_ms = (now_ms - self._blink_started_at) % cycle_ms
-    if phase_ms >= BLINKER_SEQUENCE_MS:
+    if phase_ms >= BLINKER.sequence_ms:
       return
 
-    step_ms = BLINKER_SEQUENCE_MS / BLINKER_DRAW_COUNT
-    blink_index = min(BLINKER_DRAW_COUNT - 1, int(phase_ms / step_ms))
+    step_ms = BLINKER.sequence_ms / BLINKER.draw_count
+    blink_index = min(BLINKER.draw_count - 1, int(phase_ms / step_ms))
     center_x = self.camera_x + self.camera_w / 2
     center_y = self.camera_y + self.camera_h / 2
     alpha_base = 0.8
@@ -1279,11 +1294,11 @@ class ClusterRenderer:
     ):
       if not is_active:
         continue
-      icon_size = self._icon_size_for_height(name, CAMERA_OVERLAY_ICON_HEIGHT)
+      icon_size = self._icon_size_for_height(name, ICONS.camera_overlay_height)
       icon_w = icon_size[0]
       first_center_x = center_x + direction * icon_w / 2
       spacing = icon_w * 0.6
-      for index in range(BLINKER_DRAW_COUNT):
+      for index in range(BLINKER.draw_count):
         distance = abs(blink_index - index)
         alpha = alpha_base if distance == 0 else alpha_base / (distance * 2)
         if alpha <= 0.05:
@@ -1303,7 +1318,7 @@ class ClusterRenderer:
     ):
       if not is_active:
         continue
-      icon_size = self._icon_size_for_height(name, CAMERA_OVERLAY_ICON_HEIGHT)
+      icon_size = self._icon_size_for_height(name, ICONS.camera_overlay_height)
       if side < 0:
         icon_x = self.camera_x + inset + icon_size[0] / 2
       else:
@@ -1343,14 +1358,14 @@ class ClusterRenderer:
 
     # wheel icon
     if data.get("enabled") and data.get("steering_pressed"):
-      wheel_name = WHEEL_ICONS["steering"]
+      wheel_name = ICONS.wheel["steering"]
     elif data.get("left_blinker") or data.get("right_blinker") or data.get("brake_pressed"):
-      wheel_name = WHEEL_ICONS["critical"]
+      wheel_name = ICONS.wheel["critical"]
     elif data.get("enabled"):
-      wheel_name = WHEEL_ICONS["enabled"]
+      wheel_name = ICONS.wheel["enabled"]
     else:
-      wheel_name = WHEEL_ICONS["default"]
-    self._icon(image, wheel_name, cx, self.row_centers[2], 94, True,
+      wheel_name = ICONS.wheel["default"]
+    self._icon(image, wheel_name, cx, self.row_centers[2], ICONS.pedal_wheel_size, True,
                rotation=float(data.get("steering_angle", 0.0) or 0.0))
 
   def _draw_left_aux_panel(self, image, draw, data, white, red):
@@ -1413,23 +1428,23 @@ class ClusterRenderer:
     else:
       pedal_icon = None
     if pedal_icon is not None:
-      self._icon(image, pedal_icon, left_cx, self.row_centers[2], 94, True)
+      self._icon(image, pedal_icon, left_cx, self.row_centers[2], ICONS.pedal_wheel_size, True)
 
   def _draw_right_aux_panel(self, image, data):
     wifi = int(data.get("wifi_strength", 0) or 0)
-    wifi_name = WIFI_ICONS[min(max(wifi, 1), 4)]
+    wifi_name = ICONS.wifi[min(max(wifi, 1), 4)]
     right_cx = self.right_aux_x + self.panel_w / 2
-    self._icon(image, wifi_name, right_cx, self.row_centers[0], 88, wifi > 0)
-    self._icon(image, "gps", right_cx, self.row_centers[1], 88,
+    self._icon(image, wifi_name, right_cx, self.row_centers[0], ICONS.connectivity_size, wifi > 0)
+    self._icon(image, "gps", right_cx, self.row_centers[1], ICONS.connectivity_size,
                data.get("gps_satellites", 0) > 0)
-    self._icon(image, "compass", right_cx, self.row_centers[2], 88,
+    self._icon(image, "compass", right_cx, self.row_centers[2], ICONS.connectivity_size,
                data.get("gps_satellites", 0) > 0, rotation=float(data.get("gps_bearing", 0.0) or 0.0))
 
   def _draw_right_panel(self, image, draw, data, red):
     cx = self.right_panel_x + self.panel_w / 2
 
     # traffic icon
-    traffic_name = TRAFFIC_ICONS[hud_render_support.traffic_light_index(data.get("traffic_state"))]
+    traffic_name = ICONS.traffic[hud_render_support.traffic_light_index(data.get("traffic_state"))]
     self._icon(image, traffic_name, cx, self.row_centers[0], (68, 136), True)
 
     # Longitudinal indicator occupies the same middle cell as the old gap icon.
@@ -1465,7 +1480,7 @@ class ClusterRenderer:
     return hud_render_support.current_speed_color(float(data.get("accel", 0.0) or 0.0))
 
   def _current_speed_text(self, data):
-    conversion = 3.6 if getattr(self.config, "is_metric", True) else 2.236936
+    conversion = SPEED.mps_to_kph if getattr(self.config, "is_metric", True) else SPEED.mps_to_mph
     return "--" if data.get("_state_stale") else round(max(0.0, float(data.get("v_ego", 0.0) or 0.0) * conversion))
 
   def _draw_camera_overlays(self, draw, data, white):

@@ -5,20 +5,30 @@ import ctypes
 from dataclasses import dataclass
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 from PIL import Image
 
+from openpilot.selfdrive.addon.cluster.cluster_config import USB
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 from openpilot.selfdrive.addon.cluster.usb_display.h264_bitstream import H264AccessUnitFormatter
 
 
-LIBRARY = Path(__file__).resolve().parents[4] / "system/loggerd/libcluster_h264_encoder_bridge.so"
-CALLBACK = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32,
-                           ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
-MAX_PACKET_BYTES = 1024 * 1024
-MAX_PENDING_FRAMES = 8
+ENCODER = SimpleNamespace(
+  library=Path(__file__).resolve().parents[4] / "system/loggerd/libcluster_h264_encoder_bridge.so",
+  max_packet_bytes=1024 * 1024,
+  max_pending_frames=8,
+  max_pending_age_s=0.5,
+  drain_timeout_ms=10,
+  max_dimension=4096,
+  min_bitrate=100_000,
+  max_bitrate=14_000_000,
+)
+
+PacketCallback = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32,
+                                  ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
 
 
 @dataclass(frozen=True)
@@ -72,13 +82,13 @@ class HardwareH264Encoder:
   def __init__(self, config, *, library=None, clock=time.monotonic):
     self.config, self.clock = config, clock
     self.width, self.height = int(config.width), int(config.height)
-    if not (2 <= self.width <= 4096 and 2 <= self.height <= 4096) or self.width % 2 or self.height % 2:
+    if not (2 <= self.width <= ENCODER.max_dimension and 2 <= self.height <= ENCODER.max_dimension) or self.width % 2 or self.height % 2:
       raise ValueError("USB H.264 needs bounded, even frame dimensions")
-    self.fps = int(getattr(config, "usb_h264_fps", 20))
-    self.bitrate = int(getattr(config, "usb_h264_bitrate", 4_666_667))
-    if not 1 <= self.fps <= 60 or not 100_000 <= self.bitrate <= 14_000_000:
+    self.fps = int(getattr(config, "usb_h264_fps", USB.h264_fps))
+    self.bitrate = int(getattr(config, "usb_h264_bitrate", USB.h264_bitrate))
+    if not 1 <= self.fps <= 60 or not ENCODER.min_bitrate <= self.bitrate <= ENCODER.max_bitrate:
       raise ValueError("USB H.264 rate is outside the supported range")
-    if int(getattr(config, "usb_h264_gop", 1)) != 1:
+    if int(getattr(config, "usb_h264_gop", USB.h264_gop)) != 1:
       raise ValueError("USB H.264 requires GOP 1 for independent queued frames")
     self.encoder_width = (self.height + 15) // 16 * 16
     self.encoder_height = (self.width + 15) // 16 * 16
@@ -88,9 +98,9 @@ class HardwareH264Encoder:
     self._packets = []
     self._callback_error = None
     self._last_timestamp = 0
-    self._callback = CALLBACK(self._on_packet)
+    self._callback = PacketCallback(self._on_packet)
     try:
-      self.lib = library if library is not None else ctypes.CDLL(str(LIBRARY))
+      self.lib = library if library is not None else ctypes.CDLL(str(ENCODER.library))
       self._configure_abi()
     except (OSError, AttributeError) as error:
       raise RuntimeError("USB H.264 hardware bridge is unavailable; rebuild openpilot on C4") from error
@@ -109,8 +119,8 @@ class HardwareH264Encoder:
       "close": ([pointer], None),
       "destroy": ([pointer], None),
       "last_error": ([pointer], ctypes.c_char_p),
-      "encode_nv12_packed": ([pointer, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64, CALLBACK, pointer], ctypes.c_int),
-      "drain": ([pointer, ctypes.c_int, CALLBACK, pointer], ctypes.c_int),
+      "encode_nv12_packed": ([pointer, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint64, PacketCallback, pointer], ctypes.c_int),
+      "drain": ([pointer, ctypes.c_int, PacketCallback, pointer], ctypes.c_int),
     }
     for name in ("slice_max_bytes", "rate_control", "realtime_priority"):
       signatures["set_" + name] = ([pointer, ctypes.c_int], ctypes.c_int)
@@ -165,14 +175,15 @@ class HardwareH264Encoder:
   def open(self):
     if self.handle is not None:
       return
-    device = getattr(self.config, "usb_h264_device", "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1")
+    device = getattr(self.config, "usb_h264_device", USB.h264_device)
     flog(f"[CLUSTER_USB_H264_STAGE] Opening hardware encoder device={device} coded={self.encoder_width}x{self.encoder_height}...")
     self.handle = self._fn("create")(self.encoder_width, self.encoder_height, self.fps, self.bitrate, 1,
                                      str(device).encode("utf-8"), 2, 0, 0)
     if not self.handle:
       raise RuntimeError("USB H.264 hardware encoder allocation failed")
     try:
-      self._check(self._fn("set_slice_max_bytes")(self.handle, int(getattr(self.config, "usb_h264_slice_max_bytes", 4096))), "slice setup")
+      slice_bytes = int(getattr(self.config, "usb_h264_slice_max_bytes", USB.h264_slice_max_bytes))
+      self._check(self._fn("set_slice_max_bytes")(self.handle, slice_bytes), "slice setup")
       self._check(self._fn("set_rate_control")(self.handle, 2), "VBR-CFR setup")
       self._check(self._fn("set_realtime_priority")(self.handle, 0), "priority setup")
       self._check(self._fn("open")(self.handle), "encoder open")
@@ -187,11 +198,17 @@ class HardwareH264Encoder:
   def _on_packet(self, data, size, _flags, timestamp_us, _codec_config, _keyframe, _opaque):
     # Never raise through a ctypes callback: propagate on the worker instead.
     try:
-      if not data or not 0 < size <= MAX_PACKET_BYTES or len(self._packets) >= MAX_PENDING_FRAMES:
+      if not data or not 0 < size <= ENCODER.max_packet_bytes or len(self._packets) >= ENCODER.max_pending_frames:
         raise RuntimeError("USB H.264 hardware returned an invalid/oversized packet")
       self._packets.append((int(timestamp_us), ctypes.string_at(data, size)))
     except Exception as error:
       self._callback_error = error
+
+  def _output_overdue(self, now):
+    if not self._pending:
+      return False
+    _, oldest_submission, _ = next(iter(self._pending.values()))
+    return len(self._pending) >= ENCODER.max_pending_frames or now - oldest_submission > ENCODER.max_pending_age_s
 
   def encode(self, frame, created_at):
     self.open()
@@ -201,11 +218,11 @@ class HardwareH264Encoder:
     previous = None
     # USB/offline backpressure can intentionally pause submissions. Poll a
     # completed old frame before calling that idle time a hardware stall.
-    if self._pending and (len(self._pending) >= MAX_PENDING_FRAMES or started - next(iter(self._pending.values()))[1] > 0.5):
+    if self._output_overdue(started):
       self._check(self._fn("drain")(self.handle, 0, self._callback, None), "drain after pause")
       previous = self._take_output()
-    if len(self._pending) >= MAX_PENDING_FRAMES or (self._pending and started - next(iter(self._pending.values()))[1] > 0.5):
-      raise RuntimeError("USB H.264 hardware output stalled; no software fallback is started")
+      if self._output_overdue(started):
+        raise RuntimeError("USB H.264 hardware output stalled; no software fallback is started")
     packed, conversion = self._to_nv12(frame)
     timestamp = max(self._last_timestamp + 1, int(started * 1_000_000))
     self._last_timestamp = timestamp
@@ -214,7 +231,7 @@ class HardwareH264Encoder:
                                                packed.nbytes, timestamp, self._callback, None), "submit")
     # A short poll can complete this frame without blocking the render or USB
     # workers. A later call may return it instead; pending PTS remains bounded.
-    self._check(self._fn("drain")(self.handle, 10, self._callback, None), "drain")
+    self._check(self._fn("drain")(self.handle, ENCODER.drain_timeout_ms, self._callback, None), "drain")
     return self._take_output() or previous
 
   def _take_output(self):

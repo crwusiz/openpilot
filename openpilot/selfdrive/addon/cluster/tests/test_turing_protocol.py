@@ -12,7 +12,7 @@ def test_h264_command_matches_the_previous_vendor_wire_packet(monkeypatch):
   # clock and a 32 KiB H.264 chunk. Keep the panel protocol unchanged.
   monkeypatch.setattr(turing_protocol, "time", SimpleNamespace(
     time=lambda: 12345.125, mktime=lambda _date: 10000.0,
-    localtime=lambda: (2026, 10, 17, 0, 0, 0, 0, 0, 0),
+    localtime=lambda _now: (2026, 10, 17, 0, 0, 0, 0, 0, 0),
   ))
   header = turing_protocol.build_command_packet_header(121)
   assert len(header) == 500
@@ -31,3 +31,8 @@ def test_h264_command_matches_the_previous_vendor_wire_packet(monkeypatch):
 ])
 def test_panel_status_accepts_both_documented_ack_positions(response, ok):
   assert turing_protocol.response_ok(response) is ok
+
+
+def test_oversized_header_cannot_expand_the_fixed_usb_packet():
+  with pytest.raises(ValueError, match="500 bytes"):
+    turing_protocol.encrypt_command_packet(bytes(513))

@@ -321,8 +321,10 @@ if [[ $1 == apply ]]; then
   bash "$source_dir/scripts/navdy_setup.sh" prepare || fail 'Bluetooth dependencies are unavailable; the running receiver was preserved.'
 fi
 # Compile and import without initializing HDMI or writing bytecode. Run this
-# before stopping the old receiver, using the same OS Python as the service.
-PYGAME_HIDE_SUPPORT_PROMPT=1 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 - "$source_dir" <<'PY'
+# before stopping the old receiver. Apply verified that the system Python is
+# 3.14; rollback uses the system interpreter of the earlier installation.
+python_bin=${CLUSTER_OS_PYTHON:-/usr/bin/python3}
+PYGAME_HIDE_SUPPORT_PROMPT=1 PYTHONDONTWRITEBYTECODE=1 "$python_bin" - "$source_dir" <<'PY'
 from pathlib import Path
 import sys
 
@@ -462,7 +464,7 @@ copy_file "$STATE/version" "$TARGET/receiver-version"
 if [[ $1 == apply ]]; then
   # Optional telemetry setup runs only after a successful receiver transaction.
   # It grants one exact read command without changing the service account.
-  if ! /usr/bin/python3 "$TARGET/touch_status.py" --install-gpu-access </dev/null; then
+  if ! "$python_bin" "$TARGET/touch_status.py" --install-gpu-access </dev/null; then
     printf '[CLUSTER_GPU_ACCESS] GPU reader setup unavailable; receiver update remains complete.\n' >&2
   fi
 fi

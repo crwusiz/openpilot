@@ -183,7 +183,7 @@ if len(sys.argv) > 4:
     else:
         raise AssertionError('Old crash descriptor survived exec')
 
-cluster_logging.CRASH_LOG_FILE, cluster_logging.LOG_FILE, mode = sys.argv[1:4]
+cluster_logging.CRASH.path, cluster_logging.DEBUG.path, mode = sys.argv[1:4]
 logger = SimpleNamespace(info=lambda *_a, **_k: None, bind=lambda *_a, **_k: None, exception=lambda *_a, **_k: None)
 sys.modules['openpilot.common.realtime'] = SimpleNamespace(set_core_affinity=lambda *_a: None)
 sys.modules['openpilot.common.swaglog'] = SimpleNamespace(cloudlog=logger)
@@ -262,7 +262,7 @@ import sys
 from openpilot.selfdrive.addon import cluster_run
 from openpilot.selfdrive.addon.cluster import cluster_logging
 
-cluster_logging.CRASH_LOG_FILE, cluster_logging.LOG_FILE = sys.argv[1:3]
+cluster_logging.CRASH.path, cluster_logging.DEBUG.path = sys.argv[1:3]
 def exec_bootstrap():
     descriptor = cluster_logging._crash_handle.fileno()
     assert not os.get_inheritable(descriptor)

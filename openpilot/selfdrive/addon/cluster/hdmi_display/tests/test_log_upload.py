@@ -1,4 +1,5 @@
 import ast
+import asyncio
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from openpilot.selfdrive.addon.cluster.cluster_logging import SHUTDOWN_STAGES
+from openpilot.selfdrive.addon.cluster.cluster_logging import CRASH
+from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions
 
 
 ROOT = Path(__file__).resolve().parents[6]
@@ -176,6 +178,34 @@ def test_cluster_uploads_c4_driving_and_pi_with_identical_prefix_and_cleans_priv
   assert not _temporary_work_files(sandbox)
 
 
+def test_park_upload_action_sends_current_cluster_driving_tbt_and_pi_logs(sandbox):
+  primary = sandbox.parent / "cluster_debug.log"
+  tbt = sandbox.parent / "navi_tbt_debug.log"
+  tbt.write_bytes(b"[NAVDY TBT] type=13 distance_m=3\n")
+
+  async def run_script(command, budget_s):
+    assert command == ["bash", str(sandbox / "scripts/log_upload.sh"), str(primary)]
+    result = await asyncio.to_thread(_upload, sandbox, primary.name)
+    return result.returncode, result.stdout + result.stderr
+
+  async def press_button():
+    actions = ClusterActions(scripts=sandbox / "scripts", log_file=primary, park_check=lambda: True, runner=run_script)
+    peer = "192.0.2.1"
+    actions.submit(ACTION.park_upload, peer, "a" * 32, peer)
+    await asyncio.gather(*actions.tasks)
+    return actions.status(peer, peer)
+
+  assert asyncio.run(press_button())["state"] == "succeeded"
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  prefix = names[0].removesuffix(primary.name)
+  assert sorted(names) == sorted(prefix + name for name in (primary.name, "driving_debug.log", tbt.name, "cluster_pi_debug.log"))
+  uploaded = sandbox.parent / "uploaded"
+  assert (uploaded / primary.name).read_bytes() == primary.read_bytes()
+  assert (uploaded / tbt.name).read_bytes() == tbt.read_bytes()
+  assert "navigation sample" in (uploaded / "driving_debug.log").read_text(encoding="utf-8")
+  assert "Collection status: ok" in (uploaded / "cluster_pi_debug.log").read_text(encoding="utf-8")
+
+
 def test_failed_driving_upload_retries_original_snapshot_with_same_prefix_without_pi(sandbox):
   first = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", MOCK_DRIVING_UPLOAD_FAIL="1")
   assert first.returncode == 0
@@ -222,6 +252,21 @@ def test_failed_tbt_companion_retries_the_saved_log_with_the_same_c4_prefix(sand
   assert (sandbox.parent / "uploaded" / archived).read_bytes() == original
   assert (sandbox.parent / "uploaded" / live.name).read_bytes() == newer
   assert not job.exists()
+
+
+def test_tbt_truncated_during_snapshot_is_omitted_from_upload(sandbox):
+  sandbox.parent.joinpath("navi_tbt_debug.log").write_text("current navigation\n")
+  startup = sandbox.parent / "truncate-tbt.sh"
+  startup.write_text('''cp() {
+  if [[ ${!#} == */.navi_tbt_debug.log.snapshot ]]; then : > "$2"; fi
+  command cp "$@"
+}
+''', encoding="utf-8", newline="\n")
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", BASH_ENV=_bash_path(startup))
+  assert result.returncode == 0, result.stderr
+  names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
+  prefix = names[0].removesuffix("cluster_debug.log")
+  assert names == [prefix + "cluster_debug.log", prefix + "driving_debug.log"]
 
 
 def test_failed_driving_collection_warns_and_keeps_cluster_uploads(sandbox):
@@ -306,7 +351,7 @@ NORMAL_START = b"[2026-10-21 08:32:09] [CLUSTER_PROCESS_START] pid=7329 native_b
 NORMAL_EXIT = (b"[2026-10-21 09:15:30] [CLUSTER_PROCESS_EXIT] pid=7329 exit_code=0 reason=normal_exit "
                + b"manager_stop=1 logs=/data/log/cluster_debug.log,/data/log/cluster_crash.log\n")
 NORMAL_SHUTDOWN = b"".join(("[2026-11-17 12:20:11] [CLUSTER_SHUTDOWN_STAGE] pid=7329 mono=123.500000 stage="
-                            + stage + "\n").encode("ascii") for stage in sorted(SHUTDOWN_STAGES))
+                            + stage + "\n").encode("ascii") for stage in sorted(CRASH.shutdown_stages))
 
 
 def test_crash_classification_ignores_only_known_normal_records_and_preserves_bytes(sandbox):
@@ -526,6 +571,22 @@ def test_completed_crash_job_left_after_cancellation_is_removed_under_its_lock(s
   assert len(names) == 6 and names[-2].endswith("_cluster_debug.log")
 
 
+def test_switch_to_usb_cleans_completed_driving_and_pi_batch_without_resending(sandbox):
+  job = sandbox.parent / ".cluster-pi-pending/pending.finished"
+  job.mkdir(parents=True)
+  job.joinpath("prefix").write_text("previous_drive\n")
+  for name in ("lock", "cluster_debug.log", "c4_uploaded", "driving_debug.log", "driving_debug.log.uploaded",
+               "cluster_pi_debug.log", "pi_uploaded"):
+    job.joinpath(name).touch()
+
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
+  assert result.returncode == 0, result.stderr
+  assert not job.exists()
+  names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
+  assert all("previous_drive" not in name for name in names)
+  assert not sandbox.parent.joinpath("collector-call.txt").exists()
+
+
 def test_usb_job_interrupted_before_raw_snapshot_retries_saved_c4_after_crash_source_disappeared(sandbox):
   job = sandbox.parent / ".cluster-pi-pending/pending.interrupted"
   job.mkdir(parents=True)
@@ -541,12 +602,13 @@ def test_usb_job_interrupted_before_raw_snapshot_retries_saved_c4_after_crash_so
   assert not sandbox.parent.joinpath("collector-call.txt").exists()
 
 
-def test_interrupted_raw_snapshot_cannot_be_retried_as_a_complete_crash_log(sandbox):
-  complete = b"full native traceback\x00\xff\nlast frame\n"
-  sandbox.parent.joinpath("cluster_crash.log").write_bytes(complete)
+@pytest.mark.parametrize("filename", ["cluster_crash.log", "navi_tbt_debug.log"])
+def test_interrupted_raw_snapshot_does_not_publish_an_incomplete_batch(sandbox, filename):
+  complete = b"complete diagnostic\x00\xff\nlast record\n"
+  sandbox.parent.joinpath(filename).write_bytes(complete)
   startup = sandbox.parent / "interrupt-raw-copy.sh"
   startup.write_text('''cp() {
-  if [[ "$*" == *".cluster_crash.log.snapshot"* ]]; then
+  if [[ "${!#}" == */."$MOCK_RAW_FILE".snapshot ]]; then
     printf 'partial' > "${!#}"
     exit 143
   fi
@@ -554,18 +616,21 @@ def test_interrupted_raw_snapshot_cannot_be_retried_as_a_complete_crash_log(sand
 }
 export -f cp
 ''', encoding="utf-8", newline="\n")
-  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", BASH_ENV=startup.as_posix())
+  result = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb", BASH_ENV=_bash_path(startup), MOCK_RAW_FILE=filename)
   assert result.returncode != 0
   job = next(sandbox.parent.joinpath(".cluster-pi-pending").glob("pending.*"))
   prefix = job.joinpath("prefix").read_text().strip()
-  assert job.joinpath(".cluster_crash.log.snapshot").read_bytes() == b"partial"
-  assert not job.joinpath("cluster_crash.log").exists()
+  assert job.joinpath(f".{filename}.snapshot").read_bytes() == b"partial"
+  assert not job.joinpath("cluster_debug.log").exists()
+  assert not job.joinpath(filename).exists()
   retry = _upload(sandbox, MOCK_CLUSTER_TRANSPORT="usb")
   assert retry.returncode == 0, retry.stderr
   assert not job.exists()
-  assert sandbox.parent.joinpath("uploaded/cluster_crash.log").read_bytes() == complete
+  assert sandbox.parent.joinpath("uploaded", filename).read_bytes() == complete
   names = sandbox.parent.joinpath("upload-names.txt").read_text().splitlines()
-  assert f"/logs/{prefix}_cluster_crash.log" not in names
+  new_prefix = names[0].removesuffix("cluster_debug.log")
+  assert new_prefix != f"/logs/{prefix}_"
+  assert names == [new_prefix + name for name in ("cluster_debug.log", filename, "driving_debug.log")]
 
 
 @pytest.mark.parametrize("fallback", ["outbox_unusable", "outbox_full", "reservation_busy", "job_creation_failed"])

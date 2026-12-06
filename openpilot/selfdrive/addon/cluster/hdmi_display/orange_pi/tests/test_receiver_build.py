@@ -2,11 +2,11 @@ import hashlib
 from pathlib import Path
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import cluster_receiver, hdmi_display
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import BUILD_FILES, ReceiverVersion, package_digest, source_fingerprint
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import PACKAGE, ReceiverVersion, package_digest, source_fingerprint
 
 
 def _populate_sources(directory):
-  for name in BUILD_FILES:
+  for name in PACKAGE.build_files:
     (directory / name).write_bytes(f"# {name}\n".encode())
   assets = ["assets/fonts/NotoSansKR-Bold.ttf", "assets/icons/steer.png", "assets/icons_mici/longitudinal/distance_4_green.png"]
   (directory / "receiver_assets.txt").write_text("\n".join(assets) + "\n", encoding="utf-8")
@@ -20,14 +20,14 @@ def test_source_snapshot_matches_disk_until_a_dependency_changes(tmp_path):
   _populate_sources(tmp_path)
   startup = source_fingerprint(tmp_path)
   expected = hashlib.sha256()
-  for name in BUILD_FILES:
+  for name in PACKAGE.build_files:
     digest = hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
     expected.update(f"{name}\0{digest}\n".encode())
   assert startup.startswith(f"source_sha256={expected.hexdigest()}")
   assert "missing=none | unreadable=none" in startup
   assert source_fingerprint(tmp_path) == startup
 
-  (tmp_path / "control_socket.py").write_bytes(b"# updated socket receiver\n")
+  (tmp_path / "navdy_confirmation.py").write_bytes(b"# updated touch pairing handler\n")
   assert source_fingerprint(tmp_path) != startup
 
 
