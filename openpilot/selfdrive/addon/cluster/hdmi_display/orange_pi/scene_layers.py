@@ -336,7 +336,7 @@ class LayeredRenderer(ClusterRenderer):
       self._async_path_failed = True
       return None, "failed"
 
-  def _draw_tbt(self, image, draw, data):
+  def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
     turn, distance = data.get("navdy_turn_type"), data.get("navdy_distance")
@@ -347,6 +347,14 @@ class LayeredRenderer(ClusterRenderer):
     else:
       miles = distance / 1609.344
       label = f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
+    icon = str(turn) if 1000 <= turn < 2000 else LEGACY_TBT_ICONS.get(turn)
+    return (icon if icon in self.icons else None), label
+
+  def _draw_tbt(self, image, draw, data):
+    value = self._tbt_display_value(data)
+    if value is None:
+      return
+    icon, label = value
     glyph = self._text_glyph(label, self.font_value, 0)
     size, left, cy = 64, self._tbt_left, round(self.row_centers[0])
     cx, top = left + size // 2, cy - size // 2
@@ -357,8 +365,7 @@ class LayeredRenderer(ClusterRenderer):
     draw.rounded_rectangle((left, top, right, top + size), radius=18, fill=(12, 23, 39, 220))
     blue = (24, 88, 148, 255)
     draw.ellipse((left, top, left + size, top + size), fill=blue, outline=(111, 184, 243, 255), width=2)
-    icon = str(turn) if 1000 <= turn < 2000 else LEGACY_TBT_ICONS.get(turn)
-    if icon in self.icons:
+    if icon is not None:
       self._icon(image, icon, cx, cy, size)
     else:
       # A waypoint pin carries no directional instruction.
@@ -372,12 +379,17 @@ class LayeredRenderer(ClusterRenderer):
     # Compare the exact display outputs for continuously changing values.
     # Keep every other field conservative, including future/unknown fields.
     # The path painter and vehicle inputs retain the original unrounded HUD.
+    # Bluetooth publishes raw metres and route bookkeeping. The Pi HUD only
+    # displays the selected icon and formatted distance, including its hidden state.
     values = dict(hud)
+    for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance",
+                 "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points"):
+      values.pop(name, None)
     values["v_ego"] = self._current_speed_text(hud), self._get_border_color(hud)
     values["accel"] = self._current_speed_color(hud)
     for name in ("steering_angle", "gps_bearing"):
       values[name] = self._icon_rotation_key(float(hud.get(name, 0.0) or 0.0))
-    return values
+    return values, self._tbt_display_value(hud)
 
   def render_overlay(self, transform, models, has_camera):
     started = time.monotonic()

@@ -67,8 +67,8 @@ def log_runtime_versions(pygame_module):
 
 
 def configure_native_runtime():
-  # Share camera resize/warp work across two cores, leaving capacity for decode,
-  # RGB conversion and SDL. Unbounded native pools caused jitter on older builds.
+  # Bound the OpenCV pool shared by camera and path preparation. Decode, RGB
+  # conversion, SDL and the Bluetooth bridge also run on the Pi.
   # Existing installations keep their custom systemd unit during pi_update;
   # apply the limits here too, before importing NumPy/OpenCV for the first time.
   for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
@@ -78,7 +78,10 @@ def configure_native_runtime():
   except (AttributeError, OSError):
     available_cpus = os.cpu_count() or 1
   available_cpus = max(1, available_cpus)
-  default_threads = 2 if available_cpus >= 4 else 1
+  if available_cpus >= 8:
+    default_threads = 3
+  else:
+    default_threads = 2 if available_cpus >= 4 else 1
   try:
     requested_threads = int(os.environ.get("CLUSTER_OPENCV_THREADS", default_threads))
   except ValueError:

@@ -1,5 +1,6 @@
 import json
 import struct
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import BinaryIO
@@ -9,6 +10,7 @@ WIRE = SimpleNamespace(
   uuid="503b9411-7894-43fa-bc9d-ec62fe9c9d32",
   port=3848,
   max_frame_size=10 * 1024 * 1024,
+  discard_chunk_size=64 * 1024,
   header=struct.Struct("!HI"),
   route_point=struct.Struct("!ff"),
 )
@@ -17,6 +19,7 @@ COMMAND = SimpleNamespace(
   active=0x0E,
   guidance=0x10,
   route=0x14,
+  tbt_image=0x16,
   progress=0x18,
   heartbeat=0xFFFF,
 )
@@ -42,17 +45,31 @@ def _read_bytes(stream: BinaryIO, size: int) -> bytes:
   return bytes(buffer)
 
 
-def read_frame(stream: BinaryIO) -> tuple[int, bytes] | None:
-  header = _read_bytes(stream, WIRE.header.size)
-  if not header:
-    return None
-  if len(header) != WIRE.header.size:
-    raise EOFError("incomplete Navdy header")
-  command, size = unpack_header(header)
-  payload = _read_bytes(stream, size)
-  if len(payload) != size:
-    raise EOFError("incomplete Navdy payload")
-  return command, payload
+def read_frame(stream: BinaryIO, *, commands: Collection[int] | None = None,
+               on_discard: Callable[[int, int], None] | None = None) -> tuple[int, bytes] | None:
+  while True:
+    header = _read_bytes(stream, WIRE.header.size)
+    if not header:
+      return None
+    if len(header) != WIRE.header.size:
+      raise EOFError("incomplete Navdy header")
+    command, size = unpack_header(header)
+    if commands is None or command in commands:
+      payload = _read_bytes(stream, size)
+      if len(payload) != size:
+        raise EOFError("incomplete Navdy payload")
+      return command, payload
+
+    # The phone also sends TBT bitmaps. Drain unused payloads without
+    # allocating a full image on the Pi or losing the next frame boundary.
+    remaining = size
+    while remaining:
+      count = len(stream.read(min(remaining, WIRE.discard_chunk_size)))
+      if not count:
+        raise EOFError("incomplete Navdy payload")
+      remaining -= count
+    if on_discard is not None:
+      on_discard(command, size)
 
 
 def encode_header(command: int, size: int) -> bytes:

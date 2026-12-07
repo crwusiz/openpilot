@@ -2,6 +2,7 @@
 import argparse
 from collections import deque
 from contextlib import suppress
+from dataclasses import dataclass
 import ipaddress
 import logging
 import os
@@ -9,7 +10,7 @@ import signal
 import socket
 import stat
 from threading import Condition, Thread
-from time import monotonic
+from time import monotonic, process_time
 from types import SimpleNamespace
 
 if __package__:
@@ -35,7 +36,19 @@ RELAY = SimpleNamespace(
   max_pending_frames=32,
   max_pending_bytes=2 * WIRE.max_frame_size,
   send_chunk_bytes=65_536,
+  stats_interval_s=30.0,
 )
+
+
+@dataclass
+class RelayStats:
+  started_at: float
+  cpu_start: float
+  relay_rx_bytes: int = 0
+  ignored_rx_bytes: int = 0
+  image_rx_bytes: int = 0
+  queue_peak: int = 0
+  coalesced: int = 0
 
 
 def send_frame(conn, command, payload):
@@ -74,6 +87,7 @@ class NavdySession:
     self.ever_forwarded = False
     self.pending = deque()
     self.pending_bytes = 0
+    self.stats = RelayStats(monotonic(), process_time())
     self.worker = Thread(target=self.run, name="navdy-rfcomm", daemon=True)
 
   def stop(self):
@@ -94,7 +108,7 @@ class NavdySession:
     last_guidance_log = None
     try:
       with self.bt_socket.makefile("rb") as stream:
-        while (frame := read_frame(stream)) is not None:
+        while (frame := read_frame(stream, commands=RELAY.forwarded, on_discard=self.record_discard)) is not None:
           command, payload = frame
           now = monotonic()
           if command == COMMAND.active and payload in (b"\x00", b"\x01") and payload != self.active:
@@ -104,15 +118,34 @@ class NavdySession:
           elif command == COMMAND.guidance and (last_guidance_log is None or now - last_guidance_log >= 10):
             LOG.info("Navdy guidance frame bytes=%d", len(payload))
             last_guidance_log = now
-          if command in RELAY.forwarded:
-            self.queue_frame(command, payload, now)
+          self.queue_frame(command, payload, now)
+          self.stats.relay_rx_bytes += len(payload)
+          self.report_traffic(now)
     except (OSError, ValueError, EOFError) as exc:
       if not self.stopped:
         LOG.warning("Navdy Bluetooth input ended: %s", exc)
     finally:
       self.stop()
       self.bt_socket.close()
+      self.report_traffic(monotonic(), final=True)
       LOG.info("Navdy Bluetooth disconnected")
+
+  def record_discard(self, command, size):
+    self.stats.ignored_rx_bytes += size
+    if command == COMMAND.tbt_image:
+      self.stats.image_rx_bytes += size
+    self.report_traffic(monotonic())
+
+  def report_traffic(self, now, *, final=False):
+    stats = self.stats
+    elapsed = now - stats.started_at
+    if elapsed <= 0 or (not final and elapsed < RELAY.stats_interval_s) or not (stats.relay_rx_bytes or stats.ignored_rx_bytes):
+      return
+    cpu_now = process_time()
+    LOG.info("[NAVDY BRIDGE PERF] window_s=%.2f relay_rx_bytes=%d ignored_rx_bytes=%d image_rx_bytes=%d coalesced=%d queue_peak=%d cpu_pct=%.2f",
+             elapsed, stats.relay_rx_bytes, stats.ignored_rx_bytes, stats.image_rx_bytes,
+             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed)
+    self.stats = RelayStats(now, cpu_now)
 
   def queue_frame(self, command, payload, now):
     with self.changed:
@@ -128,12 +161,25 @@ class NavdySession:
         self.route = payload
       elif command == COMMAND.guidance and not self.ever_forwarded:
         self.initial_guidance = (command, payload, now)
-      if self.forwarding:
+      if self.forwarding and not self.reset_forwarding:
+        # Guidance and progress are current samples. If TCP is behind,
+        # retain only the latest of each inside the same route/active epoch.
+        if command in RELAY.live_updates:
+          for i in range(len(self.pending) - 1, -1, -1):
+            previous, data, _ = self.pending[i]
+            if previous not in RELAY.live_updates:
+              break
+            if previous == command:
+              del self.pending[i]
+              self.pending_bytes -= len(data)
+              self.stats.coalesced += 1
+              break
         if len(self.pending) >= RELAY.max_pending_frames or self.pending_bytes + len(payload) > RELAY.max_pending_bytes:
           self.reset_forwarding = True
-        elif not self.reset_forwarding:
+        else:
           self.pending.append((command, payload, now))
           self.pending_bytes += len(payload)
+          self.stats.queue_peak = max(self.stats.queue_peak, len(self.pending))
       self.changed.notify_all()
 
   def forward(self):

@@ -148,6 +148,26 @@ def test_hud_cache_does_not_round_path_inputs_or_ignore_unknown_fields(monkeypat
     scene.close()
 
 
+def test_tbt_updates_reuse_only_visually_identical_huds():
+  scene = H264Scene(ASSETS)
+  renderer = scene.renderer
+  try:
+    hud = {**_changing_hud(), "navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True,
+           "navdy_turn_type": 1002, "navdy_distance": 1265}
+    first = _hud_overlay(renderer, hud)
+    # Both distances display 1.3 km, even when the phone also updates route metadata.
+    updated = {**hud, "navdy_distance": 1259, "navdy_route_points": 40, "navdy_guidance_seen": True}
+    assert _hud_overlay(renderer, updated) is first
+    for change in ({"navdy_distance": 1190}, {"navdy_turn_type": 1003}, {"navdy_connected": False}):
+      changed = _hud_overlay(renderer, {**updated, **change})
+      assert changed is not first and changed.tobytes() != first.tobytes()
+      first = _hud_overlay(renderer, updated)
+    hidden = _hud_overlay(renderer, {**updated, "navdy_guidance_valid": False})
+    assert _hud_overlay(renderer, {**updated, "navdy_active": False, "navdy_distance": 50}) is hidden
+  finally:
+    scene.close()
+
+
 def test_hud_preparation_keeps_inputs_filters_and_publication_empty():
   scene = H264Scene(ASSETS, clock=lambda: 10)
   renderer = scene.renderer

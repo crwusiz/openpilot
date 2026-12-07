@@ -112,6 +112,8 @@ Dashboard의 **Toggles → Cluster Enable → Network (Orange Pi HDMI)**를 선�
 
 `cluster_run.py`가 스케줄링·스레드 제한·오류 로그를 준비하고 `cluster/main.py`가 선택한 출력만 불러옵니다. Network는 기존 C4 하드웨어 livestream 영상을 재사용하며 Pi가 카메라·HUD·경로를 합성합니다. USB는 C4에서 전체 화면을 합성해 별도 하드웨어 인코더로 보냅니다. Pi 디코더는 `aiortc_pyav_software`입니다. 카메라·모델 약20Hz에 맞춘 안정적인 표시가 목표이며 60FPS 영상 출력을 뜻하지 않습니다.
 
+Pi의 카메라와 경로 합성이 공유하는 OpenCV 작업 스레드는 가용 코어가 8개 이상이면 3개, 4~7개면 2개, 그보다 적으면 1개입니다. 기존 `CLUSTER_OPENCV_THREADS` 설정을 우선하며 적용값은 시작 로그 `CLUSTER_RX_NATIVE`의 `opencv_threads`에 기록됩니다.
+
 C4 코드를 업데이트하고 정상 빌드·재시작한 뒤 **C4에서** 다음 명령으로 Pi 수신기·공유 렌더러·폰트·아이콘도 갱신합니다. 터치 패널의 Pi 업데이트 버튼도 같은 작업을 실행합니다. 성공하면 Pi가 약5초 후 재부팅됩니다.
 
 ```bash
