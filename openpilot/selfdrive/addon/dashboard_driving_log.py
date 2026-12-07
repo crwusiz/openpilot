@@ -16,6 +16,7 @@ MAX_ENTRIES = 3000
 MAX_PRIORITIZED_LAG_ENTRIES = 32
 MAX_PRIORITIZED_CAN_ENTRIES = 32
 MAX_PRIORITIZED_PANDA_ENTRIES = 32
+MAX_PRIORITIZED_MISMATCH_ENTRIES = 8
 MAX_OUTPUT_BYTES = 1024**2
 
 _TEXT_SOURCES = {
@@ -34,6 +35,12 @@ _LAG_FIELDS = frozenset({
   'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
 })
 _CAN_EVENT = 'card.can_fault'
+_MISMATCH_EVENT = 'selfdrived.controls_mismatch'
+_MISMATCH_FIELDS = frozenset({
+  'panda_index', 'car_flags', 'panda_state_mono_ns', 'enabled', 'config_mismatch', 'mismatch_counter',
+  'expected_model', 'expected_param', 'expected_alt', 'actual_model', 'actual_param', 'actual_alt',
+  'controls_allowed', 'rx_checks_invalid', 'tx_blocked', 'heartbeat_lost', 'panda_faults',
+})
 _CAN_FIELDS = frozenset({
   'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
   'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
@@ -66,6 +73,7 @@ _PANDA_SUMMARIES = {
 _SWAGLOG_EVENTS = {
   _LAG_EVENT: ('[SELFDRIVED] [INFO]', _LAG_FIELDS),
   _CAN_EVENT: ('[CARD] [ERROR]', _CAN_FIELDS),
+  _MISMATCH_EVENT: ('[SELFDRIVED] [ERROR]', _MISMATCH_FIELDS),
 }
 
 
@@ -152,7 +160,7 @@ def _swaglog_paths(path: Path) -> list[Path]:
 
 def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
   for raw in BytesIO(data):
-    if not (b'selfdrived.lagging' in raw or b'card.can_fault' in raw
+    if not (b'selfdrived.lagging' in raw or b'selfdrived.controls_mismatch' in raw or b'card.can_fault' in raw
             or b'SPI: CAN TX diagnostic' in raw or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw):
       continue
     try:
@@ -197,10 +205,11 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. Includes lag, CAN faults and Panda RX/TX summaries.',
+    (f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. '
+     + 'Includes lag, controls mismatch, CAN faults and Panda RX/TX summaries.'),
     f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
-    (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault and '
-     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX entries.'),
+    (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault, '
+     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX and {MAX_PRIORITIZED_MISMATCH_ENTRIES} controls mismatch entries.'),
   ]
 
   def text_entries():
@@ -234,6 +243,7 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
       _LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES,
       _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES,
       _PANDA_EVENT: MAX_PRIORITIZED_PANDA_ENTRIES,
+      _MISMATCH_EVENT: MAX_PRIORITIZED_MISMATCH_ENTRIES,
     }
     recent = {event: [] for event in priority_limits}
     for i, (event, stamp, text) in enumerate(swaglog_entries()):

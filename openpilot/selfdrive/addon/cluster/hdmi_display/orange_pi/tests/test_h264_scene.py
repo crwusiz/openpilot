@@ -14,6 +14,7 @@ from PIL import Image, ImageChops
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
 
 
 ASSETS = Path(__file__).resolve().parents[5] / "assets"
@@ -42,12 +43,12 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
   assert scene.renderer.font_unit.size == 20
   for name in ("speed", "current_speed", "value", "unit", "current_unit", "small", "label", "warning"):
     assert Path(getattr(scene.renderer, f"font_{name}").path).name == "NotoSansKR-Bold.ttf"
-  assert set(scene.renderer.icons) == set(ICONS.paths)
+  assert set(scene.renderer.icons) == set(scene.renderer.icon_paths)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   assert set(manifest.read_text().splitlines()) == {
     "assets/fonts/NotoSansKR-Bold.ttf",
     "assets/icons/ioniq5_park.png",
-    *(f"assets/{path}" for path in ICONS.paths.values()),
+    *(f"assets/{path}" for path in scene.renderer.icon_paths.values()),
   }
 
 
@@ -72,7 +73,7 @@ def test_cluster_pedal_cell_shows_auto_hold_with_priority(scene, monkeypatch, pe
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_incomplete_assets_reject_h264_instead_of_showing_tiny_fonts_or_missing_icons(tmp_path, relative, corrupt):
   assets = tmp_path / "assets"
-  for name in ("fonts/NotoSansKR-Bold.ttf", *ICONS.paths.values()):
+  for name in ("fonts/NotoSansKR-Bold.ttf", *LayeredRenderer.icon_paths.values()):
     destination = assets / name
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(ASSETS / name, destination)
@@ -91,7 +92,7 @@ def test_incomplete_assets_reject_h264_instead_of_showing_tiny_fonts_or_missing_
   shutil.copyfile(ASSETS / relative, path)
   repaired = H264Scene(assets)
   assert repaired.renderer.font_current_speed.size == 92
-  assert set(repaired.renderer.icons) == set(ICONS.paths)
+  assert set(repaired.renderer.icons) == set(repaired.renderer.icon_paths)
 
 
 def test_raw_sensor_crop_matches_existing_even_nv12_geometry():
@@ -271,37 +272,47 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
   assert scene.render_layers().overlay.tobytes() == driving.tobytes()
 
 
-def test_navdy_status_updates_at_bottom_of_drive_view(scene, monkeypatch):
-  state = snapshot()
-  state["hud"].update(parked=True)
-  scene.update(state)
-  scene.set_park_visible(True)
-  parked = scene.render_layers().overlay
-
-  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_guidance_seen=True,
-                      navdy_turn_type=13, navdy_distance=0, navdy_route_points=1234)
-  scene.update(state)
-  assert scene.render_layers().overlay is parked
-
-  renderer = scene.renderer
-  centered = Mock(wraps=renderer._centered)
-  monkeypatch.setattr(renderer, "_centered", centered)
-  state["hud"]["parked"] = False
-  scene.update(state)
-  scene.set_video(np.zeros((720, 1280, 3), np.uint8))
-  fresh = scene.render_layers().overlay
-  (x, y, _), = (call.args[1:4] for call in centered.call_args_list
-                if call.args[3] == "Navdy TBT  |  Type 13  0 m  |  Route 1,234 pts")
-  assert x == renderer.camera_x + renderer.camera_w / 2
-  assert renderer.camera_y + renderer.camera_h - 40 < y < renderer.camera_y + renderer.camera_h
-
-  centered.reset_mock()
-  state["hud"]["navdy_guidance_valid"] = False
-  scene.update(state)
-  expired = scene.render_layers().overlay
-  assert expired is not fresh
-  assert (x, y, "Navdy TBT  |  Stale  |  Route 1,234 pts") in [call.args[1:4] for call in centered.call_args_list]
-  assert scene.render_layers().overlay is expired
+@pytest.mark.parametrize("height,turn,distance,metric,icon,label", [
+  (480, 1002, 0, True, "fork_slight_left", "0 m"),
+  (720, 1003, 1265, True, "fork_slight_right", "1.3 km"),
+  (720, 14, 1609, False, "turn_uturn", "1.0 mi"),
+  (480, 1064, 30, False, None, "98 ft"),  # Unmapped phone code uses the neutral waypoint pin.
+])
+def test_navdy_maneuver_and_distance_fit_right_of_current_speed(height, turn, distance, metric, icon, label, monkeypatch):
+  scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
+  try:
+    renderer = scene.renderer
+    centered = Mock(wraps=renderer._centered)
+    draw_icon = Mock(wraps=renderer._icon)
+    monkeypatch.setattr(renderer, "_centered", centered)
+    monkeypatch.setattr(renderer, "_icon", draw_icon)
+    state = snapshot(is_metric=metric)
+    scene.update(state)
+    scene.set_video(np.zeros((720, 1280, 3), np.uint8))
+    baseline = scene.render_layers().overlay
+    state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
+                        navdy_turn_type=turn, navdy_distance=distance)
+    scene.update(state)
+    fresh = scene.render_layers().overlay
+    left, top, right, bottom = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
+    assert renderer.camera_x + renderer.camera_w / 2 + renderer.font_current_speed.getlength("888") / 2 < left < right < renderer.right_aux_x
+    assert renderer.camera_y < top < renderer.row_centers[0] < bottom < renderer.content_y + renderer.row_h
+    (x, y), = [call.args[1:3] for call in centered.call_args_list if call.args[3] == label]
+    assert left < x < right and y == round(renderer.row_centers[0])
+    drawn = [call.args[1] for call in draw_icon.call_args_list if call.args[1] not in ICONS.paths]
+    assert drawn == ([] if icon is None else [icon])
+    for field in ("navdy_guidance_valid", "navdy_connected", "navdy_active"):
+      scene.update({**state, "hud": {**state["hud"], field: False}})
+      assert scene.render_layers().overlay.tobytes() == baseline.tobytes()
+    state["hud"]["parked"] = True
+    scene.update(state)
+    scene.set_park_visible(True)
+    parked = scene.render_layers().overlay
+    state["hud"]["navdy_distance"] = distance + 20
+    scene.update(state)
+    assert scene.render_layers().overlay is parked
+  finally:
+    scene.close()
 
 
 def test_source_model_staleness_hides_path_while_hud_keeps_updating(scene):

@@ -35,3 +35,17 @@ assets/icons/turnsignal_l.png
 assets/icons/turnsignal_r.png
 assets/icons/blind_spot_left.png
 assets/icons/blind_spot_right.png
+assets/icons/direction_turn_straight.png
+assets/icons/direction_turn_left.png
+assets/icons/direction_turn_right.png
+assets/icons/direction_turn_uturn.png
+assets/icons/direction_turn_sharp_left.png
+assets/icons/direction_turn_sharp_right.png
+assets/icons/direction_turn_slight_left.png
+assets/icons/direction_turn_slight_right.png
+assets/icons/direction_fork_slight_left.png
+assets/icons/direction_fork_slight_right.png
+assets/icons/direction_off_ramp_slight_left.png
+assets/icons/direction_off_ramp_slight_right.png
+assets/icons/direction_roundabout.png
+assets/icons/direction_flag.png

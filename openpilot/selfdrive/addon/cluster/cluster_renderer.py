@@ -545,6 +545,8 @@ class ParkScreen:
 
 
 class ClusterRenderer:
+  icon_paths = ICONS.paths
+
   def __init__(self, config):
     cloudlog.info("Initializing ClusterRenderer...")
     self.config = config
@@ -626,7 +628,7 @@ class ClusterRenderer:
     self._park_screen = None
     self._park_active = False
     icon_errors = []
-    for name, relative_path in ICONS.paths.items():
+    for name, relative_path in self.icon_paths.items():
       try:
         with Image.open(os.path.join(asset_dir, relative_path)) as icon:
           self.icons[name] = icon.convert("RGBA")
@@ -1252,15 +1254,18 @@ class ClusterRenderer:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h / 2,
                      "WAITING FOR CAMERA SIGNAL...", self.font_warning, Colors.RED)
 
-    navdy_status = _navdy_tbt_text(data)
-    if navdy_status:
-      self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h - 24,
-                     navdy_status, self.font_small, Colors.WHITE, stroke_width=2, stroke_fill=Colors.BLACK)
+    self._draw_tbt(image, draw, data)
 
     status_color = self._get_border_color(data)
     draw.rectangle([0, 0, self.target_w - 1, self.target_h - 1],
                    outline=status_color, width=self.border_size)
     self._draw_ignore_limit_timer(image, data)
+
+  def _draw_tbt(self, image, draw, data):
+    navdy_status = _navdy_tbt_text(data)
+    if navdy_status:
+      self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h - 24,
+                     navdy_status, self.font_small, Colors.WHITE, stroke_width=2, stroke_fill=Colors.BLACK)
 
   @staticmethod
   def _get_border_color(data):

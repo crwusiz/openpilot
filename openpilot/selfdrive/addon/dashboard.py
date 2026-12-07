@@ -66,6 +66,7 @@ SETTINGS = SimpleNamespace(
     ("CruiseStateControl", "Cruise State Controls", "Openpilot controls cruise on/off, set speed"),
     ("IsHda2", "CANFD Car HDA2", "Highway Drive Assist 2, turn it on"),
     ("CameraSccEnable", "CameraSCC", "HDA1 CameraSCC CAR, HDA2 type ADAS harness cable, turn it on"),
+    ("CanfdBlinkerControl", "CAN-FD SPAS Blinkers", "지원 차량에서 차선 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
     ("RadarTrackEnable", "Enable Radar Track use", "Enable Radar Track use (disable AEB)"),
     ("AlphaLongitudinalEnabled", "AlphaLongitudinalEnabled use", "AlphaLongitudinalEnabled"),
     ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing", "Drive without the Cabin camera"),
@@ -1463,13 +1464,13 @@ def render_tab_toggles(tabs=None):
           if k == "LanguageSetting":
             params.put(k, "ko" if event.value else "en")
           else:
-            params.put_bool(k, event.value, block=k == "ClusterEnable")
+            params.put_bool(k, event.value, block=k in ("ClusterEnable", "CanfdBlinkerControl"))
           ui.notify(f"{k} {'ON' if event.value else 'OFF'}", position='top')
           if k == "ClusterEnable":
             _ = toggles_content.refresh()
 
         with ui.row().classes('w-full flex-nowrap items-center border-b border-gray-800 pb-3'):
-          ui.switch(value=init_val, on_change=on_change).classes('custom-toggle shrink-0')
+          ui.switch(value=init_val, on_change=on_change).props(f'aria-label="{toggle_label}"').classes('custom-toggle shrink-0')
           with ui.column().classes('gap-1 ml-3 flex-1 min-w-0'):
             ui.label(toggle_label).classes('text-[0.95rem] md:text-lg font-bold text-white leading-tight break-words whitespace-normal')
             ui.label(description).classes('text-[0.75rem] md:text-sm text-gray-400 leading-snug break-words whitespace-normal')
@@ -1517,6 +1518,11 @@ def render_tab_toggles(tabs=None):
             ui.label('모니터를 변경하면 Cluster가 재시작되고 새 해상도가 적용됩니다.').classes(
               'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
             )
+            ui.switch(
+              'TBT 길안내 표시',
+              value=params.get('ClusterShowTbt') is not False,
+              on_change=lambda event: params.put_bool('ClusterShowTbt', event.value, block=True),
+            ).classes('custom-toggle')
 
         if key == "ClusterEnable":
           pi_status = ui.label(get_orange_pi_status_text()).classes('text-sm text-blue-200 break-words w-full')

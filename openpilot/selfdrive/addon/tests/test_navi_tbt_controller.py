@@ -91,9 +91,9 @@ def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):
     for now in range(12):
       receiver.receive(COMMAND.guidance, guidance_payload(distance=3), now)
       assert receiver.status(now)["distance"] == 3
-    assert caplog.text.count("[NAVDY TBT] type=13 distance_m=3") == 3
+    assert caplog.text.count("[TBT] type=13 distance_m=3") == 3
     assert receiver.status(11 + STATUS.guidance_timeout_s)["distance"] == -1
-    assert "[NAVDY TBT] guidance stale" in caplog.text
+    assert "[TBT] guidance stale" in caplog.text
     receiver.receive(COMMAND.guidance, guidance_payload(distance=190), 120)
     assert receiver.status(120)["distance"] == 190
 
@@ -152,5 +152,5 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
   with caplog.at_level("INFO", logger="navi_tbt"):
     asyncio.run(exercise())
   assert "[NAVDY ROUTE] points=2" in caplog.text
-  assert "[NAVDY TBT] type=13 distance_m=3" in caplog.text
+  assert "[TBT] type=13 distance_m=3" in caplog.text
   assert "[NAVDY LINK] disconnected" in caplog.text

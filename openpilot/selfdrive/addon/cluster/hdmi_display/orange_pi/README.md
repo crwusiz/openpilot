@@ -1264,9 +1264,9 @@ C4 대시보드의 **Toggles → Cluster Enable** 아래에 `Orange Pi 연결됨
 2. 6자리 번호는 폰과 HDMI에 자동으로 표시됩니다. 번호가 같으면 양쪽에서 **승인**합니다. HDMI에서는 콤마 연결 대기 화면이나 P 화면에서 승인할 수 있습니다.
 3. nMirror2 0.2.8의 **Navdy Display → 길 안내 보내기**를 켜고 **Navdy 블루투스 기기 선택**에서 페어링한 Pi를 지정합니다. Android가 **근처 기기** 권한을 요청하면 허용합니다. 앱 알림에 **Navdy Display 연결됨**이 뜨면 TMAP 또는 네이버 지도에서 경로 안내를 시작합니다. 이후 부팅에서는 저장된 페어링을 사용합니다.
 
-유효한 안내가 들어오면 HDMI 주행 화면 하단에 `Navdy TBT`와 방향 코드, 남은 거리, 경로 좌표 개수가 표시됩니다. 콤마 Home 화면에서도 수신을 확인할 수 있습니다. HDMI의 **주행 로그 전송**에는 콤마의 `/data/log/navi_tbt_debug.log`가 함께 올라갑니다. Pi의 전원 차단 여부, 어댑터 이름·전원·검색 가능 상태, 서비스 상태와 같은 부팅의 최근 Navdy 기록은 `cluster_pi_debug.log`의 **Navdy Bluetooth** 섹션에서 확인합니다.
+대시보드의 네트워크 클러스터 해상도 아래에 있는 **TBT 길안내 표시**를 켜면 HDMI 주행 화면의 현재 속도 오른쪽에 안내 아이콘과 남은 거리가 나타납니다. 기본값은 켜짐이며, 설정은 연결 중에도 적용됩니다. 방향을 확인할 수 없는 안내 코드에는 지점 핀을 표시합니다. 콤마 Home 화면에서도 수신을 확인할 수 있습니다. HDMI의 **주행 로그 전송**에는 콤마의 `/data/log/navi_tbt_debug.log`가 함께 올라갑니다. Pi의 전원 차단 여부, 어댑터 이름·전원·검색 가능 상태, 서비스 상태와 같은 부팅의 최근 Navdy 기록은 `cluster_pi_debug.log`의 **Navdy Bluetooth** 섹션에서 확인합니다.
 
-Pi의 서비스 로그는 `journalctl -u cluster-navdy.service -b`로, 콤마의 수신 로그는 `tail -F /data/log/navi_tbt_debug.log`로 확인할 수 있습니다. `[NAVDY TBT] type=13 distance_m=3`은 현재 안내 수신을, `[NAVDY ROUTE] points=1234`는 좌표 1,234개의 검증을 뜻합니다. 유효한 TBT가 5초 동안 들어오지 않으면 화면에 `Stale`이 표시됩니다.
+Pi의 서비스 로그는 `journalctl -u cluster-navdy.service -b`로, 콤마의 수신 로그는 `tail -F /data/log/navi_tbt_debug.log`로 확인할 수 있습니다. `[TBT] type=13 distance_m=3`은 현재 안내 수신을, `[NAVDY ROUTE] points=1234`는 좌표 1,234개의 검증을 뜻합니다. 안내가 종료되거나 유효한 TBT 갱신이 5초간 멈추면 HDMI에서 아이콘과 거리가 사라집니다.
 
 주행 중 같은 거리에서 멈춘 경우, 수신 로그에 같은 `distance_m=3`이 약 5초 간격으로 반복되면 폰이 계속 보낸 값입니다. `guidance stale`은 유효한 안내 갱신이 끊긴 시점이고, `[NAVDY LINK] disconnected`는 브리지와 콤마의 연결이 끝난 시점입니다.
 

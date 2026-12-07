@@ -38,6 +38,19 @@ LAYER = SimpleNamespace(
   max_lead_text_entries=64,
 )
 
+# nTBTTurnType families used by carrot-wip's cluster and TMAP icon catalog.
+# A valid but unmapped phone code still has a distance, without a known direction.
+TBT_TYPES = {
+  "turn_straight": (11,), "turn_left": (12,), "turn_right": (13,), "turn_uturn": (14,),
+  "turn_sharp_left": (16,), "turn_sharp_right": (19,),
+  "turn_slight_left": (1000,), "turn_slight_right": (18, 1001),
+  "fork_slight_left": (7, 17, 44, 75, 76, 118, 1002),
+  "fork_slight_right": (6, 43, 73, 74, 117, 123, 124, 1003),
+  "off_ramp_slight_left": (102, 105, 112, 115, 1006), "off_ramp_slight_right": (101, 104, 111, 114, 1007),
+  "roundabout": range(131, 143), "flag": (201,),
+}
+TBT_ICONS = {code: name for name, codes in TBT_TYPES.items() for code in codes}
+
 
 @lru_cache(maxsize=LAYER.palette_cache_size)
 def _gradient_palette(y0, height, image_height, colors, stops):
@@ -89,6 +102,8 @@ class SceneLayers:
 class LayeredRenderer(ClusterRenderer):
   """Keep the common layout/projection; rasterize paths without camera pixels."""
 
+  icon_paths = {**ClusterRenderer.icon_paths, **{name: f"icons/direction_{name}.png" for name in TBT_TYPES}}
+
   def __init__(self, config):
     super().__init__(config)
     self._straight_alpha_hud = True
@@ -112,6 +127,8 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
+    # Reserve a three-digit speed so a maneuver never jumps as speed changes.
+    self._tbt_left = round(self.camera_x + self.camera_w / 2 + self.font_current_speed.getlength("888") / 2 + 20)
     self._prepare_hud()
     try:
       cores = len(os.sched_getaffinity(0))
@@ -300,6 +317,40 @@ class LayeredRenderer(ClusterRenderer):
       self._stop_path_pipeline()
       self._async_path_failed = True
       return None, "failed"
+
+  def _draw_tbt(self, image, draw, data):
+    if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
+      return
+    turn, distance = data.get("navdy_turn_type"), data.get("navdy_distance")
+    if type(turn) is not int or turn <= 0 or type(distance) is not int or not 0 <= distance < 2**31:
+      return
+    if self.config.is_metric:
+      label = f"{distance} m" if distance < 1000 else f"{distance / 1000:.1f} km"
+    else:
+      miles = distance / 1609.344
+      label = f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
+    glyph = self._text_glyph(label, self.font_value, 0)
+    size, left, cy = 64, self._tbt_left, round(self.row_centers[0])
+    cx, top = left + size // 2, cy - size // 2
+    text_left = left + size + 22
+    right = text_left + glyph.bbox[2] - glyph.bbox[0] + 12
+    if right >= self.right_aux_x:
+      return
+    draw.rounded_rectangle((left, top, right, top + size), radius=18, fill=(12, 23, 39, 220))
+    blue = (24, 88, 148, 255)
+    draw.ellipse((left, top, left + size, top + size), fill=blue, outline=(111, 184, 243, 255), width=2)
+    icon = TBT_ICONS.get(turn)
+    if icon is not None:
+      self._icon(image, icon, cx, cy, size)
+    elif turn in (153, 154, 249):
+      self._centered(draw, cx, cy, "TG", self.font_current_unit, Colors.WHITE)
+    else:
+      # A waypoint pin carries no directional instruction.
+      draw.polygon(((cx - 11, cy), (cx + 11, cy), (cx, cy + 17)), fill=Colors.WHITE)
+      draw.ellipse((cx - 13, cy - 17, cx + 13, cy + 9), fill=Colors.WHITE)
+      draw.ellipse((cx - 5, cy - 9, cx + 5, cy + 1), fill=blue)
+    draw.line((text_left - 11, cy - 15, text_left - 11, cy + 15), fill=(177, 193, 210, 255), width=2)
+    self._centered(draw, text_left - glyph.bbox[0], cy, label, self.font_value, Colors.WHITE)
 
   def _hud_cache_values(self, hud):
     # Compare the exact display outputs for continuously changing values.

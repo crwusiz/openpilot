@@ -128,6 +128,7 @@ class SelfdriveD:
     self.enabled = False
     self.active = False
     self.mismatch_counter = 0
+    self.last_mismatch_log_frame = -int(1 / DT_CTRL)
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
     self.distance_traveled = 0
@@ -367,6 +368,7 @@ class SelfdriveD:
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)
 
+    log_mismatch = self.sm.frame - self.last_mismatch_log_frame >= int(1 / DT_CTRL)
     for i, pandaState in enumerate(self.sm['pandaStates']):
       # All pandas must match the list of safetyConfigs, and if outside this list, must be silent or noOutput
       if i < len(self.CP.safetyConfigs):
@@ -379,6 +381,18 @@ class SelfdriveD:
       # safety mismatch allows some time for pandad to set the safety mode and publish it back from panda
       if (safety_mismatch and self.sm.frame*DT_CTRL > 10.) or pandaState.safetyRxChecksInvalid or self.mismatch_counter >= 200:
         self.events.add(EventName.controlsMismatch)
+        if log_mismatch and EventName.controlsMismatch not in self.events_prev:
+          config = self.CP.safetyConfigs[i] if i < len(self.CP.safetyConfigs) else None
+          cloudlog.event("selfdrived.controls_mismatch", error=True, panda_index=i, car_flags=self.CP.flags,
+                         panda_state_mono_ns=self.sm.logMonoTime['pandaStates'], enabled=self.enabled,
+                         config_mismatch=safety_mismatch, mismatch_counter=self.mismatch_counter,
+                         expected_model=str(config.safetyModel) if config is not None else None,
+                         expected_param=config.safetyParam if config is not None else None, expected_alt=self.CP.alternativeExperience,
+                         actual_model=str(pandaState.safetyModel), actual_param=pandaState.safetyParam, actual_alt=pandaState.alternativeExperience,
+                         controls_allowed=pandaState.controlsAllowed, rx_checks_invalid=pandaState.safetyRxChecksInvalid,
+                         tx_blocked=pandaState.safetyTxBlocked, heartbeat_lost=pandaState.heartbeatLost,
+                         panda_faults=[str(fault) for fault in pandaState.faults])
+          self.last_mismatch_log_frame = self.sm.frame
 
       if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
         self.events.add(EventName.relayMalfunction)

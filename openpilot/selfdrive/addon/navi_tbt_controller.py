@@ -63,11 +63,11 @@ class NaviTbtController:
       guidance = navdy_protocol.decode_guidance(payload)
       if guidance is None:
         if self.guidance is not None:
-          log.info("[NAVDY TBT] guidance unavailable")
+          log.info("[TBT] guidance unavailable")
         self.guidance = None
       elif self.active:
         if guidance != self.guidance or now - self.guidance_log_at >= DEBUG.interval_s:
-          log.info("[NAVDY TBT] type=%d distance_m=%d", guidance.turn_type, guidance.distance)
+          log.info("[TBT] type=%d distance_m=%d", guidance.turn_type, guidance.distance)
           self.guidance_log_at = now
         self.guidance = guidance
         self.guidance_at = now
@@ -82,7 +82,7 @@ class NaviTbtController:
     age = STATUS.unknown_guidance_age_s if self.guidance_at is None else max(now - self.guidance_at, 0.0)
     guidance = self.guidance
     if guidance is not None and age >= STATUS.guidance_timeout_s:
-      log.info("[NAVDY TBT] guidance stale age_s=%.1f", age)
+      log.info("[TBT] guidance stale age_s=%.1f", age)
       self.guidance = guidance = None
     return {
       "connected": self.connected,

@@ -79,6 +79,19 @@ def test_native_panda_summaries_keep_independent_priority(tmp_path, monkeypatch)
   assert QUEUE_SUMMARY not in snapshot.text and 'latest debug' not in snapshot.text
 
 
+def test_mismatch_preserves_expected_and_actual_panda_config_when_driving_log_is_full(tmp_path, monkeypatch):
+  now = datetime.fromisoformat('2026-12-07 09:26:44').timestamp()
+  mismatch = {'event': 'selfdrived.controls_mismatch', 'expected_param': 5277, 'actual_param': 1181,
+              'rx_checks_invalid': False, 'controls_allowed': False, 'mismatch_counter': 0, 'unrelated': 'private'}
+  write_log(tmp_path, 'swaglog.1', swag_record(now, mismatch) + '\n')
+  write_log(tmp_path, 'navi_debug.log', '2026-12-07 09:26:45.000 [INFO] latest traffic info\n')
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 1)
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  marker = '[SELFDRIVED] [ERROR] selfdrived.controls_mismatch '
+  assert snapshot.entry_count == 1
+  assert json.loads(snapshot.text.split(marker)[1]) == {k: v for k, v in mismatch.items() if k not in ('event', 'unrelated')}
+
+
 def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
   second = '2026-11-25 15:17:25'
   local_time = datetime.fromisoformat(second).timestamp()

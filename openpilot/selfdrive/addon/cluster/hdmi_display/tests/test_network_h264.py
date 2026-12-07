@@ -216,6 +216,37 @@ async def test_profile_change_closes_network_server_for_normal_restart(monkeypat
   server.close.assert_awaited_once()
 
 
+@asyncio_test
+async def test_tbt_toggle_updates_network_scenes_without_restart(monkeypatch):
+  values = {"ClusterDisplayTransport": "network", "ClusterHdmiProfile": "1920x480"}
+  settings, source = config(), models()
+  settings.params, settings.display_transport = SimpleNamespace(get=Mock(side_effect=values.get)), "network"
+  source.get_health_data.return_value = {}
+  source.get_render_data.return_value[1].update(navdy_connected=True, navdy_turn_type=1003)
+  server = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+  active = True
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_policy",
+                      SimpleNamespace(enforce_cluster_transport=lambda *_args: active))
+  monkeypatch.setattr(network, "H264NetworkServer", lambda *_args: server)
+  monkeypatch.setattr(network, "ClusterHealthGuard", lambda: SimpleNamespace(update=lambda *_args: None, degraded=False))
+  monkeypatch.setattr(network, "ClusterRuntimeMetrics", lambda: SimpleNamespace(sample=lambda *_args: None))
+  now, sent = 0.0, []
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
+  async def next_sample(_delay):
+    nonlocal now, active
+    sent.append(network.scene_snapshot(settings, source, {})["hud"])
+    values["ClusterShowTbt"] = False
+    now += 0.5
+    active = len(sent) < 3
+  monkeypatch.setattr(network.asyncio, "sleep", next_sample)
+  await network.serve_h264(settings, source)
+  assert [hud.get("navdy_turn_type") for hud in sent] == [1003, 1003, None]
+  assert not any(key.startswith("navdy_") for key in sent[-1])
+  assert settings.params.get.call_args_list.count(call("ClusterShowTbt")) == 2
+  server.start.assert_awaited_once()
+  server.close.assert_awaited_once()
+
+
 def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   data = models()
   data.get_render_data.return_value[2]["acceleration_x"] = [1.23456, -1.23456]
@@ -1132,6 +1163,53 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
     assert server._state_hz(16.99) == 10
     assert server._state_hz(17.0) == 20
     assert log.call_count == 1
+  finally:
+    monitor.cancel()
+    with pytest.raises(asyncio.CancelledError):
+      await monitor
+
+
+@pytest.mark.parametrize("case", ["quiet_loss", "severe_loss", "no_loss", "single_stall", "above_floor", "guard", "screen_off"])
+@asyncio_test
+async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drained(monkeypatch, case):
+  clock = [10.0]
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  log = Mock()
+  monkeypatch.setattr(network, "flog", log)
+  settings = config()
+  bitrate = 3_000_000 if case == "above_floor" else network.BITRATE.minimum_bps
+  settings.params = SimpleNamespace(get=lambda _key: bitrate, put=Mock())
+  server = network.H264NetworkServer(settings, models())
+  server.degraded, server.screen_off = case == "guard", case == "screen_off"
+  # Set up the first receiver report before either of the separately
+  # confirmed camera stalls. There is no outstanding scene write.
+  report = SimpleNamespace(ssrc=1, highest_seq_no=100, fraction_lost=0, packets_lost=11)
+  sampled = asyncio.Event()
+
+  def get_reports():
+    sampled.set()
+    return {"road": report}
+
+  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=lambda: 0))
+  monitor = asyncio.create_task(server._network_budget(writer, SimpleNamespace(get_receiver_report_stats=get_reports)))
+  try:
+    await asyncio.wait_for(sampled.wait(), 1)
+    sampled.clear()
+    server.bitrate.note_decode_stall(10.2)
+    if case != "single_stall":
+      server.bitrate.note_decode_stall(10.9)
+    clock[0] = 11
+    report.highest_seq_no = 200
+    report.packets_lost += int(case != "no_loss")
+    report.fraction_lost = 64 if case == "severe_loss" else 0
+    await asyncio.wait_for(sampled.wait(), 1)
+    if case in ("quiet_loss", "severe_loss"):
+      assert server._state_hz(11) == 10 and server._state_hz(15) == 20
+      log.assert_called_once_with("[CLUSTER_H264_STATE_RATE] hz=10 | reason=decode_stall_rtcp_at_bitrate_floor")
+      settings.params.put.assert_not_called()
+    else:
+      assert server.state_congestion_until == 0
   finally:
     monitor.cancel()
     with pytest.raises(asyncio.CancelledError):

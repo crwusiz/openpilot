@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "openpilot/cereal/messaging/messaging.h"
@@ -36,19 +37,22 @@ void Panda::set_alternative_experience(uint16_t alternative_experience) {
   handle->control_write(0xdf, alternative_experience, 0);
 }
 
-std::string Panda::serial_read(int port_number) {
-  std::string ret;
-  char buffer[USBPACKET_MAX_SIZE] = {};
-
-  while (true) {
-    int bytes_read = handle->control_read(0xb6, port_number, 0, (unsigned char *)buffer, USBPACKET_MAX_SIZE);
-    if (bytes_read <= 0) {
-      break;
-    }
-    ret.append(buffer, bytes_read);
+std::string Panda::read_log() {
+  // One console request per CAN receive cycle, even if the firmware refills
+  // its debug ring continuously. Keep split lines together for LOGE detection.
+  unsigned char buffer[USBPACKET_MAX_SIZE];
+  const int bytes_read = handle->control_read(0xb6, 0, 0, buffer, sizeof(buffer));
+  if (bytes_read < 0) return {};  // Keep a partial line until the next successful read.
+  pending_log.append(reinterpret_cast<const char *>(buffer), bytes_read);
+  if (bytes_read == 0 || pending_log.size() >= 1024) {
+    return std::exchange(pending_log, {});
   }
-
-  return ret;
+  const auto newline = pending_log.rfind('\n');
+  if (newline == std::string::npos) return {};
+  if (newline + 1 == pending_log.size()) return std::exchange(pending_log, {});
+  std::string lines = pending_log.substr(0, newline + 1);
+  pending_log.erase(0, newline + 1);
+  return lines;
 }
 
 

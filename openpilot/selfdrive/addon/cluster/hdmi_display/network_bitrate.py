@@ -157,12 +157,13 @@ class ClusterBitrateController:
          + f" | probe_failures={self.probe_failures}" + failed_probe)
 
   def sample(self, now, report, queued_bytes, *, drain_age_s=None, send_pressure_age_s=None,
-             receiver_stalled=False, receiver_stall_observed=False, degraded=False):
+             receiver_stalled=False, receiver_stall_observed=False, degraded=False) -> bool:
+    """Report whether two distinct visible decode stalls coincide with RTP loss."""
     if self.disabled:
-      return
+      return False
     try:
       if not self._owns_parameter(now):
-        return
+        return False
       if degraded:
         self.clear_decode_stalls()
       # A 0.5s poll can hit a different short 20Hz write on every sample.
@@ -224,11 +225,12 @@ class ClusterBitrateController:
 
       errors = self.decoder_error_times
       recent_error = bool(errors) and 0 <= now - errors[-1] <= BITRATE.decoder_loss_overlap_s
+      stalled_with_loss = self._paired_with_packet_loss(now, self.decode_stall_times)
       reason = ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
                 else "receiver_tcp_backpressure" if receiver_tcp_pressure
                 else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2)
                 else "decoder_rtcp_loss" if self._paired_with_packet_loss(now, errors)
-                else "decode_stall_rtcp_loss" if self._paired_with_packet_loss(now, self.decode_stall_times) else None)
+                else "decode_stall_rtcp_loss" if stalled_with_loss else None)
       if reason is not None:
         self.healthy_since = None
         self.recovery_blocked = reason
@@ -236,7 +238,7 @@ class ClusterBitrateController:
           target = max(min(BITRATE.minimum_bps, self.ceiling), self.current * 3 // 4)
           if target < self.current:
             self._publish(target, now, reason)
-        return
+        return stalled_with_loss
 
       # An observed stall interrupts a healthy streak even if it recovered
       # before this sample. Reductions still require current corroboration.
@@ -269,6 +271,7 @@ class ClusterBitrateController:
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as error:
       # Auxiliary tuning must not terminate a working video connection.
       self._disable(type(error).__name__)
+    return False
 
   def status_fields(self, now):
     recovery_s = 0.0 if self.healthy_since is None else max(0.0, now - self.healthy_since)

@@ -176,7 +176,10 @@ class TestDashboardHelpers(unittest.TestCase):
           self.assertFalse(any('codec' in (element.label or '').lower() for element in selects))
           monitors = [element for element in selects if element.label == 'HDMI monitor']
           self.assertEqual(len(monitors), int(enabled and transport == 'network'))
+          tbt = [e for e in client.elements.values() if isinstance(e, ui.switch) and e.text == 'TBT 길안내 표시']
+          self.assertEqual(len(tbt), len(monitors))
           if monitors:
+            self.assertGreater(tbt[0].id, monitors[0].id)
             self.assertEqual(monitors[0].value, '1920x480')
             self.assertEqual(monitors[0].options,
                              {'1920x480': '8.8인치 · 1920×480', '1920x720': '10.3인치 · 1920×720'})
@@ -186,6 +189,24 @@ class TestDashboardHelpers(unittest.TestCase):
             self.assertTrue(any(isinstance(element, ui.label) and 'H.264 video' in element.text
                                 for element in client.elements.values()))
           params.put.assert_not_called()
+
+  def test_blinker_and_network_tbt_toggles_write_their_own_persistent_params(self):
+    client = Client(ui.page('/test-blinker-tbt-toggles'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put_bool('ClusterEnable', True)
+    params.put('ClusterDisplayTransport', 'network')
+    with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify'):
+      dashboard.render_tab_toggles()
+      switches = [e for e in client.elements.values() if isinstance(e, ui.switch)]
+      blinker = next(e for e in switches if e.props.get('aria-label') == 'CAN-FD SPAS Blinkers')
+      tbt = next(e for e in switches if e.text == 'TBT 길안내 표시')
+      self.assertFalse(blinker.value)
+      self.assertTrue(tbt.value)
+      blinker.set_value(True)
+      tbt.set_value(False)
+      self.assertTrue(params.get_bool('CanfdBlinkerControl'))
+      self.assertFalse(params.get_bool('ClusterShowTbt'))
 
   def test_transport_change_persists_and_reports_restart(self):
     async def exercise():

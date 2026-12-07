@@ -124,6 +124,8 @@ def scene_snapshot(config, models, health, degraded=False):
   """Build plain scene data; pack_scene validates it once before transmission."""
   valid, hud, path = models.get_render_data()
   hud = _plain(hud)
+  if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
+    hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
   weather = hud.pop("park_weather", None)
   parked_age_ms = hud.pop("_park_car_state_age_ms", None)
   if hud.get("parked") is True:
@@ -529,17 +531,20 @@ class H264NetworkServer:
           continue
         get_send_pressure = getattr(stream, "get_send_pressure_age", None)
         send_pressure_age = get_send_pressure(now) if callable(get_send_pressure) else None
-        self.bitrate.sample(now, report, queued_bytes,
-                            drain_age_s=drain_age, send_pressure_age_s=send_pressure_age, receiver_stalled=receiver_stalled,
-                            receiver_stall_observed=self.receiver_stall_pending, degraded=self.degraded)
-        # At the video bitrate floor, scene traffic still competes with RTP.
-        # Slow only snapshot production when both paths show pressure.
-        if (shared_pressure and not self.degraded and not self.screen_off and not self.bitrate.disabled
+        stalled_with_loss = self.bitrate.sample(now, report, queued_bytes, drain_age_s=drain_age, send_pressure_age_s=send_pressure_age,
+                                                receiver_stalled=receiver_stalled, receiver_stall_observed=self.receiver_stall_pending,
+                                                degraded=self.degraded)
+        # Stall feedback can arrive after the scene socket drains. At the
+        # encoder floor, two distinct visible stalls with rising RTP loss
+        # still justify releasing bandwidth used by the TCP scene snapshots.
+        scene_pressure = ("receiver_tcp_at_bitrate_floor" if shared_pressure else
+                          "decode_stall_rtcp_at_bitrate_floor" if stalled_with_loss else None)
+        if (scene_pressure and not self.degraded and not self.screen_off and not self.bitrate.disabled
             and self.bitrate.current <= min(BITRATE.minimum_bps, self.bitrate.ceiling)):
           already_limited = now < self.state_congestion_until
           self.state_congestion_until = now + STATE.congestion_hold_s
           if not already_limited:
-            flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason=receiver_tcp_at_bitrate_floor")
+            flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason={scene_pressure}")
         self.receiver_stall_pending = False
     except Exception as error:
       # An auxiliary tuning failure cannot end FIRST_COMPLETED and tear down
@@ -837,6 +842,7 @@ async def serve_h264(config, models):
   from openpilot.selfdrive.addon.cluster.cluster_policy import enforce_cluster_transport
   server = H264NetworkServer(config, models)
   guard, metrics = ClusterHealthGuard(), ClusterRuntimeMetrics()
+  next_tbt_check = 0.0
   await server.start()
   flog(f"[CLUSTER_MODE] codec=h264 | transport=webrtc | compose=pi | target_camera_fps=20 | metadata_tcp={config.network_port}")
   try:
@@ -849,9 +855,13 @@ async def serve_h264(config, models):
       if normalize_hdmi_profile(config.params.get("ClusterHdmiProfile")) != config.hdmi_profile:
         flog("[CLUSTER_H264_RESTART] HDMI monitor profile changed; restarting cluster.")
         break
+      now = time.monotonic()
+      if now >= next_tbt_check:
+        config.show_tbt = config.params.get("ClusterShowTbt") is not False
+        next_tbt_check = now + 1.0
       health = models.get_health_data()
       server.health = health
-      changed = guard.update(health, time.monotonic())
+      changed = guard.update(health, now)
       server.degraded = guard.degraded
       if changed:
         flog(changed)

@@ -463,7 +463,7 @@ void pandad_run(Panda *panda) {
     }
 
     // Forward logs from panda to cloudlog if available
-    std::string log = panda->serial_read();
+    std::string log = panda->read_log();
     if (!log.empty()) {
       if (log.find("Register 0x") != std::string::npos) {
         // Log register divergent faults as errors
