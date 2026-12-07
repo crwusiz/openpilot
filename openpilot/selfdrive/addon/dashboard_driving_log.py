@@ -21,6 +21,7 @@ MAX_OUTPUT_BYTES = 1024**2
 
 _TEXT_SOURCES = {
   'NAVI': ('navi_debug.log',),
+  'NAVI_TBT': ('navi_tbt_debug.log',),
   'CRUISE': ('cruise_debug.log',),
   'TRAFFIC': ('traffic_debug.log', 'traffic_debug.log.1', 'traffic_debug.log.2'),
 }
@@ -91,7 +92,8 @@ def _read_chunks(paths: Sequence[Path], byte_limit: int) -> list[bytes]:
     if byte_limit <= 0:
       break
     try:
-      if not path.is_file():
+      # Use the same current TBT file as the standalone upload attachment.
+      if not path.is_file() or (path.name == 'navi_tbt_debug.log' and path.is_symlink()):
         continue
       with path.open('rb') as log:
         stat = os.fstat(log.fileno())

@@ -115,13 +115,14 @@ raise SystemExit(1 if failed else 0)
   return root
 
 
-def _upload(root, filename="cluster_debug.log", **extra_env):
+def _upload(root, filename="cluster_debug.log", *, driving_snapshot=None, **extra_env):
   parent = root.parent
   env = {**os.environ, "CLUSTER_PYTHON": Path(sys.executable).as_posix(),
          "MOCK_UPLOAD_NAMES": _bash_path(parent / "upload-names.txt"), "MOCK_UPLOADED_DIR": _bash_path(parent / "uploaded"),
          "MOCK_UPLOAD_OPTIONS": _bash_path(parent / "upload-options.txt"),
          "MOCK_COLLECT_CALLS": (parent / "collector-call.txt").as_posix(), "TMPDIR": _bash_path(parent / "temporary files"), **extra_env}
-  return subprocess.run([BASH, _bash_path(root / "scripts/log_upload.sh"), _bash_path(parent / filename)],
+  args = ["--driving", _bash_path(driving_snapshot)] if driving_snapshot is not None else []
+  return subprocess.run([BASH, _bash_path(root / "scripts/log_upload.sh"), *args, _bash_path(parent / filename)],
                         cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=20, check=False)
 
 
@@ -181,7 +182,7 @@ def test_cluster_uploads_c4_driving_and_pi_with_identical_prefix_and_cleans_priv
 def test_park_upload_action_sends_current_cluster_driving_tbt_and_pi_logs(sandbox):
   primary = sandbox.parent / "cluster_debug.log"
   tbt = sandbox.parent / "navi_tbt_debug.log"
-  tbt.write_bytes(b"[NAVDY TBT] type=13 distance_m=3\n")
+  tbt.write_bytes(b"2026-12-06 12:00:00.000 [INFO] [TBT] type=13 distance_m=3\n")
 
   async def run_script(command, budget_s):
     assert command == ["bash", str(sandbox / "scripts/log_upload.sh"), str(primary)]
@@ -202,8 +203,62 @@ def test_park_upload_action_sends_current_cluster_driving_tbt_and_pi_logs(sandbo
   uploaded = sandbox.parent / "uploaded"
   assert (uploaded / primary.name).read_bytes() == primary.read_bytes()
   assert (uploaded / tbt.name).read_bytes() == tbt.read_bytes()
-  assert "navigation sample" in (uploaded / "driving_debug.log").read_text(encoding="utf-8")
+  timeline = (uploaded / "driving_debug.log").read_text(encoding="utf-8")
+  assert "navigation sample" in timeline
+  assert "[NAVI_TBT] [INFO] [TBT] type=13 distance_m=3" in timeline
   assert "Collection status: ok" in (uploaded / "cluster_pi_debug.log").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def viewed_driving_snapshot(tmp_path):
+  # The dashboard keeps the viewed export in a private directory, away from live companion logs.
+  view = tmp_path / "dashboard snapshot" / "driving_debug.log"
+  view.parent.mkdir()
+  view.write_bytes(b"2026-12-07 12:01:00.000 [NAVI_TBT] [INFO] [TBT] type=13 distance_m=3\n")
+  return view
+
+
+@pytest.mark.parametrize("enabled,transport", [("1", "network"), ("1", "usb"), ("0", "network")])
+def test_dashboard_uploads_viewed_driving_raw_tbt_and_cluster_with_pi_only_on_network(sandbox, viewed_driving_snapshot, enabled, transport):
+  raw_tbt = sandbox.parent / "navi_tbt_debug.log"
+  raw_tbt.write_bytes(b"2026-12-07 12:02:00.000 [INFO] [TBT] guidance stale age_s=5.0\n")
+  (sandbox.parent / "cluster_crash.log").write_bytes(b"old cluster crash\n")
+  (sandbox.parent / "cluster_crash.log.1").write_bytes(b"older cluster crash\n")
+  result = _upload(sandbox, driving_snapshot=viewed_driving_snapshot, MOCK_CLUSTER_ENABLE=enabled, MOCK_CLUSTER_TRANSPORT=transport)
+  assert result.returncode == 0, result.stderr + result.stdout
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  expected = ["driving_debug.log", "navi_tbt_debug.log", "cluster_debug.log"]
+  pi_enabled = enabled == "1" and transport == "network"
+  if pi_enabled:
+    expected.append("cluster_pi_debug.log")
+  prefix = next(name.removesuffix("driving_debug.log") for name in names if name.endswith("_driving_debug.log"))
+  assert sorted(names) == sorted(prefix + name for name in expected)
+  uploaded = sandbox.parent / "uploaded"
+  assert (uploaded / "driving_debug.log").read_bytes() == viewed_driving_snapshot.read_bytes()
+  assert (uploaded / raw_tbt.name).read_bytes() == raw_tbt.read_bytes()
+  assert (uploaded / "cluster_debug.log").read_bytes() == (sandbox.parent / "cluster_debug.log").read_bytes()
+  assert sandbox.parent.joinpath("collector-call.txt").exists() is pi_enabled
+
+
+def test_dashboard_retries_original_viewed_driving_snapshot_without_live_cluster_log(sandbox, viewed_driving_snapshot):
+  (sandbox.parent / "cluster_debug.log").unlink()
+  tbt = sandbox.parent / "navi_tbt_debug.log"
+  tbt.write_bytes(b"2026-12-07 12:02:00.000 [INFO] [TBT] guidance unavailable\n")
+  original = viewed_driving_snapshot.read_bytes()
+  first = _upload(sandbox, driving_snapshot=viewed_driving_snapshot, MOCK_CLUSTER_TRANSPORT="usb", MOCK_DRIVING_UPLOAD_FAIL="1")
+  assert first.returncode != 0
+  job, = (sandbox.parent / ".cluster-pi-pending").glob("pending.*")
+  prefix = (job / "prefix").read_text().strip()
+  tbt.unlink()
+  viewed_driving_snapshot.write_bytes(b"Newer viewed export\n")
+  second = _upload(sandbox, driving_snapshot=viewed_driving_snapshot, MOCK_CLUSTER_TRANSPORT="usb")
+  assert second.returncode == 0, second.stderr + second.stdout
+  uploaded = sandbox.parent / "uploaded"
+  assert uploaded.joinpath(f"{prefix}_driving_debug.log".replace(":", "_")).read_bytes() == original
+  assert uploaded.joinpath(f"{prefix}_navi_tbt_debug.log".replace(":", "_")).is_file()
+  assert (uploaded / "driving_debug.log").read_bytes() == viewed_driving_snapshot.read_bytes()
+  assert not (uploaded / "cluster_debug.log").exists()
+  assert not job.exists()
 
 
 def test_failed_driving_upload_retries_original_snapshot_with_same_prefix_without_pi(sandbox):

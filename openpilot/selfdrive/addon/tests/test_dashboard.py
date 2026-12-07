@@ -790,7 +790,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       return on_click(button, callback)
 
     def record_upload(_name, _script, args):
-      path = Path(args[0])
+      path = Path(args[1] if args[0] == '--driving' else args[0])
       uploaded.append((path, path.read_bytes().decode('utf-8')))
       return 0
 
@@ -815,7 +815,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         dashboard.render_tab_logs(ui.tabs())
         selection = next(element for element in client.elements.values() if isinstance(element, ui.select) and 'CAN Missing' in element.options)
         self.assertTrue({'Navi Debug', 'Cruise Debug', 'Traffic Debug'}.isdisjoint(selection.options))
-        selection.set_value(dashboard.LOGS.driving_debug)
+        self.assertEqual(selection.value, dashboard.LOGS.driving_debug)
         self.assertIn('UPLOAD', callbacks)
         self.assertNotIn('DOWNLOAD', callbacks)
         await callbacks['VIEW']()
@@ -830,14 +830,15 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
 
         await callbacks['UPLOAD']()
         (snapshot, text), = uploaded
-        run_script.assert_awaited_once_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh', args=[str(snapshot)])
+        run_script.assert_awaited_once_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh',
+                                            args=['--driving', str(snapshot), str(root / 'cluster_debug.log')])
         self.assertEqual(displayed, dashboard.html_lib.escape(text))
         self.assertEqual(snapshot.name, 'driving_debug.log')
         self.assertFalse(snapshot.parent.exists())
 
         selection.set_value('CAN Missing')
         await callbacks['UPLOAD']()
-        self.assertEqual(run_script.await_count, 2)
+        run_script.assert_awaited_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh', args=[str(can_missing)])
         self.assertEqual(uploaded[-1][0], can_missing)
 
         selection.set_value(dashboard.LOGS.driving_debug)

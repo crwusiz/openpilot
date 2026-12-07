@@ -96,6 +96,7 @@ def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
   second = '2026-11-25 15:17:25'
   local_time = datetime.fromisoformat(second).timestamp()
   write_log(tmp_path, 'navi_debug.log', f'{second}.450 [INFO] school zone ENTER\n  camera distance: 80\n')
+  write_log(tmp_path, 'navi_tbt_debug.log', f'{second}.500 [INFO] [TBT] type=13 distance_m=3\n')
   write_log(tmp_path, 'cruise_debug.log', f'{second}.100 [DEBUG] SET target=60\n')
   write_log(tmp_path, 'traffic_debug.log', f'{second}.600 [INFO] current traffic update\n')
   write_log(tmp_path, 'traffic_debug.log.1', f'{second}.300 [INFO] previous traffic update\n')
@@ -121,7 +122,7 @@ def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, swaglog_dir)
 
-  assert snapshot.entry_count == 6
+  assert snapshot.entry_count == 7
   expected_order = [
     '[TRAFFIC] [INFO] oldest traffic update',
     '[CRUISE] [DEBUG] SET target=60',
@@ -129,6 +130,7 @@ def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):
     '[SELFDRIVED] [INFO] selfdrived.lagging',
     '[NAVI] [INFO] school zone ENTER',
     '  camera distance: 80',
+    '[NAVI_TBT] [INFO] [TBT] type=13 distance_m=3',
     '[TRAFFIC] [INFO] current traffic update',
   ]
   offsets = [snapshot.text.index(message) for message in expected_order]

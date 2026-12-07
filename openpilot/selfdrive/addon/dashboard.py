@@ -1610,7 +1610,7 @@ def render_tab_logs(tabs):
     with ui.column().classes('w-full gap-2'):
       ui.label('📄 System Logs').classes('text-blue-200 text-lg font-bold')
       with ui.element('div').classes('w-full grid grid-cols-4 gap-2 items-center'):
-        sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value="CAN Missing", label="Select Log File").classes('col-span-2 min-w-0')
+        sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value=LOGS.driving_debug, label="Select Log File").classes('col-span-2 min-w-0')
 
         async def view_log():
           nonlocal driving_log_content
@@ -1654,7 +1654,8 @@ def render_tab_logs(tabs):
                 with TemporaryDirectory(prefix='driving-log-') as directory:
                   path = Path(directory) / 'driving_debug.log'
                   await asyncio.to_thread(path.write_text, driving_log_content, encoding='utf-8', newline='\n')
-                  await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh", args=[str(path)])
+                  await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh",
+                                         args=['--driving', str(path), str(LOGS.directory / 'cluster_debug.log')])
               except OSError as snapshot_error:
                 ui.notify(f"❌ Failed to prepare Driving Debug: {snapshot_error}", type='negative', position='top')
             return
