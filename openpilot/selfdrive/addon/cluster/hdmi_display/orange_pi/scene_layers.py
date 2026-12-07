@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import logging
 import os
+from pathlib import Path
+import re
 import time
 from time import thread_time
 from types import SimpleNamespace
@@ -38,18 +40,30 @@ LAYER = SimpleNamespace(
   max_lead_text_entries=64,
 )
 
-# nTBTTurnType families used by carrot-wip's cluster and TMAP icon catalog.
-# A valid but unmapped phone code still has a distance, without a known direction.
-TBT_TYPES = {
+# Phone codes outside nMirror's Naver range use the legacy maneuver catalog.
+LEGACY_TBT_TYPES = {
   "turn_straight": (11,), "turn_left": (12,), "turn_right": (13,), "turn_uturn": (14,),
   "turn_sharp_left": (16,), "turn_sharp_right": (19,),
-  "turn_slight_left": (1000,), "turn_slight_right": (18, 1001),
-  "fork_slight_left": (7, 17, 44, 75, 76, 118, 1002),
-  "fork_slight_right": (6, 43, 73, 74, 117, 123, 124, 1003),
-  "off_ramp_slight_left": (102, 105, 112, 115, 1006), "off_ramp_slight_right": (101, 104, 111, 114, 1007),
-  "roundabout": range(131, 143), "flag": (201,),
+  "turn_slight_right": (18,),
+  "fork_left": (7, 17, 44, 75, 76, 118), "fork_right": (6, 43, 73, 74, 117, 123, 124),
+  "off_ramp_slight_left": (102, 105, 112, 115), "off_ramp_slight_right": (101, 104, 111, 114),
+  "rotary_slight_right": (131, 132), "rotary_right": (133,), "rotary_sharp_right": (134, 135),
+  "rotary_sharp_left": (136, 137, 138), "rotary_left": (139,), "rotary_slight_left": (140, 141),
+  "rotary_straight": (142,), "flag": (201,), "tollgate": (153, 154, 249),
 }
-TBT_ICONS = {code: name for name, codes in TBT_TYPES.items() for code in codes}
+LEGACY_TBT_ICONS = {code: name for name, codes in LEGACY_TBT_TYPES.items() for code in codes}
+
+
+def _naver_tbt_icon_paths():
+  # nMirror sends 1000 + Naver's guide type. Each packaged PNG is named for
+  # the transmitted value, so a new guide needs only its image and manifest entry.
+  paths = {}
+  for name in Path(__file__).with_name("receiver_assets.txt").read_text(encoding="ascii").splitlines():
+    match = re.fullmatch(r"assets/(nav_tbt/by_type/(1[0-9]{3})\.png)", name)
+    if match:
+      relative_path, turn_type = match.groups()
+      paths[turn_type] = relative_path
+  return paths
 
 
 @lru_cache(maxsize=LAYER.palette_cache_size)
@@ -102,7 +116,11 @@ class SceneLayers:
 class LayeredRenderer(ClusterRenderer):
   """Keep the common layout/projection; rasterize paths without camera pixels."""
 
-  icon_paths = {**ClusterRenderer.icon_paths, **{name: f"icons/direction_{name}.png" for name in TBT_TYPES}}
+  icon_paths = {
+    **ClusterRenderer.icon_paths,
+    **{name: f"navigation/direction_{name}.png" for name in LEGACY_TBT_TYPES},
+    **_naver_tbt_icon_paths(),
+  }
 
   def __init__(self, config):
     super().__init__(config)
@@ -339,11 +357,9 @@ class LayeredRenderer(ClusterRenderer):
     draw.rounded_rectangle((left, top, right, top + size), radius=18, fill=(12, 23, 39, 220))
     blue = (24, 88, 148, 255)
     draw.ellipse((left, top, left + size, top + size), fill=blue, outline=(111, 184, 243, 255), width=2)
-    icon = TBT_ICONS.get(turn)
-    if icon is not None:
+    icon = str(turn) if 1000 <= turn < 2000 else LEGACY_TBT_ICONS.get(turn)
+    if icon in self.icons:
       self._icon(image, icon, cx, cy, size)
-    elif turn in (153, 154, 249):
-      self._centered(draw, cx, cy, "TG", self.font_current_unit, Colors.WHITE)
     else:
       # A waypoint pin carries no directional instruction.
       draw.polygon(((cx - 11, cy), (cx + 11, cy), (cx, cy + 17)), fill=Colors.WHITE)

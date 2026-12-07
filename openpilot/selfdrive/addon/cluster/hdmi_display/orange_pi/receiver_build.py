@@ -14,7 +14,8 @@ PACKAGE = SimpleNamespace(
     "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
   ),
   retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"},
-  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png)"),
+  max_assets=256,
+  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|navigation/direction_[a-z_]+\.png|nav_tbt/by_type/1[0-9]{3}\.png)"),
   checkout_sources={
     "cluster_renderer.py": "../../cluster_renderer.py",
     "cluster_render_support.py": "../../cluster_render_support.py",
@@ -53,7 +54,7 @@ def package_digest(directory=None):
       sources[name] = _runtime_source(directory, name)
   asset_root = _asset_root(directory)
   assets = (directory / "receiver_assets.txt").read_text(encoding="ascii").splitlines()
-  if not assets or len(assets) > 128 or len(set(assets)) != len(assets):
+  if not assets or len(assets) > PACKAGE.max_assets or len(set(assets)) != len(assets):
     raise ValueError("Invalid receiver asset manifest")
   for name in assets:
     if PACKAGE.asset_path.fullmatch(name) is None:
@@ -102,7 +103,7 @@ def _asset_snapshot(directory):
     names = (directory / "receiver_assets.txt").read_text(encoding="utf-8").splitlines()
   except (OSError, UnicodeError):
     return "assets_sha256=unavailable | missing_assets=manifest"
-  if not names or len(names) > 128 or len(set(names)) != len(names) or any(
+  if not names or len(names) > PACKAGE.max_assets or len(set(names)) != len(names) or any(
     PACKAGE.asset_path.fullmatch(name) is None for name in names
   ):
     return "assets_sha256=unavailable | missing_assets=invalid_manifest"

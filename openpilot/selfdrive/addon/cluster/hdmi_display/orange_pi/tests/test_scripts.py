@@ -900,13 +900,21 @@ def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox):
   old_font = target / "assets/fonts/Inter-Bold.ttf"
   old_font.parent.mkdir(parents=True)
   old_font.write_bytes(b"old font\x00\r\n")
-  (target / "receiver_assets.txt").write_text("assets/fonts/Inter-Bold.ttf\n")
+  old_turn = target / "assets/navigation/direction_turn_left.png"
+  old_turn.parent.mkdir(parents=True)
+  old_turn.write_bytes(b"old turn")
+  old_manifest = "assets/fonts/Inter-Bold.ttf\nassets/navigation/direction_turn_left.png\n"
+  (target / "receiver_assets.txt").write_text(old_manifest)
   indicator_name = "assets/icons_mici/longitudinal/distance_4_green.png"
   indicator = incoming / indicator_name
   indicator.parent.mkdir(parents=True)
   indicator.write_bytes(b"new icon\x00\r\n")
+  turn_name = "assets/nav_tbt/by_type/1002.png"
+  turn = incoming / turn_name
+  turn.parent.mkdir(parents=True)
+  turn.write_bytes(b"new turn")
   with (incoming / "receiver_assets.txt").open("a") as manifest:
-    manifest.write(indicator_name + "\n")
+    manifest.write(f"{indicator_name}\n{turn_name}\n")
   _write_checksums(incoming)
   result = _update(update_sandbox)
   assert result.returncode == 0, result.stdout + result.stderr
@@ -915,10 +923,13 @@ def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox):
   assert (target / "receiver_assets.txt").read_text() == (incoming / "receiver_assets.txt").read_text()
   assert (target / "assets/icons/steer.png").exists()
   assert (target / indicator_name).read_bytes() == indicator.read_bytes()
+  assert (target / turn_name).read_bytes() == turn.read_bytes()
   result = _update(update_sandbox, "rollback")
   assert result.returncode == 0, result.stdout + result.stderr
   assert old_font.read_bytes() == b"old font\x00\r\n"
-  assert (target / "receiver_assets.txt").read_text() == "assets/fonts/Inter-Bold.ttf\n"
+  assert (target / "receiver_assets.txt").read_text() == old_manifest
+  assert old_turn.read_bytes() == b"old turn"
+  assert not (target / turn_name).exists()
   assert not new_font.exists()
   assert not (target / "assets/icons/steer.png").exists()
   assert not (target / indicator_name).exists()

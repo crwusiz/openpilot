@@ -45,11 +45,33 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
     assert Path(getattr(scene.renderer, f"font_{name}").path).name == "NotoSansKR-Bold.ttf"
   assert set(scene.renderer.icons) == set(scene.renderer.icon_paths)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
-  assert set(manifest.read_text().splitlines()) == {
+  assets = manifest.read_text().splitlines()
+  assert len(set(assets)) == len(assets)
+  assert set(assets) == {
     "assets/fonts/NotoSansKR-Bold.ttf",
     "assets/icons/ioniq5_park.png",
     *(f"assets/{path}" for path in scene.renderer.icon_paths.values()),
   }
+
+
+def test_numbered_naver_icons_match_the_korean_guidance_artwork():
+  root = ASSETS / "nav_tbt"
+  expected = {}
+  for source in (root / "drawable-mdpi-v4").glob("day_2_tbt_guide*_color0.webp"):
+    guide = source.stem.removeprefix("day_2_tbt_guide").removesuffix("_color0")
+    if guide == "85_2":  # The smartphone uses the dining pictogram for type 1085.
+      continue
+    code = str(1000 + int(guide.removesuffix("_1")))
+    assert code not in expected
+    korean = root / "drawable-ko-mdpi-v4" / source.name
+    expected[code] = korean if korean.is_file() else source
+
+  packaged = {name: path for name, path in LayeredRenderer.icon_paths.items() if name.isdecimal()}
+  assert set(packaged) == set(expected) == {path.stem for path in (root / "by_type").glob("*.png")}
+  for code, source in expected.items():
+    assert packaged[code] == f"nav_tbt/by_type/{code}.png"
+    with Image.open(ASSETS / packaged[code]) as icon, Image.open(source) as original:
+      np.testing.assert_array_equal(np.asarray(icon.convert("RGBA")), np.asarray(original.convert("RGBA")), err_msg=code)
 
 
 @pytest.mark.parametrize("pedal_state, expected", [
@@ -273,10 +295,22 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
 
 
 @pytest.mark.parametrize("height,turn,distance,metric,icon,label", [
-  (480, 1002, 0, True, "fork_slight_left", "0 m"),
-  (720, 1003, 1265, True, "fork_slight_right", "1.3 km"),
+  (480, 1002, 0, True, "1002", "0 m"),
+  (720, 1003, 1265, True, "1003", "1.3 km"),
+  (480, 7, 200, True, "fork_left", "200 m"),
+  (480, 1000, 120, True, None, "120 m"),
+  (480, 1007, 120, True, None, "120 m"),
+  (720, 138, 80, True, "rotary_sharp_left", "80 m"),
+  (480, 153, 200, True, "tollgate", "200 m"),
+  (720, 154, 300, True, "tollgate", "300 m"),
+  (720, 249, 140, True, "tollgate", "140 m"),
+  (480, 51, 90, True, None, "90 m"),  # Road notifications do not direct a turn.
   (720, 14, 1609, False, "turn_uturn", "1.0 mi"),
-  (480, 1064, 30, False, None, "98 ft"),  # Unmapped phone code uses the neutral waypoint pin.
+  (480, 1056, 300, True, "1056", "300 m"),
+  (480, 1064, 30, False, "1064", "98 ft"),
+  (720, 1088, 0, True, "1088", "0 m"),
+  (480, 1121, 50, True, "1121", "50 m"),
+  (480, 1999, 30, False, None, "98 ft"),  # An unknown code still carries a distance.
 ])
 def test_navdy_maneuver_and_distance_fit_right_of_current_speed(height, turn, distance, metric, icon, label, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
@@ -491,6 +525,7 @@ def test_renderer_and_scene_run_from_standalone_pi_bundle_without_openpilot(tmp_
                  CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py"):
     shutil.copyfile(source, tmp_path / source.name)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
+  shutil.copyfile(manifest, tmp_path / manifest.name)
   for name in manifest.read_text().splitlines():
     path = tmp_path / name
     path.parent.mkdir(parents=True, exist_ok=True)
