@@ -133,6 +133,25 @@ class TestLaneChangeAvailability(unittest.TestCase):
     self.assertEqual(self.helper.desire, log.Desire.none)
     self.assertFalse(self.helper.lane_change_available_left)
 
+  def test_right_blinker_waits_for_matching_driver_torque(self):
+    self.params.get_bool.return_value = True  # Previously enabled on an upgraded device.
+    self.helper = desire_helper.DesireHelper()
+    self.carstate.rightBlinker = True
+    self.carstate.steeringTorque = -1.
+    for _ in range(round(5. / DT_MDL)):
+      self.helper.update(self.carstate, True, 0.9, self.model_data, self.radar_state)
+      self.assertEqual(self.helper.lane_change_state, log.LaneChangeState.preLaneChange)
+      self.assertEqual(self.helper.desire, log.Desire.none)
+
+    self.carstate.steeringPressed = True
+    self.carstate.steeringTorque = 1.
+    self.update(self.model_data)
+    self.assertEqual(self.helper.lane_change_state, log.LaneChangeState.preLaneChange)
+    self.carstate.steeringTorque = -1.
+    self.update(self.model_data)
+    self.assertEqual(self.helper.lane_change_state, log.LaneChangeState.laneChangeStarting)
+    self.assertEqual(self.helper.desire, log.Desire.laneChangeRight)
+
   def test_availability_fields_round_trip_through_model_schema(self):
     model = log.ModelDataV2.new_message()
     self.assertFalse(model.meta.laneChangeAvailableLeft)

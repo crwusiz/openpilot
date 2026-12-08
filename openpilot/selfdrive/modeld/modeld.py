@@ -45,8 +45,6 @@ from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_drivi
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
-from openpilot.selfdrive.controls.lib.desire_helper import ALC_START_TIME
-
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
 LAT_SMOOTH_SECONDS = 0.0
@@ -489,8 +487,6 @@ def main(demo=False):
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
       modelv2_send.modelV2.meta.desire = DH.desire
-      modelv2_send.modelV2.meta.autoLaneChangeEnable = DH.auto_lane_change_enable
-      modelv2_send.modelV2.meta.autoLaneChangeTimer = int(ALC_START_TIME) - int(DH.auto_lane_change_timer)
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)

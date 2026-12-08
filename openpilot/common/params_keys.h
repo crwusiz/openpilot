@@ -146,7 +146,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Version", {PERSISTENT, STRING}},
 
     // add
-    {"AutoLaneChangeEnable", {PERSISTENT, BOOL}},
     {"LaneLineCheck", {PERSISTENT, INT, "0"}},
     {"PrebuiltEnable", {PERSISTENT, BOOL}},
     {"RadarTrackEnable", {PERSISTENT, BOOL}},

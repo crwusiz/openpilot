@@ -4,7 +4,6 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.lane_change_availability import LaneChangeAvailability
 
-ALC_START_TIME = 3.
 ROAD_EDGE_CONFIDENCE_THRESHOLD = 0.5
 LANE_LINE_PROB_THRESHOLD = 0.5
 
@@ -41,7 +40,6 @@ class DesireHelper:
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
-    self.lane_change_pulse_timer = 0.0
     self.prev_one_blinker = False
     self.prev_steering_pressed = False
     self.steering_pressed = False
@@ -53,9 +51,6 @@ class DesireHelper:
     self.lane_change_available_left = False
     self.lane_change_available_right = False
     self.lane_change_availability = {side: LaneChangeAvailability(side) for side in ('left', 'right')}
-
-    self.auto_lane_change_enable = self.params.get_bool("AutoLaneChangeEnable")
-    self.auto_lane_change_timer = 0.0
 
   def _update_lane_change_availability(self, carstate, model_data, radar_state):
     # Publish both sides for the cluster independently of the selected blinker.
@@ -121,22 +116,15 @@ class DesireHelper:
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
-        auto_timer_ready = (self.auto_lane_change_enable and
-                            (ALC_START_TIME + 0.25) > self.auto_lane_change_timer > ALC_START_TIME and
-                            not invalid_lane_detected and not blindspot_detected and lane_change_prob > 0.5)
-
         torque_applied = (self.steering_pressed and
                           ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
-                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right)) or
-                          auto_timer_ready)
+                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right)))
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
-        elif invalid_lane_detected or blindspot_detected:
-          self.auto_lane_change_timer = 0.0
-        elif torque_applied or self.lane_change_pulse_timer > 2.:
+        elif torque_applied and not invalid_lane_detected and not blindspot_detected:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
@@ -159,24 +147,6 @@ class DesireHelper:
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
-
-    # ALC and Pulse timers
-    blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
-                          (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
-
-    if self.lane_change_state == LaneChangeState.off:
-      self.auto_lane_change_timer = 0.0
-      self.lane_change_pulse_timer = 0.0
-    elif self.lane_change_state == LaneChangeState.preLaneChange:
-      if invalid_lane_detected or blindspot_detected:
-        self.auto_lane_change_timer = 0.0
-      else:
-        self.lane_change_pulse_timer += DT_MDL
-        if self.auto_lane_change_timer < (ALC_START_TIME + 0.25):
-          self.auto_lane_change_timer += DT_MDL
-    else:
-      if self.auto_lane_change_timer < (ALC_START_TIME + 0.25):
-        self.auto_lane_change_timer += DT_MDL
 
     self.prev_one_blinker = one_blinker and lateral_active
 

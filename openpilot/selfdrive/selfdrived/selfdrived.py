@@ -357,13 +357,10 @@ class SelfdriveD:
 
       if blindspot_blocked or invalid_lane_detected:
         self.events.add(EventName.laneChangeBlocked)
-      elif self.sm['modelV2'].meta.autoLaneChangeEnable and self.sm['modelV2'].meta.autoLaneChangeTimer > 0:
-        self.events.add(EventName.autoLaneChange)
+      elif direction == LaneChangeDirection.left:
+        self.events.add(EventName.preLaneChangeLeft)
       else:
-        if direction == LaneChangeDirection.left:
-          self.events.add(EventName.preLaneChangeLeft)
-        else:
-          self.events.add(EventName.preLaneChangeRight)
+        self.events.add(EventName.preLaneChangeRight)
     elif self.sm['modelV2'].meta.laneChangeState in (LaneChangeState.laneChangeStarting,
                                                     LaneChangeState.laneChangeFinishing):
       self.events.add(EventName.laneChange)

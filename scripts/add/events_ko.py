@@ -643,7 +643,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.preLaneChangeLeft: {
     ET.WARNING: Alert(
-      "좌측 차선이 안전한지 확인하세요",
+      "안전하면 핸들을 왼쪽으로 살짝 돌리세요",
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
@@ -651,7 +651,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
 
   EventName.preLaneChangeRight: {
     ET.WARNING: Alert(
-      "우측 차선이 안전한지 확인하세요",
+      "안전하면 핸들을 오른쪽으로 살짝 돌리세요",
       "",
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
@@ -1133,15 +1133,15 @@ if HARDWARE.get_device_type() == 'mici':
     },
     EventName.preLaneChangeLeft: {
       ET.WARNING: Alert(
-        "좌측 차선이 안전한지 확인하세요",
-        "",
+        "왼쪽 차로가 안전한지 확인하세요",
+        "핸들을 왼쪽으로 살짝 돌려 차로 변경",
         AlertStatus.normal, AlertSize.mid,
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
     },
     EventName.preLaneChangeRight: {
       ET.WARNING: Alert(
-        "우측 차선이 안전한지 확인하세요",
-        "",
+        "오른쪽 차로가 안전한지 확인하세요",
+        "핸들을 오른쪽으로 살짝 돌려 차로 변경",
         AlertStatus.normal, AlertSize.mid,
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .1),
     },
