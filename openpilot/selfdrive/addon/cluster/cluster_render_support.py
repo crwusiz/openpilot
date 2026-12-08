@@ -49,7 +49,8 @@ def park_segment_upload_button_bounds(size):
 
 
 def park_pairing_button_bounds(size):
-  return _park_button_bounds(size, 401, 468, x_left=86, x_right=510)
+  # Square button at the right edge of the trip card's title row.
+  return _park_button_bounds(size, 60, 124, x_left=PARK_LAYOUT.button_right - 64)
 
 
 class FirstOrderFilter:

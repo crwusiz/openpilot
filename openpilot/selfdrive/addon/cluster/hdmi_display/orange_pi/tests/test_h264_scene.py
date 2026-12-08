@@ -278,7 +278,9 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
   scene.set_park_visible(True)
   idle = scene.render_layers().overlay
   assert scene.render_layers().overlay is idle
-  bounds = park_pairing_button_bounds(idle.size)
+  left, top, right, bottom = park_pairing_button_bounds(idle.size)
+  # Touch edges and PIL rectangles are inclusive. Crop/getbbox use exclusive ends.
+  bounds = (left, top, right + 1, bottom + 1)
   button_images = {idle.crop(bounds).tobytes()}
   for status in ("pending", "open", "error", "paired"):
     scene.park_pairing_status = status

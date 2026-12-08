@@ -1916,7 +1916,7 @@ def test_receive_session_opens_park_from_metadata_and_dismisses_it_without_new_f
   assert not controls.park_visible
 
 
-@pytest.mark.parametrize("exit_park", ["swipe", "gear", "stale"])
+@pytest.mark.parametrize("exit_park", ["swipe", "gear"])
 def test_park_uses_metadata_cadence_and_returns_to_latest_rgb(monkeypatch, exit_park):
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_scene
 
@@ -1939,7 +1939,7 @@ def test_park_uses_metadata_cadence_and_returns_to_latest_rgb(monkeypatch, exit_
     return True
 
   display.send_layers = send_layers
-  leave_at = 10.88 if exit_park == "stale" else 10.39
+  leave_at = 10.39
   ticks = iter((10.0, 10.05, 10.10, 10.25, 10.30, 10.33, 10.37, leave_at))
 
   def take_updates(timeout, **_kwargs):
@@ -1970,6 +1970,69 @@ def test_park_uses_metadata_cadence_and_returns_to_latest_rgb(monkeypatch, exit_
   visibility = [call.args[0] for call in receiver.set_park_page_visible.call_args_list]
   assert [(a, b) for a, b in pairwise(visibility) if a != b] == [(False, True), (True, False)]
   assert visibility[-1] is False
+
+
+@pytest.mark.parametrize("coalesce_exit", [False, True])
+def test_park_metadata_gaps_hold_then_wait_until_valid_gear(monkeypatch, coalesce_exit):
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import display_controls, h264_scene
+
+  now = [10.0]
+  scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: now[0])
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
+  receiver.start = receiver.close = Mock()
+  controls = display_controls.DisplayControls(None)
+
+  class Display:
+    screen_off = can_present_layers = False
+    set_park_available = staticmethod(controls.set_park_available)
+    set_park_touch = staticmethod(controls.set_park_touch)
+    pump_events = staticmethod(lambda: True)
+    show_waiting = Mock(return_value=True)
+
+    @property
+    def park_visible(self):
+      return controls.park_visible
+
+    def send_rgb(self, image):
+      shown.append((now[0], scene.last_status.get("parked", False)))
+      return True
+
+  park = {"model_valid": False, "hud": {"parked": True}, "path": {}, "car_state_age_ms": 0.0}
+  unknown = {**park, "hud": {}}
+  drive = {**park, "hud": {"parked": False}}
+  # Fresh P, 896ms with no state, unknown gear, queued non-P older than
+  # its source validity, expired legacy non-P, a long gap, then fresh P/D.
+  steps = iter([(10.0, park, 10.0), (10.896, None, None), (11.0, unknown, 11.0),
+                (11.7, {**drive, "car_state_age_ms": 300}, 11.4),
+                (12.1, {k: v for k, v in drive.items() if k != "car_state_age_ms"}, 11.55),
+                (13.1, None, None), (13.3, park, 13.3), (13.9, None, None), (14.0, drive, 14.0)])
+  shown, touch = [], {}
+  take = receiver.take_updates
+
+  def step(**_kwargs):
+    touch[now[0]] = bool(controls._park_targets)
+    sample = next(steps, None)
+    if sample is None:
+      receiver.done = True
+      return None, None
+    now[0], state, at = sample
+    if state is not None:
+      receiver.publish_state(state, received_at=at)
+      if coalesce_exit and at == 14.0:
+        receiver.publish_state(unknown, received_at=at)
+    receiver.publish_rgb(np.zeros((64, 128, 3), dtype=np.uint8), received_at=now[0])
+    return take(timeout=0)
+
+  receiver.take_updates = step
+  display = Display()
+  h264_receiver.receive_h264_session(None, display, HELLO_DATA)
+  assert shown == [(10.0, True), (13.3, True), (14.0, False)]
+  display.show_waiting.assert_called_once_with(allow_pairing=False)
+  assert touch[10.0] and touch[13.3]
+  assert not any(touch[t] for t in (10.896, 11.0, 11.7, 12.1, 13.1, 13.9, 14.0))
 
 
 @pytest.mark.parametrize("gear_change", ["after_touch", "before_touch", "while_rendering"])

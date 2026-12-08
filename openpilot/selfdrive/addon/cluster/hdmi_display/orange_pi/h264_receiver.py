@@ -49,6 +49,7 @@ PRESENTATION = SimpleNamespace(
   video_stale_s=0.5,
   hud_refresh_s=0.1,
   park_hud_refresh_s=0.25,
+  park_hold_s=3.0,
   gpu_burst_fps=60,
   gpu_camera_grace_s=0.2,
 )
@@ -280,6 +281,7 @@ class H264Receiver:
     self.decoder_errors = 0
     self.last_video_at = self.last_state_at = None
     self._park_state_deadline = -math.inf
+    self._last_nonpark_at = self._nonpark_deadline = -math.inf
     self._park_page_visible = False
     self.screen_off = False
     self.gpu_camera = False
@@ -451,6 +453,11 @@ class H264Receiver:
       self.last_state_at = received_at
       previous_deadline = self._park_state_deadline
       self._park_state_deadline = park_state_deadline(state, received_at)
+      nonpark_deadline = park_state_deadline(state, received_at, parked=False)
+      if received_at <= nonpark_deadline:
+        # A subsequent unknown state can replace latest_state before the
+        # display reads it. Preserve the fresh gear transition separately.
+        self._last_nonpark_at, self._nonpark_deadline = received_at, nonpark_deadline
       wake_recovery = self._park_page_visible and self._park_state_deadline < previous_deadline
       self.condition.notify_all()
     if wake_recovery:
@@ -468,6 +475,10 @@ class H264Receiver:
       self._park_page_visible = visible
     if not visible:
       self._wake_recovery()
+
+  def nonpark_since(self, park_at, now):
+    with self.condition:
+      return park_at < self._last_nonpark_at <= now <= self._nonpark_deadline
 
   def _wake_recovery(self):
     loop, event = self.loop, self._recovery_event
@@ -1053,6 +1064,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   freshness = None
   parked_at = getattr(scene, "parked_at", lambda _now: False)
   latest_parked_at = getattr(receiver, "parked_at", parked_at)
+  nonpark_since = getattr(receiver, "nonpark_since", None)
   set_park_page_visible = getattr(receiver, "set_park_page_visible", None)
   set_park_available = getattr(display, "set_park_available", None)
   set_park_touch = getattr(display, "set_park_touch", None)
@@ -1061,15 +1073,25 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   park_upload_status = getattr(display, "park_upload_status", None)
   set_park_upload_status = getattr(scene, "set_park_upload_status", None)
   park_presented = park_rotate_180 = False
+  last_park_state_at = None
   frame_size = hello["width"], hello["height"]
   gpu_policy_logged = False
   slow_frame_logged_at = None
 
   def refresh_park_controls(now):
+    nonlocal last_park_state_at
     available = parked_at(now) and latest_parked_at(now)
+    if available:
+      last_park_state_at = scene_state_at
+    if last_park_state_at is not None and nonpark_since is not None and nonpark_since(last_park_state_at, now):
+      available = False
+      last_park_state_at = None
     if set_park_available is not None:
-      set_park_available(available)
+      # Keep the user's current page choice across an unknown gear interval.
+      set_park_available(available or last_park_state_at is not None)
     visible = available and getattr(display, "park_visible", False) is True
+    if park_presented and not available and getattr(display, "park_visible", False) is True and set_park_presented is not None:
+      set_park_presented(False)
     if set_park_page_visible is not None:
       set_park_page_visible(park_presented and visible and not getattr(display, "screen_off", False))
     if set_park_touch is not None:
@@ -1118,14 +1140,17 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         # the receiver's slot. Transfer it to the scene without a deep copy.
         scene.update(state[0], received_at=state[1], take_ownership=True)
         scene_state_at = state[1]
+        if last_park_state_at is not None and scene_state_at <= time.monotonic() <= park_state_deadline(state[0], scene_state_at, parked=False):
+          last_park_state_at = None
         pending_state = True
       if rgb is not None:
         scene.set_video(rgb[0], received_at=rgb[1], take_ownership=True)
         scene_video_at = rgb[1]
       now = time.monotonic()
       park_visible = refresh_park_controls(now)
+      hold_park = not park_visible and last_park_state_at is not None and getattr(display, "park_visible", False) is True
       if rgb is not None:
-        camera_on_screen = not park_visible and not receiver.screen_off
+        camera_on_screen = not (park_visible or hold_park or receiver.screen_off)
         if pending_camera_on_screen and camera_on_screen:
           receiver.record_pending_replacement()
         pending_video_at = rgb[1]
@@ -1154,8 +1179,13 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
       # Keep the live HUD during a camera-only stall. The scene hides expired
       # video and paths and checks HUD source age on every render. For a custom
       # timeout shorter than scene freshness, hide the whole image immediately.
-      full_waiting = (camera_timed_out and not park_visible
-                      and (not current_freshness[1] or video_age <= PRESENTATION.video_stale_s))
+      if hold_park:
+        # A metadata gap does not change the gear. Keep the last Park image
+        # briefly, then wait for live gear without showing the driving camera.
+        full_waiting = not park_presented or now - last_park_state_at >= PRESENTATION.park_hold_s
+      else:
+        full_waiting = (camera_timed_out and not park_visible
+                        and (not current_freshness[1] or video_age <= PRESENTATION.video_stale_s))
       if camera_timed_out and not video_stalled:
         LOG.warning("[CLUSTER_H264_STALE] No decoded video within %.1fs | display=%s",
                     frame_timeout, "connection_waiting" if full_waiting else "camera_waiting")
@@ -1164,9 +1194,11 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         pending_render = True
       if full_waiting:
         if not waiting_shown:
-          if not display.show_waiting():
+          if not (display.show_waiting(allow_pairing=False) if hold_park else display.show_waiting()):
             raise RuntimeError("Unable to display WebRTC waiting screen")
           waiting_shown = True
+          park_presented = False
+      if full_waiting or hold_park:
         pending_render = False
         pending_state = False
         pending_video_at = None

@@ -53,9 +53,9 @@ def source_input_deadline(state, field, received_at):
   return received_at + SCENE.state_freshness_s - age_ms / 1000
 
 
-def park_state_deadline(state, received_at, timeout=SCENE.state_freshness_s):
+def park_state_deadline(state, received_at, timeout=SCENE.state_freshness_s, *, parked=True):
   hud = state.get("hud")
-  if not isinstance(hud, dict) or hud.get("parked") is not True:
+  if not isinstance(hud, dict) or hud.get("parked") is not parked:
     return -math.inf
   return min(received_at + timeout, source_input_deadline(state, "car_state_age_ms", received_at))
 

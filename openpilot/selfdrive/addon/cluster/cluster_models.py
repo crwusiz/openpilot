@@ -119,7 +119,7 @@ class ClusterModels:
     self.lat_active = False
     self.cruise_available = False
     self.reverse = False
-    self._parked = False
+    self._parked = None
     self._trip_onroad = None
     self._trip_sample = None
     self._trip_distance_m = 0.0
@@ -261,12 +261,13 @@ class ClusterModels:
     if not self.sm.updated['carState']:
       return
     if not self.sm.valid['carState']:
-      self._parked = False
+      self._parked = None
       self._trip_sample = None
       return
 
     car_state = self.sm['carState']
-    self._parked = car_state.gearShifter == GearShifter.park
+    gear = car_state.gearShifter
+    self._parked = None if gear == GearShifter.unknown else gear == GearShifter.park
     speed = _finite_number(car_state.vEgo)
     if self._trip_onroad is False or speed is None:
       self._trip_sample = None
@@ -714,7 +715,7 @@ class ClusterModels:
 
   def _get_hud_data_unlocked(self):
     car_state_age = time.monotonic() - self.sm.logMonoTime['carState'] / 1e9
-    parked = self._parked and self.sm.alive['carState'] and 0 <= car_state_age <= INPUT.car_state_fresh_s
+    parked = self._parked if self.sm.alive['carState'] and 0 <= car_state_age <= INPUT.car_state_fresh_s else None
     plan = self.sm['longitudinalPlan'] if self.sm.alive['longitudinalPlan'] and self.sm.valid['longitudinalPlan'] else None
     lead_present = bool(getattr(plan, 'hasLead', False))
     lead_e2e = lead_present and plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e
@@ -730,7 +731,7 @@ class ClusterModels:
       "cruise_available": self.cruise_available,
       "reverse": self.reverse,
       "parked": parked,
-      "_park_car_state_age_ms": car_state_age * 1000 if parked else None,
+      "_park_car_state_age_ms": car_state_age * 1000 if parked is not None else None,
       "park_weather": self._park_weather.snapshot(self._weather_position) if parked else None,
       "trip_distance_km": self._trip_distance_m / 1000.0,
       "trip_duration_s": self._trip_duration_s,

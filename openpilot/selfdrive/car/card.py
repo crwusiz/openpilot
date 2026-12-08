@@ -261,8 +261,9 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       MD = self.sm['modelV2'] if self.sm.valid['modelV2'] else None
       if self.spas_signals.owns_blinker:
-        CC = CC.as_builder()
-        CC.hudControl.suppressBlinkerHold = True
+        control = CC.as_builder()
+        control.hudControl.suppressBlinkerHold = True
+        CC = control.as_reader()
       self.last_actuators_output, can_sends = self.CI.apply(CC, now_nanos, MD)
       self.cruise_controller.spam_message(CS, can_sends)
       can_sends.extend(spas_sends)

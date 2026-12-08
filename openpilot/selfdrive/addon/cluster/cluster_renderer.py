@@ -97,11 +97,11 @@ PARK = SimpleNamespace(
   trip_distance_y=181,
   trip_duration_y=268,
   trip_label_size=28,
-  pairing_labels={
-    "pending": "검색 준비 중…",
-    "open": "Navdy Display · 검색 가능",
-    "paired": "Navdy Display · 페어링됨",
-    "error": "시작 실패 · 눌러서 다시 시도",
+  pairing_colors={
+    "pending": (255, 197, 101),
+    "open": (98, 187, 255),
+    "paired": (117, 211, 158),
+    "error": (255, 145, 133),
   },
   dust_grades=(
     ("좋음", (117, 211, 158)), ("보통", (255, 197, 101)),
@@ -399,16 +399,16 @@ class ParkScreen:
       line((0, 4), (0, -8))
       line((-5, -3), (0, -8), (5, -3))
       line((-9, 3), (-9, 8), (9, 8), (9, 3))
-    elif name == "bluetooth":
-      line((-6, -6), (6, 6), (0, 12), (0, -12), (6, -6), (-6, 6))
 
   def _draw_pairing_button(self, draw, status):
-    border = (76, 145, 210)
+    color = PARK.pairing_colors.get(status, PARK.muted)
     draw.rounded_rectangle(self.pairing_bounds, radius=max(1, round(11 * self.scale)),
-                           fill=(24, 56, 94), outline=border, width=max(1, round(2 * self.scale)))
-    self._draw_trip_icon(draw, "bluetooth", self._point(122, 434), PARK.accent, border)
-    self._text(draw, 163, 420, "블루투스 페어링", PARK.trip_label_size, anchor="lm")
-    self._text(draw, 163, 449, PARK.pairing_labels.get(status, "Navdy Display"), 24, PARK.muted, "lm")
+                           fill=(24, 45, 72), outline=color, width=max(1, round(2 * self.scale)))
+    left, top, right, bottom = self.pairing_bounds
+    cx, cy = (left + right) // 2, (top + bottom) // 2
+    glyph = ((-10, -10), (10, 10), (0, 20), (0, -20), (10, -10), (-10, 10))
+    draw.line([(cx + round(x * self.scale), cy + round(y * self.scale)) for x, y in glyph],
+              fill=color, width=max(1, round(3 * self.scale)), joint="curve")
 
   def _draw_upload_button(self, draw, bounds, enabled, label):
     fill, border, text = ((24, 56, 94), (76, 145, 210), PARK.text) if enabled else ((30, 44, 64), (53, 72, 99), PARK.muted)

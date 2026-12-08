@@ -118,7 +118,6 @@ LOGS.files = {
   "CAN Timeout": LOGS.directory / 'can_timeout.log',
   "Tmux Error": LOGS.directory / 'tmux_error.log',
   "Tmux Console": LOGS.tmux_path,
-  "Cluster Debug": LOGS.directory / 'cluster_debug.log',
 }
 
 DEVICE = SimpleNamespace(

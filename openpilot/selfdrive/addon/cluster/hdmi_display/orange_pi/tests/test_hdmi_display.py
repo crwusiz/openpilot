@@ -1059,7 +1059,7 @@ def test_park_pairing_button_reports_discoverability_and_confirms_displayed_numb
     display.set_park_available(True)
     display.set_park_presented(True)
     display.set_park_touch((1920, 480))
-    _tap_display(display, (300 / 1920, 434 / 480))
+    _tap_display(display, (1776 / 1920, 92 / 480))
     request, _ = navdy_confirmation.read_window_request()
     assert request != "-" and display.park_pairing_status == "pending"
     navdy_confirmation.report_pairing_window(request, "open", navdy_confirmation.time.monotonic() + 180.0)
@@ -1099,6 +1099,21 @@ def test_navdy_confirmation_cannot_carry_a_waiting_touch_into_driving_or_another
     assert display.pump_events()
     assert display.controls.render_menu() is None
     assert navdy_confirmation.read_pairing_answer(second) is None
+  finally:
+    display.close()
+
+
+def test_unknown_gear_waiting_view_disables_pairing_across_redraws(raster_pygame, monkeypatch, tmp_path):
+  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  display = _layered_display(raster_pygame, monkeypatch)
+  try:
+    token, _ = navdy_confirmation.new_pairing_prompt(51)
+    assert display.show_waiting() and display.controls.pairing_prompt == (token, "000051")
+    assert display.show_waiting(allow_pairing=False)
+    display._pairing_next_check = 0
+    assert display.pump_events() and display.controls.pairing_prompt is None
+    assert not display._pairing_view_available()
+    assert display.show_waiting() and display.controls.pairing_prompt == (token, "000051")
   finally:
     display.close()
 

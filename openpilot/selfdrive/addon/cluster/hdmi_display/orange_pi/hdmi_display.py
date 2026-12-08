@@ -130,6 +130,7 @@ class HdmiDisplay:
     self._park_frame_presented = False
     self._overlay_cache = None
     self._waiting_requested = False
+    self._waiting_allows_pairing = True
     self._controls_revision = None
     self._menu_surface = None
     self._menu_rotated = None
@@ -414,13 +415,13 @@ class HdmiDisplay:
       self._refresh_pairing_prompt()
     if redraw and self.screen is not None:
       if self._waiting_requested:
-        self.show_waiting()
+        self.show_waiting(allow_pairing=self._waiting_allows_pairing)
       elif self.controls is not None and self._controls_revision != self.controls.revision:
         self._redraw_local()
     return True
 
   def _pairing_view_available(self):
-    return self._waiting_requested or (self._park_frame_presented and self.park_visible)
+    return (self._waiting_requested and self._waiting_allows_pairing) or (self._park_frame_presented and self.park_visible)
 
   def _refresh_pairing_prompt(self):
     if self._pairing_view_available() and not self.controls.screen_off:
@@ -475,7 +476,7 @@ class HdmiDisplay:
       else:
         self._present_retained_frame()
     else:
-      self.show_waiting()
+      self.show_waiting(allow_pairing=self._waiting_allows_pairing)
 
   def _draw_black(self):
     self._overlay_cache = None
@@ -686,7 +687,7 @@ class HdmiDisplay:
       self._network_future = self._network_executor.submit(get_network_status, self.network_interface)
       self._network_next_check = now + REFRESH.network_s
 
-  def show_waiting(self):
+  def show_waiting(self, *, allow_pairing=True):
     """Replace an unavailable C4 image with a local, correctly rotated status."""
     self._overlay_cache = None
     if self.screen is None or self.close_requested:
@@ -695,6 +696,9 @@ class HdmiDisplay:
     if not self._waiting_requested:
       self.controls.on_waiting()
     self._waiting_requested = True
+    self._waiting_allows_pairing = allow_pairing
+    if not allow_pairing:
+      self.controls.set_pairing_prompt(None)
     self._latest_frame = None
     self._latest_layers = None
     self._park_frame_presented = False

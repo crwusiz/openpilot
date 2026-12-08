@@ -164,7 +164,8 @@ def test_running_action_can_be_hidden_and_completion_remains_visible_for_the_tim
   assert state.update() and not state.menu_visible
 
 
-@pytest.mark.parametrize("height,rotate", [(480, False), (720, True)])
+@pytest.mark.parametrize("height", [480, 720])
+@pytest.mark.parametrize("rotate", [False, True])
 def test_park_pairing_button_uses_the_displayed_geometry_and_local_service(controls, monkeypatch, height, rotate):
   state, pygame, now = controls
   request = Mock(side_effect=[True, False])
@@ -173,8 +174,14 @@ def test_park_pairing_button_uses_the_displayed_geometry_and_local_service(contr
   state.set_size((1920, height))
   state.set_park_available(True)
   state.set_park_touch((1920, height), rotate)
-  x, y = 300 / 1920, (434 + (height - 480) / 2) / height
-  point = (1 - x, 1 - y) if rotate else (x, y)
+  def position(x, y):
+    x, y = x / 1920, (y + (height - 480) / 2) / height
+    return (1 - x, 1 - y) if rotate else (x, y)
+
+  point = position(1776, 92)
+  assert not _tap(state, position(300, 434))
+  assert not _tap(state, position(1510, 92))
+  request.assert_not_called()
   assert not state.actions_available
   state.turn_off()
   assert _tap(state, point)

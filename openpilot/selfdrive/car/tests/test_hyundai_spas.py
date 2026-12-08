@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -99,6 +100,37 @@ def test_confirmed_lane_change_and_two_ecu_acks_required(session):
   session.sm.panda.safetyTxBlocked = 1
   assert session.step(1.41) == [(APRK, ENABLE, 0)]
   assert session.signals.owns_blinker
+
+
+def test_card_passes_spas_hud_override_to_hyundai_controller_as_reader(session, monkeypatch):
+  from opendbc.car.hyundai import carstate
+  from openpilot.selfdrive.car.card import Car
+
+  monkeypatch.setattr(carstate, "Params", lambda: SimpleNamespace(get=lambda _: str(gen_empty_fingerprint())))
+  cp = car_params()
+  cp.carFingerprint = CAR.HYUNDAI_IONIQ5_PE
+  cp.flags |= int(CAR.HYUNDAI_IONIQ5_PE.config.flags | HyundaiFlags.CANFD_CAMERA_SCC)
+  car = Car.__new__(Car)
+  car.CI = interface.CarInterface(cp)
+  car.CI.update([])
+  car.spas_signals = session.signals
+  car.sm = SimpleNamespace(valid={"modelV2": False}, all_alive=lambda _: True)
+  car.initialized_prev = True
+  car.cruise_controller = Mock()
+  car.send_can = Mock()
+  car.can_log_mono_time = 0
+  session.ready()
+  control = session.sm.control.as_reader()
+
+  car.controls_update(session.sm.cs, control)
+  assert car.CC_prev is control
+  session.sm.request()
+  outgoing = session.step(1.22)
+  assert car.spas_signals.owns_blinker
+  car.controls_update(session.sm.cs, control, outgoing)
+  assert car.CC_prev.hudControl.suppressBlinkerHold
+  assert not control.hudControl.suppressBlinkerHold
+  assert car.send_can.call_args.args[1][-len(outgoing):] == outgoing
 
 
 @pytest.mark.parametrize("condition", ["not_initialized", "park", "controls_disallowed"])

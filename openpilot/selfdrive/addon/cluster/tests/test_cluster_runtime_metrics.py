@@ -39,7 +39,7 @@ def cluster_models(monkeypatch, request):
       log=SimpleNamespace(LongitudinalPlan=SimpleNamespace(LongitudinalPlanSource=SimpleNamespace(e2e=1))),
       messaging=SimpleNamespace(SubMaster=SubMaster),
     ),
-    "opendbc.car": SimpleNamespace(structs=SimpleNamespace(CarState=SimpleNamespace(GearShifter=SimpleNamespace(park=1, reverse=4)))),
+    "opendbc.car": SimpleNamespace(structs=SimpleNamespace(CarState=SimpleNamespace(GearShifter=SimpleNamespace(unknown=0, park=1, reverse=4)))),
     "openpilot.common.constants": SimpleNamespace(UnitConverter=lambda: SimpleNamespace()),
     "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
     "openpilot.common.params": SimpleNamespace(Params=lambda: SimpleNamespace(get=lambda _key: b"1")),
@@ -415,16 +415,18 @@ def test_parked_hud_requires_fresh_gear_and_reports_trip_from_every_valid_update
 
   state.clock.now += 1.0
   models._update_once()  # Receiving the same old P sample cannot refresh it.
-  assert not models.get_hud_data()['parked']
+  assert models.get_hud_data()['parked'] is None
   car_update(1.8, 1, 0.0)
   assert models.get_hud_data()['parked']
   car_update(2.0, 4, 0.0)
   reset = models.get_hud_data()
-  assert not reset['parked'] and reset['park_weather'] is None
+  assert reset['parked'] is False and reset['park_weather'] is None
   assert reset['reverse']
+  car_update(2.1, 0, 0.0)
+  assert models.get_hud_data()['parked'] is None
   models.sm.valid['carState'] = False
   car_update(2.2, 1, 0.0)
-  assert not models.get_hud_data()['parked']
+  assert models.get_hud_data()['parked'] is None
 
 
 @pytest.mark.parametrize("valid, alive", [(True, False), (False, True)])

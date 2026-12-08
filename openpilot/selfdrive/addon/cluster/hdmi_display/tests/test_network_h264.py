@@ -294,6 +294,15 @@ def test_park_fields_use_backward_compatible_scalar_hud_values(monkeypatch):
   assert hud["park_weather"]["temperature_c"] == 17.1234
 
 
+def test_scene_omits_unknown_gear_but_sends_confirmed_non_park():
+  source = models()
+  for parked in (None, False):
+    source.get_render_data.return_value = True, {"parked": parked}, {}
+    state = network.scene_snapshot(config(), source, {})
+    hud = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL.header.size:])["hud"]
+    assert hud == ({} if parked is None else {"parked": False})
+
+
 def test_scene_rounding_reduces_payload_without_visible_projection_error():
   source = models()
   xs = np.linspace(1.0, 120.0, 33)
