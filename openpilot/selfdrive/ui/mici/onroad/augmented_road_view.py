@@ -12,7 +12,6 @@ from openpilot.selfdrive.ui.mici.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.mici.onroad.long_indicator import LongIndicator
 from openpilot.selfdrive.ui.mici.onroad.model_renderer import ModelRenderer
 from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL_WIDTH
-from openpilot.selfdrive.ui.mici.onroad.navi_tbt_status import draw_navi_tbt_status
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets.label import UnifiedLabel
@@ -228,7 +227,6 @@ class AugmentedRoadView(CameraView):
     if not ui_state.started:
       rl.draw_rectangle_rec(self.rect, rl.BLACK)
       self._render_offroad_text(self.rect)
-      draw_navi_tbt_status(rl.Rectangle(rect.x + 12, rect.y + rect.height - 37, rect.width - 24, 26))
       return
 
     self._switch_stream_if_needed(ui_state.sm)
@@ -274,9 +272,6 @@ class AugmentedRoadView(CameraView):
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
     self._render_side_icons()
-    if alert_to_render is None:
-      content = self._content_rect
-      draw_navi_tbt_status(rl.Rectangle(content.x + 45, content.y + content.height - 38, content.width - 90, 26))
 
     #if not show_navigation:
     #  self._confidence_ball.set_hidden(alert_to_render is not None and not not_animating_out)

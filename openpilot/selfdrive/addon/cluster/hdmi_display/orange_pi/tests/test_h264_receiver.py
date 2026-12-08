@@ -1075,6 +1075,65 @@ def test_video_recovery_uses_decode_progress_and_does_not_spam_startup_or_health
   assert receiver._take_recovery_request(11.9, started=10.0) is None
 
 
+@pytest.mark.parametrize(("decoded_at", "reason"), [(None, "video_startup"), (9.0, "video_stale")])
+def test_fresh_presented_park_suppresses_only_silent_video_recovery(decoded_at, reason):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._last_decoded_at = decoded_at
+  state = {"hud": {"parked": True}, "car_state_age_ms": 0}
+  receiver.publish_state(state, received_at=10.0)
+  receiver.set_park_page_visible(True)
+  assert receiver._take_recovery_request(10.2, started=9.0) is None
+  receiver.decoder_errors = 1
+  assert receiver._take_recovery_request(10.2, started=9.0)["recovery_reason"] == "decoder_error"
+  receiver.publish_state(state, received_at=10.7)
+  assert receiver._take_recovery_request(10.7, started=9.0) is None
+
+  receiver.set_park_page_visible(False)
+  assert receiver.parked_at(10.7)
+  assert receiver._take_recovery_request(10.7, started=9.0)["recovery_reason"] == reason
+
+
+@pytest.mark.parametrize("resume", ["swipe", "gear", "expiry"])
+def test_park_recovery_wait_ends_on_dismissal_gear_change_or_freshness_expiry(monkeypatch, resume):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._last_decoded_at = 9.0
+  receiver.publish_state({"hud": {"parked": True}, "car_state_age_ms": 60}, received_at=10.0)
+  receiver.set_park_page_visible(True)
+  now, waits = [10.0], []
+
+  async def wait_for(wait, **options):
+    timeout = options["timeout"]
+    waits.append(timeout)
+    assert waits == pytest.approx([0.44])
+    if resume == "expiry":
+      wait.close()
+      now[0] += timeout + 0.001
+      raise asyncio.TimeoutError  # noqa: UP041 - emulate asyncio.wait_for on Python 3.10
+    now[0] += 0.01
+    if resume == "swipe":
+      receiver.set_park_page_visible(False)
+      assert receiver.parked_at(now[0])
+    else:
+      receiver.publish_state({"hud": {"parked": False}, "car_state_age_ms": 0}, received_at=now[0])
+    await asyncio.wait_for(wait, timeout=1.0)
+
+  async def send(kind, payload):
+    assert kind == KIND.feedback and payload["recovery_reason"] == "video_stale"
+    assert len(waits) == 1
+    raise asyncio.CancelledError
+
+  async def recover():
+    receiver.loop = asyncio.get_running_loop()
+    receiver._recovery_event = asyncio.Event()
+    await receiver._recover_video()
+
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
+  monkeypatch.setattr(receiver, "_send_control", send)
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(recover())
+
+
 def test_decode_recovery_does_not_request_idr_when_only_rgb_is_stale():
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.publish_rgb("old RGB", received_at=10.0)
@@ -1161,6 +1220,23 @@ def test_keyframe_feedback_only_requests_new_decode_errors_or_existing_video_sta
   assert feedbacks[0]["video_stale"] and feedbacks[0]["video_age_ms"] is None
   assert feedbacks[4]["video_age_ms"] == pytest.approx(500.0)
   assert all(type(item["keyframe_request"]) is bool for item in feedbacks)
+
+
+def test_park_visibility_feedback_and_logs_require_presented_page_and_fresh_gear(monkeypatch, caplog):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick <= 11:
+      receiver.publish_state({"hud": {"parked": True}, "car_state_age_ms": 0}, received_at=now)
+    receiver.set_park_page_visible(tick >= 10)
+    receiver.screen_off = tick == 11
+
+  with caplog.at_level(logging.INFO, logger="cluster_receiver"):
+    feedbacks = run_feedback_ticks(monkeypatch, receiver, 20, update)
+  assert [item["park_page_visible"] for item in feedbacks] == [0] * 9 + [1] + [0] * 10
+  assert all(type(item["park_page_visible"]) is int for item in feedbacks)
+  messages = [record.getMessage() for record in caplog.records if "CLUSTER_H264_RX_PERF" in record.getMessage()]
+  assert len(messages) == 2 and "park_page_visible=1 |" in messages[0] and "park_page_visible=0 |" in messages[1]
 
 
 def test_receiver_perf_logs_decode_error_delta_over_each_ten_seconds(monkeypatch, caplog):
@@ -1838,6 +1914,62 @@ def test_receive_session_opens_park_from_metadata_and_dismisses_it_without_new_f
   assert presented == ([True] if camera_waiting else [True, False])
   assert [call.args[0] for call in display.set_park_presented.call_args_list] == presented
   assert not controls.park_visible
+
+
+@pytest.mark.parametrize("exit_park", ["swipe", "gear", "stale"])
+def test_park_uses_metadata_cadence_and_returns_to_latest_rgb(monkeypatch, exit_park):
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_scene
+
+  now = [10.0]
+  scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: now[0])
+  monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  park = {"model_valid": False, "hud": {"parked": True}, "path": {}, "car_state_age_ms": 0.0}
+  receiver = SimpleNamespace(condition=threading.Condition(), start=Mock(), close=Mock(), done=False, received_frames=0,
+                             last_video_at=None, gpu_camera=True, record_display=Mock(), record_pending_replacement=Mock(),
+                             set_park_page_visible=Mock())
+  display = SimpleNamespace(pump_events=lambda: True, can_present_layers=True, compositor_backend="pi_gpu_camera",
+                            park_visible=True, park_pairing_status="", park_upload_status=lambda: (
+                              True, "park_upload_logs", "running" if now[0] >= 10.1 else "idle", None))
+  views = []
+
+  def send_layers(_image):
+    views.append((now[0], scene.last_status.get("parked", False), int(scene._video[0, 0, 0]),
+                  scene._park_upload_status[2], scene.park_pairing_status))
+    return True
+
+  display.send_layers = send_layers
+  leave_at = 10.88 if exit_park == "stale" else 10.39
+  ticks = iter((10.0, 10.05, 10.10, 10.25, 10.30, 10.33, 10.37, leave_at))
+
+  def take_updates(timeout, **_kwargs):
+    tick = next(ticks, None)
+    if tick is None:
+      receiver.done = True
+      return None, None
+    now[0] = tick
+    if tick == leave_at:
+      display.park_visible = exit_park != "swipe"
+      state = {**park, "hud": {"parked": False}} if exit_park == "gear" else None
+      return None, (state, tick) if state else None
+    if tick == 10.33:
+      display.park_pairing_status = "pairing"
+    receiver.received_frames += 1
+    receiver.last_video_at = tick
+    rgb = np.full((64, 128, 3), receiver.received_frames, dtype=np.uint8)
+    return (rgb, tick), None if tick in (10.05, 10.30) else (park, tick)
+
+  receiver.take_updates = take_updates
+  monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
+  assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == 7
+  assert views[:3] == [(10.0, True, 1, "idle", ""), (10.25, True, 4, "running", ""), (10.33, True, 6, "running", "pairing")]
+  assert [(t, parked, rgb) for t, parked, rgb, *_ in views[3:]] == [(leave_at, False, 7)]
+  for update in receiver.record_display.call_args_list[:3]:
+    assert update.args[3] is not None and update.kwargs["parked"] and not update.kwargs["camera_visible"]
+  receiver.record_pending_replacement.assert_not_called()
+  visibility = [call.args[0] for call in receiver.set_park_page_visible.call_args_list]
+  assert [(a, b) for a, b in pairwise(visibility) if a != b] == [(False, True), (True, False)]
+  assert visibility[-1] is False
 
 
 @pytest.mark.parametrize("gear_change", ["after_touch", "before_touch", "while_rendering"])

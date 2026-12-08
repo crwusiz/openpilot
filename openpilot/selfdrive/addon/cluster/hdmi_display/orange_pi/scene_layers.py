@@ -145,8 +145,9 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
-    # Reserve a three-digit speed so a maneuver never jumps as speed changes.
-    self._tbt_left = round(self.camera_x + self.camera_w / 2 + self.font_current_speed.getlength("888") / 2 + 20)
+    # Leave a gap before the centered three-digit speed, including its outline.
+    speed_left = self.font_current_speed.getbbox("888", anchor="mm", stroke_width=2)[0]
+    self._tbt_right_limit = self.camera_x + self.camera_w / 2 + speed_left - 16
     self._prepare_hud()
     try:
       cores = len(os.sched_getaffinity(0))
@@ -356,11 +357,11 @@ class LayeredRenderer(ClusterRenderer):
       return
     icon, label = value
     glyph = self._text_glyph(label, self.font_value, 0)
-    size, left, cy = 64, self._tbt_left, round(self.row_centers[0])
+    size, left, cy = 64, self.camera_x + 16, round(self.row_centers[0])
     cx, top = left + size // 2, cy - size // 2
     text_left = left + size + 22
     right = text_left + glyph.bbox[2] - glyph.bbox[0] + 12
-    if right >= self.right_aux_x:
+    if right >= self._tbt_right_limit:
       return
     draw.rounded_rectangle((left, top, right, top + size), radius=18, fill=(12, 23, 39, 220))
     blue = (24, 88, 148, 255)

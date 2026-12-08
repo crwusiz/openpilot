@@ -48,6 +48,7 @@ PRESENTATION = SimpleNamespace(
   rgb_catchup_age_s=0.030,
   video_stale_s=0.5,
   hud_refresh_s=0.1,
+  park_hud_refresh_s=0.25,
   gpu_burst_fps=60,
   gpu_camera_grace_s=0.2,
 )
@@ -239,10 +240,7 @@ class _DecoderErrorHandler(logging.Handler):
       self.receiver.decoder_errors += 1
     # Decoder warnings originate on aiortc's decode worker. Wake the
     # signaling loop without waiting for the next one-second FPS report.
-    loop, event = self.receiver.loop, self.receiver._recovery_event
-    if loop is not None and event is not None:
-      with contextlib.suppress(RuntimeError):
-        loop.call_soon_threadsafe(event.set)
+    self.receiver._wake_recovery()
 
 
 def validate_hello(hello):
@@ -282,6 +280,7 @@ class H264Receiver:
     self.decoder_errors = 0
     self.last_video_at = self.last_state_at = None
     self._park_state_deadline = -math.inf
+    self._park_page_visible = False
     self.screen_off = False
     self.gpu_camera = False
     self.state_compression = None
@@ -450,13 +449,31 @@ class H264Receiver:
       self.latest_state = (state, received_at)
       self.state_revision += 1
       self.last_state_at = received_at
+      previous_deadline = self._park_state_deadline
       self._park_state_deadline = park_state_deadline(state, received_at)
+      wake_recovery = self._park_page_visible and self._park_state_deadline < previous_deadline
       self.condition.notify_all()
+    if wake_recovery:
+      self._wake_recovery()
 
   def parked_at(self, now):
     with self.condition:
       return (not self.closing and not self.done and self.error is None and self.last_state_at is not None
               and self.last_state_at <= now <= self._park_state_deadline)
+
+  def set_park_page_visible(self, visible):
+    with self.condition:
+      if self._park_page_visible == visible:
+        return
+      self._park_page_visible = visible
+    if not visible:
+      self._wake_recovery()
+
+  def _wake_recovery(self):
+    loop, event = self.loop, self._recovery_event
+    if loop is not None and event is not None:
+      with contextlib.suppress(RuntimeError):
+        loop.call_soon_threadsafe(event.set)
 
   def take_updates(self, timeout=0.02, *, catchup_at=None):
     with self.condition:
@@ -623,6 +640,9 @@ class H264Receiver:
         return None
       if self.decoder_errors > self._recovered_decoder_errors:
         reason = "decoder_error"
+      elif self._park_page_visible and self.parked_at(now):
+        # The opaque Park page can keep rendering from metadata alone.
+        return None
       elif decode_stale:
         reason = "video_stale"
       elif decoded_at is None and started is not None and now >= started + PRESENTATION.video_stale_s:
@@ -658,7 +678,10 @@ class H264Receiver:
       # The current decode deadline can only move later when a frame arrives,
       # so there is no need to wake this task on every successful decode.
       with self.condition:
-        if self._last_decoded_at is None:
+        if self._park_page_visible and self.parked_at(now):
+          # Dismissal, a shorter Park deadline, or a decoder error wakes us early.
+          due = self._park_state_deadline
+        elif self._last_decoded_at is None:
           # Keep checking for the first decoded frame during startup.
           due = min(started + PRESENTATION.video_stale_s, now + RECOVERY.poll_interval_s)
         else:
@@ -734,6 +757,7 @@ class H264Receiver:
           "camera_display_fps": (camera_displayed - previous_camera_display) / max(now - previous_at, 0.001),
           "metadata_display_fps": (metadata_displayed - previous_metadata_display) / max(now - previous_at, 0.001),
           "hidden_camera_fps": (hidden_video - previous_hidden_video) / max(now - previous_at, 0.001),
+          "park_page_visible": int(self._park_page_visible and not self.screen_off and self.parked_at(now)),
           "decoder_backend": "aiortc_pyav_software",
           "decoder_errors": decoder_errors,
           "keyframe_request": False,
@@ -790,7 +814,7 @@ class H264Receiver:
                  + "render_avg=%.1fms | display_avg=%.1fms | queue_wait_avg=%.1fms | rgb_convert_avg=%.1fms | "
                  + "display_gap_max=%.1fms | video_stale=%d | state_stale=%d | "
                  + "decoder_errors=%d | decoded_fps=%.2f | skipped_rgb=%d | camera_display_fps=%.2f | "
-                 + "decoder=aiortc_pyav_software | screen_off=%d | gpu_camera=%d | mode=webrtc%s",
+                 + "decoder=aiortc_pyav_software | screen_off=%d | gpu_camera=%d | park_page_visible=%d | mode=webrtc%s",
                  (rx - logged_rx) / elapsed, (displayed - logged_display) / elapsed,
                  payload["dropped_display"] - logged_dropped,
                  logged_stats["render"] * 1000 / max(logged_stats["render_count"], 1),
@@ -800,7 +824,7 @@ class H264Receiver:
                  logged_stats["gap"] * 1000, payload["video_stale"], payload["state_stale"],
                  decoder_errors - logged_decoder_errors, (decoded - logged_decoded) / elapsed,
                  skipped - logged_skipped, (camera_displayed - logged_camera_display) / elapsed,
-                 payload["screen_off"], payload["gpu_camera"], stages)
+                 payload["screen_off"], payload["gpu_camera"], payload["park_page_visible"], stages)
         # A process-wide daemon permits one sensor sample, without a queue or
         # an await in this heartbeat. A stuck read cannot stop later feedback,
         # accumulate work across reconnects, or hold default executor shutdown.
@@ -1029,6 +1053,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   freshness = None
   parked_at = getattr(scene, "parked_at", lambda _now: False)
   latest_parked_at = getattr(receiver, "parked_at", parked_at)
+  set_park_page_visible = getattr(receiver, "set_park_page_visible", None)
   set_park_available = getattr(display, "set_park_available", None)
   set_park_touch = getattr(display, "set_park_touch", None)
   set_park_presented = getattr(display, "set_park_presented", None)
@@ -1045,6 +1070,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
     if set_park_available is not None:
       set_park_available(available)
     visible = available and getattr(display, "park_visible", False) is True
+    if set_park_page_visible is not None:
+      set_park_page_visible(park_presented and visible and not getattr(display, "screen_off", False))
     if set_park_touch is not None:
       if park_presented and visible:
         set_park_touch(frame_size, park_rotate_180)
@@ -1053,6 +1080,10 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
     return visible
 
   def hud_deadline():
+    if park_presented and last_render_started is not None:
+      # Park has no camera layer. Sample its clock, upload status and HUD at
+      # 4 Hz; incoming video must not push the next metadata refresh later.
+      return last_render_started + PRESENTATION.park_hud_refresh_s
     due = 0 if last_render_started is None else last_render_started + PRESENTATION.hud_refresh_s
     if getattr(receiver, "gpu_camera", False) and receiver.last_video_at is not None:
       # A short Wi-Fi delivery gap is not a stopped camera. Do not spend its
@@ -1071,6 +1102,9 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
           receiver._last_camera_display_at = receiver._last_display_at = None
       if receiver.screen_off:
         pending_camera_on_screen = False
+        if park_presented:
+          pending_render = True
+          park_presented = False
       timeout = 0.02
       if (pending_render or pending_state) and next_render_at is not None and not receiver.screen_off:
         due_at = next_render_at
@@ -1086,14 +1120,22 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         scene_state_at = state[1]
         pending_state = True
       if rgb is not None:
-        if pending_render and pending_video_at is not None and pending_camera_on_screen and not receiver.screen_off:
-          receiver.record_pending_replacement()
         scene.set_video(rgb[0], received_at=rgb[1], take_ownership=True)
-        scene_video_at = pending_video_at = rgb[1]
-        pending_camera_on_screen = not receiver.screen_off
-        pending_render = True
+        scene_video_at = rgb[1]
       now = time.monotonic()
       park_visible = refresh_park_controls(now)
+      if rgb is not None:
+        camera_on_screen = not park_visible and not receiver.screen_off
+        if pending_camera_on_screen and camera_on_screen:
+          receiver.record_pending_replacement()
+        pending_video_at = rgb[1]
+        pending_camera_on_screen = camera_on_screen
+        # Keep the latest RGB ready for a swipe or gear change. Fresh video
+        # alone cannot change the pixels on the opaque Park page.
+        if not park_visible or not park_presented:
+          pending_render = True
+      if park_visible:
+        pending_camera_on_screen = False
       # Another packet may arrive after take_updates(). Only data already
       # applied to the scene can make the waiting screen safe to dismiss.
       video_age = None if scene_video_at is None else now - scene_video_at
@@ -1168,6 +1210,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         if presented and set_park_presented is not None:
           set_park_presented(park_presented)
         park_rotate_180 = getattr(getattr(scene, "config", None), "rotate_180", False)
+        if set_park_page_visible is not None and park_presented:
+          refresh_park_controls(displayed_at)
         camera_visible = scene_status.get("video_fresh", True) and not scene_status.get("parked", False)
         receiver.record_display(render_started, rendered_at, displayed_at, pending_video_at, presented,
                                 scene_timings=getattr(scene, "last_frame_timings", None),
@@ -1208,6 +1252,8 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         return receiver.received_frames
   finally:
     try:
+      if set_park_page_visible is not None:
+        set_park_page_visible(False)
       if set_park_available is not None:
         set_park_available(False)
       if set_park_touch is not None:

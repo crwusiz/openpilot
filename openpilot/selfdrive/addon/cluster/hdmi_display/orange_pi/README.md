@@ -72,6 +72,8 @@ sudo reboot
 
 유효한 기어 P가 확인되면 주차 화면이 자동으로 열립니다. 왼쪽에서 오른쪽으로 밀거나 P에서 벗어나면 닫힙니다. P 상태에서 수동으로 닫은 화면은 오른쪽에서 왼쪽으로 밀어 다시 열 수 있습니다. 오른쪽 카드에는 **주행 정보**, **거리**, **시간**을 아이콘과 함께 표시합니다. 주행 시간은 분 단위까지 표시합니다. 카드 아래쪽의 **로그 전송** 버튼은 업로드 아이콘과 함께 진행 상태를 표시합니다. C4가 현재 연결된 Pi의 요청을 받고 유효한 P 기어를 확인하면 C4·Pi 로그 업로드를 시작합니다.
 
+주차 화면이 열린 동안 Pi는 최신 카메라 영상을 계속 준비하고 시계와 로그 전송 상태를 초당 최대 4회 갱신합니다. 유효한 P 기어와 주차 화면 표시가 확인된 동안에는 영상 지연에 따른 키프레임 요청을 보류합니다. 디코더 오류는 주차 화면에서도 기존 복구 절차로 처리합니다.
+
 주차 화면의 날씨는 Open-Meteo에서, 대기질은 Open-Meteo를 통해 Copernicus Atmosphere Monitoring Service(CAMS)에서 제공합니다. 클러스터는 PM10과 PM2.5 농도를 미세먼지 등급으로 변환해 표시합니다. [Open-Meteo](https://open-meteo.com/) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) · [CAMS 출처](https://open-meteo.com/en/docs/air-quality-api#citation)
 
 Pi 로그 수집·NAS 업로드는 **Cluster 활성화 + Network 디스플레이 선택**일 때만 수행합니다. Cluster가 꺼져 있거나 USB 모드이면 C4 로그만 전송하며, 보관된 Pi 로그 재전송도 건너뜁니다. 기존 보관 파일은 유지하고 다음 Network Cluster 활성 상태의 업로드에서 다시 전송합니다.
@@ -131,10 +133,10 @@ bash scripts/pi_update.sh
 | 로그 | 확인할 항목 |
 | --- | --- |
 | C4 `[CLUSTER_H264_PERF]` | `video_fps`, `state_fps`, 인코딩된 프레임의 수신 수·수신/촬영 간격과 마지막 수신 후 경과 시간, 시퀀스 공백·만료·IDR 대기, 처리량, RTCP 손실·지터 |
-| C4 `[CLUSTER_H264_SENDER]`, `[CLUSTER_H264_SEND_PERF]` | `api=track_send`, `framing=validated_annexb4`, 촬영 EOF 기준 RTP 시각, 실제 제출 FPS·잘못된 프레임·IDR 대기·`send_not_ready` 수 |
+| C4 `[CLUSTER_H264_SENDER]`, `[CLUSTER_H264_SEND_PERF]` | `api=track_send`, `framing=validated_annexb4`, 촬영 EOF 기준 RTP 시각, 실제 제출 FPS·잘못된 프레임·IDR 대기·`send_not_ready` 수. `idr_deferred_satisfied`는 대기 중에 새 IDR을 전송해 인코더에 재요청할 필요가 없어진 횟수입니다. |
 | C4 `[CLUSTER_H264_SEND_BACKPRESSURE]`, `[CLUSTER_H264_SEND_RECOVERED]`, `[CLUSTER_H264_ERROR]`; Pi `[CLUSTER_H264_STOP]` | 일시적 송신 실패·회복, 종료한 제어/영상 단계, 수신 종료 이유와 마지막 영상·상태 age |
 | C4 `[CLUSTER_H264_BITRATE]` | 비트레이트 조정 이유. TCP 상태 전송이 250ms 이상 밀렸을 때 C4 영상 송신 실패가 250ms 이상 지속되면 `video_tcp_backpressure`, Pi 영상 정체 보고가 최근에 들어왔으면 `receiver_tcp_backpressure`로 하향을 판단합니다. Pi 정체 보고와 TCP 쓰기 대기가 겹치면 500ms 정기 점검을 기다리지 않고 평가합니다. Pi가 영상 정체를 보고하면 비트레이트 상향에 필요한 연속 정상 구간을 다시 집계합니다. |
-| Pi `[CLUSTER_H264_RX_PERF]`, C4 `[CLUSTER_H264_PI_PERF]` | `display_fps`, RGB 변환·합성·출력 시간, 큐 대기·최대 표시 간격, 영상·상태 stale. `rgb_catchup_dequeued`는 GPU가 바로 그릴 수 있어 추가로 꺼낸 디코딩 후 30ms 이내 RGB 프레임 수입니다. 카메라 표시 간격 집계는 주차 화면과 화면 끄기 구간에서 끊습니다. |
+| Pi `[CLUSTER_H264_RX_PERF]`, C4 `[CLUSTER_H264_PI_PERF]` | `display_fps`, RGB 변환·합성·출력 시간, 큐 대기·최대 표시 간격, 영상·상태 stale. `rgb_catchup_dequeued`는 GPU가 바로 그릴 수 있어 추가로 꺼낸 디코딩 후 30ms 이내 RGB 프레임 수입니다. `park_page_visible=1`은 보고 시점에 P 기어 정보가 유효하고 주차 화면이 실제로 표시된 상태입니다. 카메라 표시 간격 집계는 주차 화면과 화면 끄기 구간에서 끊습니다. |
 | Pi `[CLUSTER_H264_RECOVERY_REQUEST]`, C4 `[CLUSTER_H264_PI_PERF]`의 복구 보고 | 요청 이유와 마지막 디코딩·RGB 준비 후 경과 시간. `latest_rtp_age_ms`는 Pi가 복구를 요청할 때 WebRTC 영상 수신기에 마지막 RTP 패킷이 들어온 지 얼마나 지났는지 나타냅니다. 재전송 패킷도 반영될 수 있으므로 디코딩 공백과 함께 봅니다. C4의 `video_track_age_ms`는 송신 트랙이 마지막 유효 인코딩 프레임을 WebRTC에 넘긴 뒤의 경과 시간입니다. Pi는 마지막 디코딩 후 350ms가 되는 시각에 IDR 조건을 확인하고, 상태 수신도 2초 이상 중단되면 요청을 보류합니다. |
 | C4 `[CLUSTER_RESOURCE_PERF]`, `[CLUSTER_LOAD_GUARD]`, `[CLUSTER_INPUT_DIAG]` | CPU·RSS, 모델·위치 입력 age, 통신 경고, 부하 보호와 복구. `pandaTxPressure`에는 Panda CAN 송신 버퍼 초과 증가량, 컨트롤러별 수신·포워딩 시도·송신 FIFO 제출량, 인터럽트 부하가 기록됩니다. 컨트롤러 번호는 하네스 방향에 따라 논리 버스 번호와 달라질 수 있습니다. |
 | Pi `[CLUSTER_PI_RESOURCE_PERF]` | CPU·RSS·스레드·온도·주파수·팬 PWM |
@@ -1266,7 +1268,7 @@ C4 대시보드의 **Toggles → Cluster Enable** 아래에 `Orange Pi 연결됨
 2. 6자리 번호는 폰과 HDMI에 자동으로 표시됩니다. 번호가 같으면 양쪽에서 **승인**합니다. HDMI에서는 콤마 연결 대기 화면이나 P 화면에서 승인할 수 있습니다.
 3. nMirror2 0.2.8의 **Navdy Display → 길 안내 보내기**를 켜고 **Navdy 블루투스 기기 선택**에서 페어링한 Pi를 지정합니다. Android가 **근처 기기** 권한을 요청하면 허용합니다. 앱 알림에 **Navdy Display 연결됨**이 뜨면 TMAP 또는 네이버 지도에서 경로 안내를 시작합니다. 이후 부팅에서는 저장된 페어링을 사용합니다.
 
-대시보드의 네트워크 클러스터 해상도 아래에 있는 **TBT 길안내 표시**를 켜면 HDMI 주행 화면의 현재 속도 오른쪽에 안내 아이콘과 남은 거리가 나타납니다. 기본값은 켜짐이며, 설정은 연결 중에도 적용됩니다. 방향을 확인할 수 없는 안내 코드에는 지점 핀을 표시합니다. 콤마 Home 화면에서도 수신을 확인할 수 있습니다. HDMI의 **주행 로그 전송**에는 콤마의 `/data/log/navi_tbt_debug.log`가 함께 올라갑니다. Pi의 전원 차단 여부, 어댑터 이름·전원·검색 가능 상태, 서비스 상태와 같은 부팅의 최근 Navdy 기록은 `cluster_pi_debug.log`의 **Navdy Bluetooth** 섹션에서 확인합니다.
+대시보드의 네트워크 클러스터 해상도 아래에 있는 **TBT 길안내 표시**를 켜면 HDMI 주행 화면의 카메라 영상 왼쪽 끝에 안내 아이콘과 남은 거리가 나타납니다. 기본값은 켜짐이며, 설정은 연결 중에도 적용됩니다. 방향을 확인할 수 없는 안내 코드에는 지점 핀을 표시합니다. 콤마 Home 화면에서도 수신을 확인할 수 있습니다. HDMI의 **주행 로그 전송**에는 콤마의 `/data/log/navi_tbt_debug.log`가 함께 올라갑니다. Pi의 전원 차단 여부, 어댑터 이름·전원·검색 가능 상태, 서비스 상태와 같은 부팅의 최근 Navdy 기록은 `cluster_pi_debug.log`의 **Navdy Bluetooth** 섹션에서 확인합니다.
 
 Pi의 서비스 로그는 `journalctl -u cluster-navdy.service -b`로, 콤마의 수신 로그는 `tail -F /data/log/navi_tbt_debug.log`로 확인할 수 있습니다. `[TBT] type=13 distance_m=3`은 현재 안내 수신을, `[NAVDY ROUTE] points=1234`는 좌표 1,234개의 검증을 뜻합니다. 안내가 종료되거나 유효한 TBT 갱신이 5초간 멈추면 HDMI에서 아이콘과 거리가 사라집니다.
 

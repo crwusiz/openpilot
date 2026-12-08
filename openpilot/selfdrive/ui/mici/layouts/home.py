@@ -11,7 +11,6 @@ from openpilot.system.ui.widgets.layouts import HBoxLayout
 from openpilot.system.ui.widgets.icon_widget import IconWidget
 from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
 from openpilot.system.ui.lib.application import gui_app, FontWeight, MousePos, TextAlignment, TextAlignmentVertical, DEFAULT_TEXT_COLOR
-from openpilot.selfdrive.ui.mici.onroad.navi_tbt_status import draw_navi_tbt_status
 from openpilot.selfdrive.ui.ui_state import ui_state, ChestnutState
 from openpilot.common.version import RELEASE_BRANCHES
 
@@ -558,10 +557,6 @@ class MiciHomeLayout(Widget):
 
     self._alerts_pill.set_position(pill_x, pill_y)
     self._alerts_pill.render()
-
-    if not ui_state.started:
-      left = self.rect.x + HOME_PADDING + 8
-      draw_navi_tbt_status(rl.Rectangle(left, footer_rect.y - 30, pill_x - left - 8, 26), left_aligned=True)
 
     # status icons and the update button fade in one after another, alerts pill last
     if self._wake_start is not None:

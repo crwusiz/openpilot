@@ -799,6 +799,21 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   assert server.health == {} and not server.screen_off
 
 
+@asyncio_test
+async def test_receiver_park_visibility_logs_only_explicit_zero_or_one(monkeypatch):
+  messages = []
+  monkeypatch.setattr(network, "flog", messages.append)
+  reports = [{"display_fps": 19}] + [{"park_page_visible": value} for value in (0, 1, True, 2, 0.5)]
+  packets = [(wire.KIND.feedback, 0, report) for report in reports]
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[*packets, EOFError()]))
+  server = network.H264NetworkServer(config(), models())
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace())
+  assert len(messages) == len(reports)
+  assert "park_page_visible=0 |" in messages[1] and "park_page_visible=1 |" in messages[2]
+  assert all("park_page_visible=" not in message for message in [messages[0], *messages[3:]])
+
+
 @pytest.mark.parametrize("invalid", [None, True, -1, float("nan"), float("inf"), 1e9 + 1, "bad\nlog", [], {}])
 @asyncio_test
 async def test_unavailable_or_malformed_receiver_network_telemetry_is_omitted(monkeypatch, invalid):
@@ -1419,9 +1434,11 @@ def camera_backend(monkeypatch):
     sub_sock=lambda *args, **kwargs: socket_options.append(kwargs),
   )))
 
-  def packet(index, key=False, header=b"", old=False):
+  def packet(index, key=False, header=b"", old=False, eof_ns=None):
+    if eof_ns is None:
+      eof_ns = time.monotonic_ns() - (1_000_000_000 if old else 0)
     data = SimpleNamespace(idx=SimpleNamespace(frameId=index, encodeId=index, flags=8 if key else 0,
-                                               timestampEof=time.monotonic_ns() - (1_000_000_000 if old else 0)),
+                                               timestampEof=eof_ns),
                            header=header, data=b"encoded")
     return SimpleNamespace(which=lambda: "frame", frame=data)
 
@@ -1548,7 +1565,7 @@ async def test_native_camera_waits_for_idr_and_resynchronizes_after_encoded_refe
   packets.extend([packet(15, old=True), packet(16, key=True)])
   assert bytes(await track.recv()) == b"sps-ppsencoded"
   assert track.resyncs == 2 and track.video_frames == 3
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   track.params.put.assert_called_with("LivestreamRequestKeyframe", False, block=False)
   clock[0] += 1
   track.request_recovery()
@@ -1564,12 +1581,12 @@ async def test_native_camera_waits_for_idr_and_resynchronizes_after_encoded_refe
   track.request_keyframe()  # Receiver PLI while the reference chain is healthy.
   packets.append(packet(19, key=True))
   await track.recv()
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   assert track.params.put.call_count == clear_count + 1
   clock[0] += 1
   track.request_keyframe()
   track.stop()  # Disconnect before the requested IDR arrives.
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   assert track.params.put.call_count == clear_count + 2
   track.params.put.assert_called_with("LivestreamRequestKeyframe", False, block=False)
   track.stop()
@@ -1595,10 +1612,10 @@ async def test_native_pli_burst_and_loop_feedback_use_one_owner_thread_and_one_p
   track.request_recovery()  # TCP feedback can arrive before the queued PLI.
   await asyncio.sleep(0)
   assert camera_backend.requests == [owner]
-  assert track._keyframe_requested
+  assert track._keyframe_requested_ns is not None
   camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps"))
   await track.recv()
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   track.params.put.assert_called_once_with("LivestreamRequestKeyframe", False, block=False)
   track.stop()
 
@@ -1626,6 +1643,7 @@ async def test_queued_or_late_native_pli_cannot_write_params_after_camera_stop(c
 async def test_recovery_feedback_cannot_postpone_an_unfulfilled_keyframe_retry(camera_backend, monkeypatch):
   clock = [10.0]
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: int(clock[0] * 1e9))
   _stream, track = network.create_camera_stream("v=0")
   for now in (10.0, 10.5, 11.0):
     clock[0] = now
@@ -1637,59 +1655,142 @@ async def test_recovery_feedback_cannot_postpone_an_unfulfilled_keyframe_retry(c
 @asyncio_test
 async def test_recovery_after_idr_ack_is_deferred_without_gating_healthy_video_or_losing_request(camera_backend, monkeypatch):
   clock = [0.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: 10_000_000_000 + int(clock[0] * 1e9))
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
-  camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps"))
+  camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=network.camera_clock_ns()))
   clock[0] = 0.1
   await track.recv()
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   for now in (0.2, 0.3, 0.4):
     clock[0] = now
     track.request_recovery()
   assert len(camera_backend.requests) == 1
-  assert track._keyframe_deferred
-  camera_backend.packets.append(camera_backend.packet(2))
+  assert track._deferred_keyframe_ns is not None
+  camera_backend.packets.append(camera_backend.packet(2, eof_ns=network.camera_clock_ns()))
   assert bytes(await track.recv()) == b"encoded"
+  track.note_video_submission(False)
   assert len(camera_backend.requests) == 1
   clock[0] = 1.0
-  camera_backend.packets.append(camera_backend.packet(3))
+  camera_backend.packets.append(camera_backend.packet(3, eof_ns=network.camera_clock_ns()))
   assert bytes(await track.recv()) == b"encoded"
+  track.note_video_submission(False)
   assert len(camera_backend.requests) == 2
-  assert track._keyframe_requested and not track._keyframe_deferred
+  assert track._keyframe_requested_ns is not None and track._deferred_keyframe_ns is not None
   assert track.keyframe_requests == 2 and track.keyframe_coalesced == 3 and track.keyframe_deferred == 1
   clock[0] = 1.1
-  camera_backend.packets.append(camera_backend.packet(4, key=True))
+  camera_backend.packets.append(camera_backend.packet(4, key=True, eof_ns=network.camera_clock_ns()))
   await track.recv()
-  assert not track._keyframe_requested
+  track.note_video_submission(True)
+  assert track._keyframe_requested_ns is None and track._deferred_keyframe_ns is None
+  assert track.keyframe_deferred_satisfied == 0
   # Stopping with only deferred intent must not issue a real request or leave
   # one scheduled for a late native callback to resurrect.
   track.request_recovery()
-  assert track._keyframe_deferred
+  assert track._deferred_keyframe_ns is not None
   writes = track.params.put.call_count
   track.stop()
   track.request_keyframe()
-  assert not track._keyframe_deferred
+  assert track._deferred_keyframe_ns is None
   assert len(camera_backend.requests) == 2 and track.params.put.call_count == writes
 
 
+@pytest.mark.parametrize("capture_offset_ns,requests", [
+  (-1, 2), (0, 2), (1, 1), (None, 2), (100_000_001, 2),
+])
 @asyncio_test
-async def test_current_idr_cannot_acknowledge_a_deferred_request_issued_after_its_capture(camera_backend, monkeypatch):
-  clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+async def test_periodic_idr_must_be_captured_after_latest_deferred_request(camera_backend, monkeypatch, capture_offset_ns, requests):
+  clock = [0]
+  boot_offset_ns = 10_000_000_000
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: boot_offset_ns + clock[0])
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
-  camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps"))
+  camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=boot_offset_ns))
   await track.recv()
-  clock[0] = 10.1
+  clock[0] = 800_000_000
   track.request_recovery()
-  clock[0] = 11.0
-  camera_backend.packets.append(camera_backend.packet(2, key=True))
-  await track.recv()
-  assert len(camera_backend.requests) == 2
-  assert track._keyframe_requested
+  clock[0] = 900_000_000
+  track.request_recovery()
+  captured = 0 if capture_offset_ns is None else boot_offset_ns + clock[0] + capture_offset_ns
+  clock[0] = 1_000_000_000
+  camera_backend.packets.append(camera_backend.packet(2, key=True, eof_ns=captured))
+  assert bytes(await track.recv()) == b"sps-ppsencoded"
+  assert track.keyframe_deferred_satisfied == 0 and len(camera_backend.requests) == 1
+  track.note_video_submission(True)
+  assert len(camera_backend.requests) == requests
+  assert (track._keyframe_requested_ns is not None) == (requests == 2)
   assert track.params.put.call_count == 1
+  assert track.keyframe_deferred == 1
+  assert track.keyframe_deferred_satisfied == (requests == 1)
   track.stop()
+
+
+@pytest.mark.parametrize("retry_eof,still_pending", [(10_899_999_999, True), (0, False)])
+@asyncio_test
+async def test_rejected_idrs_cannot_postpone_retry_or_confirm_submission(camera_backend, monkeypatch, retry_eof, still_pending):
+  now = [10_000_000_000]
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: now[0])
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now[0] / 1e9))
+  _stream, track = network.create_camera_stream("v=0")
+  track.request_keyframe()
+  camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=now[0]))
+  await track.recv()
+  track.note_video_submission(True)
+  now[0] = 10_900_000_000
+  track.request_recovery()
+
+  for i, timestamp in enumerate((10_950_000_000, 11_000_000_000), start=2):
+    now[0] = timestamp
+    camera_backend.packets.append(camera_backend.packet(i, key=True, eof_ns=now[0]))
+    await track.recv()
+    track.note_video_submission(False)
+    assert len(camera_backend.requests) == i - 1
+  assert track.keyframe_deferred_satisfied == 0
+
+  now[0] += 10_000_000
+  camera_backend.packets.append(camera_backend.packet(4, key=True, eof_ns=retry_eof))
+  await track.recv()
+  track.note_video_submission(True)
+  assert track._keyframe_requested_ns is None
+  assert (track._deferred_keyframe_ns is not None) == still_pending
+  assert track.keyframe_deferred_satisfied == 0
+  now[0] += 10_000_000
+  camera_backend.packets.append(camera_backend.packet(5, key=True, eof_ns=now[0]))
+  await track.recv()
+  track.note_video_submission(True)
+  assert track._deferred_keyframe_ns is None
+  assert track.keyframe_deferred_satisfied == int(still_pending)
+  assert len(camera_backend.requests) == 2
+  track.stop()
+
+
+@pytest.mark.parametrize("buffered_eof", [10_050_000_000, 0])
+@asyncio_test
+async def test_buffered_idr_acknowledges_written_flag_but_retains_later_pli(camera_backend, monkeypatch, buffered_eof):
+  now = [10_000_000_000]
+  monkeypatch.setattr(network, "camera_clock_ns", lambda: now[0])
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now[0] / 1e9))
+  _stream, track = network.create_camera_stream("v=0")
+  track.request_keyframe()
+  buffered = camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=buffered_eof)
+  now[0] += 100_000_000
+  track.request_recovery()
+  camera_backend.packets.append(buffered)
+  await track.recv()
+  track.note_video_submission(True)
+  assert track._keyframe_requested_ns is None and track._deferred_keyframe_ns == now[0]
+
+  now[0] += 100_000_000
+  camera_backend.packets.append(camera_backend.packet(2, key=True, eof_ns=now[0]))
+  await track.recv()
+  track.note_video_submission(True)
+  assert track._deferred_keyframe_ns is None
+  assert track.keyframe_deferred_satisfied == 1
+  track.stop()
+  assert len(camera_backend.requests) == 1
+  track.params.put.assert_called_once_with("LivestreamRequestKeyframe", False, block=False)
 
 
 @asyncio_test
@@ -1703,7 +1804,7 @@ async def test_initial_idr_and_later_requested_idr_each_acknowledge_once(camera_
   camera_backend.packets.append(camera_backend.packet(2, key=True))
   await track.recv()
   assert track.params.put.call_count == 2
-  assert not track._keyframe_requested
+  assert track._keyframe_requested_ns is None
   track.stop()
 
 

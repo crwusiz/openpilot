@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 import struct
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -152,7 +152,7 @@ def make_tracks(packets, send_count):
     return True
 
   native.send = Mock(side_effect=send)
-  producer = SimpleNamespace(readyState="live", request_keyframe=Mock(), video_timestamp_eof=None)
+  producer = SimpleNamespace(readyState="live", request_keyframe=Mock(), note_video_submission=Mock(), video_timestamp_eof=None)
   pending = iter(packets)
 
   async def receive():
@@ -170,6 +170,7 @@ def test_sender_uses_explicit_wrapping_capture_timestamp_and_checked_track_send(
   stream = sender.ClusterH264Stream("v=0", producer)
   asyncio.run(stream._send_track_loop(native, producer, config))
   assert sent == [(START + IDR, 0xFFFFFFF0), (START + PFRAME, (0xFFFFFFF0 + 4500) & 0xFFFFFFFF)]
+  assert producer.note_video_submission.call_args_list == [call(True), call(False)]
   native.send_frame.assert_not_called()
   assert stream.connection_stopped_event.is_set()
 
@@ -181,6 +182,7 @@ def test_invalid_input_requests_idr_and_does_not_forward_dependent_pictures(send
   asyncio.run(stream._send_track_loop(native, producer, config))
   assert [data for data, _pts in sent] == [START + SPS + START + PPS + START + IDR]
   producer.request_keyframe.assert_called_once()
+  assert producer.note_video_submission.call_args_list == [call(False), call(False), call(True)]
   assert any("Invalid access unit" in call.args[0] for call in sender.flog.call_args_list)
 
 
@@ -221,6 +223,7 @@ def test_transient_native_send_false_keeps_the_session_and_live_dependent_pictur
   stream = sender.ClusterH264Stream("v=0", producer)
   asyncio.run(stream._send_track_loop(native, producer, config))
   assert [data for data, _pts in sent] == [START + IDR, START + PFRAME, START + PFRAME]
+  assert producer.note_video_submission.call_args_list == [call(False), call(False), call(False)]
   producer.request_keyframe.assert_not_called()
   logs = [call.args[0] for call in sender.flog.call_args_list]
   assert any("[CLUSTER_H264_SEND_BACKPRESSURE]" in line for line in logs)
@@ -268,11 +271,11 @@ def test_sender_reports_actual_frame_peaks_idrs_and_request_deltas_even_during_f
   clock = [0.0]
   monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: clock[0]))
   receive, send = producer.recv, native.send.side_effect
-  arrivals = iter(((0.1, (1, 4, 1)), (10.1, (2, 6, 1)), (20.2, (3, 8, 2))))
+  arrivals = iter(((0.1, (1, 4, 1, 0)), (10.1, (2, 6, 1, 1)), (20.2, (3, 8, 2, 1))))
 
   async def receive_live():
     clock[0], stats = next(arrivals)
-    producer.keyframe_requests, producer.keyframe_coalesced, producer.keyframe_deferred = stats
+    producer.keyframe_requests, producer.keyframe_coalesced, producer.keyframe_deferred, producer.keyframe_deferred_satisfied = stats
     return await receive()
 
   def intermittent(data):
@@ -286,10 +289,10 @@ def test_sender_reports_actual_frame_peaks_idrs_and_request_deltas_even_during_f
   assert len(logs) == 2
   assert f"max_access_unit_bytes={len(large_p)}" in logs[0]
   assert f"access_units=2 | idr_frames=1 | max_idr_bytes={len(idr)}" in logs[0]
-  assert "idr_requests=2 | idr_coalesced=6 | idr_deferred=1" in logs[0]
+  assert "idr_requests=2 | idr_coalesced=6 | idr_deferred=1 | idr_deferred_satisfied=1" in logs[0]
   assert f"max_access_unit_bytes={len(small_p)}" in logs[1]
   assert "access_units=1 | idr_frames=0 | max_idr_bytes=0" in logs[1]
-  assert "idr_requests=1 | idr_coalesced=2 | idr_deferred=1" in logs[1]
+  assert "idr_requests=1 | idr_coalesced=2 | idr_deferred=1 | idr_deferred_satisfied=0" in logs[1]
   producer.request_keyframe.assert_not_called()
 
 

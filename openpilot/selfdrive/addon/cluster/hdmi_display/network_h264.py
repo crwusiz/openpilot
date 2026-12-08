@@ -253,9 +253,10 @@ def create_camera_stream(offer_sdp):
       self._ready = False
       self._header = b""
       self._keyframe_at = None
-      self._keyframe_requested = False
-      self._keyframe_deferred = False
+      self._keyframe_requested_ns = None
+      self._deferred_keyframe_ns = None
       self.keyframe_requests = self.keyframe_coalesced = self.keyframe_deferred = 0
+      self.keyframe_deferred_satisfied = 0
       self._loop = asyncio.get_running_loop()
       self._loop_thread = threading.get_ident()
       self._request_lock = threading.Lock()
@@ -309,20 +310,43 @@ def create_camera_stream(offer_sdp):
         if self._stopped:
           return
       now = time.monotonic()
+      requested_ns = camera_clock_ns()
       if self._keyframe_at is not None and now - self._keyframe_at < VIDEO.keyframe_request_interval_s:
         self.keyframe_coalesced += 1
-        # An IDR already pending fulfills overlapping requests. A new request
-        # after its acknowledgement must survive the cooldown and be retried
-        # on a later source frame, without holding back healthy P pictures.
-        if not self._keyframe_requested and not self._keyframe_deferred:
-          self._keyframe_deferred = True
+        # Use the camera EOF clock so a buffered IDR cannot satisfy a newer PLI.
+        if self._keyframe_requested_ns is None and self._deferred_keyframe_ns is None:
           self.keyframe_deferred += 1
+        self._deferred_keyframe_ns = requested_ns
         return
-      self._keyframe_deferred = False
-      self._keyframe_requested = True
+      if self._deferred_keyframe_ns is not None:
+        self._deferred_keyframe_ns = requested_ns
+      self._write_keyframe_request(now, requested_ns)
+
+    def _write_keyframe_request(self, now, requested_ns):
+      self._keyframe_requested_ns = requested_ns
       self._keyframe_at = now
       self.keyframe_requests += 1
       super().request_keyframe()
+
+    def note_video_submission(self, submitted_idr):
+      deferred_ns = self._deferred_keyframe_ns
+      if deferred_ns is None or self._stopped:
+        return
+      if submitted_idr and self._packet_eof_ns is not None and deferred_ns < self._packet_eof_ns:
+        if self._packet_request_ns is None and self._keyframe_requested_ns is None:
+          self.keyframe_deferred_satisfied += 1
+        self._deferred_keyframe_ns = None
+        return
+      if self._packet_request_ns is not None:
+        # Without a usable EOF, honor a submitted IDR from a real request.
+        # Any PLI received after that write still needs a fresh IDR.
+        if submitted_idr and self._packet_eof_ns is None and deferred_ns <= self._packet_request_ns:
+          self._deferred_keyframe_ns = None
+          return
+        self.keyframe_deferred += 1
+      now = time.monotonic()
+      if self._keyframe_requested_ns is None and now - self._keyframe_at >= VIDEO.keyframe_request_interval_s:
+        self._write_keyframe_request(now, camera_clock_ns())
 
     def request_recovery(self):
       # A decoder/network error at the receiver does not invalidate the
@@ -334,13 +358,13 @@ def create_camera_stream(offer_sdp):
     def stop(self):
       with self._request_lock:
         self._stopped = True
-      self._keyframe_deferred = False
+      self._deferred_keyframe_ns = None
       super().stop()
-      if self._keyframe_requested:
+      if self._keyframe_requested_ns is not None:
         # The encoder reads this shared flag on every frame. Disconnecting
         # before an IDR arrives must not leave all livestreams forcing IDRs.
         self.params.put("LivestreamRequestKeyframe", False, block=False)
-        self._keyframe_requested = False
+        self._keyframe_requested_ns = None
 
     def _make_sock(self, camera_type):
       # Encoded P frames form a reference chain; conflate=True would silently
@@ -414,17 +438,14 @@ def create_camera_stream(offer_sdp):
             await asyncio.sleep(0)
             continue
           self._ready = True
-        if self._current_keyframe and self._keyframe_requested:
-          # Fulfill both local resync and RTCP PLI requests. The initial-IDR
-          # acknowledgement is already written by the base recv(). Later
-          # requests are owned here; never enqueue two writes for one IDR.
+        self._packet_eof_ns = captured_ns if 0 < captured_ns <= received_ns else None
+        self._packet_request_ns = self._keyframe_requested_ns if self._current_keyframe else None
+        if self._packet_request_ns is not None:
+          # The base track acknowledges the initial IDR. Only clear a later
+          # flag that we raised. Native submission is checked by the sender.
           if not base_ack_pending:
             self.params.put("LivestreamRequestKeyframe", False, block=False)
-          self._keyframe_requested = False
-        if self._keyframe_deferred and now - self._keyframe_at >= VIDEO.keyframe_request_interval_s:
-          # Run after the current frame's acknowledgement: an IDR captured
-          # before this retry must not acknowledge the new encoder request.
-          self._request_keyframe_on_loop()
+          self._keyframe_requested_ns = None
         self.video_frames += 1
         self.video_bytes += len(bytes(packet))
         self.last_video_at = now
@@ -630,7 +651,7 @@ class H264NetworkServer:
               if type(decode_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= decode_age_ms <= VIDEO.receiver_stall_max_ms:
                 self.bitrate.note_decode_stall(now)
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
-                  "hidden_camera_fps", "gpu_camera", "rgb_convert_avg_ms",
+                  "hidden_camera_fps", "park_page_visible", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
@@ -639,7 +660,10 @@ class H264NetworkServer:
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
                   "dropped_display", "pending_replaced_frames", "decoder_errors"):
         value = payload.get(key)
-        if type(value) in (float, int) and 0 <= value <= 1e9:
+        if key == "park_page_visible":
+          if type(value) is int and value in (0, 1):
+            fields.append(f"{key}={value}")
+        elif type(value) in (float, int) and 0 <= value <= 1e9:
           fields.append(f"{key}={value:.2f}")
       flog("[CLUSTER_H264_PI_PERF] codec=h264 | transport=webrtc | " + " | ".join(fields)
            + f" | screen_off={int(self.screen_off)}")

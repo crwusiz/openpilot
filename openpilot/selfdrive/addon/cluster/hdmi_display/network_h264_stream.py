@@ -235,9 +235,10 @@ class ClusterH264Stream(WebRTCAnswerStream):
     waiting_for_idr = False
     sent = invalid = gated = send_not_ready = 0
     access_units = idr_frames = max_access_unit_bytes = max_idr_bytes = 0
-    last_keyframe_stats = (0, 0, 0)
+    last_keyframe_stats = (0, 0, 0, 0)
     send_not_ready_at = None
     last_request = None
+    note_submission = getattr(producer_track, "note_video_submission", lambda _submitted_idr: None)
     report_at = time.monotonic()
     flog("[CLUSTER_H264_SENDER] api=track_send | framing=validated_annexb4 | clock=camera_eof | rtcp=sr_pli_nack")
     try:
@@ -261,12 +262,14 @@ class ClusterH264Stream(WebRTCAnswerStream):
             flog(f"[CLUSTER_H264_SEND_WARN] Invalid access unit: {error}; requesting IDR | invalid={invalid}")
             producer_track.request_keyframe()
             last_request = now
+          note_submission(False)
           continue
         if waiting_for_idr and not keyframe:
           gated += 1
           if last_request is None or now - last_request >= 1.0:
             producer_track.request_keyframe()
             last_request = now
+          note_submission(False)
           continue
         waiting_for_idr = False
         access_units += 1
@@ -278,7 +281,9 @@ class ClusterH264Stream(WebRTCAnswerStream):
         rtp_config.timestamp = (rtp_config.start_timestamp + pts) & 0xFFFFFFFF
         # Track.send() runs the same media chain (packetization/SR/PLI/NACK)
         # with the explicit timestamp, without the native FrameInfo overload.
-        if rtc_track.send(data) is False:
+        submitted = rtc_track.send(data) is not False
+        note_submission(submitted and keyframe)
+        if not submitted:
           # The bool is the last RTP transport write's status, not the peer's
           # connection state. Even a sustained False streak can coexist with
           # live decoded video on the Pi. Recreating ICE from this bool turns
@@ -306,14 +311,15 @@ class ClusterH264Stream(WebRTCAnswerStream):
           sent += 1
         if now - report_at >= 10.0:
           keyframe_stats = tuple(getattr(producer_track, name, 0) for name in
-                                 ("keyframe_requests", "keyframe_coalesced", "keyframe_deferred"))
+                                 ("keyframe_requests", "keyframe_coalesced", "keyframe_deferred", "keyframe_deferred_satisfied"))
           flog(f"[CLUSTER_H264_SEND_PERF] submitted_fps={sent / (now - report_at):.2f} | "
                + f"invalid={invalid} | idr_gated={gated} | send_not_ready={send_not_ready} | "
                + f"last_bytes={len(data)} | max_access_unit_bytes={max_access_unit_bytes} | "
                + f"access_units={access_units} | idr_frames={idr_frames} | max_idr_bytes={max_idr_bytes} | "
                + f"idr_requests={keyframe_stats[0] - last_keyframe_stats[0]} | "
                + f"idr_coalesced={keyframe_stats[1] - last_keyframe_stats[1]} | "
-               + f"idr_deferred={keyframe_stats[2] - last_keyframe_stats[2]} | last_pts={pts} | clock=camera_eof")
+               + f"idr_deferred={keyframe_stats[2] - last_keyframe_stats[2]} | "
+               + f"idr_deferred_satisfied={keyframe_stats[3] - last_keyframe_stats[3]} | last_pts={pts} | clock=camera_eof")
           report_at, sent = now, 0
           access_units = idr_frames = max_access_unit_bytes = max_idr_bytes = 0
           last_keyframe_stats = keyframe_stats

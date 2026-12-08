@@ -309,10 +309,12 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
   (480, 1056, 300, True, "1056", "300 m"),
   (480, 1064, 30, False, "1064", "98 ft"),
   (720, 1088, 0, True, "1088", "0 m"),
+  (720, 1085, 8900, True, "1085", "8.9 km"),
+  (720, 1121, 1234500, True, "1121", "1234.5 km"),
   (480, 1121, 50, True, "1121", "50 m"),
   (480, 1999, 30, False, None, "98 ft"),  # An unknown code still carries a distance.
 ])
-def test_navdy_maneuver_and_distance_fit_right_of_current_speed(height, turn, distance, metric, icon, label, monkeypatch):
+def test_navdy_maneuver_and_distance_fit_at_left_edge_of_camera(height, turn, distance, metric, icon, label, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
   try:
     renderer = scene.renderer
@@ -321,6 +323,7 @@ def test_navdy_maneuver_and_distance_fit_right_of_current_speed(height, turn, di
     monkeypatch.setattr(renderer, "_centered", centered)
     monkeypatch.setattr(renderer, "_icon", draw_icon)
     state = snapshot(is_metric=metric)
+    state["hud"].update(v_ego=50.0, stock_road_limit_speed=80)
     scene.update(state)
     scene.set_video(np.zeros((720, 1280, 3), np.uint8))
     baseline = scene.render_layers().overlay
@@ -329,7 +332,10 @@ def test_navdy_maneuver_and_distance_fit_right_of_current_speed(height, turn, di
     scene.update(state)
     fresh = scene.render_layers().overlay
     left, top, right, bottom = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
-    assert renderer.camera_x + renderer.camera_w / 2 + renderer.font_current_speed.getlength("888") / 2 < left < right < renderer.right_aux_x
+    speed = str(renderer._current_speed_text(state["hud"]))
+    speed_left = renderer.camera_x + renderer.camera_w / 2 + renderer.font_current_speed.getbbox(speed, anchor="mm", stroke_width=2)[0]
+    assert left == renderer.camera_x + 16
+    assert right <= speed_left - 16
     assert renderer.camera_y < top < renderer.row_centers[0] < bottom < renderer.content_y + renderer.row_h
     (x, y), = [call.args[1:3] for call in centered.call_args_list if call.args[3] == label]
     assert left < x < right and y == round(renderer.row_centers[0])
