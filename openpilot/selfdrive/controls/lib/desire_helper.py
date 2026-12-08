@@ -43,6 +43,8 @@ class DesireHelper:
     self.lane_change_timer = 0.0
     self.lane_change_pulse_timer = 0.0
     self.prev_one_blinker = False
+    self.prev_steering_pressed = False
+    self.steering_pressed = False
     self.desire = log.Desire.none
 
     self.params = Params()
@@ -82,6 +84,10 @@ class DesireHelper:
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
 
+    # only count steering presses that start after engaging
+    self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
+    self.prev_steering_pressed = carstate.steeringPressed
+
     invalid_lane_detected = False
     if model_data is not None:
       lane_line_probs = model_data.get('laneLineProbs', [0, 0, 0, 0])
@@ -119,7 +125,7 @@ class DesireHelper:
                             (ALC_START_TIME + 0.25) > self.auto_lane_change_timer > ALC_START_TIME and
                             not invalid_lane_detected and not blindspot_detected and lane_change_prob > 0.5)
 
-        torque_applied = (carstate.steeringPressed and
+        torque_applied = (self.steering_pressed and
                           ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                            (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right)) or
                           auto_timer_ready)
