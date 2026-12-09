@@ -1247,21 +1247,21 @@ class ClusterRenderer:
     self._draw_camera_overlays(draw, data, Colors.WHITE)
     self._draw_blinkers(image, data)
     self._draw_blind_spot_detect(image, data)
-    self._draw_right_aux_panel(image, data)
     self._draw_right_panel(image, draw, data, Colors.RED)
 
     if not has_camera:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h / 2,
                      "WAITING FOR CAMERA SIGNAL...", self.font_warning, Colors.RED)
 
-    self._draw_tbt(image, draw, data)
+    self._draw_navigation_panel(image, draw, data)
 
     status_color = self._get_border_color(data)
     draw.rectangle([0, 0, self.target_w - 1, self.target_h - 1],
                    outline=status_color, width=self.border_size)
     self._draw_ignore_limit_timer(image, data)
 
-  def _draw_tbt(self, image, draw, data):
+  def _draw_navigation_panel(self, image, draw, data):
+    self._draw_right_aux_panel(image, data)
     navdy_status = _navdy_tbt_text(data)
     if navdy_status:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h - 24,
@@ -1456,15 +1456,22 @@ class ClusterRenderer:
     if pedal_icon is not None:
       self._icon(image, pedal_icon, left_cx, self.row_centers[2], ICONS.pedal_wheel_size, True)
 
-  def _draw_right_aux_panel(self, image, data):
+  def _draw_right_aux_panel(self, image, data, *, compact=False):
     wifi = int(data.get("wifi_strength", 0) or 0)
     wifi_name = ICONS.wifi[min(max(wifi, 1), 4)]
     right_cx = self.right_aux_x + self.panel_w / 2
-    self._icon(image, wifi_name, right_cx, self.row_centers[0], ICONS.connectivity_size, wifi > 0)
-    self._icon(image, "gps", right_cx, self.row_centers[1], ICONS.connectivity_size,
-               data.get("gps_satellites", 0) > 0)
-    self._icon(image, "compass", right_cx, self.row_centers[2], ICONS.connectivity_size,
-               data.get("gps_satellites", 0) > 0, rotation=float(data.get("gps_bearing", 0.0) or 0.0))
+    size = ICONS.connectivity_size
+    wifi_x = gps_x = right_cx
+    wifi_y, gps_y, compass_y = self.row_centers
+    if compact:
+      size = min(size, max(1, int(self.panel_w * 0.40)))
+      wifi_x, gps_x = right_cx - self.panel_w / 4, right_cx + self.panel_w / 4
+      wifi_y = gps_y = compass_y - self.row_h * 0.20
+      compass_y += self.row_h * 0.23
+    gps_active = data.get("gps_satellites", 0) > 0
+    self._icon(image, wifi_name, wifi_x, wifi_y, size, wifi > 0)
+    self._icon(image, "gps", gps_x, gps_y, size, gps_active)
+    self._icon(image, "compass", right_cx, compass_y, size, gps_active, rotation=float(data.get("gps_bearing", 0.0) or 0.0))
 
   def _draw_right_panel(self, image, draw, data, red):
     cx = self.right_panel_x + self.panel_w / 2

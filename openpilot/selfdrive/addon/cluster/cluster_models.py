@@ -781,6 +781,10 @@ class ClusterModels:
         navdy_guidance_seen=navi_tbt.guidanceAge >= 0,
         navdy_turn_type=navi_tbt.turnType,
         navdy_distance=navi_tbt.distance,
+        navdy_next_turn_type=navi_tbt.nextTurnType,
+        navdy_next_distance=navi_tbt.nextDistance,
+        navdy_destination_distance=navi_tbt.destinationDistance,
+        navdy_arrival_time=navi_tbt.arrivalTime,
         navdy_route_points=navi_tbt.routePoints,
       )
     return hud

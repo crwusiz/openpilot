@@ -153,12 +153,16 @@ def test_tbt_updates_reuse_only_visually_identical_huds():
   renderer = scene.renderer
   try:
     hud = {**_changing_hud(), "navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True,
-           "navdy_turn_type": 1002, "navdy_distance": 1265}
+           "navdy_turn_type": 1002, "navdy_distance": 1265, "navdy_next_turn_type": 117, "navdy_next_distance": 2340,
+           "navdy_arrival_time": 1_700_000_000, "navdy_utc_offset_s": 32400, "navdy_destination_distance": 48201}
     first = _hud_overlay(renderer, hud)
-    # Both distances display 1.3 km, even when the phone also updates route metadata.
-    updated = {**hud, "navdy_distance": 1259, "navdy_route_points": 40, "navdy_guidance_seen": True}
+    # All three distance labels and the local arrival minute still look the same.
+    updated = {**hud, "navdy_distance": 1259, "navdy_next_distance": 2330, "navdy_destination_distance": 48199,
+               "navdy_arrival_time": 1_700_000_001, "navdy_route_points": 40, "navdy_guidance_seen": True}
     assert _hud_overlay(renderer, updated) is first
-    for change in ({"navdy_distance": 1190}, {"navdy_turn_type": 1003}, {"navdy_connected": False}):
+    for change in ({"navdy_distance": 1190}, {"navdy_turn_type": 1003}, {"navdy_next_turn_type": 13},
+                   {"navdy_next_distance": 2100}, {"navdy_destination_distance": 47900},
+                   {"navdy_arrival_time": 1_700_000_060}, {"navdy_utc_offset_s": 0}, {"navdy_connected": False}):
       changed = _hud_overlay(renderer, {**updated, **change})
       assert changed is not first and changed.tobytes() != first.tobytes()
       first = _hud_overlay(renderer, updated)

@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRen
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
 
 
 ASSETS = Path(__file__).resolve().parents[5] / "assets"
@@ -54,24 +56,50 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
   }
 
 
-def test_numbered_naver_icons_match_the_korean_guidance_artwork():
-  root = ASSETS / "nav_tbt"
-  expected = {}
-  for source in (root / "drawable-mdpi-v4").glob("day_2_tbt_guide*_color0.webp"):
-    guide = source.stem.removeprefix("day_2_tbt_guide").removesuffix("_color0")
-    if guide == "85_2":  # The smartphone uses the dining pictogram for type 1085.
-      continue
-    code = str(1000 + int(guide.removesuffix("_1")))
-    assert code not in expected
-    korean = root / "drawable-ko-mdpi-v4" / source.name
-    expected[code] = korean if korean.is_file() else source
+def test_naver_icon_catalog_contains_all_styles_and_labels():
+  styles = {"day_current": set(), "day_detail": set(), "night_detail": set()}
+  for path in (ASSETS / "nav_tbt").glob("direction_*.png"):
+    match = re.fullmatch(r"direction_(\w+?)_(day_current|day_detail|night_detail)_([a-z_]+)_(\d+x\d+)", path.stem)
+    assert match, path.name
+    maneuver, style, _, size = match.groups()
+    assert maneuver not in styles[style], path.name
+    styles[style].add(maneuver)
+    with Image.open(path) as icon:
+      assert icon.size == (72, 72)
+      left, top, right, bottom = icon.getchannel("A").getbbox()
+      assert f"{right - left}x{bottom - top}" == size, path.name
+  assert styles["day_current"] == styles["day_detail"] == styles["night_detail"]
+  assert len(styles["day_current"]) == 83
+  for maneuver in ("turn_unprotected_left", "waypoint", "destination"):
+    assert {f"{maneuver}_ko", f"{maneuver}_en"} <= styles["day_current"]
 
-  packaged = {name: path for name, path in LayeredRenderer.icon_paths.items() if name.isdecimal()}
-  assert set(packaged) == set(expected) == {path.stem for path in (root / "by_type").glob("*.png")}
-  for code, source in expected.items():
-    assert packaged[code] == f"nav_tbt/by_type/{code}.png"
-    with Image.open(ASSETS / packaged[code]) as icon, Image.open(source) as original:
-      np.testing.assert_array_equal(np.asarray(icon.convert("RGBA")), np.asarray(original.convert("RGBA")), err_msg=code)
+
+def test_cluster_selects_current_korean_icons_and_preserves_converted_codes():
+  assert sum(map(len, TBT_CODES_BY_IMAGE.values())) == len(TBT_IMAGE_BY_CODE)
+  expected = {p.relative_to(ASSETS).as_posix() for p in (ASSETS / "nav_tbt").glob("direction_*_day_current_*.png")
+              if "_en_day_current_" not in p.name and "service_area_cafe" not in p.name}
+  packaged = {path for path in LayeredRenderer.icon_paths.values() if path.startswith("nav_tbt/")}
+  assert len(expected) == 79
+  assert expected == packaged == {path for code, path in TBT_IMAGE_BY_CODE.items() if code >= 1000}
+  for converted, native in ((101, 1066), (104, 1067), (117, 1005), (119, 1056), (151, 1085)):
+    assert TBT_IMAGE_BY_CODE[converted] == TBT_IMAGE_BY_CODE[native]
+
+
+def test_carrot_legacy_groups_and_naver_guide_codes_stay_distinct():
+  assert [TBT_IMAGE_BY_CODE[code] for code in (13, 73, 114, 132)] == [
+    "navigation/direction_turn_right.png", "navigation/direction_fork_right.png",
+    "navigation/direction_off_ramp_slight_right.png", "navigation/direction_rotary_slight_right.png",
+  ]
+  assert [TBT_IMAGE_BY_CODE[code] for code in (75, 105, 140)] == [
+    "navigation/direction_fork_left.png", "navigation/direction_off_ramp_slight_left.png", "navigation/direction_rotary_slight_left.png",
+  ]
+  assert all(code not in TBT_IMAGE_BY_CODE for code in range(51, 56))
+  # The same numbers in Carrot's synthetic maneuver table have different meanings.
+  assert 1000 not in TBT_IMAGE_BY_CODE and 1007 not in TBT_IMAGE_BY_CODE
+  assert TBT_IMAGE_BY_CODE[1001] == "nav_tbt/direction_turn_straight_day_current_white_40x65.png"
+  assert TBT_IMAGE_BY_CODE[1002] == "nav_tbt/direction_turn_left_day_current_white_64x62.png"
+  assert TBT_IMAGE_BY_CODE[1003] == "nav_tbt/direction_turn_right_day_current_white_64x62.png"
+  assert TBT_IMAGE_BY_CODE[1006] == "nav_tbt/direction_turn_uturn_day_current_white_58x64.png"
 
 
 @pytest.mark.parametrize("pedal_state, expected", [
@@ -297,26 +325,32 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
 
 
 @pytest.mark.parametrize("height,turn,distance,metric,icon,label", [
-  (480, 1002, 0, True, "1002", "0 m"),
-  (720, 1003, 1265, True, "1003", "1.3 km"),
-  (480, 7, 200, True, "fork_left", "200 m"),
+  (480, 1002, 0, True, "nav_tbt/direction_turn_left_day_current_white_64x62.png", "0 m"),
+  (720, 1003, 1265, True, "nav_tbt/direction_turn_right_day_current_white_64x62.png", "1.3 km"),
+  (480, 7, 200, True, "navigation/direction_fork_left.png", "200 m"),
+  (480, 117, 750, True, "nav_tbt/direction_turn_slight_right_day_current_white_50x64.png", "750 m"),  # Seopyeongtaek IC, 1 o'clock branch
+  (480, 104, 6900, True, "nav_tbt/direction_highway_exit_right_day_current_blue_red_69x70.png", "6.9 km"),  # Highway exit, OUT shield
+  (480, 101, 321, True, "nav_tbt/direction_highway_entrance_right_day_current_blue_red_69x70.png", "321 m"),  # Highway entry, IN shield
+  (480, 13, 209, True, "navigation/direction_turn_right.png", "209 m"),
+  (480, 119, 10737, True, "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png", "10.7 km"),  # Dangjin underpass
+  (480, 151, 7940, True, "nav_tbt/direction_service_area_dining_day_current_blue_52x52.png", "7.9 km"),  # Gongju service area
   (480, 1000, 120, True, None, "120 m"),
   (480, 1007, 120, True, None, "120 m"),
-  (720, 138, 80, True, "rotary_sharp_left", "80 m"),
-  (480, 153, 200, True, "tollgate", "200 m"),
-  (720, 154, 300, True, "tollgate", "300 m"),
-  (720, 249, 140, True, "tollgate", "140 m"),
+  (720, 138, 80, True, "navigation/direction_rotary_sharp_left.png", "80 m"),
+  (480, 153, 200, True, "navigation/direction_tollgate.png", "200 m"),
+  (720, 154, 300, True, "navigation/direction_tollgate.png", "300 m"),
+  (720, 249, 140, True, "navigation/direction_tollgate.png", "140 m"),
   (480, 51, 90, True, None, "90 m"),  # Road notifications do not direct a turn.
-  (720, 14, 1609, False, "turn_uturn", "1.0 mi"),
-  (480, 1056, 300, True, "1056", "300 m"),
-  (480, 1064, 30, False, "1064", "98 ft"),
-  (720, 1088, 0, True, "1088", "0 m"),
-  (720, 1085, 8900, True, "1085", "8.9 km"),
-  (720, 1121, 1234500, True, "1121", "1234.5 km"),
-  (480, 1121, 50, True, "1121", "50 m"),
+  (720, 14, 1609, False, "navigation/direction_turn_uturn.png", "1.0 mi"),
+  (480, 1056, 300, True, "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png", "300 m"),
+  (480, 1064, 30, False, "nav_tbt/direction_underpass_entrance_left_day_current_grayscale_66x68.png", "98 ft"),
+  (720, 1088, 0, True, "nav_tbt/direction_destination_ko_day_current_red_49x64.png", "0 m"),
+  (720, 1085, 8900, True, "nav_tbt/direction_service_area_dining_day_current_blue_52x52.png", "8.9 km"),
+  (720, 1121, 1234500, True, "nav_tbt/direction_tollgate_day_current_blue_71x72.png", "1234.5 km"),
+  (480, 1121, 50, True, "nav_tbt/direction_tollgate_day_current_blue_71x72.png", "50 m"),
   (480, 1999, 30, False, None, "98 ft"),  # An unknown code still carries a distance.
 ])
-def test_navdy_maneuver_and_distance_fit_at_left_edge_of_camera(height, turn, distance, metric, icon, label, monkeypatch):
+def test_navdy_maneuver_and_distance_fit_in_right_aux_panel(height, turn, distance, metric, icon, label, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
   try:
     renderer = scene.renderer
@@ -329,18 +363,21 @@ def test_navdy_maneuver_and_distance_fit_at_left_edge_of_camera(height, turn, di
     scene.update(state)
     scene.set_video(np.zeros((720, 1280, 3), np.uint8))
     baseline = scene.render_layers().overlay
+    centered.reset_mock()
+    draw_icon.reset_mock()
     state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
                         navdy_turn_type=turn, navdy_distance=distance)
     scene.update(state)
     fresh = scene.render_layers().overlay
     left, top, right, bottom = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
-    speed = str(renderer._current_speed_text(state["hud"]))
-    speed_left = renderer.camera_x + renderer.camera_w / 2 + renderer.font_current_speed.getbbox(speed, anchor="mm", stroke_width=2)[0]
-    assert left == renderer.camera_x + 16
-    assert right <= speed_left - 16
-    assert renderer.camera_y < top < renderer.row_centers[0] < bottom < renderer.content_y + renderer.row_h
-    (x, y), = [call.args[1:3] for call in centered.call_args_list if call.args[3] == label]
-    assert left < x < right and y == round(renderer.row_centers[0])
+    panel_left = renderer.right_aux_x
+    panel_right = panel_left + renderer.panel_w
+    assert panel_left <= left < right <= panel_right
+    assert renderer.content_y <= top < renderer.row_centers[0] < renderer.row_centers[2] < bottom <= renderer.target_h
+    (x, y, _, font), = [call.args[1:5] for call in centered.call_args_list if call.args[3] == label]
+    half_width = font.getlength(label) / 2
+    assert panel_left < x - half_width < x + half_width < panel_right
+    assert renderer.content_y < y < renderer.content_y + renderer.row_h
     drawn = [call.args[1] for call in draw_icon.call_args_list if call.args[1] not in ICONS.paths]
     assert drawn == ([] if icon is None else [icon])
     for field in ("navdy_guidance_valid", "navdy_connected", "navdy_active"):
@@ -353,6 +390,61 @@ def test_navdy_maneuver_and_distance_fit_at_left_edge_of_camera(height, turn, di
     state["hud"]["navdy_distance"] = distance + 20
     scene.update(state)
     assert scene.render_layers().overlay is parked
+  finally:
+    scene.close()
+
+
+@pytest.mark.parametrize("height", [480, 720])
+def test_navdy_three_rows_share_two_cells_and_keep_connectivity_in_third(height, monkeypatch):
+  scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10)
+  try:
+    renderer = scene.renderer
+    centered = Mock(wraps=renderer._centered)
+    icons = Mock(wraps=renderer._icon)
+    monkeypatch.setattr(renderer, "_centered", centered)
+    monkeypatch.setattr(renderer, "_icon", icons)
+    state = snapshot()
+    hud = state["hud"]
+    hud.update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
+               navdy_turn_type=117, navdy_distance=750, navdy_next_turn_type=119, navdy_next_distance=227,
+               navdy_arrival_time=1_700_000_000, navdy_utc_offset_s=32400, navdy_destination_distance=96000,
+               wifi_strength=3, gps_satellites=10)
+    scene.update(state)
+    scene.render_layers()
+    drawn = {call.args[1]: call.args[2:5] for call in icons.call_args_list}
+    current_x, current_y, current_size = drawn["nav_tbt/direction_turn_slight_right_day_current_white_50x64.png"]
+    next_x, next_y, next_size = drawn["nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png"]
+    last_cell = renderer.content_y + 2 * renderer.row_h
+    assert current_x == next_x and current_size > next_size
+    assert renderer.content_y < current_y < next_y < last_cell
+    for name in (ICONS.wifi[3], "gps", "compass"):
+      x, y, size = drawn[name]
+      assert renderer.right_aux_x <= x - size / 2 < x + size / 2 <= renderer.right_aux_x + renderer.panel_w
+      assert last_cell <= y - size / 2 < y + size / 2 <= renderer.target_h
+    labels = {call.args[3]: call.args[1:3] for call in centered.call_args_list}
+    assert labels["750 m"][1] == current_y and labels["227 m"][1] == next_y
+    assert labels["750 m"][0] > current_x and labels["227 m"][0] > next_x
+    eta_x, eta_y = labels["07:13"]  # The C4's UTC+9 crosses local midnight.
+    dist_x, dist_y = labels["96.0 km"]
+    assert renderer.right_aux_x < eta_x < dist_x < renderer.right_aux_x + renderer.panel_w
+    assert next_y < eta_y == dist_y < last_cell
+
+    # Later packets may omit a step or just one of the destination fields.
+    hud.update(navdy_next_turn_type=0, navdy_arrival_time=0)
+    scene.update(state)
+    centered.reset_mock()
+    icons.reset_mock()
+    scene.render_layers()
+    texts = [call.args[3] for call in centered.call_args_list]
+    assert "750 m" in texts and "96.0 km" in texts and "--:--" in texts
+    assert "227 m" not in texts and "07:13" not in texts
+    assert "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png" not in [call.args[1] for call in icons.call_args_list]
+    hud.update(navdy_arrival_time=1_700_000_000, navdy_destination_distance=-1)
+    scene.update(state)
+    centered.reset_mock()
+    scene.render_layers()
+    texts = [call.args[3] for call in centered.call_args_list]
+    assert "07:13" in texts and "96.0 km" not in texts
   finally:
     scene.close()
 
@@ -530,7 +622,8 @@ def test_renderer_and_scene_run_from_standalone_pi_bundle_without_openpilot(tmp_
                  CLUSTER.parents[1] / "model_render_support.py", CLUSTER.parents[1] / "hud_render_support.py",
                  CLUSTER.parents[1] / "color_support.py",
                  CLUSTER / "hdmi_display/orange_pi/h264_scene.py", CLUSTER / "hdmi_display/orange_pi/h264_protocol.py",
-                 CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py"):
+                 CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py",
+                 CLUSTER / "hdmi_display/orange_pi/tbt_icons.py"):
     shutil.copyfile(source, tmp_path / source.name)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   shutil.copyfile(manifest, tmp_path / manifest.name)

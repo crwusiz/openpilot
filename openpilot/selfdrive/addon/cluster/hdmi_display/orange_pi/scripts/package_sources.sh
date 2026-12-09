@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One mapping for a full checkout and an already bundled standalone receiver.
 package_valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_tbt/by_type/1[0-9]{3}\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
 }
 package_safe_parents() {
   local directory=$1 name=$2 parent=$2
@@ -60,7 +60,7 @@ package_collect_files() {
     package_add_file "$relative" "$asset_root"
   done < "$PACKAGE_DIR/receiver_assets.txt"
   for required in cluster_receiver.py control_socket.py hdmi_display.py hdmi_profiles.py display_controls.py texture_presenter.py touch_status.py \
-    receiver_build.py receiver_resources.py h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py path_worker.py \
+    receiver_build.py receiver_resources.py h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py tbt_icons.py path_worker.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py \
     assets/fonts/NotoSansKR-Bold.ttf scripts/common.sh scripts/package_sources.sh scripts/prepare_h264.sh \
     scripts/update.sh scripts/incremental.sh scripts/ssh_port.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh \

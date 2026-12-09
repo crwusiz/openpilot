@@ -45,6 +45,7 @@ class NaviTbtController:
     self.route = b""
     self.guidance = None
     self.guidance_at = None
+    self.arrival_time = 0
     self.guidance_log_at = float("-inf")
     self.error_log_at = float("-inf")
 
@@ -66,11 +67,17 @@ class NaviTbtController:
           log.info("[TBT] guidance unavailable")
         self.guidance = None
       elif self.active:
-        if guidance != self.guidance or now - self.guidance_log_at >= DEBUG.interval_s:
-          log.info("[TBT] type=%d distance_m=%d", guidance.turn_type, guidance.distance)
+        previous = self.guidance
+        if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
+            or guidance.next_turn_type != previous.next_turn_type or now - self.guidance_log_at >= DEBUG.interval_s):
+          log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s",
+                   guidance.turn_type, guidance.distance, guidance.next_turn_type, guidance.next_distance,
+                   guidance.destination_distance, guidance.remaining_seconds)
           self.guidance_log_at = now
         self.guidance = guidance
         self.guidance_at = now
+        # Anchor the ETA to the receipt time, even when the same frame is published repeatedly.
+        self.arrival_time = int(time.time()) + guidance.remaining_seconds if guidance.remaining_seconds is not None else 0  # noqa: TID251
     elif command == navdy_protocol.COMMAND.route:
       if payload != self.route:
         route = navdy_protocol.decode_route(payload)
@@ -90,6 +97,10 @@ class NaviTbtController:
       "guidanceValid": guidance is not None,
       "turnType": guidance.turn_type if guidance is not None else STATUS.unknown_turn_type,
       "distance": guidance.distance if guidance is not None else STATUS.unknown_distance_m,
+      "nextTurnType": guidance.next_turn_type if guidance is not None else STATUS.unknown_turn_type,
+      "nextDistance": guidance.next_distance if guidance is not None else STATUS.unknown_distance_m,
+      "destinationDistance": guidance.destination_distance if guidance is not None else STATUS.unknown_distance_m,
+      "arrivalTime": self.arrival_time if guidance is not None else 0,
       "routePoints": len(self.route) // navdy_protocol.WIRE.route_point.size,
       "guidanceAge": age,
     }

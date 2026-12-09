@@ -7,8 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import logging
 import os
-from pathlib import Path
-import re
 import time
 from time import thread_time
 from types import SimpleNamespace
@@ -29,8 +27,10 @@ except ImportError:
 
 try:
   from .path_worker import LatestPathWorker, PathRequest
+  from .tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
 except ImportError:
   from path_worker import LatestPathWorker, PathRequest
+  from tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
 
 
 LAYER = SimpleNamespace(
@@ -39,32 +39,6 @@ LAYER = SimpleNamespace(
   max_lead_text_bytes=2 * 1024 * 1024,
   max_lead_text_entries=64,
 )
-
-# Phone codes outside nMirror's Naver range use the legacy maneuver catalog.
-LEGACY_TBT_TYPES = {
-  "turn_straight": (11,), "turn_left": (12,), "turn_right": (13,), "turn_uturn": (14,),
-  "turn_sharp_left": (16,), "turn_sharp_right": (19,),
-  "turn_slight_right": (18,),
-  "fork_left": (7, 17, 44, 75, 76, 118), "fork_right": (6, 43, 73, 74, 117, 123, 124),
-  "off_ramp_slight_left": (102, 105, 112, 115), "off_ramp_slight_right": (101, 104, 111, 114),
-  "rotary_slight_right": (131, 132), "rotary_right": (133,), "rotary_sharp_right": (134, 135),
-  "rotary_sharp_left": (136, 137, 138), "rotary_left": (139,), "rotary_slight_left": (140, 141),
-  "rotary_straight": (142,), "flag": (201,), "tollgate": (153, 154, 249),
-}
-LEGACY_TBT_ICONS = {code: name for name, codes in LEGACY_TBT_TYPES.items() for code in codes}
-
-
-def _naver_tbt_icon_paths():
-  # nMirror sends 1000 + Naver's guide type. Each packaged PNG is named for
-  # the transmitted value, so a new guide needs only its image and manifest entry.
-  paths = {}
-  for name in Path(__file__).with_name("receiver_assets.txt").read_text(encoding="ascii").splitlines():
-    match = re.fullmatch(r"assets/(nav_tbt/by_type/(1[0-9]{3})\.png)", name)
-    if match:
-      relative_path, turn_type = match.groups()
-      paths[turn_type] = relative_path
-  return paths
-
 
 @lru_cache(maxsize=LAYER.palette_cache_size)
 def _gradient_palette(y0, height, image_height, colors, stops):
@@ -118,8 +92,7 @@ class LayeredRenderer(ClusterRenderer):
 
   icon_paths = {
     **ClusterRenderer.icon_paths,
-    **{name: f"navigation/direction_{name}.png" for name in LEGACY_TBT_TYPES},
-    **_naver_tbt_icon_paths(),
+    **{path: path for path in TBT_CODES_BY_IMAGE},
   }
 
   def __init__(self, config):
@@ -145,9 +118,9 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
-    # Leave a gap before the centered three-digit speed, including its outline.
-    speed_left = self.font_current_speed.getbbox("888", anchor="mm", stroke_width=2)[0]
-    self._tbt_right_limit = self.camera_x + self.camera_w / 2 + speed_left - 16
+    scale = self.panel_w / 152
+    self._tbt_fonts = {size: self.font_value.font_variant(size=max(1, round(size * scale)))
+                       for size in (10, 12, 15, 18, 21, 24, 28, 32)}
     self._prepare_hud()
     try:
       cores = len(os.sched_getaffinity(0))
@@ -337,54 +310,88 @@ class LayeredRenderer(ClusterRenderer):
       self._async_path_failed = True
       return None, "failed"
 
+  def _tbt_distance(self, distance):
+    if type(distance) is not int or not 0 <= distance < 2**31:
+      return
+    if self.config.is_metric:
+      return f"{distance} m" if distance < 1000 else f"{distance / 1000:.1f} km"
+    miles = distance / 1609.344
+    return f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
+
+  def _tbt_maneuver(self, turn, distance):
+    label = self._tbt_distance(distance)
+    if type(turn) is int and turn > 0 and label is not None:
+      return TBT_IMAGE_BY_CODE.get(turn), label
+
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
-    turn, distance = data.get("navdy_turn_type"), data.get("navdy_distance")
-    if type(turn) is not int or turn <= 0 or type(distance) is not int or not 0 <= distance < 2**31:
+    current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"))
+    if current is None:
       return
-    if self.config.is_metric:
-      label = f"{distance} m" if distance < 1000 else f"{distance / 1000:.1f} km"
-    else:
-      miles = distance / 1609.344
-      label = f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
-    icon = str(turn) if 1000 <= turn < 2000 else LEGACY_TBT_ICONS.get(turn)
-    return (icon if icon in self.icons else None), label
+    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"))
+    arrival, offset = data.get("navdy_arrival_time"), data.get("navdy_utc_offset_s")
+    clock = None
+    if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
+      local = time.gmtime(arrival + offset) if type(offset) is int and abs(offset) < 86400 else time.localtime(arrival)
+      clock = time.strftime("%H:%M", local)
+    return current, following, clock, self._tbt_distance(data.get("navdy_destination_distance"))
 
-  def _draw_tbt(self, image, draw, data):
+  def _tbt_text(self, draw, x, y, text, size, width, color):
+    for candidate, font in reversed(self._tbt_fonts.items()):
+      if candidate <= size:
+        left, _, right, _ = self._text_glyph(text, font, 0).bbox
+        if right - left <= width:
+          self._centered(draw, x, y, text, font, color)
+          return
+
+  def _draw_navigation_panel(self, image, draw, data):
     value = self._tbt_display_value(data)
+    self._draw_right_aux_panel(image, data, compact=value is not None)
     if value is None:
       return
-    icon, label = value
-    glyph = self._text_glyph(label, self.font_value, 0)
-    size, left, cy = 64, self.camera_x + 16, round(self.row_centers[0])
-    cx, top = left + size // 2, cy - size // 2
-    text_left = left + size + 22
-    right = text_left + glyph.bbox[2] - glyph.bbox[0] + 12
-    if right >= self._tbt_right_limit:
-      return
-    draw.rounded_rectangle((left, top, right, top + size), radius=18, fill=(12, 23, 39, 220))
-    blue = (24, 88, 148, 255)
-    draw.ellipse((left, top, left + size, top + size), fill=blue, outline=(111, 184, 243, 255), width=2)
-    if icon is not None:
-      self._icon(image, icon, cx, cy, size)
-    else:
-      # A waypoint pin carries no directional instruction.
-      draw.polygon(((cx - 11, cy), (cx + 11, cy), (cx, cy + 17)), fill=Colors.WHITE)
-      draw.ellipse((cx - 13, cy - 17, cx + 13, cy + 9), fill=Colors.WHITE)
-      draw.ellipse((cx - 5, cy - 9, cx + 5, cy + 1), fill=blue)
-    draw.line((text_left - 11, cy - 15, text_left - 11, cy + 15), fill=(177, 193, 210, 255), width=2)
-    self._centered(draw, text_left - glyph.bbox[0], cy, label, self.font_value, Colors.WHITE)
+    current, following, clock, remaining = value
+    x, y, w, h = self.right_aux_x, self.content_y, self.panel_w, self.row_h
+    accent = (148, 214, 255)
+    muted = (190, 206, 220)
+    panel, highlight = (17, 30, 45), (22, 60, 96)
+    draw.rectangle((x + 2, y, x + w - 2, y + 2 * h - 1), fill=panel)
+    draw.rectangle((x + 2, y, x + w - 2, y + h * 0.78), fill=highlight)
+    for maneuver, title, title_y, value_y, icon_width, text_size, background in (
+      (current, "현재 안내", 0.13, 0.46, 0.40, 32, highlight), (following, "다음 안내", 0.91, 1.16, 0.30, 21, panel),
+    ):
+      self._tbt_text(draw, x + w / 2, y + title_y * h, title, 15, w - 8, accent)
+      cy = y + value_y * h
+      if maneuver is None:
+        self._tbt_text(draw, x + w / 2, cy, "—", 24, w - 8, muted)
+        continue
+      icon, label = maneuver
+      cx, size = x + w * 0.20, max(1, round(w * icon_width))
+      if icon is None:
+        # A waypoint pin marks an unclassified instruction without suggesting a turn.
+        r = size * 0.22
+        draw.polygon(((cx - r, cy), (cx + r, cy), (cx, cy + 1.5 * r)), fill=muted)
+        draw.ellipse((cx - r, cy - 1.5 * r, cx + r, cy + 0.5 * r), fill=muted)
+        draw.ellipse((cx - 0.4 * r, cy - 0.9 * r, cx + 0.4 * r, cy - 0.1 * r), fill=background)
+      else:
+        self._icon(image, icon, cx, cy, size)
+      self._tbt_text(draw, x + w * 0.69, cy, label, text_size, w * 0.56, Colors.WHITE)
+    draw.line((x + w * 0.07, y + h * 1.43, x + w * 0.93, y + h * 1.43), fill=(65, 85, 101))
+    self._tbt_text(draw, x + w / 2, y + h * 1.57, "도착 예정", 15, w - 8, accent)
+    cy = y + h * 1.80
+    self._tbt_text(draw, x + w * 0.23, cy, clock or "--:--", 21, w * 0.42, Colors.WHITE)
+    self._tbt_text(draw, x + w * 0.73, cy, remaining or "—", 21, w * 0.49, Colors.WHITE)
 
   def _hud_cache_values(self, hud):
     # Compare the exact display outputs for continuously changing values.
     # Keep every other field conservative, including future/unknown fields.
     # The path painter and vehicle inputs retain the original unrounded HUD.
     # Bluetooth publishes raw metres and route bookkeeping. The Pi HUD only
-    # displays the selected icon and formatted distance, including its hidden state.
+    # compares the icons, formatted distances and local arrival minute.
     values = dict(hud)
     for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance",
-                 "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points"):
+                 "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",
+                 "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_destination_distance"):
       values.pop(name, None)
     values["v_ego"] = self._current_speed_text(hud), self._get_border_color(hud)
     values["accel"] = self._current_speed_color(hud)

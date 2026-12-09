@@ -46,7 +46,8 @@ def test_navdy_framing_handles_short_reads_and_rejects_invalid_frames():
 def test_guidance_requires_a_current_step_and_valid_route():
   entry = decode_guidance(guidance_payload(turn_type=1003, distance=0))
   assert entry is not None
-  assert (entry.turn_type, entry.distance) == (1003, 0)
+  assert (entry.turn_type, entry.distance, entry.next_turn_type, entry.next_distance) == (1003, 0, 12, 150)
+  assert entry.destination_distance == 400 and entry.remaining_seconds is None
   assert decode_guidance(guidance_payload(distance=-1)) is None
   assert decode_guidance(guidance_payload(remaining=0)) is None
   assert decode_guidance(guidance_payload(turn_type=None)) is None
@@ -70,6 +71,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   receiver.receive(COMMAND.guidance, guidance_payload(), 2)
   assert receiver.status(3) == {
     "connected": False, "active": True, "guidanceValid": True, "turnType": 13, "distance": 3, "routePoints": 2, "guidanceAge": 1.0,
+    "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
   assert not stale["guidanceValid"]
@@ -82,6 +84,25 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   assert receiver.status(10)["routePoints"] == 0
   assert receiver.status(10)["guidanceAge"] == -1.0
   assert decode_route(b"\0" * 4) == b""
+
+
+def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
+  receiver = NaviTbtController()
+  monkeypatch.setattr("openpilot.selfdrive.addon.navi_tbt_controller.time.time", lambda: 1_800_000_000)
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  data = json.loads(guidance_payload(distance=750, remaining=96000))
+  data["rgData"].update(nGoPosTime=4020, stGuidePointNext={"nTBTTurnType": 1004, "nTBTDist": 227})
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 1)
+  status = receiver.status(3)
+  assert (status["nextTurnType"], status["nextDistance"]) == (1004, 227)
+  assert (status["arrivalTime"], status["destinationDistance"]) == (1_800_004_020, 96000)
+
+  data["rgData"].update(nGoPosTime=0, stGuidePointNext={"nTBTTurnType": 12, "nTBTDist": -1})
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 4)
+  status = receiver.status(4)
+  assert status["guidanceValid"] and status["distance"] == 750
+  assert (status["nextTurnType"], status["nextDistance"], status["arrivalTime"], status["destinationDistance"]) == (0, -1, 0, 96000)
+  assert receiver.status(4 + STATUS.guidance_timeout_s)["destinationDistance"] == -1
 
 
 def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):

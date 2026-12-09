@@ -1,5 +1,5 @@
 [Unit]
-Description=nMirror2 Navdy receiver for the C4 cluster
+Description=Navdy Bluetooth receiver for the C4 cluster
 PartOf=cluster-hdmi.service
 Wants=bluetooth.service orangepi-hardware-optimize.service
 After=cluster-hdmi.service orangepi-hardware-optimize.service bluetooth.service systemd-rfkill.service

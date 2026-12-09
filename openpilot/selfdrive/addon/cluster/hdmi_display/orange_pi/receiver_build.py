@@ -10,12 +10,14 @@ PACKAGE = SimpleNamespace(
   build_files=(
     "control_socket.py", "cluster_receiver.py", "display_controls.py", "navdy_confirmation.py",
     "hdmi_display.py", "hdmi_profiles.py", "receiver_build.py", "receiver_resources.py", "texture_presenter.py", "touch_status.py",
-    "h264_protocol.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
+    "h264_protocol.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
     "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
   ),
   retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"},
   max_assets=256,
-  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|navigation/direction_[a-z_]+\.png|nav_tbt/by_type/1[0-9]{3}\.png)"),
+  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png"
+                        r"|navigation/direction_[a-z_]+\.png|nav_tbt/(?:direction_[a-z][a-z0-9]*(?:_[a-z0-9]+)*"
+                        r"|by_type/(?:1[0-9]{3}|day_2_tbt_guide(?:[1-9][0-9]{0,2}|85_1)_color0))\.png)"),
   checkout_sources={
     "cluster_renderer.py": "../../cluster_renderer.py",
     "cluster_render_support.py": "../../cluster_render_support.py",

@@ -369,9 +369,9 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, loop.quit)
 
   if callable(endpoint):
-    LOG.info("Waiting for a paired nMirror2 device and a C4 cluster peer")
+    LOG.info("Waiting for a paired phone and a C4 cluster peer")
   else:
-    LOG.info("Waiting for a paired nMirror2 device. Comma target %s:%d", *endpoint)
+    LOG.info("Waiting for a paired phone. Comma target %s:%d", *endpoint)
   try:
     loop.run()
   finally:
@@ -387,7 +387,7 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
 
 
 def main():
-  parser = argparse.ArgumentParser(description="Forward nMirror2 Navdy Bluetooth data to comma over TCP.")
+  parser = argparse.ArgumentParser(description="Forward Navdy guidance from Bluetooth to comma over TCP.")
   target = parser.add_mutually_exclusive_group(required=True)
   target.add_argument("--comma-host", help="comma hostname or IPv4 address")
   target.add_argument("--comma-host-file", help="file containing the IPv4 peer found by the C4 cluster receiver")

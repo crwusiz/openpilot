@@ -27,7 +27,7 @@ RETRY_AFTER_RECOVERY=75
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_tbt/by_type/1[0-9]{3}\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
 }
 safe_parents() {
   local directory=$1 name=$2 parent=$2
@@ -285,7 +285,7 @@ if [[ $1 == apply ]]; then
   # Rollback manifests may belong to releases predating these helpers. Require
   # the current receiver dependencies only for a newly uploaded package.
   for name in control_socket.py hdmi_profiles.py display_controls.py texture_presenter.py touch_status.py receiver_build.py receiver_resources.py \
-    h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py path_worker.py \
+    h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py tbt_icons.py path_worker.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py receiver_assets.txt \
     assets/fonts/NotoSansKR-Bold.ttf scripts/prepare_h264.sh scripts/package_sources.sh \
     scripts/update.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh scripts/fan_setup.sh scripts/udp_buffer_setup.sh \
@@ -297,6 +297,15 @@ if [[ $1 == apply ]]; then
     [[ "$name" == assets/* ]] && valid_file "$name" || fail 'Invalid receiver asset path.'
     [[ " ${FILES[*]} " == *" $name "* ]] || fail "Payload is missing $name."
   done < "$source_dir/receiver_assets.txt"
+  # Retire manifest-listed icons from both older by_type layouts after backing them up.
+  if [[ -f "$TARGET/receiver_assets.txt" && ! -L "$TARGET/receiver_assets.txt" ]]; then
+    while IFS= read -r name || [[ -n "$name" ]]; do
+      name=${name%$'\r'}
+      if [[ "$name" == assets/nav_tbt/by_type/* && " ${FILES[*]} " != *" $name "* && -f "$TARGET/$name" ]] && valid_file "$name"; then
+        REMOVE+=("$name")
+      fi
+    done < "$TARGET/receiver_assets.txt"
+  fi
   # Only skip a previously completed installation. Legacy installs still run
   # setup once, even if their runtime files happen to match this package.
   unchanged=1
@@ -307,7 +316,7 @@ if [[ $1 == apply ]]; then
   for name in cluster_protocol.py frame_stream.py tcp_diagnostics.py; do
     if [[ -e "$TARGET/$name" ]]; then unchanged=0; fi
   done
-  if [[ $unchanged == 1 && -s "$STATE/version" ]]; then
+  if [[ $unchanged == 1 && ${#REMOVE[@]} == 0 && -s "$STATE/version" ]]; then
     printf 'CLUSTER_PI_UNCHANGED: Receiver already up to date; no restart or reboot needed.\n'
     exit 0
   fi
@@ -426,6 +435,9 @@ for name in "${REMOVE[@]}"; do
   safe_parents "$TARGET" "$name" || fail "Unsafe installed removal path: $name"
   rm -f -- "$TARGET/$name"
 done
+if [[ -d "$TARGET/assets/nav_tbt/by_type" ]]; then
+  rmdir --ignore-fail-on-non-empty -- "$TARGET/assets/nav_tbt/by_type"
+fi
 # Same-sized files copied within one second can otherwise reuse a stale .pyc,
 # including when a failed update is immediately rolled back.
 clear_bytecode

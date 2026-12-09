@@ -478,7 +478,7 @@ def update_sandbox(script_sandbox):
   shutil.copyfile(updater, incoming / "scripts" / "update.sh")
   for name in ("control_socket.py", "hdmi_profiles.py", "display_controls.py", "texture_presenter.py", "touch_status.py",
                "receiver_build.py", "receiver_resources.py",
-               "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
+               "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
                "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                "navi_tbt_bridge.py", "navdy_pairing.py", "navdy_protocol.py", "navdy_confirmation.py"):
     (incoming / name).write_text("# current runtime dependency\n", encoding="utf-8", newline="\n")
@@ -868,7 +868,7 @@ def test_invalid_update_does_not_stop_running_receiver(update_sandbox, failure):
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py", "display_controls.py", "texture_presenter.py", "receiver_build.py", "receiver_resources.py",
-  "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "path_worker.py",
+  "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py",
   "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh", "navdy_confirmation.py",
 ])
@@ -895,21 +895,22 @@ def test_update_keeps_explicitly_stopped_service_stopped(update_sandbox):
   assert not any(line.startswith("start ") for line in calls)
 
 
-def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox):
+@pytest.mark.parametrize("previous_icon", ["1002.png", "day_2_tbt_guide2_color0.png"])
+def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox, previous_icon):
   _sandbox, _environment, target, incoming = update_sandbox
   old_font = target / "assets/fonts/Inter-Bold.ttf"
   old_font.parent.mkdir(parents=True)
   old_font.write_bytes(b"old font\x00\r\n")
-  old_turn = target / "assets/navigation/direction_turn_left.png"
+  old_turn = target / "assets/nav_tbt/by_type" / previous_icon
   old_turn.parent.mkdir(parents=True)
   old_turn.write_bytes(b"old turn")
-  old_manifest = "assets/fonts/Inter-Bold.ttf\nassets/navigation/direction_turn_left.png\n"
+  old_manifest = f"assets/fonts/Inter-Bold.ttf\nassets/nav_tbt/by_type/{previous_icon}\n"
   (target / "receiver_assets.txt").write_text(old_manifest)
   indicator_name = "assets/icons_mici/longitudinal/distance_4_green.png"
   indicator = incoming / indicator_name
   indicator.parent.mkdir(parents=True)
   indicator.write_bytes(b"new icon\x00\r\n")
-  turn_name = "assets/nav_tbt/by_type/1002.png"
+  turn_name = "assets/nav_tbt/direction_turn_left_day_current_white_48x48.png"
   turn = incoming / turn_name
   turn.parent.mkdir(parents=True)
   turn.write_bytes(b"new turn")
@@ -924,6 +925,7 @@ def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox):
   assert (target / "assets/icons/steer.png").exists()
   assert (target / indicator_name).read_bytes() == indicator.read_bytes()
   assert (target / turn_name).read_bytes() == turn.read_bytes()
+  assert not old_turn.parent.exists()
   result = _update(update_sandbox, "rollback")
   assert result.returncode == 0, result.stdout + result.stderr
   assert old_font.read_bytes() == b"old font\x00\r\n"

@@ -83,9 +83,13 @@ def encode_frame(command: int, payload: bytes) -> bytes:
 
 
 @dataclass(frozen=True)
-class Maneuver:
+class Guidance:
   turn_type: int
   distance: int
+  next_turn_type: int
+  next_distance: int
+  destination_distance: int
+  remaining_seconds: int | None
 
 
 def _navdy_int(value) -> int | None:
@@ -103,7 +107,17 @@ def _navdy_int(value) -> int | None:
   return number if -2**31 <= number < 2**31 else None
 
 
-def decode_guidance(payload: bytes) -> Maneuver | None:
+def _maneuver(point) -> tuple[int, int] | None:
+  if not isinstance(point, dict):
+    return None
+  turn_type = _navdy_int(point.get("nTBTTurnType"))
+  distance = _navdy_int(point.get("nTBTDist"))
+  if turn_type is None or turn_type <= 0 or distance is None or distance < 0:
+    return None
+  return turn_type, distance
+
+
+def decode_guidance(payload: bytes) -> Guidance | None:
   try:
     data = json.loads(payload.decode("utf-8"))
   except (ValueError, RecursionError) as e:
@@ -114,14 +128,13 @@ def decode_guidance(payload: bytes) -> Maneuver | None:
 
   status = _navdy_int(guidance.get("eRgStatus"))
   remaining = _navdy_int(guidance.get("nGoPosDist"))
-  point = guidance.get("stGuidePoint")
-  if status is None or status <= 0 or remaining is None or remaining <= 0 or not isinstance(point, dict):
+  current = _maneuver(guidance.get("stGuidePoint"))
+  if status is None or status <= 0 or remaining is None or remaining <= 0 or current is None:
     return None
-  turn_type = _navdy_int(point.get("nTBTTurnType"))
-  distance = _navdy_int(point.get("nTBTDist"))
-  if turn_type is None or turn_type <= 0 or distance is None or distance < 0:
-    return None
-  return Maneuver(turn_type, distance)
+  # Navdy supplies the display distance for each maneuver, including the second one.
+  next_turn, next_distance = _maneuver(guidance.get("stGuidePointNext")) or (0, -1)
+  seconds = _navdy_int(guidance.get("nGoPosTime"))
+  return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None)
 
 
 def decode_active(payload: bytes) -> bool:

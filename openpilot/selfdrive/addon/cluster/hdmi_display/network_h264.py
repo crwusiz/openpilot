@@ -126,6 +126,13 @@ def scene_snapshot(config, models, health, degraded=False):
   hud = _plain(hud)
   if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
     hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
+  arrival = hud.get("navdy_arrival_time")
+  if type(arrival) is int and arrival > 0:
+    # The Pi may use UTC while the C4 follows the driver's local timezone.
+    with contextlib.suppress(OverflowError, OSError, ValueError):
+      utc_offset = getattr(time.localtime(arrival), "tm_gmtoff", None)
+      if utc_offset is not None:
+        hud["navdy_utc_offset_s"] = utc_offset
   weather = hud.pop("park_weather", None)
   parked_age_ms = hud.pop("_park_car_state_age_ms", None)
   # Absence means no current gear observation. A false value confirms a

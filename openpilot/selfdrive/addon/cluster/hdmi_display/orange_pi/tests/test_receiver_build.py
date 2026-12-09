@@ -103,20 +103,20 @@ def test_asset_manifest_cannot_escape_the_receiver_directory(tmp_path):
   assert "assets_sha256=unavailable | missing_assets=invalid_manifest" in source_fingerprint(tmp_path)
 
 
-def test_receiver_fingerprints_over_128_numbered_assets(tmp_path):
+def test_receiver_fingerprints_over_128_guidance_assets(tmp_path):
   _populate_package(tmp_path)
-  folder = tmp_path / "assets/nav_tbt/by_type"
+  folder = tmp_path / "assets/nav_tbt"
   folder.mkdir(parents=True)
   count = 130
   with (tmp_path / "receiver_assets.txt").open("a", encoding="ascii") as manifest:
-    for code in range(1000, 1000 + count):
-      path = folder / f"{code:04d}.png"
+    for guide in range(1, count + 1):
+      path = folder / f"direction_roundabout_{guide}_ko_day_current_white_48x48.png"
       path.write_bytes(b"turn icon")
       manifest.write(path.relative_to(tmp_path).as_posix() + "\n")
 
   assert f"asset_files={count + 3} | missing_assets=none" in source_fingerprint(tmp_path)
   initial = package_digest(tmp_path)
-  (folder / "1001.png").write_bytes(b"new turn icon")
+  (folder / "direction_roundabout_1_ko_day_current_white_48x48.png").write_bytes(b"new turn icon")
   assert package_digest(tmp_path) != initial
 
 

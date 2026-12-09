@@ -264,6 +264,19 @@ def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   assert not network.scene_snapshot(config(), data, {})["model_valid"]
 
 
+def test_tbt_scene_preserves_both_steps_and_sender_arrival_timezone(monkeypatch):
+  source = models()
+  nav = {"navdy_connected": True, "navdy_turn_type": 17, "navdy_distance": 750, "navdy_next_turn_type": 12,
+         "navdy_next_distance": 227, "navdy_arrival_time": 1_800_004_020, "navdy_destination_distance": 96000}
+  source.get_render_data.return_value = True, nav, {}
+  localtime = Mock(return_value=SimpleNamespace(tm_gmtoff=32400))
+  monkeypatch.setattr(network.time, "localtime", localtime)
+  state = network.scene_snapshot(config(), source, {})
+  hud = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL.header.size:])["hud"]
+  assert hud == {**nav, "navdy_utc_offset_s": 32400}
+  localtime.assert_called_once_with(nav["navdy_arrival_time"])
+
+
 def test_driving_fault_guard_omits_path_serialization_while_retaining_current_hud_and_source_ages():
   source = models()
   class UnusedPath:
