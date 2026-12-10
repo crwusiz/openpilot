@@ -29,6 +29,10 @@ QUEUE_SUMMARY = ('sendcan queue diagnostic | mono=805.551 | stale=20 | future=0'
                  + ' | max_stale_age_ms=1520.1 | max_future_ms=0.0')
 RX_SUMMARY = ('CAN RX publish gap | mono=806.112 | count=2 | max_gap_ms=72.4'
               + ' | rx_ms=61.0 | publish_ms=0.3 | work_ms=0.1 | wait_ms=11.0 | frames=43 | valid=1')
+SPI_LOCK = ('SPI: lock diagnostic | mono=805.513 | start_mono=804.500 | op=bulk_write | endpoint=0x03 | request=0x00'
+            + ' | mutex_ms=950.0 | flock_ms=0.0 | hold_ms=63.0 | observed=1 | owners=7 | busy_ms=901.2'
+            + ' | longest_op=control_read | longest_endpoint=0x00 | longest_request=0xd2 | longest_ms=130.5'
+            + ' | bulk_read_ms=770.7 | bulk_write_ms=0.0 | control_read_ms=130.5 | control_write_ms=0.0')
 
 
 def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
@@ -37,6 +41,10 @@ def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
     native_record(created, 'spi.cc', SPI_SUMMARY),
     native_record(created + 0.1, 'pandad.cc', QUEUE_SUMMARY),
     native_record(created + 0.2, 'pandad.cc', RX_SUMMARY),
+    native_record(created + 0.3, 'spi.cc', SPI_LOCK),
+    native_record(created, 'spi.cc', SPI_LOCK + ' | payload=abcdef'),
+    native_record(created, 'spi.cc', SPI_LOCK.replace('op=control_read', 'op=unknown')),
+    native_record(created, 'pandad.cc', SPI_LOCK),
     native_record(created, 'spi.cc', SPI_SUMMARY + ' | payload=abcdef'),
     native_record(created, 'spi.cc', SPI_SUMMARY + '\nrogue line'),
     native_record(created, 'spi.cc', SPI_SUMMARY.replace('nacks=20', 'nacks=' + '9' * 11)),
@@ -51,11 +59,12 @@ def test_driving_log_exports_native_panda_summaries_with_fixed_fields(tmp_path):
   write_log(tmp_path, 'swaglog.0000000000', '\n'.join(entries) + '\n')
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
-  assert snapshot.entry_count == 3
+  assert snapshot.entry_count == 4
   assert [line for line in snapshot.text.splitlines() if ' [PANDAD] ' in line] == [
     f'2026-12-03 19:35:17.501 [PANDAD] [ERROR] {SPI_SUMMARY}',
     f'2026-12-03 19:35:17.601 [PANDAD] [ERROR] {QUEUE_SUMMARY}',
     f'2026-12-03 19:35:17.701 [PANDAD] [ERROR] {RX_SUMMARY}',
+    f'2026-12-03 19:35:17.801 [PANDAD] [ERROR] {SPI_LOCK}',
   ]
   assert 'abcdef' not in snapshot.text and 'rogue line' not in snapshot.text
 
@@ -68,14 +77,14 @@ def test_native_panda_summaries_keep_independent_priority(tmp_path, monkeypatch)
     native_record(created - 2, 'pandad.cc', QUEUE_SUMMARY),
     swag_record(created - 3, {'event': 'card.can_fault', 'boot_ns': 301}),
     swag_record(created - 4, {'event': 'selfdrived.lagging', 'loop_avg_ms': 12.5}),
+    native_record(created - 5, 'spi.cc', SPI_LOCK),
   )) + '\n')
   monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_PANDA_ENTRIES', 1)
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 3)
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 4)
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
-  assert snapshot.entry_count == 3
-  assert snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('[CARD]') < snapshot.text.index('[PANDAD]')
-  assert SPI_SUMMARY in snapshot.text
+  assert snapshot.entry_count == 4
+  assert snapshot.text.index(SPI_LOCK) < snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('[CARD]') < snapshot.text.index(SPI_SUMMARY)
   assert QUEUE_SUMMARY not in snapshot.text and 'latest debug' not in snapshot.text
 
 
@@ -90,6 +99,20 @@ def test_mismatch_preserves_expected_and_actual_panda_config_when_driving_log_is
   marker = '[SELFDRIVED] [ERROR] selfdrived.controls_mismatch '
   assert snapshot.entry_count == 1
   assert json.loads(snapshot.text.split(marker)[1]) == {k: v for k, v in mismatch.items() if k not in ('event', 'unrelated')}
+
+
+def test_long_spi_lock_is_retained_when_shorter_stalls_follow(tmp_path, monkeypatch):
+  now = datetime.fromisoformat('2026-12-10 14:56:26').timestamp()
+  long_flock = SPI_LOCK.replace('flock_ms=0.0', 'flock_ms=6400.0')
+  long_hold = SPI_LOCK.replace('hold_ms=63.0', 'hold_ms=1700.0')
+  write_log(tmp_path, 'swaglog.1', '\n'.join(native_record(now + i, 'spi.cc', msg)
+                                            for i, msg in enumerate((long_flock, long_hold, SPI_LOCK))) + '\n')
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_SPI_LOCK_ENTRIES', 2)
+  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 2)
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 2
+  assert snapshot.text.index(long_flock) < snapshot.text.index(long_hold)
+  assert SPI_LOCK not in snapshot.text
 
 
 def test_driving_log_merges_local_timestamps_and_typed_lag_event(tmp_path):

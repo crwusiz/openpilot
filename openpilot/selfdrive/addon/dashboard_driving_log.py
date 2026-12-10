@@ -16,6 +16,7 @@ MAX_ENTRIES = 3000
 MAX_PRIORITIZED_LAG_ENTRIES = 32
 MAX_PRIORITIZED_CAN_ENTRIES = 32
 MAX_PRIORITIZED_PANDA_ENTRIES = 32
+MAX_PRIORITIZED_SPI_LOCK_ENTRIES = 16
 MAX_PRIORITIZED_MISMATCH_ENTRIES = 8
 MAX_OUTPUT_BYTES = 1024**2
 
@@ -52,10 +53,22 @@ _MOTION_AT_REPORT_FIELDS = frozenset({
   'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
 })
 _PANDA_EVENT = 'pandad.can_diagnostic'
+_SPI_LOCK_EVENT = 'pandad.spi_lock'
+_SPI_LOCK_SUMMARY = 'SPI: lock diagnostic'
 _BOOT_SECONDS = r'[0-9]{1,11}\.[0-9]{3}'
 _ELAPSED_MS = r'[0-9]{1,14}\.[0-9]'
 _COUNT = r'[0-9]{1,10}'
+_SPI_OP = r'(?:bulk_read|bulk_write|control_read|control_write)'
+_HEX_BYTE = r'0x[0-9a-f]{2}'
 _PANDA_SUMMARIES = {
+  ('spi.cc', _SPI_LOCK_SUMMARY): re.compile(
+    rf'{_SPI_LOCK_SUMMARY} \| mono={_BOOT_SECONDS} \| start_mono={_BOOT_SECONDS}'
+    + rf' \| op={_SPI_OP} \| endpoint={_HEX_BYTE} \| request={_HEX_BYTE}'
+    + rf' \| mutex_ms=(?P<mutex>{_ELAPSED_MS}) \| flock_ms=(?P<flock>{_ELAPSED_MS}) \| hold_ms=(?P<hold>{_ELAPSED_MS})'
+    + rf' \| observed=[01] \| owners={_COUNT} \| busy_ms={_ELAPSED_MS}'
+    + rf' \| longest_op=(?:none|{_SPI_OP}) \| longest_endpoint={_HEX_BYTE} \| longest_request={_HEX_BYTE} \| longest_ms={_ELAPSED_MS}'
+    + rf' \| bulk_read_ms={_ELAPSED_MS} \| bulk_write_ms={_ELAPSED_MS} \| control_read_ms={_ELAPSED_MS} \| control_write_ms={_ELAPSED_MS}'
+  ),
   ('spi.cc', 'SPI: CAN TX diagnostic'): re.compile(
     rf'SPI: CAN TX diagnostic \| mono={_BOOT_SECONDS} \| first_mono={_BOOT_SECONDS} \| first_nack_mono={_BOOT_SECONDS}'
     + rf' \| acknowledged={_COUNT} \| expired={_COUNT} \| failed={_COUNT} \| nacks={_COUNT} \| silent={_COUNT}'
@@ -160,10 +173,11 @@ def _swaglog_paths(path: Path) -> list[Path]:
   return [file for _, file in indexed[:MAX_SWAGLOG_FILES]]
 
 
-def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
+def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
   for raw in BytesIO(data):
     if not (b'selfdrived.lagging' in raw or b'selfdrived.controls_mismatch' in raw or b'card.can_fault' in raw
-            or b'SPI: CAN TX diagnostic' in raw or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw):
+            or b'SPI: CAN TX diagnostic' in raw or b'SPI: lock diagnostic' in raw
+            or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw):
       continue
     try:
       record = json.loads(raw)
@@ -172,6 +186,7 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
     if not isinstance(record, dict):
       continue
     msg = record.get('msg', record.get('msg$s'))
+    priority_ms = 0.0
     if isinstance(msg, dict):
       event = msg.get('event$s', msg.get('event'))
       if not isinstance(event, str) or event not in _SWAGLOG_EVENTS:
@@ -184,12 +199,16 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
       message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
     elif isinstance(msg, str) and record.get('levelnum') == 40:
       filename = record.get('filename')
-      pattern = _PANDA_SUMMARIES.get((Path(filename).name, msg.partition(' | ')[0])) if isinstance(filename, str) else None
+      summary = msg.partition(' | ')[0]
+      pattern = _PANDA_SUMMARIES.get((Path(filename).name, summary)) if isinstance(filename, str) else None
       # Match the complete native summary so raw CAN payloads and unrelated
       # errors from the same source files cannot pass into the driving export.
-      if pattern is None or pattern.fullmatch(msg) is None:
+      if pattern is None or (match := pattern.fullmatch(msg)) is None:
         continue
-      event, label, message = _PANDA_EVENT, '[PANDAD] [ERROR]', msg
+      event = _SPI_LOCK_EVENT if summary == _SPI_LOCK_SUMMARY else _PANDA_EVENT
+      if event == _SPI_LOCK_EVENT:
+        priority_ms = max(float(match[name]) for name in ('mutex', 'flock', 'hold'))
+      label, message = '[PANDAD] [ERROR]', msg
     else:
       continue
     created = record.get('created')
@@ -200,18 +219,18 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str]]:
     except (OverflowError, OSError, ValueError):
       continue
 
-    yield event, timestamp, f'{timestamp} {label} {message}'
+    yield event, timestamp, f'{timestamp} {label} {message}', priority_ms
 
 
 def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    (f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes. '
-     + 'Includes lag, controls mismatch, CAN faults and Panda RX/TX summaries.'),
+    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes.',
     f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
     (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault, '
-     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX and {MAX_PRIORITIZED_MISMATCH_ENTRIES} controls mismatch entries.'),
+     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX, {MAX_PRIORITIZED_SPI_LOCK_ENTRIES} SPI lock, '
+     + f'{MAX_PRIORITIZED_MISMATCH_ENTRIES} controls mismatch.'),
   ]
 
   def text_entries():
@@ -239,25 +258,26 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
     for i, (stamp, text) in enumerate(text_entries()):
       yield False, stamp, False, i, text
 
-    # Keep independent priority slots for each event so a burst of one
-    # diagnostic cannot crowd out the other when the debug export fills.
+    # Preserve the longest SPI stalls even if brief contention continues later in the drive.
+    # Each other event type retains its most recent entries.
     priority_limits = {
       _LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES,
       _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES,
       _PANDA_EVENT: MAX_PRIORITIZED_PANDA_ENTRIES,
+      _SPI_LOCK_EVENT: MAX_PRIORITIZED_SPI_LOCK_ENTRIES,
       _MISMATCH_EVENT: MAX_PRIORITIZED_MISMATCH_ENTRIES,
     }
-    recent = {event: [] for event in priority_limits}
-    for i, (event, stamp, text) in enumerate(swaglog_entries()):
-      entries = recent[event]
-      entry = (stamp, i, text)
+    retained = {event: [] for event in priority_limits}
+    for i, (event, stamp, text, priority_ms) in enumerate(swaglog_entries()):
+      entries = retained[event]
+      entry = (priority_ms, stamp, i, text)
       if len(entries) < priority_limits[event]:
         heappush(entries, entry)
       else:
-        older_stamp, older_i, older_text = heappushpop(entries, entry)
-        yield False, older_stamp, True, older_i, older_text
-    for entries in recent.values():
-      for stamp, i, text in entries:
+        _, stamp, index, text = heappushpop(entries, entry)
+        yield False, stamp, True, index, text
+    for entries in retained.values():
+      for _, stamp, i, text in entries:
         yield True, stamp, True, i, text
 
   newest = nlargest(MAX_ENTRIES, ranked_entries())

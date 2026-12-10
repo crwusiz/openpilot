@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 try:
   from openpilot.selfdrive import model_render_support
@@ -310,11 +310,13 @@ class LayeredRenderer(ClusterRenderer):
       self._async_path_failed = True
       return None, "failed"
 
-  def _tbt_distance(self, distance):
+  def _tbt_distance(self, distance, *, destination=False):
     if type(distance) is not int or not 0 <= distance < 2**31:
       return
     if self.config.is_metric:
-      return f"{distance} m" if distance < 1000 else f"{distance / 1000:.1f} km"
+      if distance < 1000:
+        return f"{distance / 1000:g} km" if destination else f"{distance} m"
+      return f"{distance / 1000:.1f} km"
     miles = distance / 1609.344
     return f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
 
@@ -335,7 +337,7 @@ class LayeredRenderer(ClusterRenderer):
     if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
       local = time.gmtime(arrival + offset) if type(offset) is int and abs(offset) < 86400 else time.localtime(arrival)
       clock = time.strftime("%H:%M", local)
-    return current, following, clock, self._tbt_distance(data.get("navdy_destination_distance"))
+    return current, following, clock, self._tbt_distance(data.get("navdy_destination_distance"), destination=True)
 
   def _tbt_text(self, draw, x, y, text, size, width, color):
     for candidate, font in reversed(self._tbt_fonts.items()):
@@ -347,21 +349,24 @@ class LayeredRenderer(ClusterRenderer):
 
   def _draw_navigation_panel(self, image, draw, data):
     value = self._tbt_display_value(data)
-    self._draw_right_aux_panel(image, data, compact=value is not None)
+    self._draw_right_aux_panel(image, data)
     if value is None:
       return
     current, following, clock, remaining = value
-    x, y, w, h = self.right_aux_x, self.content_y, self.panel_w, self.row_h
+    x, y, w, h = self.camera_x, self.content_y, min(self.panel_w, self.camera_w), self.row_h
     accent = (148, 214, 255)
     muted = (190, 206, 220)
-    panel, highlight = (17, 30, 45), (22, 60, 96)
-    draw.rectangle((x + 2, y, x + w - 2, y + 2 * h - 1), fill=panel)
-    draw.rectangle((x + 2, y, x + w - 2, y + h * 0.78), fill=highlight)
-    for maneuver, title, title_y, value_y, icon_width, text_size, background in (
-      (current, "현재 안내", 0.13, 0.46, 0.40, 32, highlight), (following, "다음 안내", 0.91, 1.16, 0.30, 21, panel),
+    panel, highlight = (17, 30, 45, 164), (22, 55, 82, 178)
+    # Blend onto the RGB camera in software and retain straight alpha for the GPU.
+    background_draw = ImageDraw.Draw(image, "RGBA") if image.mode == "RGB" else draw
+    split = y + round(h)
+    background_draw.rectangle((x, y, x + w - 1, split - 1), fill=highlight)
+    background_draw.rectangle((x, split, x + w - 1, y + self.content_h - 1), fill=panel)
+    for maneuver, title, row, icon_width, text_size, background in (
+      (current, "현재 안내", 0, 0.40, 32, highlight), (following, "다음 안내", 1, 0.30, 24, panel),
     ):
-      self._tbt_text(draw, x + w / 2, y + title_y * h, title, 15, w - 8, accent)
-      cy = y + value_y * h
+      self._tbt_text(draw, x + w / 2, y + (row + 0.22) * h, title, 15, w - 8, accent)
+      cy = y + (row + 0.59) * h
       if maneuver is None:
         self._tbt_text(draw, x + w / 2, cy, "—", 24, w - 8, muted)
         continue
@@ -376,11 +381,12 @@ class LayeredRenderer(ClusterRenderer):
       else:
         self._icon(image, icon, cx, cy, size)
       self._tbt_text(draw, x + w * 0.69, cy, label, text_size, w * 0.56, Colors.WHITE)
-    draw.line((x + w * 0.07, y + h * 1.43, x + w * 0.93, y + h * 1.43), fill=(65, 85, 101))
-    self._tbt_text(draw, x + w / 2, y + h * 1.57, "도착 예정", 15, w - 8, accent)
-    cy = y + h * 1.80
-    self._tbt_text(draw, x + w * 0.23, cy, clock or "--:--", 21, w * 0.42, Colors.WHITE)
-    self._tbt_text(draw, x + w * 0.73, cy, remaining or "—", 21, w * 0.49, Colors.WHITE)
+    half_h = h / 2
+    for index, (title, value) in enumerate((("도착 시간", clock or "--:--"), ("남은 거리", remaining or "—"))):
+      top = y + 2 * h + index * half_h
+      draw.line((x + w * 0.07, top, x + w * 0.93, top), fill=(95, 120, 138))
+      self._tbt_text(draw, x + w / 2, top + half_h * 0.27, title, 15, w - 8, accent)
+      self._tbt_text(draw, x + w / 2, top + half_h * 0.68, value, 24, w - 8, Colors.WHITE)
 
   def _hud_cache_values(self, hud):
     # Compare the exact display outputs for continuously changing values.

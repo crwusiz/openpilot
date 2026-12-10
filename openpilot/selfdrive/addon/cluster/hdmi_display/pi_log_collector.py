@@ -64,7 +64,7 @@ esac
 import subprocess
 import sys
 
-LIFECYCLE_PATTERN = r'\[CLUSTER_(?![A-Z0-9_]*PERF\])'
+LIFECYCLE_PATTERN = r'\[CLUSTER_(?!(?:[A-Z0-9_]*PERF|H264_(?:RECOVERY_REQUEST|STALE|RESUMED))\])'
 SLOW_FRAME_PATTERN = r'\[CLUSTER_H264_SLOW_FRAME\]'
 STARTUP_PATTERN = (r'\[CLUSTER_(RX_(BUILD|NATIVE|RUNTIME)|HDMI_(RENDERER|CAMERA_UPLOAD)|'
                    r'H264_(COMPOSITOR|PRESENT_POLICY|UDP_BUFFER|PREPARE)|PATH_PIPELINE|SCENE_WORKERS|UDP_LIMIT)\]')
@@ -190,7 +190,7 @@ def main():
         slow_limited = recent_limited
         print('[CLUSTER_JOURNAL_FILTER] slow-frame query unavailable or empty; bounded recent fallback used')
     if lifecycle_status != 0:
-        lifecycle = [line for line in recent if '[CLUSTER_' in line and 'PERF]' not in line][:160]
+        lifecycle = [line for line in recent if re.search(LIFECYCLE_PATTERN, line)][:160]
         lifecycle_limited = recent_limited
         print('[CLUSTER_JOURNAL_FILTER] lifecycle query unavailable or empty; bounded recent fallback used')
     lifecycle, lifecycle_sudo = compact_journal(lifecycle)

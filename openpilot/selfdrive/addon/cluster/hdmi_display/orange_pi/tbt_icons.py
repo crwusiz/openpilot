@@ -52,7 +52,7 @@ TBT_CODES_BY_IMAGE = {
   "nav_tbt/direction_rotary_exit_6_oclock_day_current_white_62x67.png": (1034,),
   "nav_tbt/direction_keep_left_day_current_white_44x70.png": (1041,),
   "nav_tbt/direction_keep_right_day_current_white_44x70.png": (1042,),
-  "nav_tbt/direction_tunnel_entrance_day_current_grayscale_68x60.png": (1044,),
+  "nav_tbt/direction_tunnel_entrance_day_current_grayscale_68x60.png": (121, 1044),  # Both highway and ordinary road tunnel entrances.
   "nav_tbt/direction_ferry_board_day_current_grayscale_58x69.png": (1048,),
   "nav_tbt/direction_ferry_exit_day_current_grayscale_58x70.png": (1049,),
   "nav_tbt/direction_highway_entrance_straight_day_current_blue_red_59x66.png": (1050,),

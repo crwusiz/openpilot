@@ -607,6 +607,7 @@ class ClusterRenderer:
       self.font_label = ImageFont.load_default()
       self.font_warning = ImageFont.load_default()
 
+    self._bsd_speed_clearance = self.font_current_speed.getlength("888") / 2 + 12
     self.base_canvas = self._create_base_canvas()
     # Only the camera region changes before PIL takes its own RGB snapshot.
     # Keep the NumPy background instead of allocating/copying a full frame at 20 Hz.
@@ -1244,6 +1245,7 @@ class ClusterRenderer:
 
     self._draw_left_panel(image, draw, data, Colors.MUTED_TEXT)
     self._draw_left_aux_panel(image, draw, data, Colors.WHITE, Colors.RED)
+    self._draw_navigation_panel(image, draw, data)
     self._draw_camera_overlays(draw, data, Colors.WHITE)
     self._draw_blinkers(image, data)
     self._draw_blind_spot_detect(image, data)
@@ -1252,8 +1254,6 @@ class ClusterRenderer:
     if not has_camera:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h / 2,
                      "WAITING FOR CAMERA SIGNAL...", self.font_warning, Colors.RED)
-
-    self._draw_navigation_panel(image, draw, data)
 
     status_color = self._get_border_color(data)
     draw.rectangle([0, 0, self.target_w - 1, self.target_h - 1],
@@ -1336,20 +1336,16 @@ class ClusterRenderer:
         )
 
   def _draw_blind_spot_detect(self, image, data):
-    center_y = self.camera_y + self.camera_h / 2
-    inset = 16
+    center_x = self.camera_x + self.camera_w / 2
     for is_active, side, name in (
       (bool(data.get("left_blindspot")), -1, "blind_spot_left"),
       (bool(data.get("right_blindspot")), 1, "blind_spot_right"),
     ):
       if not is_active:
         continue
-      icon_size = self._icon_size_for_height(name, ICONS.camera_overlay_height)
-      if side < 0:
-        icon_x = self.camera_x + inset + icon_size[0] / 2
-      else:
-        icon_x = self.camera_x + self.camera_w - inset - icon_size[0] / 2
-      self._icon(image, name, icon_x, center_y, icon_size, True)
+      icon_size = self._icon_size_for_height(name, min(ICONS.camera_overlay_height, int(self.row_h * 0.6)))
+      icon_x = center_x + side * (self._bsd_speed_clearance + icon_size[0] / 2)
+      self._icon(image, name, icon_x, self.row_centers[0], icon_size, True)
 
   def _draw_left_panel(self, image, draw, data, muted):
     cx = self.left_panel_x + self.side_w / 2
@@ -1456,21 +1452,15 @@ class ClusterRenderer:
     if pedal_icon is not None:
       self._icon(image, pedal_icon, left_cx, self.row_centers[2], ICONS.pedal_wheel_size, True)
 
-  def _draw_right_aux_panel(self, image, data, *, compact=False):
+  def _draw_right_aux_panel(self, image, data):
     wifi = int(data.get("wifi_strength", 0) or 0)
     wifi_name = ICONS.wifi[min(max(wifi, 1), 4)]
     right_cx = self.right_aux_x + self.panel_w / 2
     size = ICONS.connectivity_size
-    wifi_x = gps_x = right_cx
     wifi_y, gps_y, compass_y = self.row_centers
-    if compact:
-      size = min(size, max(1, int(self.panel_w * 0.40)))
-      wifi_x, gps_x = right_cx - self.panel_w / 4, right_cx + self.panel_w / 4
-      wifi_y = gps_y = compass_y - self.row_h * 0.20
-      compass_y += self.row_h * 0.23
     gps_active = data.get("gps_satellites", 0) > 0
-    self._icon(image, wifi_name, wifi_x, wifi_y, size, wifi > 0)
-    self._icon(image, "gps", gps_x, gps_y, size, gps_active)
+    self._icon(image, wifi_name, right_cx, wifi_y, size, wifi > 0)
+    self._icon(image, "gps", right_cx, gps_y, size, gps_active)
     self._icon(image, "compass", right_cx, compass_y, size, gps_active, rotation=float(data.get("gps_bearing", 0.0) or 0.0))
 
   def _draw_right_panel(self, image, draw, data, red):

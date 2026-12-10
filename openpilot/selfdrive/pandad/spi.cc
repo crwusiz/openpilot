@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -40,22 +41,95 @@ const unsigned int SPI_MIN_TIMEOUT = 100; // milliseconds
 const double SPI_SILENT_TIMEOUT = 1000;  // milliseconds, longer than the slowest request takes on the panda
 const std::string SPI_DEVICE = "/dev/spidev0.0";
 
+namespace {
+struct SpiOperation {
+  enum Kind { BULK_READ, BULK_WRITE, CONTROL_READ, CONTROL_WRITE, NONE } kind = NONE;
+  unsigned int endpoint = 0, request = 0;
+  const char *name() const {
+    static constexpr const char *names[] = {"bulk_read", "bulk_write", "control_read", "control_write", "none"};
+    return names[kind];
+  }
+};
+
+// Register on contention only. A registered waiter's stack object stays alive
+// until it acquires hw_lock. Only the thread holding hw_lock reads or updates it.
 class LockEx {
+  inline static std::array<std::atomic<LockEx *>, 4> waiters{};
+  const int fd;
+  std::recursive_mutex &m;
+  const SpiOperation op;
+  uint64_t mutex_acquired_ns;
+  bool observed = false;
+  unsigned int owners = 0;
+  std::array<uint64_t, 4> busy_by_kind{};
+  SpiOperation longest;
+  uint64_t longest_ns = 0;
+
 public:
-  LockEx(int fd_, std::recursive_mutex &m_) : fd(fd_), m(m_) {
-    m.lock();
+  const uint64_t started_ns = nanos_since_boot();
+  uint64_t acquired_ns;
+
+  LockEx(int fd_, std::recursive_mutex &m_, SpiOperation op_) : fd(fd_), m(m_), op(op_) {
+    std::atomic<LockEx *> *registered = nullptr;
+    if (!m.try_lock()) {
+      for (auto &slot : waiters) {
+        LockEx *empty = nullptr;
+        if (slot.compare_exchange_strong(empty, this)) {
+          registered = &slot;
+          break;
+        }
+      }
+      m.lock();
+    }
+    mutex_acquired_ns = nanos_since_boot();
+    if (registered != nullptr) {
+      registered->store(nullptr);
+      observed = true;
+    }
     flock(fd, LOCK_EX);
+    acquired_ns = nanos_since_boot();
   }
 
   ~LockEx() {
     flock(fd, LOCK_UN);
+    const uint64_t released_ns = nanos_since_boot();
+    for (auto &slot : waiters) {
+      if (LockEx *waiting = slot.load()) {
+        const uint64_t overlap_start = std::max(mutex_acquired_ns, waiting->started_ns);
+        if (overlap_start < released_ns) {
+          const uint64_t overlap = released_ns - overlap_start;
+          waiting->owners++;
+          waiting->busy_by_kind[op.kind] += overlap;
+          if (overlap > waiting->longest_ns) {
+            waiting->longest = op;
+            waiting->longest_ns = overlap;
+          }
+        }
+      }
+    }
     m.unlock();
-  }
 
-private:
-  int fd;
-  std::recursive_mutex &m;
+    const uint64_t mutex_ns = mutex_acquired_ns - started_ns;
+    const uint64_t flock_ns = acquired_ns - mutex_acquired_ns;
+    const uint64_t hold_ns = released_ns - acquired_ns;
+    const uint64_t worst_ns = std::max({mutex_ns, flock_ns, hold_ns});
+    static thread_local uint64_t last_report_ns = 0;
+    constexpr uint64_t second_ns = 1'000'000'000;
+    if (worst_ns >= 25'000'000 && (released_ns - last_report_ns >= second_ns || worst_ns >= second_ns)) {
+      last_report_ns = released_ns;
+      const uint64_t busy_ns = busy_by_kind[0] + busy_by_kind[1] + busy_by_kind[2] + busy_by_kind[3];
+      LOGE("SPI: lock diagnostic | mono=%.3f | start_mono=%.3f | op=%s | endpoint=0x%02x | request=0x%02x | "
+           "mutex_ms=%.1f | flock_ms=%.1f | hold_ms=%.1f | observed=%u | owners=%u | busy_ms=%.1f | "
+           "longest_op=%s | longest_endpoint=0x%02x | longest_request=0x%02x | longest_ms=%.1f | "
+           "bulk_read_ms=%.1f | bulk_write_ms=%.1f | control_read_ms=%.1f | control_write_ms=%.1f",
+           released_ns / 1e9, started_ns / 1e9, op.name(), op.endpoint, op.request,
+           mutex_ns / 1e6, flock_ns / 1e6, hold_ns / 1e6, (unsigned int)observed, owners, busy_ns / 1e6,
+           longest.name(), longest.endpoint, longest.request, longest_ns / 1e6,
+           busy_by_kind[0] / 1e6, busy_by_kind[1] / 1e6, busy_by_kind[2] / 1e6, busy_by_kind[3] / 1e6);
+    }
+  }
 };
+}  // namespace
 
 #define SPILOG(fn, fmt, ...) do {  \
       fn(fmt, ## __VA_ARGS__);     \
@@ -391,14 +465,16 @@ int PandaSpiHandle::spi_transfer(uint8_t endpoint, uint32_t id, uint8_t *tx_data
     return p;
   }();
 
-  const uint64_t before_lock_ns = lock_wait_ns != nullptr ? nanos_since_boot() : 0;
-  LockEx lock(spi_fd, hw_lock);
-  const uint64_t acquired_ns = (lock_wait_ns != nullptr || send_deadline_ns != 0) ? nanos_since_boot() : 0;
+  const bool read = rx_data != nullptr;
+  const auto kind = endpoint == 0 ? (read ? SpiOperation::CONTROL_READ : SpiOperation::CONTROL_WRITE)
+                                  : (read ? SpiOperation::BULK_READ : SpiOperation::BULK_WRITE);
+  const unsigned int request = endpoint == 0 && tx_len >= sizeof(ControlPacket_t) ? tx_data[0] : 0;
+  LockEx lock(spi_fd, hw_lock, {kind, endpoint, request});
   if (lock_wait_ns != nullptr) {
-    *lock_wait_ns += acquired_ns - before_lock_ns;
+    *lock_wait_ns += lock.acquired_ns - lock.started_ns;
   }
   // Lock and NACK backoff can consume the remaining lifetime of a CAN event.
-  if (send_deadline_ns != 0 && acquired_ns >= send_deadline_ns) {
+  if (send_deadline_ns != 0 && lock.acquired_ns >= send_deadline_ns) {
     return SpiError::SENDCAN_EXPIRED;
   }
 

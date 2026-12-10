@@ -598,6 +598,27 @@ def test_remote_journal_reserves_active_path_pipeline_and_worker_fallback(remote
   assert remote_journal.compact_journal([line]) == ([line], 0)
 
 
+@pytest.mark.parametrize("query_ok", [True, False])
+def test_repeated_video_recovery_cannot_evict_receiver_disconnect_reason(remote_journal, capsys, query_ok):
+  noisy = [journal_line(f"[CLUSTER_H264_{event}]") for event in ("RECOVERY_REQUEST", "STALE", "RESUMED")] * 100
+  stop = journal_line("[CLUSTER_H264_STOP] reason=TimeoutError")
+  records = [*noisy, stop]
+
+  def read_journal(arguments, _limit):
+    if arguments[0] == "--grep=" + remote_journal.LIFECYCLE_PATTERN and query_ok:
+      return [row for row in records if re.search(remote_journal.LIFECYCLE_PATTERN, row)][:160], 0, False
+    if arguments[0] == "-n":
+      return records, 0, False
+    return [], 1, False
+
+  remote_journal.main.__globals__["read_journal"] = read_journal
+  assert remote_journal.main() == 0
+  output = capsys.readouterr().out
+  lifecycle = output.split("Receiver lifecycle events", 1)[1].split("Receiver recent performance", 1)[0]
+  assert stop in lifecycle and "RECOVERY_REQUEST" not in lifecycle
+  assert "RECOVERY_REQUEST" in output.split("Receiver recent performance", 1)[1]
+
+
 def test_remote_journal_only_suppresses_complete_known_successful_gpu_reads(remote_journal):
   known = gpu_sudo_transaction()
   performance = journal_line("[CLUSTER_H264_RX_PERF] camera_display_fps=17")

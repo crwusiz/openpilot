@@ -81,7 +81,7 @@ def test_cluster_selects_current_korean_icons_and_preserves_converted_codes():
   packaged = {path for path in LayeredRenderer.icon_paths.values() if path.startswith("nav_tbt/")}
   assert len(expected) == 79
   assert expected == packaged == {path for code, path in TBT_IMAGE_BY_CODE.items() if code >= 1000}
-  for converted, native in ((101, 1066), (104, 1067), (117, 1005), (119, 1056), (151, 1085)):
+  for converted, native in ((101, 1066), (104, 1067), (117, 1005), (119, 1056), (121, 1044), (151, 1085)):
     assert TBT_IMAGE_BY_CODE[converted] == TBT_IMAGE_BY_CODE[native]
 
 
@@ -350,7 +350,7 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
   (480, 1121, 50, True, "nav_tbt/direction_tollgate_day_current_blue_71x72.png", "50 m"),
   (480, 1999, 30, False, None, "98 ft"),  # An unknown code still carries a distance.
 ])
-def test_navdy_maneuver_and_distance_fit_in_right_aux_panel(height, turn, distance, metric, icon, label, monkeypatch):
+def test_navdy_maneuver_and_distance_fit_in_first_camera_column(height, turn, distance, metric, icon, label, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
   try:
     renderer = scene.renderer
@@ -370,10 +370,11 @@ def test_navdy_maneuver_and_distance_fit_in_right_aux_panel(height, turn, distan
     scene.update(state)
     fresh = scene.render_layers().overlay
     left, top, right, bottom = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
-    panel_left = renderer.right_aux_x
+    panel_left = renderer.camera_x
     panel_right = panel_left + renderer.panel_w
-    assert panel_left <= left < right <= panel_right
-    assert renderer.content_y <= top < renderer.row_centers[0] < renderer.row_centers[2] < bottom <= renderer.target_h
+    assert (left, top, right, bottom) == (panel_left, renderer.content_y, panel_right, renderer.content_y + renderer.content_h)
+    for row_y in renderer.row_centers:
+      assert 0 < fresh.getpixel((panel_right - 3, int(row_y)))[3] < 255
     (x, y, _, font), = [call.args[1:5] for call in centered.call_args_list if call.args[3] == label]
     half_width = font.getlength(label) / 2
     assert panel_left < x - half_width < x + half_width < panel_right
@@ -395,7 +396,7 @@ def test_navdy_maneuver_and_distance_fit_in_right_aux_panel(height, turn, distan
 
 
 @pytest.mark.parametrize("height", [480, 720])
-def test_navdy_three_rows_share_two_cells_and_keep_connectivity_in_third(height, monkeypatch):
+def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(height, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10)
   try:
     renderer = scene.renderer
@@ -416,37 +417,101 @@ def test_navdy_three_rows_share_two_cells_and_keep_connectivity_in_third(height,
     next_x, next_y, next_size = drawn["nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png"]
     last_cell = renderer.content_y + 2 * renderer.row_h
     assert current_x == next_x and current_size > next_size
-    assert renderer.content_y < current_y < next_y < last_cell
-    for name in (ICONS.wifi[3], "gps", "compass"):
+    assert renderer.camera_x <= current_x - current_size / 2 < current_x + current_size / 2 <= renderer.camera_x + renderer.panel_w
+    assert renderer.content_y < current_y < renderer.content_y + renderer.row_h < next_y < last_cell
+    for name, row_y in zip((ICONS.wifi[3], "gps", "compass"), renderer.row_centers, strict=True):
       x, y, size = drawn[name]
       assert renderer.right_aux_x <= x - size / 2 < x + size / 2 <= renderer.right_aux_x + renderer.panel_w
-      assert last_cell <= y - size / 2 < y + size / 2 <= renderer.target_h
+      assert y == row_y
     labels = {call.args[3]: call.args[1:3] for call in centered.call_args_list}
     assert labels["750 m"][1] == current_y and labels["227 m"][1] == next_y
     assert labels["750 m"][0] > current_x and labels["227 m"][0] > next_x
-    eta_x, eta_y = labels["07:13"]  # The C4's UTC+9 crosses local midnight.
-    dist_x, dist_y = labels["96.0 km"]
-    assert renderer.right_aux_x < eta_x < dist_x < renderer.right_aux_x + renderer.panel_w
-    assert next_y < eta_y == dist_y < last_cell
+    assert labels["현재 안내"][1] < current_y and current_y < labels["다음 안내"][1] < next_y
+    panel_center = renderer.camera_x + renderer.panel_w / 2
+    cell_middle = last_cell + renderer.row_h / 2
+    fonts = {call.args[3]: call.args[4] for call in centered.call_args_list}
+    for title, value, top, bottom in (
+      ("도착 시간", "07:13", last_cell, cell_middle),  # The C4's UTC+9 crosses local midnight.
+      ("남은 거리", "96.0 km", cell_middle, renderer.content_y + renderer.content_h),
+    ):
+      title_x, title_y = labels[title]
+      value_x, value_y = labels[value]
+      assert title_x == value_x == panel_center
+      title_bounds = fonts[title].getbbox(title, anchor="mm")
+      value_bounds = fonts[value].getbbox(value, anchor="mm")
+      assert top <= int(title_y) + title_bounds[1] < int(title_y) + title_bounds[3] < int(value_y) + value_bounds[1]
+      assert int(value_y) + value_bounds[3] <= bottom
 
     # Later packets may omit a step or just one of the destination fields.
-    hud.update(navdy_next_turn_type=0, navdy_arrival_time=0)
+    hud.update(navdy_next_turn_type=0, navdy_arrival_time=0, navdy_destination_distance=750)
     scene.update(state)
     centered.reset_mock()
     icons.reset_mock()
     scene.render_layers()
     texts = [call.args[3] for call in centered.call_args_list]
-    assert "750 m" in texts and "96.0 km" in texts and "--:--" in texts
+    assert "750 m" in texts and "0.75 km" in texts and "--:--" in texts
     assert "227 m" not in texts and "07:13" not in texts
+    assert any(call.args[1:4] == (*labels["07:13"], "--:--") for call in centered.call_args_list)
     assert "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png" not in [call.args[1] for call in icons.call_args_list]
     hud.update(navdy_arrival_time=1_700_000_000, navdy_destination_distance=-1)
     scene.update(state)
     centered.reset_mock()
     scene.render_layers()
     texts = [call.args[3] for call in centered.call_args_list]
-    assert "07:13" in texts and "96.0 km" not in texts
+    assert "07:13" in texts and "0.75 km" not in texts
+    assert any(call.args[1:4] == (*labels["96.0 km"], "—") for call in centered.call_args_list)
   finally:
     scene.close()
+
+
+@pytest.mark.parametrize("height", [480, 720])
+def test_blind_spot_icons_flank_current_speed_with_navigation(height, monkeypatch):
+  scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10)
+  try:
+    renderer = scene.renderer
+    icons = Mock(wraps=renderer._icon)
+    monkeypatch.setattr(renderer, "_icon", icons)
+    state = snapshot()
+    hud = state["hud"]
+    hud.update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_turn_type=117, navdy_distance=750)
+    speed_x = renderer.camera_x + renderer.camera_w / 2
+    speed_half_width = renderer.font_current_speed.getlength("100") / 2
+    for left, right in ((True, True), (False, True), (True, False), (False, False)):
+      hud.update(left_blindspot=left, right_blindspot=right, v_ego=100 / 3.6)
+      scene.update(state)
+      icons.reset_mock()
+      scene.render_layers()
+      drawn = {call.args[1]: call.args[2:5] for call in icons.call_args_list}
+      for side, active in (("left", left), ("right", right)):
+        name = f"blind_spot_{side}"
+        assert (name in drawn) == active
+        if active:
+          x, y, (width, _) = drawn[name]
+          assert y == renderer.row_centers[0]
+          if side == "left":
+            assert renderer.camera_x + renderer.panel_w <= x - width / 2 < x + width / 2 < speed_x - speed_half_width
+          else:
+            assert speed_x + speed_half_width < x - width / 2 < x + width / 2 <= renderer.right_aux_x
+  finally:
+    scene.close()
+
+
+def test_navigation_blends_with_live_camera_in_software_and_layered_output(scene):
+  state = snapshot()
+  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_turn_type=117, navdy_distance=750)
+  scene.update(state)
+  renderer = scene.renderer
+  samples = [(renderer.camera_x + renderer.panel_w - 4, int(y)) for y in renderer.row_centers]
+  previous = None
+  for level in (40, 220):
+    scene.set_video(np.full((720, 1280, 3), level, np.uint8))
+    layered = scene.render_layers().to_image()
+    software = scene.render()
+    pixels = [layered.getpixel(p) for p in samples]
+    assert pixels == [software.getpixel(p) for p in samples]
+    if previous is not None:
+      assert all(0 < light[0] - dark[0] < 180 for light, dark in zip(pixels, previous, strict=True))
+    previous = pixels
 
 
 def test_source_model_staleness_hides_path_while_hud_keeps_updating(scene):

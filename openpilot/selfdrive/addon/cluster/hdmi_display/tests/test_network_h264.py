@@ -501,8 +501,9 @@ async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures
     if len(packets) == 7:
       raise ValueError("injected transport write failure")
 
-  async def drain(_writer, *, on_backpressure=None):
+  async def drain(_writer, **_kwargs):
     clock[0] += 1.0
+    return 0.0
 
   monkeypatch.setattr(network, "drain_state", drain)
   with pytest.raises(ValueError, match="injected transport write failure"):
@@ -536,9 +537,10 @@ async def test_valid_scene_hot_path_keeps_one_pack_and_does_not_enter_fallback(m
 @asyncio_test
 async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_are_logged(monkeypatch, track_at, track_age):
   messages = []
+  server = network.H264NetworkServer(config(), models())
   monkeypatch.setattr(network, "flog", messages.append)
   monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
+  monkeypatch.setattr(server, "_read_feedback", AsyncMock(side_effect=[
     (wire.KIND.feedback, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
     (wire.KIND.feedback, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
                         "video_age_ms": 352, "decode_age_ms": 351.5, "latest_rtp_age_ms": 11.5, "video_track_age_ms": 1234}),
@@ -546,7 +548,6 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
     (wire.KIND.feedback, 3, {"keyframe_request": True}), EOFError(),
   ]))
   track = SimpleNamespace(request_recovery=Mock(), last_video_at=track_at)
-  server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, track)
   assert track.request_recovery.call_count == 2
@@ -638,7 +639,7 @@ async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
   track = SimpleNamespace(last_video_at=None, request_recovery=Mock())
   messages = iter(reports)
 
-  async def read(_reader):
+  async def read(_reader, budget_s=None):
     nonlocal now
     payload = next(messages, None)
     if payload is None:
@@ -777,8 +778,9 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
     if len(writes) == 3:
       raise ConnectionError("end test stream")
 
-  async def drain(_writer, *, on_backpressure=None):
+  async def drain(_writer, **_kwargs):
     clock[0] += 10.0
+    return 0.0
 
   monkeypatch.setattr(network, "drain_state", drain)
   server = network.H264NetworkServer(config(), models())
@@ -959,7 +961,7 @@ async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, 
       await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
       assert (await real_read(reader))[0] == wire.KIND.answer
       assert (await real_read(reader))[0] == wire.KIND.state
-      assert budgets == [0.2, 8.0]  # Only initial preparation gets extra time.
+      assert budgets == [0.2, None]  # The live feedback watchdog owns its read deadline.
       create_stream.assert_called_once()
     else:
       kind, _, payload = await real_read(reader)
@@ -1002,7 +1004,7 @@ async def test_negotiated_scene_preparation_is_one_bounded_extension_before_medi
       await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
       assert (await real_read(reader))[0] == wire.KIND.answer
       assert (await real_read(reader))[0] == wire.KIND.state
-      assert budgets[-1] == 8.0  # Live watchdog has no preparation extension.
+      assert budgets[-1] is None and network.SESSION.feedback_timeout_s == 8.0
       make_stream.assert_called_once()
     else:
       if action == "repeat":
@@ -1024,6 +1026,7 @@ async def test_negotiated_scene_preparation_is_one_bounded_extension_before_medi
 @asyncio_test
 async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_models(monkeypatch):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
+  monkeypatch.setattr(network.BITRATE, "tcp_pressure_s", 0.30)
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   stream, track = factory()
@@ -1069,6 +1072,9 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
     assert sum("[CLUSTER_H264_CONNECTED]" in line for line in messages) == 1
     assert any("STATE_BACKPRESSURE" in line for line in messages)
     assert any("STATE_RECOVERED" in line for line in messages)
+    assert any("reason=recovered_slow_state_write" in line for line in messages)
+    assert server._state_hz(time.monotonic()) == 10
+    assert server._state_hz(server.state_congestion_until) == 20
     assert not stream.stopped
   finally:
     writer.close()
@@ -1101,6 +1107,73 @@ async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(mo
     with pytest.raises(TimeoutError, match=r"Scene TCP write stalled for 0\.05 seconds"):
       await asyncio.wait_for(task, 0.5)
   assert finished.is_set()
+
+
+@pytest.mark.parametrize("reports,drains,finish", [
+  (True, True, True), (True, True, False), (True, False, False), (False, True, False),
+])
+@asyncio_test
+async def test_delayed_feedback_preserves_framing_only_while_media_and_scene_progress(monkeypatch, reports, drains, finish):
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=time.perf_counter))
+  server = network.H264NetworkServer(config(), models())
+  reader = asyncio.StreamReader()
+  frame = wire.pack_control(wire.KIND.feedback, {"state_stale": False}, 19)
+  partial = wire.CONTROL.header.size + 1
+  reader.feed_data(frame[:partial])
+  monkeypatch.setattr(network.SESSION, "feedback_timeout_s", 0.03)
+  monkeypatch.setattr(network.SESSION, "feedback_grace_s", 0.03)
+  messages = []
+
+  def log(message):
+    messages.append(message)
+    if finish:
+      reader.feed_data(frame[partial:])
+
+  monkeypatch.setattr(network, "flog", log)
+  read = asyncio.create_task(server._read_feedback(reader))
+  await asyncio.sleep(0)
+  now = time.perf_counter()
+  server.bitrate.report_samples = 2
+  server.bitrate.report_at = now if reports else now - 12
+  server.last_state_drained_at = now if drains else now - 12
+  if finish:
+    assert await read == (wire.KIND.feedback, 19, {"state_stale": False})
+  else:
+    budget = "0.06" if reports and drains else "0.03"
+    with pytest.raises(TimeoutError, match=f"Pi TCP feedback stalled for {budget} seconds"):
+      await read
+  assert len(messages) == int(reports and drains)
+
+
+@pytest.mark.parametrize("finish", [True, False])
+@asyncio_test
+async def test_state_write_continues_same_packet_once_after_a_new_pi_display_report(monkeypatch, finish):
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=time.perf_counter))
+  server = network.H264NetworkServer(config(), models())
+  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.001)
+  monkeypatch.setattr(network.STATE, "drain_timeout_s", 0.03)
+  monkeypatch.setattr(network.STATE, "drain_grace_s", 0.03)
+  released = asyncio.Event()
+  writer = SimpleNamespace(drain=AsyncMock(side_effect=released.wait), transport=SimpleNamespace(get_write_buffer_size=lambda: 1200))
+  messages = []
+
+  def log(message):
+    messages.append(message)
+    if "STATE_BACKPRESSURE" in message:
+      server.last_display_report_at = time.perf_counter()
+    if "CONTROL_GRACE" in message and finish:
+      released.set()
+
+  monkeypatch.setattr(network, "flog", log)
+  write = network.drain_state(writer, peer_progress=server._state_peer_progress)
+  if finish:
+    await write
+    assert "STATE_RECOVERED" in messages[-1]
+  else:
+    with pytest.raises(TimeoutError, match=r"Scene TCP write stalled for 0\.06 seconds"):
+      await write
+  writer.drain.assert_awaited_once()
+  assert sum("CONTROL_GRACE" in line for line in messages) == 1
 
 
 @pytest.mark.parametrize("pressure", ["tcp_only", "video_send", "receiver", "expired_receiver"])
