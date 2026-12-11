@@ -1,5 +1,14 @@
 """Cluster TBT image paths relative to selfdrive/assets and the received codes that use each image."""
 
+# Some Naver turn codes overlap with legacy codes for different road layouts.
+NAVER_DISPLAY_CODES = {
+  12: 1002,  # Left turn, including variants sent with the same left-turn code.
+  13: 1003,  # Right turn.
+  123: 1074,  # Right side road beside an underpass.
+  124: 1072,  # Right side road beside an overpass.
+  201: 1088,  # Destination.
+}
+
 TBT_CODES_BY_IMAGE = {
   # Turn, fork, ramp and rotary groups from the legacy guidance protocol.
   "navigation/direction_turn_straight.png": (11,),
@@ -105,3 +114,13 @@ TBT_CODES_BY_IMAGE = {
 }
 
 TBT_IMAGE_BY_CODE = {code: path for path, codes in TBT_CODES_BY_IMAGE.items() for code in codes}
+
+
+def cluster_guidance(navi_type: int, turn: int, distance: int, next_turn: int, next_distance: int) -> tuple[int, int, int]:
+  if navi_type != 1:
+    return turn, next_turn, next_distance
+  current_icon = NAVER_DISPLAY_CODES.get(turn, turn)
+  # Both Naver guide points report distance from the vehicle.
+  if next_turn <= 0 or distance < 0 or next_distance < distance:
+    return current_icon, 0, -1
+  return current_icon, NAVER_DISPLAY_CODES.get(next_turn, next_turn), next_distance - distance

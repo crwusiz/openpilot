@@ -53,6 +53,7 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   nextDistance @8 :Int32 = -1;
   destinationDistance @9 :Int32 = -1;
   arrivalTime @10 :Int64;  # Unix seconds, zero when the navigation app has no estimate.
+  naviType @11 :Int32 = -1;  # Source of the guidance, -1 if absent.
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

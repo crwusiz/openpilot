@@ -19,7 +19,7 @@ def test_ignored_bluetooth_images_are_drained_in_chunks_before_guidance(monkeypa
       return super().read(min(size, 3))
 
   next_frame = (COMMAND.guidance, b"guide")
-  image = encode_frame(COMMAND.tbt_image, bytes(100))
+  image = encode_frame(0x0B, bytes(100))
   stream = ShortReads(image + encode_frame(COMMAND.heartbeat, b"") + encode_frame(*next_frame))
   assert read_frame(stream, commands=bridge.RELAY.forwarded, on_discard=lambda *args: discarded.append(args)) == next_frame
   assert discarded == [(COMMAND.tbt_image, 100), (COMMAND.heartbeat, 0)]
@@ -57,9 +57,9 @@ def test_bridge_reports_windowed_cpu_and_image_bytes_even_with_only_ignored_traf
   monkeypatch.setattr(bridge, "process_time", lambda: next(cpu))
   session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
   with caplog.at_level("INFO", logger=bridge.LOG.name):
-    session.record_discard(COMMAND.tbt_image, 100)
-    session.record_discard(0xFE, 40)
-    session.record_discard(COMMAND.tbt_image, 25)
+    session.record_discard(0x0B, 100)
+    session.record_discard(0x16, 40)
+    session.record_discard(0x0B, 25)
     session.report_traffic(32., final=True)
   assert [msg for msg in caplog.messages if "[NAVDY BRIDGE PERF]" in msg] == [
     "[NAVDY BRIDGE PERF] window_s=30.00 relay_rx_bytes=0 ignored_rx_bytes=140 image_rx_bytes=100 coalesced=0 queue_peak=0 cpu_pct=1.00",

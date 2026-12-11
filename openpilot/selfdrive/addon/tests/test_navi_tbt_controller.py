@@ -8,6 +8,7 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND, WIRE, decode_guidance, decode_route, encode_frame, read_frame
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navi_tbt_bridge import NavdySession
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance
 from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtController
 
 
@@ -71,7 +72,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   receiver.receive(COMMAND.guidance, guidance_payload(), 2)
   assert receiver.status(3) == {
     "connected": False, "active": True, "guidanceValid": True, "turnType": 13, "distance": 3, "routePoints": 2, "guidanceAge": 1.0,
-    "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
+    "naviType": -1, "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
   assert not stale["guidanceValid"]
@@ -103,6 +104,31 @@ def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
   assert status["guidanceValid"] and status["distance"] == 750
   assert (status["nextTurnType"], status["nextDistance"], status["arrivalTime"], status["destinationDistance"]) == (0, -1, 0, 96000)
   assert receiver.status(4 + STATUS.guidance_timeout_s)["destinationDistance"] == -1
+
+
+@pytest.mark.parametrize(("source", "current", "following", "expected"), [
+  (1, (118, 644), (123, 3893), (118, 1074, 3249)),
+  (1, (123, 719), (13, 859), (1074, 1003, 140)),
+  (1, (12, 1821), (13, 2352), (1002, 1003, 531)),
+  (1, (12, 132), (201, 159), (1002, 1088, 27)),
+  (1, (1064, 0), (124, 0), (1064, 1072, 0)),
+  (1, (117, 500), (201, 499), (117, 0, -1)),
+  (1, (117, 500), (0, -1), (117, 0, -1)),
+  (0, (123, 719), (13, 859), (123, 13, 859)),
+  (None, (123, 719), (201, 227), (123, 201, 227)),
+])
+def test_source_specific_display_preserves_wire_codes_and_distances(source, current, following, expected):
+  receiver = NaviTbtController()
+  data = json.loads(guidance_payload(turn_type=current[0], distance=current[1], remaining=5000))
+  data["rgData"]["stGuidePointNext"] = {"nTBTTurnType": following[0], "nTBTDist": following[1]}
+  if source is not None:
+    data["rgData"]["naviType"] = source
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 1)
+  status = receiver.status(1)
+  assert (status["turnType"], status["distance"], status["nextTurnType"], status["nextDistance"]) == (*current, *following)
+  assert status["naviType"] == (-1 if source is None else source)
+  assert cluster_guidance(status["naviType"], *current, *following) == expected
 
 
 def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):

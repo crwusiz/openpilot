@@ -70,9 +70,9 @@ class NaviTbtController:
         previous = self.guidance
         if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
             or guidance.next_turn_type != previous.next_turn_type or now - self.guidance_log_at >= DEBUG.interval_s):
-          log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s",
+          log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s navi_type=%s",
                    guidance.turn_type, guidance.distance, guidance.next_turn_type, guidance.next_distance,
-                   guidance.destination_distance, guidance.remaining_seconds)
+                   guidance.destination_distance, guidance.remaining_seconds, guidance.navi_type)
           self.guidance_log_at = now
         self.guidance = guidance
         self.guidance_at = now
@@ -95,6 +95,7 @@ class NaviTbtController:
       "connected": self.connected,
       "active": self.active,
       "guidanceValid": guidance is not None,
+      "naviType": guidance.navi_type if guidance is not None and guidance.navi_type is not None else -1,
       "turnType": guidance.turn_type if guidance is not None else STATUS.unknown_turn_type,
       "distance": guidance.distance if guidance is not None else STATUS.unknown_distance_m,
       "nextTurnType": guidance.next_turn_type if guidance is not None else STATUS.unknown_turn_type,

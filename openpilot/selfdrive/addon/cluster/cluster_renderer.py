@@ -1451,9 +1451,8 @@ class ClusterRenderer:
     else:
       section = data.get("stock_section_active", False)
       limit = data.get("stock_limit_speed", 0)
-    zone = data.get("school_zone", False)
     icon, caption = hud_render_support.sdi_sign(
-      speed_bump=data.get("speed_bump", False), school_zone=zone and not external, protected_zone=zone and external,
+      speed_bump=data.get("speed_bump", False), school_zone=data.get("school_zone", False),
       speed_camera=data.get("speed_camera", False), cam_type=data.get("cam_type") if external else None,
       section_active=section, limit_speed=limit,
     )

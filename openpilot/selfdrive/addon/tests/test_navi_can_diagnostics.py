@@ -47,3 +47,32 @@ def test_navi_can_diagnostics_reports_a_missing_source_once():
 
   diagnostics.observe([frame], 3 * REPORT_INTERVAL_NS)
   assert diagnostics.report(4 * REPORT_INTERVAL_NS)['rx0:4b4']['count'] == 1
+
+
+def test_ccnc_display_report_retains_transient_faults_and_counter_history_by_source():
+  diagnostics = NaviCanDiagnostics()
+
+  def frame(counter, hdp, fault=0, bus=2):
+    raw = (counter << 16) | (hdp << 188) | (fault << 243)
+    return CanData(0x162, raw.to_bytes(32, 'little'), bus)
+
+  diagnostics.observe([frame(255, 0), frame(0, 0, 2), frame(1, 0)], 0)
+  diagnostics.observe([frame(255, 1, bus=0), frame(255, 1, bus=0), frame(1, 0, bus=0)], 0, outgoing=True)
+  report = diagnostics.report(REPORT_INTERVAL_NS)
+  rx = report['rx2:162']
+  assert (rx['counter_repeats'], rx['counter_jumps'], rx['hdp_changes'], rx['faults']) == (0, 0, 0, {'HDP': [2]})
+  tx = report['tx0:162']
+  assert (tx['counter_repeats'], tx['counter_jumps'], tx['hdp_changes'], tx['hdp']) == (1, 1, 1, 0)
+  diagnostics.observe([frame(1, 1)], REPORT_INTERVAL_NS + 1)
+  rx = diagnostics.report(REPORT_INTERVAL_NS * 2)['rx2:162']
+  assert (rx['counter_repeats'], rx['hdp_changes'], rx['faults']) == (1, 1, {})
+
+
+def test_ccnc_records_companion_icons_and_transient_steering_warning():
+  diagnostics = NaviCanDiagnostics()
+  stock = (254 << 16) | (5 << 212) | (2 << 224) | (2 << 134) | (26 << 139) | (3 << 164)
+  next_frame = (255 << 16) | (2 << 212) | (2 << 224)
+  diagnostics.observe([CanData(0x161, raw.to_bytes(32, 'little'), 2) for raw in (stock, next_frame)], 0)
+  rx = diagnostics.report(REPORT_INTERVAL_NS)['rx2:161']
+  assert (rx['hda_icon'], rx['lfa_icon'], rx['icon_changes']) == (2, 2, 1)
+  assert rx['hands_warnings'] == [{'alert2': 2, 'alert3': 26, 'sound2': 3}]

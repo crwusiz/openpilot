@@ -19,6 +19,7 @@ from openpilot.selfdrive.addon.cluster.cluster_health_guard import GUARD, parse_
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import parse_modeld_failure
 from openpilot.selfdrive.addon.cluster.cluster_park_weather import ParkWeather, weather_position
 from openpilot.selfdrive.addon.cluster.cluster_render_support import CALIBRATION
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance
 from openpilot.selfdrive.addon.navi_helpers import ROAD_EVENT, camera_limit_active, camera_limit_distance
 from openpilot.selfdrive.hud_render_support import is_cruise_speed_set, select_vehicle_speed
 
@@ -774,15 +775,17 @@ class ClusterModels:
     }
     if self.sm.logMonoTime['naviTbt']:
       navi_tbt = self.sm['naviTbt']
+      turn, next_turn, next_distance = cluster_guidance(navi_tbt.naviType, navi_tbt.turnType, navi_tbt.distance,
+                                                       navi_tbt.nextTurnType, navi_tbt.nextDistance)
       hud.update(
         navdy_connected=self.sm.alive['naviTbt'] and self.sm.valid['naviTbt'] and navi_tbt.connected,
         navdy_active=navi_tbt.active,
         navdy_guidance_valid=navi_tbt.guidanceValid,
         navdy_guidance_seen=navi_tbt.guidanceAge >= 0,
-        navdy_turn_type=navi_tbt.turnType,
+        navdy_turn_type=turn,
         navdy_distance=navi_tbt.distance,
-        navdy_next_turn_type=navi_tbt.nextTurnType,
-        navdy_next_distance=navi_tbt.nextDistance,
+        navdy_next_turn_type=next_turn,
+        navdy_next_distance=next_distance,
         navdy_destination_distance=navi_tbt.destinationDistance,
         navdy_arrival_time=navi_tbt.arrivalTime,
         navdy_route_points=navi_tbt.routePoints,

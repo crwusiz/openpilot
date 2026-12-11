@@ -85,8 +85,8 @@ _services: dict[str, tuple] = {
   "qNarrowRoadEncodeData": (False, 20., None, QueueSize.BIG),
 
   # add
-  "naviData": (False, 10.),
-  "naviTbt": (False, 2.),
+  "naviData": (True, 10., 10),
+  "naviTbt": (True, 2., 2),
 
   # debug
   "uiDebug": (True, 0., 1),

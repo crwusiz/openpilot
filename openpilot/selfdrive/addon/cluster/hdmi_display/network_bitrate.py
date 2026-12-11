@@ -10,6 +10,8 @@ from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 BITRATE = SimpleNamespace(
   param="LivestreamEncoderBitrate",
   minimum_bps=1_500_000,
+  stalled_minimum_bps=1_000_000,
+  floor_stall_window_s=15.0,
   default_bps=5_000_000,
   max_bps=100_000_000,
   sample_interval_s=0.5,
@@ -75,6 +77,7 @@ class ClusterBitrateController:
     self.decoder_error_total = 0
     self.decoder_error_times = deque(maxlen=2)
     self.decode_stall_times = deque(maxlen=2)
+    self.floor_stall_at = None
     self.last_packets_lost = self.loss_increased_at = None
     self.probe_at = None
     self.loss_samples = 0
@@ -100,6 +103,7 @@ class ClusterBitrateController:
 
   def clear_decode_stalls(self):
     self.decode_stall_times.clear()
+    self.floor_stall_at = None
 
   def _clear_decoder_evidence(self):
     # Keep the peer counter high-water mark. A delayed duplicate from the
@@ -233,9 +237,20 @@ class ClusterBitrateController:
                 else "decode_stall_rtcp_loss" if stalled_with_loss else None)
       if reason is not None:
         self.healthy_since = None
+        floor = min(BITRATE.minimum_bps, self.ceiling)
+        if (not degraded and self.ceiling >= BITRATE.minimum_bps and self.current <= floor
+            and (receiver_tcp_pressure or stalled_with_loss)):
+          # The Pi still loses pictures at the usual floor. One short stall
+          # or repeated polls of the same feedback do not justify a cut.
+          observation = now if receiver_tcp_pressure else self.decode_stall_times[-1]
+          if self.floor_stall_at is None or observation - self.floor_stall_at > BITRATE.floor_stall_window_s:
+            self.floor_stall_at = observation
+          elif observation - self.floor_stall_at >= BITRATE.down_interval_s:
+            floor = BITRATE.stalled_minimum_bps
+            reason = "repeated_receiver_stall_at_floor"
         self.recovery_blocked = reason
         if self.last_change is None or now - self.last_change >= BITRATE.down_interval_s:
-          target = max(min(BITRATE.minimum_bps, self.ceiling), self.current * 3 // 4)
+          target = max(floor, self.current * 3 // 4)
           if target < self.current:
             self._publish(target, now, reason)
         return stalled_with_loss

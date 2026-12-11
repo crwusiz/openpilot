@@ -5,10 +5,64 @@ from opendbc.car.can_definitions import CanData
 
 # Hyundai navigation status, ADASIS route data, and adjacent observed frames.
 NAVI_CAN_ADDRESSES = frozenset({
-  0x093, 0x094, 0x098, 0x099, 0x09A, 0x1FA, 0x364, 0x380,
+  0x093, 0x094, 0x098, 0x099, 0x09A, 0x161, 0x162, 0x1FA, 0x364, 0x380,
   0x4A3, 0x4AD, 0x4B0, 0x4B4, 0x4B8, 0x4B9, 0x4BA, 0x4BE, 0x4BF, 0x4C1, 0x4DE,
 })
 REPORT_INTERVAL_NS = 5_000_000_000
+CCNC_FAULT_NAMES = ('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS')
+
+
+@dataclass
+class DisplayFrameStats:
+  counter: int | None = None
+  hdp: int | None = None
+  icons: tuple[int, int] | None = None
+  repeats: int = 0
+  jumps: int = 0
+  hdp_changes: int = 0
+  icon_changes: int = 0
+  faults: dict[str, set[int]] = field(default_factory=dict)
+  hands_warnings: set[tuple[int, int, int]] = field(default_factory=set)
+
+  def observe(self, address: int, data: bytes):
+    counter = data[2]
+    if self.counter is not None:
+      delta = (counter - self.counter) % 256
+      self.repeats += delta == 0
+      self.jumps += delta > 1
+    self.counter = counter
+    if address == 0x161:
+      icons = ((data[26] >> 4) & 7, data[28] & 7)
+      self.icon_changes += self.icons is not None and icons != self.icons
+      self.icons = icons
+      alert2 = ((data[16] >> 6) | (data[17] << 2)) & 31
+      alert3 = data[17] >> 3
+      if alert2 in (1, 2) or alert3 == 26:
+        self.hands_warnings.add((alert2, alert3, data[20] >> 4))
+      return
+
+    hdp = (data[23] >> 4) & 1
+    self.hdp_changes += self.hdp is not None and hdp != self.hdp
+    self.hdp = hdp
+    # Thirteen adjacent three-bit fault fields start at bit 213.
+    faults = (int.from_bytes(data[26:], 'little') >> 5) & ((1 << (3 * len(CCNC_FAULT_NAMES))) - 1)
+    if faults:
+      for idx, name in enumerate(CCNC_FAULT_NAMES):
+        value = (faults >> (3 * idx)) & 7
+        if value:
+          self.faults.setdefault(name, set()).add(value)
+
+  def report(self):
+    summary = {'counter': self.counter, 'counter_repeats': self.repeats, 'counter_jumps': self.jumps}
+    if self.icons is not None:
+      summary.update(hda_icon=self.icons[0], lfa_icon=self.icons[1], icon_changes=self.icon_changes,
+                     hands_warnings=[{'alert2': a, 'alert3': b, 'sound2': s} for a, b, s in sorted(self.hands_warnings)])
+    else:
+      summary.update(hdp=self.hdp, hdp_changes=self.hdp_changes, faults={k: sorted(v) for k, v in self.faults.items()})
+    self.repeats = self.jumps = self.hdp_changes = self.icon_changes = 0
+    self.faults.clear()
+    self.hands_warnings.clear()
+    return summary
 
 
 @dataclass
@@ -20,6 +74,7 @@ class FrameStats:
   max_gap_ns: int = 0
   route_states: set[int] = field(default_factory=set)
   profiles: set[tuple[int, int]] = field(default_factory=set)
+  display: DisplayFrameStats | None = None
 
 
 class NaviCanDiagnostics:
@@ -30,6 +85,8 @@ class NaviCanDiagnostics:
   def observe(self, frames: list[CanData], now_ns: int, *, outgoing: bool = False):
     for address, data, src in frames:
       if address not in NAVI_CAN_ADDRESSES:
+        continue
+      if address in (0x161, 0x162) and len(data) != 32:
         continue
       if outgoing:
         source, bus = 'tx', src
@@ -50,7 +107,11 @@ class NaviCanDiagnostics:
       stats.last_ns = now_ns
       stats.last_data = data
 
-      if address == 0x4B9 and len(data) == 8:
+      if address in (0x161, 0x162):
+        if stats.display is None:
+          stats.display = DisplayFrameStats()
+        stats.display.observe(address, data)
+      elif address == 0x4B9 and len(data) == 8:
         stats.route_states.add(data[2] >> 6)
       elif address in (0x4BA, 0x4B0, 0x094, 0x098):
         start = 8 if address in (0x094, 0x098) else 0
@@ -81,6 +142,8 @@ class NaviCanDiagnostics:
         frame['route_states'] = sorted(stats.route_states)
       if stats.profiles:
         frame['path_profile'] = sorted(stats.profiles)
+      if stats.display is not None and stats.count:
+        frame.update(stats.display.report())
       summary[key] = frame
 
       if stats.count:

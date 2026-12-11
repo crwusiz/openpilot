@@ -125,20 +125,23 @@ _SIGNAL_LIMIT = "nav_sdi/speed_signal_camera_day_252.png"
 
 @pytest.mark.parametrize("hud, top_icon, top_text, middle_icon, caption", [
   ({"cam_type": 0}, _SIGNAL_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "신호·과속"),
-  ({"cam_type": 1}, _CAMERA_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "과속"),
+  ({"cam_type": 1, "cam_limit_speed_left_dist": 377}, _SIGNAL_LIMIT, ["60", "377 m"], _CAMERA_BADGE, "신호·과속"),
   ({"cam_type": 7}, _CAMERA_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "이동식"),
   ({"cam_type": 8, "cam_limit_speed": 110}, _CAMERA_LIMIT, ["110", "280 m"], _CAMERA_BADGE, "박스형"),
-  ({"cam_type": 76, "cam_limit_speed_left_dist": -10}, _SIGNAL_LIMIT, ["60"], _CAMERA_BADGE, "후면"),
+  ({"cam_type": 75}, _CAMERA_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "후면"),
+  ({"cam_type": 76, "cam_limit_speed_left_dist": -10}, _SIGNAL_LIMIT, ["60"], _CAMERA_BADGE, "후면 신호·과속"),
   ({"cam_type": 0, "section_limit_speed": 80, "section_left_dist": 1500}, _CAMERA_LIMIT, ["80", "1.5 km"], _CAMERA_BADGE, "구간"),
   ({"nda_state": 0, "stock_section_active": True, "stock_limit_speed": 80}, _CAMERA_LIMIT, ["80"], _CAMERA_BADGE, "구간"),
   ({"cam_type": 87, "cam_limit_active": False, "cam_limit_speed": 0}, None, ["50"], _CAMERA_BADGE, "구간"),
   ({"cam_type": 999}, None, ["60", "280 m"], _CAMERA_BADGE, "단속"),
   ({"nda_state": 0, "cam_type": 0, "stock_limit_speed": 90}, None, ["90"], _CAMERA_BADGE, "과속"),
   ({"cam_type": 0, "cam_limit_active": False, "speed_camera": False}, None, ["50"], None, None),
-  ({"cam_type": 20, "school_zone": True}, None, ["60", "280 m"], None, "보호구역"),
+  ({"cam_type": 20, "school_zone": True, "cam_limit_speed": 30, "cam_limit_speed_left_dist": 1},
+   None, ["30", "1 m"], "nav_sdi/school_zone_day_252.png", "어린이보호"),
   ({"cam_type": 21, "cam_limit_active": False}, None, ["50"], None, None),
-  ({"nda_state": 0, "stock_road_limit_speed": 30, "school_zone": True}, None, ["30"], "nav_sdi/school_zone_day_252.png", None),
-  ({"speed_bump": True, "school_zone": True}, None, ["60", "280 m"], "nav_sdi/speed_bump_96.png", None),
+  ({"nda_state": 0, "stock_road_limit_speed": 30, "school_zone": True}, None, ["30"], "nav_sdi/school_zone_day_252.png", "어린이보호"),
+  ({"cam_type": 22, "speed_bump": True, "school_zone": True}, None, ["60", "280 m"], "nav_sdi/speed_bump_96.png", "과속방지턱"),
+  ({"nda_state": 0, "stock_road_limit_speed": 30, "speed_bump": True}, None, ["30"], "nav_sdi/speed_bump_96.png", "과속방지턱"),
 ])
 def test_cluster_sdi_speed_distance_and_category_rows(scene, monkeypatch, hud, top_icon, top_text, middle_icon, caption):
   renderer = scene.renderer

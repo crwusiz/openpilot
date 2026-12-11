@@ -99,6 +99,20 @@ async def test_hud_readiness_requires_a_presented_fresh_scene(monkeypatch, displ
   assert display_readiness.call_args_list == [call("network", ready) for ready in (False, True, False, True, False)]
 
 
+@pytest.mark.parametrize("changes,progress", [({}, True), ({"display_fps": 0}, False),
+                                               ({"state_stale": None}, False), ({"screen_off": True}, False)])
+@asyncio_test
+async def test_live_display_with_stale_metadata_can_finish_current_write_without_marking_hud_ready(monkeypatch, display_readiness, changes, progress):
+  payload = {"display_fps": 12.97, "state_stale": True, "state_age_ms": 506.64, **changes}
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
+  server = network.H264NetworkServer(config(), models())
+  started = time.monotonic() - 0.1
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace())
+  assert server._state_peer_progress(started) is progress
+  display_readiness.assert_called_once_with("network", False)
+
+
 @pytest.mark.parametrize("failed", [False, True])
 @asyncio_test
 async def test_shutdown_checkpoints_identify_native_stop_without_reordering_cleanup(monkeypatch, shutdown_records, failed):

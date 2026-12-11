@@ -47,6 +47,49 @@ def test_five_second_tcp_stall_reduces_hardware_budget_before_reconnect_deadline
   assert not controller.disabled
 
 
+def test_repeated_confirmed_stalls_at_floor_release_bandwidth_then_recover():
+  params = Params(budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  # Intervals between Pi stall + state pressure reports during the 15:54 clip.
+  for second in (0, 0.5, 9, 18, 30):
+    controller.sample(second, None, 1600, drain_age_s=0.5, receiver_stalled=True)
+  assert params.writes == [1_125_000, 1_000_000]
+  assert "reason=repeated_receiver_stall_at_floor" in budget.flog.call_args.args[0]
+  for second in range(31, 53):
+    controller.sample(second, report(second * 400), 0)
+  assert params.writes[-1] == budget.BITRATE.minimum_bps
+  controller.close()
+  assert params.value == budget.BITRATE.minimum_bps
+
+
+@pytest.mark.parametrize("interruption", ["timeout", "reconnect", "degraded", "lower_user_cap"])
+def test_isolated_or_ineligible_stalls_cannot_cross_the_normal_floor(interruption):
+  params = Params(1_200_000 if interruption == "lower_user_cap" else budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, None, 1600, drain_age_s=0.5, receiver_stalled=True)
+  if interruption == "reconnect":
+    controller.reset_connection()
+  elif interruption == "degraded":
+    controller.sample(1, None, 0, degraded=True)
+  second = 16 if interruption == "timeout" else 3
+  controller.sample(second, None, 1600, drain_age_s=0.5, receiver_stalled=True)
+  assert params.writes == []
+
+
+def test_replayed_stall_and_loss_pair_only_counts_once_at_floor():
+  params = Params(budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(100, lost=1), 0)
+  controller.note_decode_stall(0.5)
+  controller.note_decode_stall(1)
+  controller.sample(1, report(200, lost=2), 0)
+  controller.sample(3, report(300, lost=3), 0)
+  assert params.writes == []
+  controller.note_decode_stall(4)
+  controller.sample(4, report(400, lost=4), 0)
+  assert params.writes == [1_125_000]
+
+
 def test_short_tcp_pauses_do_not_reduce_quality_or_require_receiver_feedback():
   params = Params()
   controller = budget.ClusterBitrateController(params)

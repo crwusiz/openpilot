@@ -658,9 +658,12 @@ class H264NetworkServer:
       # Recovery requests can arrive between regular display reports.
       if "display_fps" in payload or self.screen_off:
         display_fps = payload.get("display_fps")
-        connected = (not self.screen_off and payload.get("state_stale") is False
-                     and type(display_fps) in (int, float) and 0 < display_fps <= 1e9)
-        self.last_display_report_at = time.monotonic() if connected else None
+        displaying = (not self.screen_off and type(payload.get("state_stale")) is bool
+                      and type(display_fps) in (int, float) and 0 < display_fps <= 1e9)
+        # During a slow scene write the Pi can still report live display
+        # frames, even though it has already expired its previous HUD state.
+        self.last_display_report_at = time.monotonic() if displaying else None
+        connected = displaying and not payload["state_stale"]
         publish_cluster_connection("network", connected)
       recovery_requested = payload.get("keyframe_request") is True
       recovery_reason = payload.get("recovery_reason")

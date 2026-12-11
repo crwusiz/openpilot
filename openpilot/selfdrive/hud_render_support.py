@@ -14,7 +14,14 @@ SDI_ICON_PATHS = {
   "school_zone": "nav_sdi/school_zone_day_252.png",
   "speed_bump": "nav_sdi/speed_bump_96.png",
 }
-_POINT_CAMERA_LABELS = {0: "신호·과속", 1: "과속", 7: "이동식", 8: "박스형", 75: "후면", 76: "후면"}
+_POINT_CAMERA_SIGNS = {
+  0: ("speed_signal_camera", "신호·과속"),
+  1: ("speed_signal_camera", "신호·과속"),  # Fixed cameras can include signal enforcement.
+  7: ("speed_camera_limit", "이동식"),
+  8: ("speed_camera_limit", "박스형"),
+  75: ("speed_camera_limit", "후면"),
+  76: ("speed_signal_camera", "후면 신호·과속"),
+}
 
 LONG_INDICATOR_ASSET_DIR = "icons_mici/longitudinal"
 LONG_INDICATOR_HIGHLIGHT_TIME = 2.5  # seconds
@@ -31,16 +38,13 @@ LONG_INDICATOR_ICONS = (("car", (35, 27), -20), ("car_green", (50, 42), -20)) + 
 )
 
 
-def sdi_sign(*, speed_bump: bool, school_zone: bool, protected_zone: bool, speed_camera: bool,
+def sdi_sign(*, speed_bump: bool, school_zone: bool, speed_camera: bool,
              cam_type: int | None, section_active: bool, limit_speed: float) -> tuple[str | None, str]:
   """Select the artwork and optional caption for the active road advisory."""
   if speed_bump:
-    return "speed_bump", ""
+    return "speed_bump", "과속방지턱"
   if school_zone:
-    return "school_zone", ""
-  if protected_zone:
-    # The external guidance groups school and senior zones under one code.
-    return None, "보호구역"
+    return "school_zone", "어린이보호"
   if not speed_camera:
     return None, ""
   icon = "speed_camera_limit" if limit_speed > 0 else "speed_camera"
@@ -48,10 +52,9 @@ def sdi_sign(*, speed_bump: bool, school_zone: bool, protected_zone: bool, speed
     return icon, "구간"
   if cam_type in (20, 21, 22):
     return None, ""
-  if cam_type in _POINT_CAMERA_LABELS:
-    if cam_type in (0, 76) and limit_speed > 0:
-      icon = "speed_signal_camera"
-    return icon, _POINT_CAMERA_LABELS[cam_type]
+  if cam_type in _POINT_CAMERA_SIGNS:
+    numbered_icon, caption = _POINT_CAMERA_SIGNS[cam_type]
+    return numbered_icon if limit_speed > 0 else "speed_camera", caption
   return "speed_camera", "과속" if cam_type is None else "단속"
 
 

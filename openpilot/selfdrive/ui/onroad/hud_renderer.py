@@ -600,8 +600,7 @@ class HudRenderer(Widget):
     navi_bump = self.cam_limit_active and self.cam_type == ROAD_EVENT.speed_bump
     icon, label = hud_render_support.sdi_sign(
       speed_bump=self.speed_bump_distance > 0 or navi_bump,
-      school_zone=self.school_zone_active,
-      protected_zone=self.nda_state > 0 and self.cam_type == ROAD_EVENT.school_zone_start,
+      school_zone=self.school_zone_active or (self.nda_state > 0 and self.cam_type == ROAD_EVENT.school_zone_start),
       speed_camera=section_active or self.cam_limit_active,
       cam_type=self.cam_type, section_active=section_active, limit_speed=advisory_speed,
     )

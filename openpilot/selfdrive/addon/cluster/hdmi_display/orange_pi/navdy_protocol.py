@@ -16,10 +16,10 @@ WIRE = SimpleNamespace(
 )
 
 COMMAND = SimpleNamespace(
+  tbt_image=0x0B,  # Optional external guidance image (WebP).
   active=0x0E,
   guidance=0x10,
   route=0x14,
-  tbt_image=0x16,
   progress=0x18,
   heartbeat=0xFFFF,
 )
@@ -60,7 +60,7 @@ def read_frame(stream: BinaryIO, *, commands: Collection[int] | None = None,
         raise EOFError("incomplete Navdy payload")
       return command, payload
 
-    # The phone also sends TBT bitmaps. Drain unused payloads without
+    # Drain unused payloads, including optional guidance images, without
     # allocating a full image on the Pi or losing the next frame boundary.
     remaining = size
     while remaining:
@@ -90,6 +90,7 @@ class Guidance:
   next_distance: int
   destination_distance: int
   remaining_seconds: int | None
+  navi_type: int | None
 
 
 def _navdy_int(value) -> int | None:
@@ -131,10 +132,10 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   current = _maneuver(guidance.get("stGuidePoint"))
   if status is None or status <= 0 or remaining is None or remaining <= 0 or current is None:
     return None
-  # Navdy supplies the display distance for each maneuver, including the second one.
   next_turn, next_distance = _maneuver(guidance.get("stGuidePointNext")) or (0, -1)
   seconds = _navdy_int(guidance.get("nGoPosTime"))
-  return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None)
+  return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None,
+                  _navdy_int(guidance.get("naviType")))
 
 
 def decode_active(payload: bytes) -> bool:
