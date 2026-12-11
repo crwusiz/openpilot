@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # One mapping for a full checkout and an already bundled standalone receiver.
 package_valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_sdi/[a-z][a-z0-9]*(_[a-z0-9]+)*_[1-9][0-9]*\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
 }
 package_safe_parents() {
   local directory=$1 name=$2 parent=$2

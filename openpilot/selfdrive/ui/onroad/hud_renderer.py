@@ -12,7 +12,7 @@ import math
 from openpilot.selfdrive.ui import Colors, colors_alpha
 from datetime import datetime
 from openpilot.common.params import Params
-from openpilot.selfdrive.addon.navi_helpers import camera_limit_active, camera_limit_distance
+from openpilot.selfdrive.addon.navi_helpers import ROAD_EVENT, camera_limit_active, camera_limit_distance
 from openpilot.selfdrive.ui.onroad.icon_indicator import IconIndicator, RotatableIconIndicator, IconIndicatorGroup
 
 
@@ -189,9 +189,7 @@ class HudRenderer(Widget):
     self.traffic_red_img = gui_app.texture("icons/traffic_red.png", 77, 154)
 
     # Road signs
-    self.speed_bump_img = gui_app.texture("icons/speed_bump.png", 150, 150)
-    self.school_zone_img = gui_app.texture("icons/school_zone.png", 150, 150)
-    self.speed_camera_img = gui_app.texture("icons/speed_camera.png", 150, 150)
+    self.sdi_icons = {name: gui_app.texture(path) for name, path in hud_render_support.SDI_ICON_PATHS.items()}
 
     # TPMS
     self.tpms_img = gui_app.texture("icons/tpms.png", 160, 208)
@@ -207,6 +205,10 @@ class HudRenderer(Widget):
       self.set_speed = hud_render_support.SET_SPEED_NA
       self.speed = 0.0
       self.ignore_limit_timer = 0.0
+      self.nda_state = 0
+      self.cam_limit_active = False
+      self.school_zone_active = False
+      self.speed_bump_distance = 0.0
       return
 
     car_state = sm['carState']
@@ -280,16 +282,15 @@ class HudRenderer(Widget):
 
     self.steer_torque = car_state.steeringTorque if hasattr(car_state, 'steeringTorque') else 0
 
-    self.cam_limit_active = False
-    self.cam_type = getattr(navi_data, 'camType', 0)
-    self.section_limit_speed = getattr(navi_data, 'sectionLimitSpeed', 0)
-    self.section_left_dist = getattr(navi_data, 'sectionLeftDist', 0)
-    if navi_data:
-      self.nda_state = navi_data.active if hasattr(navi_data, 'active') else 0
-      self.road_limit_speed = navi_data.roadLimitSpeed if hasattr(navi_data, 'roadLimitSpeed') else 0
-      self.cam_limit_speed = navi_data.camLimitSpeed if hasattr(navi_data, 'camLimitSpeed') else 0
+    self.nda_state = navi_data.active if sm.alive['naviData'] and ui_state.received_since_started('naviData') else 0
+    self.cam_limit_active = self.nda_state > 0 and camera_limit_active(navi_data)
+    if self.nda_state > 0:
+      self.cam_type = navi_data.camType
+      self.road_limit_speed = navi_data.roadLimitSpeed
+      self.cam_limit_speed = navi_data.camLimitSpeed
       self.cam_limit_speed_left_dist = camera_limit_distance(navi_data)
-      self.cam_limit_active = camera_limit_active(navi_data)
+      self.section_limit_speed = navi_data.sectionLimitSpeed
+      self.section_left_dist = navi_data.sectionLeftDist
 
     if longitudinal_plan:
       self.traffic_state = longitudinal_plan.trafficState if hasattr(longitudinal_plan, 'trafficState') else 0
@@ -553,6 +554,8 @@ class HudRenderer(Widget):
       rl.Vector2(0, 0), 0, rl.WHITE
     )
 
+    section_active = self.nda_state > 0 and self.section_limit_speed > 0 and self.section_left_dist > 0
+
     # Draw speed limit sign
     if limit_speed > 0:
       radius = 60
@@ -578,10 +581,10 @@ class HudRenderer(Widget):
 
       # Draw distance if available
       left_dist = 0
-      if self.cam_limit_active:
-        left_dist = self.cam_limit_speed_left_dist
-      elif self.section_limit_speed > 0 and self.section_left_dist > 0:
+      if section_active:
         left_dist = self.section_left_dist
+      elif self.cam_limit_active:
+        left_dist = self.cam_limit_speed_left_dist
 
       if left_dist > 0:
         text = hud_render_support.format_speed_limit_distance(left_dist)
@@ -590,36 +593,40 @@ class HudRenderer(Widget):
         )
 
     # Road sign
-    sign_w = 150
-    sign_h = 150
-    sign_x = traffic_x + 250
-    sign_y = traffic_center_y - sign_h / 2
-    section_active = self.nda_state > 0 and self.section_limit_speed > 0 and self.section_left_dist > 0
-
-    road_sign = None
-    if self.speed_bump_distance > 0 or (self.cam_limit_active and self.cam_type == 22):
-      road_sign = self.speed_bump_img
-    elif self.school_zone_active:
-      road_sign = self.school_zone_img
-    elif self.cam_limit_active or section_active:
-      road_sign = self.speed_camera_img
-
-    if road_sign is not None:
+    sign_size = 150
+    sign_center_x = traffic_x + 250 + sign_size / 2
+    sign_y = traffic_center_y - sign_size / 2
+    advisory_speed = limit_speed if self.cam_limit_active or section_active else 0
+    navi_bump = self.cam_limit_active and self.cam_type == ROAD_EVENT.speed_bump
+    icon, label = hud_render_support.sdi_sign(
+      speed_bump=self.speed_bump_distance > 0 or navi_bump,
+      school_zone=self.school_zone_active,
+      protected_zone=self.nda_state > 0 and self.cam_type == ROAD_EVENT.school_zone_start,
+      speed_camera=section_active or self.cam_limit_active,
+      cam_type=self.cam_type, section_active=section_active, limit_speed=advisory_speed,
+    )
+    if icon:
+      texture = self.sdi_icons[icon]
+      scale = sign_size / max(texture.width, texture.height)
+      width, height = texture.width * scale, texture.height * scale
       rl.draw_texture_pro(
-        road_sign,
-        rl.Rectangle(0, 0, sign_w, sign_h),
-        rl.Rectangle(sign_x, sign_y, sign_w, sign_h),
+        texture, rl.Rectangle(0, 0, texture.width, texture.height),
+        rl.Rectangle(sign_center_x - width / 2, traffic_center_y - height / 2, width, height),
         rl.Vector2(0, 0), 0, rl.WHITE
       )
-      if road_sign is self.speed_camera_img:
-        label = hud_render_support.speed_camera_badge_label(self.cam_type, section_active)
-        badge_color = rl.Color(*hud_render_support.SPEED_CAMERA_BADGE_RGB, 255)
-        # Draw the camera type in Korean regardless of the selected UI language.
-        self._draw_speed_sign_badge(sign_x + sign_w / 2, sign_y, sign_w, label, badge_color, gui_app.fallback_font("ko"))
+      if icon in ("speed_camera_limit", "speed_signal_camera"):
+        self._draw_text(sign_center_x, sign_y + sign_size * 0.55, str(round(advisory_speed)), FontSizes.big, rl.BLACK)
+    if label:
+      badge_color = rl.Color(*hud_render_support.SPEED_CAMERA_BADGE_RGB, 255)
+      self._draw_speed_sign_badge(sign_center_x, sign_y, sign_size, label, badge_color, gui_app.fallback_font("ko"),
+                                  centered=icon is None)
 
   @staticmethod
-  def _draw_speed_sign_badge(center_x: float, top: float, size: float, label: str, color: rl.Color, font: rl.Font) -> None:
+  def _draw_speed_sign_badge(center_x: float, top: float, size: float, label: str, color: rl.Color, font: rl.Font,
+                             *, centered: bool = False) -> None:
     x, y, width, height = hud_render_support.speed_sign_badge_bounds(center_x, top, size)
+    if centered:
+      y = top + (size - height) / 2
     rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), 0.18, 6, color)
 
     font_size = round(height * 0.65)
@@ -633,10 +640,10 @@ class HudRenderer(Widget):
 
   def _get_current_limit_speed(self) -> float:
     if self.nda_state > 0:
-      if self.cam_limit_active:
-        return self.cam_limit_speed
-      elif self.section_limit_speed > 0 and self.section_left_dist > 0:
+      if self.section_limit_speed > 0 and self.section_left_dist > 0:
         return self.section_limit_speed
+      elif self.cam_limit_active:
+        return self.cam_limit_speed
       else:
         return self.road_limit_speed
     elif self.stock_limit_speed > 0:

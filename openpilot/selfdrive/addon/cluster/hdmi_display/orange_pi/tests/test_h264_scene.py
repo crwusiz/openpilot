@@ -118,6 +118,52 @@ def test_cluster_pedal_cell_shows_auto_hold_with_priority(scene, monkeypatch, pe
   assert [call.args[1] for call in draw_icon.call_args_list if call.args[1] in pedal_icons] == expected
 
 
+_CAMERA_BADGE = "icons/speed_camera.png"
+_CAMERA_LIMIT = "nav_sdi/speed_camera_limit_day_252.png"
+_SIGNAL_LIMIT = "nav_sdi/speed_signal_camera_day_252.png"
+
+
+@pytest.mark.parametrize("hud, top_icon, top_text, middle_icon, caption", [
+  ({"cam_type": 0}, _SIGNAL_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "신호·과속"),
+  ({"cam_type": 1}, _CAMERA_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "과속"),
+  ({"cam_type": 7}, _CAMERA_LIMIT, ["60", "280 m"], _CAMERA_BADGE, "이동식"),
+  ({"cam_type": 8, "cam_limit_speed": 110}, _CAMERA_LIMIT, ["110", "280 m"], _CAMERA_BADGE, "박스형"),
+  ({"cam_type": 76, "cam_limit_speed_left_dist": -10}, _SIGNAL_LIMIT, ["60"], _CAMERA_BADGE, "후면"),
+  ({"cam_type": 0, "section_limit_speed": 80, "section_left_dist": 1500}, _CAMERA_LIMIT, ["80", "1.5 km"], _CAMERA_BADGE, "구간"),
+  ({"nda_state": 0, "stock_section_active": True, "stock_limit_speed": 80}, _CAMERA_LIMIT, ["80"], _CAMERA_BADGE, "구간"),
+  ({"cam_type": 87, "cam_limit_active": False, "cam_limit_speed": 0}, None, ["50"], _CAMERA_BADGE, "구간"),
+  ({"cam_type": 999}, None, ["60", "280 m"], _CAMERA_BADGE, "단속"),
+  ({"nda_state": 0, "cam_type": 0, "stock_limit_speed": 90}, None, ["90"], _CAMERA_BADGE, "과속"),
+  ({"cam_type": 0, "cam_limit_active": False, "speed_camera": False}, None, ["50"], None, None),
+  ({"cam_type": 20, "school_zone": True}, None, ["60", "280 m"], None, "보호구역"),
+  ({"cam_type": 21, "cam_limit_active": False}, None, ["50"], None, None),
+  ({"nda_state": 0, "stock_road_limit_speed": 30, "school_zone": True}, None, ["30"], "nav_sdi/school_zone_day_252.png", None),
+  ({"speed_bump": True, "school_zone": True}, None, ["60", "280 m"], "nav_sdi/speed_bump_96.png", None),
+])
+def test_cluster_sdi_speed_distance_and_category_rows(scene, monkeypatch, hud, top_icon, top_text, middle_icon, caption):
+  renderer = scene.renderer
+  draw_icon = Mock(wraps=renderer._icon)
+  draw_text = Mock(wraps=renderer._centered)
+  monkeypatch.setattr(renderer, "_icon", draw_icon)
+  monkeypatch.setattr(renderer, "_centered", draw_text)
+  scene.update(snapshot(hud={"nda_state": 1, "nav_limit_speed": 50, "cam_limit_active": True,
+                             "cam_limit_speed": 60, "cam_limit_speed_left_dist": 280, "speed_camera": True, **hud}))
+  scene.render()
+
+  center_x = renderer.left_aux_x + renderer.panel_w / 2
+  for row, icon, texts in ((0, top_icon, top_text), (1, middle_icon, [caption] if caption else [])):
+    top = renderer.content_y + row * renderer.row_h
+    bottom = top + renderer.row_h
+    icons = [call.args for call in draw_icon.call_args_list if call.args[2] == center_x and top <= call.args[3] < bottom]
+    labels = [call.args for call in draw_text.call_args_list if call.args[1] == center_x and top <= call.args[2] < bottom]
+    assert [renderer.icon_paths[args[1]] for args in icons] == ([icon] if icon else [])
+    assert [args[3] for args in labels] == texts
+    if row == 0 and len(labels) == 2:
+      assert labels[0][2] < labels[1][2]  # Distance below the speed.
+    if row == 1 and icons and labels:
+      assert icons[0][3] < labels[0][2]   # Caption below the camera.
+
+
 @pytest.mark.parametrize("relative", ["fonts/NotoSansKR-Bold.ttf", "icons/steer_green.png", "icons/wifi_strength_full.png",
                                       "icons_mici/longitudinal/distance_4_green.png"])
 @pytest.mark.parametrize("corrupt", [False, True])

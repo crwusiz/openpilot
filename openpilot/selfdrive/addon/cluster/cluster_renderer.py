@@ -57,8 +57,10 @@ ICONS.paths = {
   **{name: f"icons/{name}.png" for name in (
     *ICONS.wheel.values(), *ICONS.wifi.values(), *ICONS.traffic.values(),
     "accel_pressed", "brake_pressed", "autohold_active", "autohold_warning", "tpms", "gps", "compass",
-    "speed_bump", "school_zone", "speed_camera", "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
+    "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
   )},
+  **hud_render_support.SDI_ICON_PATHS,
+  "speed_camera": "icons/speed_camera.png",
   **{name: f"{hud_render_support.LONG_INDICATOR_ASSET_DIR}/{name}.png" for name, _, _ in hud_render_support.LONG_INDICATOR_ICONS},
 }
 
@@ -1392,53 +1394,10 @@ class ClusterRenderer:
 
   def _draw_left_aux_panel(self, image, draw, data, white, red):
     left_cx = self.left_aux_x + self.panel_w / 2
-    speed_limit_y = self.row_centers[0]
     limit, left_dist = self._active_speed_limit(data)
-
-    # speed limit
-    outer_radius = 49
-    inner_radius = 39
-    draw.ellipse([left_cx - outer_radius, speed_limit_y - outer_radius,
-                  left_cx + outer_radius, speed_limit_y + outer_radius], fill=red)
-    draw.ellipse([left_cx - inner_radius, speed_limit_y - inner_radius,
-                  left_cx + inner_radius, speed_limit_y + inner_radius], fill=white)
-    self._centered(draw, left_cx, speed_limit_y, self._value(limit), self.font_value,
-                   Colors.SIGN_TEXT)
-
-    # Draw distance from the same source used for the displayed limit.
-    if left_dist > 0:
-      dist_text = hud_render_support.format_speed_limit_distance(left_dist)
-      x, y, width, height = hud_render_support.speed_sign_badge_bounds(left_cx, speed_limit_y - outer_radius, 2 * outer_radius)
-      draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=red)
-      font = self.font_small
-      text_width = draw.textlength(dist_text, font=font)
-      max_text_width = width * 0.9
-      if text_width > max_text_width and isinstance(font, ImageFont.FreeTypeFont):
-        font = _resized_font(font, max(1, int(font.size * max_text_width / text_width)))
-      self._centered(draw, left_cx, y + height / 2, dist_text, font, white)
-
-    # road_sign
-    road_sign = None
-    if data.get("speed_bump"):
-      road_sign = "speed_bump"
-    elif data.get("school_zone"):
-      road_sign = "school_zone"
-    elif data.get("speed_camera"):
-      road_sign = "speed_camera"
-    if road_sign:
-      sign_y, sign_size = self.row_centers[1], 92
-      self._icon(image, road_sign, left_cx, sign_y, sign_size, True)
-      if road_sign == "speed_camera" and road_sign in self.icons:
-        if data.get("nda_state", 0) > 0:
-          cam_type = data.get("cam_type", 0)
-          section_active = data.get("section_limit_speed", 0) > 0 and data.get("section_left_dist", 0) > 0
-        else:
-          cam_type = 0
-          section_active = data.get("stock_section_active", False)
-        label = hud_render_support.speed_camera_badge_label(cam_type, section_active)
-        x, y, width, height = hud_render_support.speed_sign_badge_bounds(left_cx, sign_y - sign_size / 2, sign_size)
-        draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=hud_render_support.SPEED_CAMERA_BADGE_RGB)
-        self._centered(draw, left_cx, y + height / 2, label, self.font_label, white)
+    limit_icon, event_icon, caption = self._sdi_icons(data)
+    self._draw_speed_limit_sign(image, draw, left_cx, self.row_centers[0], limit, left_dist, limit_icon, white, red)
+    self._draw_sdi_sign(image, draw, left_cx, self.row_centers[1], event_icon, caption)
 
     autohold_state = data.get("autohold_state") or 0
     if autohold_state >= 1:
@@ -1451,6 +1410,70 @@ class ClusterRenderer:
       pedal_icon = None
     if pedal_icon is not None:
       self._icon(image, pedal_icon, left_cx, self.row_centers[2], ICONS.pedal_wheel_size, True)
+
+  def _draw_speed_limit_sign(self, image, draw, cx, cy, limit, left_dist, icon, white, red):
+    outer_radius = 49
+    size = 2 * outer_radius
+    value = self._value(limit)
+    font = self.font_value
+    number_y = cy
+    if icon in self.icons:
+      self._icon(image, icon, cx, cy, size)
+      number_y += size * 0.06  # Leave room for the camera or traffic light above the number.
+      if len(value) >= 3 and isinstance(font, ImageFont.FreeTypeFont):
+        font = _resized_font(font, round(size * 0.39))
+    else:
+      inner_radius = 39
+      draw.ellipse((cx - outer_radius, cy - outer_radius, cx + outer_radius, cy + outer_radius), fill=red)
+      draw.ellipse((cx - inner_radius, cy - inner_radius, cx + inner_radius, cy + inner_radius), fill=white)
+    self._centered(draw, cx, number_y, value, font, Colors.SIGN_TEXT)
+
+    # Draw distance from the same source used for the displayed limit.
+    if left_dist > 0:
+      dist_text = hud_render_support.format_speed_limit_distance(left_dist)
+      x, y, width, height = hud_render_support.speed_sign_badge_bounds(cx, cy - outer_radius, size)
+      draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=red)
+      font = self.font_small
+      text_width = draw.textlength(dist_text, font=font)
+      max_text_width = width * 0.9
+      if text_width > max_text_width and isinstance(font, ImageFont.FreeTypeFont):
+        font = _resized_font(font, max(1, int(font.size * max_text_width / text_width)))
+      self._centered(draw, cx, y + height / 2, dist_text, font, white)
+
+  @staticmethod
+  def _sdi_icons(data):
+    external = data.get("nda_state", 0) > 0
+    if external:
+      section = data.get("section_limit_speed", 0) > 0 and data.get("section_left_dist", 0) > 0
+      limit = data.get("section_limit_speed" if section else "cam_limit_speed", 0)
+      if not section and not data.get("cam_limit_active", data.get("cam_limit_speed_left_dist", 0) > 0):
+        limit = 0
+    else:
+      section = data.get("stock_section_active", False)
+      limit = data.get("stock_limit_speed", 0)
+    zone = data.get("school_zone", False)
+    icon, caption = hud_render_support.sdi_sign(
+      speed_bump=data.get("speed_bump", False), school_zone=zone and not external, protected_zone=zone and external,
+      speed_camera=data.get("speed_camera", False), cam_type=data.get("cam_type") if external else None,
+      section_active=section, limit_speed=limit,
+    )
+    if icon in ("speed_camera_limit", "speed_signal_camera"):
+      return icon, "speed_camera", caption
+    return None, icon, caption
+
+  def _draw_sdi_sign(self, image, draw, cx, cy, icon, caption):
+    size = 92
+    if icon in self.icons:
+      source = self.icons[icon]
+      self._icon(image, icon, cx, cy, (size, round(size * source.height / source.width)))
+    if caption:
+      _, y, width, height = hud_render_support.speed_sign_badge_bounds(cx, cy - size / 2, size)
+      if icon is None:
+        y = cy - height / 2
+      width = max(width, draw.textlength(caption, font=self.font_label) + 10)
+      x = cx - width / 2
+      draw.rounded_rectangle((x, y, x + width, y + height), radius=3, fill=hud_render_support.SPEED_CAMERA_BADGE_RGB)
+      self._centered(draw, cx, y + height / 2, caption, self.font_label, Colors.WHITE)
 
   def _draw_right_aux_panel(self, image, data):
     wifi = int(data.get("wifi_strength", 0) or 0)

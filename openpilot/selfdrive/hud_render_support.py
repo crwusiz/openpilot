@@ -6,7 +6,15 @@ from enum import Enum
 SET_SPEED_NA = 255
 KM_TO_MILE = 0.621371
 
-SPEED_CAMERA_BADGE_RGB = (217, 30, 0)  # Ring color in icons/speed_camera.png.
+SPEED_CAMERA_BADGE_RGB = (217, 30, 0)
+SDI_ICON_PATHS = {
+  "speed_camera": "nav_sdi/speed_camera_day_252.png",
+  "speed_camera_limit": "nav_sdi/speed_camera_limit_day_252.png",
+  "speed_signal_camera": "nav_sdi/speed_signal_camera_day_252.png",
+  "school_zone": "nav_sdi/school_zone_day_252.png",
+  "speed_bump": "nav_sdi/speed_bump_96.png",
+}
+_POINT_CAMERA_LABELS = {0: "신호·과속", 1: "과속", 7: "이동식", 8: "박스형", 75: "후면", 76: "후면"}
 
 LONG_INDICATOR_ASSET_DIR = "icons_mici/longitudinal"
 LONG_INDICATOR_HIGHLIGHT_TIME = 2.5  # seconds
@@ -23,12 +31,28 @@ LONG_INDICATOR_ICONS = (("car", (35, 27), -20), ("car_green", (50, 42), -20)) + 
 )
 
 
-def speed_camera_badge_label(cam_type: int = 0, section_active: bool = False) -> str:
-  if section_active or cam_type in (2, 86, 87, 88, 89):
-    return "구간"
-  if cam_type in (75, 76):
-    return "후면"
-  return "과속"
+def sdi_sign(*, speed_bump: bool, school_zone: bool, protected_zone: bool, speed_camera: bool,
+             cam_type: int | None, section_active: bool, limit_speed: float) -> tuple[str | None, str]:
+  """Select the artwork and optional caption for the active road advisory."""
+  if speed_bump:
+    return "speed_bump", ""
+  if school_zone:
+    return "school_zone", ""
+  if protected_zone:
+    # The external guidance groups school and senior zones under one code.
+    return None, "보호구역"
+  if not speed_camera:
+    return None, ""
+  icon = "speed_camera_limit" if limit_speed > 0 else "speed_camera"
+  if section_active or cam_type in (2, 3, 4, 86, 87, 88, 89):
+    return icon, "구간"
+  if cam_type in (20, 21, 22):
+    return None, ""
+  if cam_type in _POINT_CAMERA_LABELS:
+    if cam_type in (0, 76) and limit_speed > 0:
+      icon = "speed_signal_camera"
+    return icon, _POINT_CAMERA_LABELS[cam_type]
+  return "speed_camera", "과속" if cam_type is None else "단속"
 
 
 def speed_sign_badge_bounds(center_x: float, top: float, size: float) -> tuple[float, float, float, float]:
