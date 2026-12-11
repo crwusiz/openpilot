@@ -713,16 +713,16 @@ class H264NetworkServer:
               if type(decode_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= decode_age_ms <= VIDEO.receiver_stall_max_ms:
                 self.bitrate.note_decode_stall(now)
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
-                  "hidden_camera_fps", "park_page_visible", "gpu_camera", "rgb_convert_avg_ms",
+                  "hidden_camera_fps", "park_page_visible", "camera_view_hidden", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
-                  "camera_display_gap_max_ms",
+                  "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
                   "dropped_display", "pending_replaced_frames", "decoder_errors"):
         value = payload.get(key)
-        if key == "park_page_visible":
+        if key in ("park_page_visible", "camera_view_hidden"):
           if type(value) is int and value in (0, 1):
             fields.append(f"{key}={value}")
         elif type(value) in (float, int) and 0 <= value <= 1e9:

@@ -224,6 +224,7 @@ class TouchWorker:
     self.versions = versions or ReceiverVersion()
     self.check_interval = check_interval
     self._next_check = 0.0
+    self._last_finished_pull = None
 
   def _version_status(self, job, version):
     result = {**(job or {}), **version}
@@ -242,6 +243,7 @@ class TouchWorker:
     if host != self.host:
       self.host, self.pending, self.job = host, None, None
       self._next_check = 0.0
+      self._last_finished_pull = None
     if not park_allowed:
       if self.pending is not None and self.pending["action"] in DASHBOARD.park_upload_actions:
         # A reply may have been lost. Poll the server without repeating the
@@ -257,6 +259,11 @@ class TouchWorker:
       return stats, self._version_status({"state": "unavailable"}, version)
     try:
       job = self.request(host, self.pending)
+      if (self.check_interval is not None and job.get("action") == "git_pull" and job["state"] in ("succeeded", "failed", "warning")
+          and job["request_id"] != self._last_finished_pull):
+        # A long pull may outlast the check interval. Show its result before a new check replaces it.
+        self._last_finished_pull = job["request_id"]
+        self._next_check = self.clock() + self.check_interval
       # The single Git Pull button reflects an automatic, periodically refreshed
       # commit check. Poll existing jobs before starting a new background check.
       if (check_updates and self.pending is None and action is None and job["state"] != "running"

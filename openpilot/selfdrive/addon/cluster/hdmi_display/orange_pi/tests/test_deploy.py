@@ -28,7 +28,8 @@ def deploy_sandbox(tmp_path):
                          "receiver_build.py": "# receiver build\n",
                         "receiver_resources.py": "# receiver resources\n", "control_socket.py": "# control socket\n",
                         "h264_receiver.py": "# H264 receiver\n", "h264_protocol.py": "# H264 protocol\n", "h264_scene.py": "# H264 scene\n",
-                        "scene_layers.py": "# GPU scene layers\n", "tbt_icons.py": "# guidance icons\n", "path_worker.py": "# latest completed path\n",
+                        "scene_layers.py": "# GPU scene layers\n", "camera_frame.py": "# camera planes\n",
+                        "tbt_icons.py": "# guidance icons\n", "path_worker.py": "# latest completed path\n",
                         "cluster_renderer.py": "# shared renderer\n", "cluster_render_support.py": "# shared support\n",
                         "model_render_support.py": "# base UI model rendering support\n",
                         "hud_render_support.py": "# base UI HUD rendering support\n",
@@ -76,6 +77,11 @@ case "$command" in
     # A password helper must not answer a private-key passphrase or host-key question.
     if "$SSH_ASKPASS" "Enter passphrase for key 'private key':"; then exit 251; fi
     if "$SSH_ASKPASS" 'Are you sure you want to continue connecting (yes/no)?'; then exit 251; fi;;
+  *'cat /opt/cluster-receiver/receiver-version'*)
+    [[ ${MOCK_VERSION_QUERY_ERROR:-} != 1 ]] || exit 13
+    command=$(printf '%s\n' "$command" | sed -e 's|/opt/cluster-receiver/receiver-version|mock-pi/version|g' \
+      -e 's|/run/cluster-receiver-reboot-pending|mock-pi/reboot-pending|g' -e 's|/var/lib/cluster-receiver/updates|mock-pi/updates|g')
+    exec bash -c "$command";;
   'mktemp '*)
     [[ ${MOCK_CONNECT_ERROR:-} != 1 ]] || exit 255
     if [[ ${MOCK_BAD_DIRECTORY:-} == 1 ]]; then printf '/tmp/../opt\n'
@@ -188,7 +194,7 @@ def test_c4_update_packages_receiver_only_with_checksums_and_cleans_staging(depl
   assert files == {"README.md", "requirements.txt", "cluster-hdmi.service", "cluster-navdy.service", "cluster_receiver.py", "hdmi_display.py",
                    "display_controls.py", "texture_presenter.py", "touch_status.py",  "receiver_build.py", "receiver_resources.py",
                    "control_socket.py", "hdmi_profiles.py",
-                   "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
+                   "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
                    "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                    "receiver_assets.txt", "navi_tbt_bridge.py", "navdy_protocol.py", "navdy_pairing.py", "navdy_confirmation.py",
                    *(deploy_sandbox / "receiver_assets.txt").read_text().splitlines(),
@@ -576,7 +582,7 @@ def test_incomplete_boot_setup_payload_is_rejected_before_ssh(deploy_sandbox, he
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py",  "display_controls.py", "texture_presenter.py",  "receiver_build.py", "receiver_resources.py", "path_worker.py", "tbt_icons.py",
-  "model_render_support.py", "hud_render_support.py", "color_support.py",
+  "model_render_support.py", "hud_render_support.py", "color_support.py", "camera_frame.py",
 ])
 def test_incomplete_runtime_payload_is_rejected_before_ssh(deploy_sandbox, helper):
   (deploy_sandbox / helper).unlink()
@@ -661,6 +667,52 @@ def test_unchanged_pi_update_does_not_reboot(deploy_sandbox):
   result = _pi_update(deploy_sandbox, "192.168.0.84", extra_env={"MOCK_UNCHANGED": "1"})
   assert result.returncode == 0, result.stdout + result.stderr
   assert not any("systemd-run " in args[-1] for tool, args in _calls(deploy_sandbox) if tool == "ssh")
+
+
+@pytest.mark.parametrize("version, pending, error, expected_steps, success", [
+  ("current", False, None, ["query"], True),
+  ("recovering", False, None, ["query", "stage", "apply", "reboot"], True),
+  ("older", False, None, ["query", "stage", "apply", "reboot"], True),
+  ("missing", False, None, ["query", "stage", "apply", "reboot"], True),
+  ("current", True, None, ["query", "reboot"], True),
+  ("current", False, "MOCK_VERSION_QUERY_ERROR", ["query"], False),
+  ("older", False, "MOCK_APPLY_ERROR", ["query", "stage", "apply"], False),
+  ("current", True, "MOCK_REBOOT_ERROR", ["query", "reboot"], False),
+])
+def test_sync_before_c4_reboot(deploy_sandbox, version, pending, error, expected_steps, success):
+  # Only the required font is needed to exercise the real package comparison.
+  (deploy_sandbox / "receiver_assets.txt").write_text("assets/fonts/NotoSansKR-Bold.ttf\n", encoding="ascii", newline="\n")
+  expected_digest = package_digest(deploy_sandbox)
+  remote = deploy_sandbox.parents[1] / "mock-pi"
+  (remote / "updates").mkdir(parents=True)
+  if version != "missing":
+    digest = '0' * 64 if version == "older" else expected_digest
+    (remote / "version").write_text(f"20261211120000 {digest}\n", encoding="ascii", newline="\n")
+  if pending:
+    (remote / "reboot-pending").write_text(expected_digest, encoding="ascii")
+  if version == "recovering":
+    (remote / "updates/recovery-needed").write_text("retry\n", encoding="ascii")
+  environment = {error: "1"} if error else {}
+  result = _deploy(deploy_sandbox, "192.168.0.84", "--sync-before-c4-reboot", extra_env=environment)
+  assert (result.returncode == 0) == success, result.stdout + result.stderr
+  assert ("CLUSTER_PI_SYNC=ready" in result.stdout.splitlines()) == success
+
+  calls = _calls(deploy_sandbox)
+  steps = []
+  for tool, args in calls:
+    if tool != "ssh":
+      continue
+    command = " ".join(args)
+    if "/opt/cluster-receiver/receiver-version" in command:
+      steps.append("query")
+    elif "mktemp -d /tmp/cluster-update." in command:
+      steps.append("stage")
+    elif " apply " in command:
+      steps.append("apply")
+    elif "systemd-run " in command:
+      steps.append("reboot")
+  assert steps == expected_steps
+  assert any(tool == "scp" for tool, _ in calls) == ("stage" in expected_steps)
 
 
 def test_changed_installed_file_during_staging_never_applies(deploy_sandbox):

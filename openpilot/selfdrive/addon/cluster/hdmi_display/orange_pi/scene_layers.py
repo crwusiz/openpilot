@@ -26,9 +26,11 @@ except ImportError:
 
 
 try:
+  from .camera_frame import YuvCameraFrame
   from .path_worker import LatestPathWorker, PathRequest
   from .tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
 except ImportError:
+  from camera_frame import YuvCameraFrame
   from path_worker import LatestPathWorker, PathRequest
   from tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
 
@@ -54,10 +56,15 @@ def _gradient_palette(y0, height, image_height, colors, stops):
                for start, end, ink in zip(starts, ends, inks, strict=True))
 
 
+def camera_contrast_lut(contrast):
+  values = np.arange(256, dtype=np.float32)
+  return np.clip((values - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
+
+
 @dataclass
 class SceneLayers:
   overlay: Image.Image
-  camera: np.ndarray | None
+  camera: np.ndarray | YuvCameraFrame | None
   camera_rect: tuple
   camera_uv: tuple
   rotate_180: bool = False
@@ -65,6 +72,7 @@ class SceneLayers:
   # Only producers that never mutate a published HUD may opt into reuse.
   # Other callers can keep supplying mutable PIL images without a token.
   overlay_token: object | None = None
+  camera_contrast: float = 1.0
 
   def to_image(self):
     """Same retained layers on a software-only or failed GPU backend."""
@@ -72,11 +80,14 @@ class SceneLayers:
     if self.camera is not None:
       x, y, width, height = self.camera_rect
       u0, v0, u1, v1 = self.camera_uv
-      source_h, source_w = self.camera.shape[:2]
+      pixels = self.camera
+      if isinstance(pixels, YuvCameraFrame):
+        pixels = cv2.LUT(pixels.to_rgb(), camera_contrast_lut(self.camera_contrast))
+      source_h, source_w = pixels.shape[:2]
       scale_x, scale_y = (u1 - u0) * source_w / width, (v1 - v0) * source_h / height
       inverse = np.array([[scale_x, 0, u0 * source_w + scale_x * 0.5 - 0.5],
                           [0, scale_y, v0 * source_h + scale_y * 0.5 - 0.5]], dtype=np.float32)
-      panel = cv2.warpAffine(self.camera, inverse, (width, height),
+      panel = cv2.warpAffine(pixels, inverse, (width, height),
                              flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
       image.paste(Image.fromarray(panel), (x, y))
     if self.path is not None:

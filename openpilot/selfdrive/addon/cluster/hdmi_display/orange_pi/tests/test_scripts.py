@@ -448,6 +448,7 @@ def update_sandbox(script_sandbox):
   updater.write_text(updater.read_text(encoding="utf-8")
                      .replace("TARGET=/opt/cluster-receiver", 'TARGET="$TEST_TARGET_DIR"')
                      .replace("STATE=/var/lib/cluster-receiver/updates", 'STATE="$TEST_UPDATE_STATE_DIR"')
+                     .replace("reboot_pending_file=/run/cluster-receiver-reboot-pending", 'reboot_pending_file="$TEST_REBOOT_PENDING"')
                      .replace("WIFI_CONF=/etc/systemd/system/cluster-hdmi.service.d/wifi.conf", 'WIFI_CONF="$TEST_WIFI_CONF"')
                      .replace("WIFI_DISPATCHER=/etc/NetworkManager/dispatcher.d/90-cluster-wifi-power",
                               'WIFI_DISPATCHER="$TEST_WIFI_DISPATCHER"')
@@ -455,6 +456,7 @@ def update_sandbox(script_sandbox):
   environment = {
     "TEST_TARGET_DIR": "receiver with spaces", "TEST_UPDATE_STATE_DIR": "updates with spaces",
     "TEST_UNIT_FILE": "installed.service", "SYSTEMCTL_CALL_LOG": "systemctl.log",
+    "TEST_REBOOT_PENDING": "cluster-receiver-reboot-pending",
     "MOCK_START_COUNT_FILE": "start-count", "MOCK_INVOCATION_COUNT_FILE": "invocation-count",
     "MOCK_WINDOWS_MODES": "1" if os.name == "nt" else "0",
     "TEST_WIFI_CONF": "unit dropins/wifi.conf", "TEST_WIFI_DISPATCHER": "NM dispatcher/90-cluster-wifi-power",
@@ -478,7 +480,7 @@ def update_sandbox(script_sandbox):
   shutil.copyfile(updater, incoming / "scripts" / "update.sh")
   for name in ("control_socket.py", "hdmi_profiles.py", "display_controls.py", "texture_presenter.py", "touch_status.py",
                "receiver_build.py", "receiver_resources.py",
-               "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
+               "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
                "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                "navi_tbt_bridge.py", "navdy_pairing.py", "navdy_protocol.py", "navdy_confirmation.py"):
     (incoming / name).write_text("# current runtime dependency\n", encoding="utf-8", newline="\n")
@@ -595,11 +597,13 @@ exec /usr/bin/install "$@"''',
   return script_sandbox, environment, target, incoming
 
 
-def _update(update_sandbox, action="apply", extra_env=None):
+def _update(update_sandbox, action="apply", extra_env=None, *, record_reboot=False, timeout=30):
   sandbox, environment, _target, incoming = update_sandbox
   environment = dict(environment, **(extra_env or {}))
   args = (action, incoming.name) if action == "apply" else (action,)
-  return _run_script(sandbox, "update.sh", *args, extra_env=environment, timeout=30)
+  if record_reboot:
+    args += ("--record-reboot",)
+  return _run_script(sandbox, "update.sh", *args, extra_env=environment, timeout=timeout)
 
 
 @pytest.mark.parametrize("setup_error", [0, 1])
@@ -868,7 +872,7 @@ def test_invalid_update_does_not_stop_running_receiver(update_sandbox, failure):
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py", "display_controls.py", "texture_presenter.py", "receiver_build.py", "receiver_resources.py",
-  "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "tbt_icons.py", "path_worker.py",
+  "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py",
   "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh", "navdy_confirmation.py",
 ])
@@ -1107,6 +1111,53 @@ def test_repeated_update_skips_restart_and_preserves_version_and_backup(update_s
   assert (state / "latest").read_text() == backup
   assert (sandbox[1].parent / "systemctl.log").read_text() == calls
   assert (target / "cluster_receiver.py").stat().st_mtime_ns == before
+
+
+def test_record_reboot_keeps_the_installed_package_digest_pending_on_retry(update_sandbox):
+  sandbox, environment, target, incoming = update_sandbox
+  root = sandbox[1].parent
+  digest = hashlib.sha256(b"".join(sorted((incoming / "SHA256SUMS").read_bytes().splitlines(keepends=True)))).hexdigest()
+  pending = root / environment["TEST_REBOOT_PENDING"]
+  first = _update(update_sandbox, record_reboot=True, timeout=180 if os.name == "nt" else 30)
+  assert first.returncode == 0, first.stdout + first.stderr
+  assert pending.read_text().splitlines() == [digest]
+  version = (target / "receiver-version").read_text()
+  assert version.split()[1] == digest
+  calls = (root / "systemctl.log").read_bytes()
+
+  retry = _update(update_sandbox, record_reboot=True)
+  assert retry.returncode == 0, retry.stdout + retry.stderr
+  assert "CLUSTER_PI_UNCHANGED" in retry.stdout
+  assert pending.read_text().splitlines() == [digest]
+  assert (target / "receiver-version").read_text() == version
+  assert (root / "systemctl.log").read_bytes() == calls
+
+
+@pytest.mark.parametrize("installed_files_match", [True, False])
+def test_record_reboot_repairs_legacy_public_version_only_for_matching_files(update_sandbox, installed_files_match):
+  sandbox, environment, target, incoming = update_sandbox
+  root = sandbox[1].parent
+  state = root / environment["TEST_UPDATE_STATE_DIR"]
+  state.mkdir()
+  shutil.copytree(incoming, target, dirs_exist_ok=True, ignore=shutil.ignore_patterns("SHA256SUMS"))
+  (state / "version").write_text("20260101000000 legacy\n", encoding="ascii")
+  if not installed_files_match:
+    (target / "hdmi_display.py").write_bytes(b"# installed revision differs\n")
+  result = _update(update_sandbox, extra_env={"MOCK_PREFLIGHT_ERROR": "1"}, record_reboot=True)
+  public_version = target / "receiver-version"
+  if installed_files_match:
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CLUSTER_PI_UNCHANGED" in result.stdout
+    digest = hashlib.sha256(b"".join(sorted((incoming / "SHA256SUMS").read_bytes().splitlines(keepends=True)))).hexdigest()
+    assert public_version.read_text().split()[1] == digest
+    assert public_version.read_bytes() == (state / "version").read_bytes()
+  else:
+    assert result.returncode != 0
+    assert not public_version.exists()
+  assert not (root / environment["TEST_REBOOT_PENDING"]).exists()
+  assert not (state / "latest").exists()
+  calls = root / "systemctl.log"
+  assert not calls.exists() or "stop cluster-hdmi.service" not in calls.read_text()
 
 
 def test_unchanged_installed_file_is_not_rewritten_when_other_files_change(update_sandbox):

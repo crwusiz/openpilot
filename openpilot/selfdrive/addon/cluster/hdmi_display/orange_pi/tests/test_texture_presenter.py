@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.texture_presenter import TexturePresenter
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.camera_frame import YuvCameraFrame
 
 
 def _fake_video(renderer_error=None):
@@ -204,6 +205,76 @@ def accelerated_pygame(monkeypatch):
     pytest.skip(f"No native SDL video driver for accelerated raster check: {error}")
   yield pygame, video
   pygame.display.quit()
+
+
+@pytest.mark.parametrize("space, color_range, expected", [(2, 0, 1), (5, 1, 1), (1, 1, 2), (6, 2, 0), (1, 2, None), (9, 1, None)])
+def test_planar_frame_retains_original_planes_and_supported_colorimetry(space, color_range, expected):
+  av = pytest.importorskip("av")
+  frame = av.VideoFrame(42, 30, "yuv420p")
+  frame.colorspace, frame.color_range = space, color_range
+  camera = YuvCameraFrame.from_frame(frame)
+  if expected is None:
+    assert camera is None
+  else:
+    assert camera.frame is frame and camera.conversion_mode == expected
+    assert frame.planes[0].line_size > frame.width
+  assert YuvCameraFrame.from_frame(av.VideoFrame(42, 30, "nv12")) is None
+  assert YuvCameraFrame.from_frame(SimpleNamespace(format=SimpleNamespace(name="yuv420p"), width=42, height=30)) is None
+
+
+def test_cpu_renderer_keeps_rgb_camera_layers(raster_pygame):
+  pygame, video = raster_pygame
+  presenter = TexturePresenter(pygame, size=(32, 16), fullscreen=False, accelerated=False, vsync=False, hidden=True, video_module=video)
+  try:
+    assert presenter.can_present_layers and not presenter.can_present_yuv
+  finally:
+    presenter.close()
+
+
+@pytest.mark.parametrize("contrast", [0.5, 1.0, 1.08, 2.0])
+def test_native_gles_planar_camera_matches_rgb_crop_rotation_tint_and_hud(accelerated_pygame, monkeypatch, contrast):
+  import numpy as np
+  av = pytest.importorskip("av")
+  pygame, video = accelerated_pygame
+  monkeypatch.setenv("SDL_RENDER_DRIVER", "opengles2")
+  try:
+    presenter = TexturePresenter(pygame, size=(32, 64), rotation=90, fullscreen=False, vsync=False, hidden=True, video_module=video)
+  except pygame.error as error:
+    pytest.skip(f"Native GLES2 renderer unavailable: {error}")
+  try:
+    if not presenter.can_present_yuv:
+      pytest.skip("GLES2 renderer does not advertise IYUV")
+    # Width 70 gives FFmpeg padded plane pitches and the fractional crop
+    # retains two large differently colored patches for interior comparisons.
+    camera = np.zeros((32, 70, 3), dtype=np.uint8)
+    camera[:, :35], camera[:, 35:] = (147, 108, 80), (98, 150, 192)
+    frame = av.VideoFrame.from_ndarray(camera, format="rgb24").reformat(format="yuv420p")
+    picture = YuvCameraFrame.from_frame(frame)
+    assert frame.planes[0].line_size > frame.width
+    reference = np.clip((picture.to_rgb().astype(float) - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
+    surface = pygame.image.frombuffer(reference, (70, 32), "RGB")
+    overlay = pygame.Surface((64, 32), pygame.SRCALPHA, 32)
+    pygame.draw.rect(overlay, (30, 160, 60, 255), (0, 0, 9, 12))
+    controls = _controls(brightness=80)
+    def pixels(source):
+      # A swapped backbuffer can be undefined. Populate both buffers and
+      # compare using the same renderer and readback color space for both paths.
+      for _ in range(2):
+        stats = presenter.present_layers(overlay, source, (0, 0, 64, 32), camera_uv=(0.1, 0.0, 0.9, 1.0),
+                                         controls=controls, camera_contrast=contrast)
+      output = presenter.renderer.to_surface()
+      return stats, np.array([output.get_at(p)[:3] for p in ((15, 12), (15, 50), (25, 5))])
+
+    _, expected = pixels(surface)
+    stats, actual = pixels(picture)
+    assert stats["camera_yuv"] == 1 and stats["camera_upload_skipped"] == 1
+    assert not np.array_equal(expected[0], expected[1])
+    np.testing.assert_allclose(actual[:2], expected[:2], atol=6)
+    np.testing.assert_array_equal(actual[2], expected[2])
+    presenter.disable_yuv()
+    assert not presenter.can_present_yuv and presenter.can_present_layers
+  finally:
+    presenter.close()
 
 
 @pytest.mark.parametrize("depth", [24, 32])

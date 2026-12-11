@@ -15,12 +15,14 @@ from time import thread_time
 from types import SimpleNamespace
 
 try:
+  from .camera_frame import YuvCameraFrame
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
     CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
 except ImportError:
+  from camera_frame import YuvCameraFrame
   from hdmi_profiles import PROFILE
   from h264_protocol import (
     CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
@@ -265,7 +267,7 @@ def validate_hello(hello):
 
 
 class H264Receiver:
-  """WebRTC decodes reference frames; only already decoded RGB may be replaced."""
+  """Receive decoded camera pictures and keep a bounded queue for the SDL owner."""
 
   def __init__(self, sock, hello):
     validate_hello(hello)
@@ -283,8 +285,10 @@ class H264Receiver:
     self._park_state_deadline = -math.inf
     self._last_nonpark_at = self._nonpark_deadline = -math.inf
     self._park_page_visible = False
+    self._camera_view_hidden = False
     self.screen_off = False
     self.gpu_camera = False
+    self.gpu_yuv = False
     self.state_compression = None
     self.error = None
     self.done = self.closing = False
@@ -313,7 +317,7 @@ class H264Receiver:
   @staticmethod
   def _empty_stats():
     keys = ["render_count", "render", "display", "queue_count", "queue", "convert_count", "convert", "gap", "camera_gap",
-            "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait",
+            "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait", "camera_yuv_frames", "camera_rgb_frames", "camera_view_hidden",
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
             "decoded_intervals", "decoded_gap", "rgb_intervals", "rgb_gap", "rgb_burst_frames", "rgb_catchup_dequeued",
@@ -359,6 +363,9 @@ class H264Receiver:
         self.condition.notify_all()
 
   def publish_rgb(self, rgb, received_at=None, convert_elapsed=0.0, *, convert_timing=None):
+    self._publish_video(rgb, received_at=received_at, convert_elapsed=convert_elapsed, convert_timing=convert_timing)
+
+  def _publish_video(self, pixels, received_at=None, convert_elapsed=None, *, convert_timing=None):
     published_at = time.monotonic()
     received_at = published_at if received_at is None else received_at
     with self.condition:
@@ -379,11 +386,12 @@ class H264Receiver:
                          and 0 <= published_at - last_decoded_at <= PRESENTATION.rgb_catchup_age_s)
         self.dropped_frames += int(self._previous_rgb is not None) + int(not keep_previous)
         self._previous_rgb = self.latest_rgb if keep_previous else None
-      self.latest_rgb = (rgb, received_at)
+      self.latest_rgb = (pixels, received_at)
       self.received_frames += 1
       self.last_video_at = received_at
-      self._stats["convert_count"] += 1
-      self._stats["convert"] += convert_elapsed
+      if convert_elapsed is not None:
+        self._stats["convert_count"] += 1
+        self._stats["convert"] += convert_elapsed
       if convert_timing is not None:
         dispatch_wait, worker_elapsed, resume_wait = convert_timing
         self._stats["rgb_worker_count"] += 1
@@ -398,6 +406,15 @@ class H264Receiver:
     # publish-slot replacements counted by dropped_frames.
     with self.condition:
       self._stats["pending_replaced"] += 1
+
+  def set_camera_view_hidden(self, hidden):
+    # Track opaque local panels even when no camera or metadata frame arrives.
+    # A window containing an open or close is only partly a driving-camera view.
+    with self.condition:
+      if hidden != self._camera_view_hidden:
+        self._camera_view_hidden = hidden
+        self._stats["camera_view_hidden"] = 1
+        self._last_camera_display_at = None
 
   def record_display(self, render_started, rendered_at, displayed_at, video_received_at=None, presented=True,
                      scene_timings=None, display_timings=None, camera_visible=True, *, parked=False):
@@ -423,11 +440,15 @@ class H264Receiver:
         self._stats["queue_count"] += 1
         self._stats["queue"] += max(0.0, render_started - video_received_at)
       if presented:
+        camera_visible = camera_visible and not (parked or self._camera_view_hidden)
         if parked:
           # Park deliberately replaces the camera. Keep stale driving gaps
           # measurable but start a new camera interval after leaving Park.
           self._last_camera_display_at = None
+          self._stats["camera_view_hidden"] = 1
         elif video_received_at is not None and camera_visible:
+          direct_yuv = isinstance(display_timings, dict) and display_timings.get("camera_yuv") == 1
+          self._stats["camera_yuv_frames" if direct_yuv else "camera_rgb_frames"] += 1
           if self._last_camera_display_at is not None:
             self._stats["camera_gap"] = max(self._stats["camera_gap"], displayed_at - self._last_camera_display_at)
           self._last_camera_display_at = displayed_at
@@ -541,26 +562,35 @@ class H264Receiver:
   async def _consume_video(self, track):
     ready = asyncio.Event()
     pending = None
+    last_direct_seq = 0
 
     async def receive_decoded():
-      nonlocal pending
+      nonlocal pending, last_direct_seq
       while not self.closing:
         frame = await track.recv()
         if (not 2 <= frame.width <= VIDEO.max_decoded_dimension or not 2 <= frame.height <= VIDEO.max_decoded_dimension
             or frame.width * frame.height > VIDEO.max_pixels):
           raise ValueError("Decoded H.264 frame exceeds pixel budget")
-        # These are already decoded reference pictures. Keep only one waiting
-        # for RGB conversion instead of spending CPU converting an old burst.
         decoded_at = time.monotonic()
         with self.condition:
           self.decoded_frames += 1
           self.skipped_rgb += pending is not None
+          direct_enabled = self.gpu_yuv
           if self._last_decoded_at is not None:
             self._stats["decoded_intervals"] += 1
             self._stats["decoded_gap"] = max(self._stats["decoded_gap"], decoded_at - self._last_decoded_at)
           self._last_decoded_at = decoded_at
-        pending = frame, decoded_at
-        ready.set()
+        native = YuvCameraFrame.from_frame(frame) if direct_enabled else None
+        if native is not None:
+          # The wrapper owns the decoded planes until SDL finishes with them.
+          # Notify the display now, even if an older RGB conversion is busy.
+          last_direct_seq = self.decoded_frames
+          pending = None
+          ready.clear()
+          self._publish_video(native, received_at=decoded_at)
+        else:
+          pending = frame, decoded_at, self.decoded_frames
+          ready.set()
         if self.decoded_frames % 32 == 0:
           await asyncio.sleep(0)
 
@@ -576,11 +606,19 @@ class H264Receiver:
       while not self.closing:
         await ready.wait()
         ready.clear()
-        frame, decoded_at = pending
+        if pending is None:
+          continue
+        frame, decoded_at, sequence = pending
         pending = None
         started = time.monotonic()
         rgb, worker_started, worker_finished = await asyncio.to_thread(convert_in_worker, frame)
         finished = time.monotonic()
+        if sequence < last_direct_seq:
+          # Publishing this conversion would move the displayed picture and
+          # the freshness timestamp backwards across a format/backend switch.
+          with self.condition:
+            self.skipped_rgb += 1
+          continue
         # One conversion is in flight, and the replacement slot stays bounded.
         # Include conversion time in video age instead of refreshing its clock.
         self.publish_rgb(rgb, received_at=decoded_at, convert_elapsed=finished - started,
@@ -758,6 +796,7 @@ class H264Receiver:
         decoder_errors = self.decoder_errors
         video_stale = self.last_video_at is None or now - self.last_video_at >= PRESENTATION.video_stale_s
         stats, self._stats = self._stats, self._empty_stats()
+        stats["camera_view_hidden"] = int(self._camera_view_hidden or stats["camera_view_hidden"])
         payload = {
           "screen_off": self.screen_off,
           "gpu_camera": int(self.gpu_camera),
@@ -766,6 +805,9 @@ class H264Receiver:
           "skipped_rgb": skipped,
           "display_fps": (displayed - previous_display) / max(now - previous_at, 0.001),
           "camera_display_fps": (camera_displayed - previous_camera_display) / max(now - previous_at, 0.001),
+          "camera_yuv_frames": int(stats["camera_yuv_frames"]),
+          "camera_rgb_frames": int(stats["camera_rgb_frames"]),
+          "camera_view_hidden": stats["camera_view_hidden"],
           "metadata_display_fps": (metadata_displayed - previous_metadata_display) / max(now - previous_at, 0.001),
           "hidden_camera_fps": (hidden_video - previous_hidden_video) / max(now - previous_at, 0.001),
           "park_page_visible": int(self._park_page_visible and not self.screen_off and self.parked_at(now)),
@@ -780,6 +822,8 @@ class H264Receiver:
           "rgb_convert_avg_ms": stats["convert"] * 1000 / max(stats["convert_count"], 1),
           "display_gap_max_ms": stats["gap"] * 1000,
           "camera_display_gap_max_ms": stats["camera_gap"] * 1000,
+          "camera_display_age_ms": (None if self._camera_view_hidden or self._last_camera_display_at is None else
+                                    max(0, now - self._last_camera_display_at) * 1000),
           "video_age_ms": None if self.last_video_at is None else max(0, now - self.last_video_at) * 1000,
           "state_age_ms": None if self.last_state_at is None else max(0, now - self.last_state_at) * 1000,
           "video_stale": video_stale,
@@ -795,7 +839,7 @@ class H264Receiver:
       await self._send_control(KIND.feedback, payload)
       self._poll_resources()
       for key in stats:
-        logged_stats[key] = (max(logged_stats[key], stats[key]) if key in ("gap", "camera_gap", "loop_lag", "decoded_gap", "rgb_gap")
+        logged_stats[key] = (max(logged_stats[key], stats[key]) if key in ("gap", "camera_gap", "loop_lag", "decoded_gap", "rgb_gap", "camera_view_hidden")
                              else logged_stats[key] + stats[key])
       if now - logged_at >= 10.0:
         elapsed = now - logged_at
@@ -806,6 +850,8 @@ class H264Receiver:
           stages += " | path_async_frames=" + str(int(logged_stats["path_async_frames"]))
           stages += "".join(f" | {name}={int(logged_stats[name])}" for name in DIAGNOSTICS.path_counters)
         stages += f" | camera_display_gap_max={logged_stats['camera_gap'] * 1000:.1f}ms"
+        stages += f" | camera_yuv_frames={int(logged_stats['camera_yuv_frames'])} | camera_rgb_frames={int(logged_stats['camera_rgb_frames'])}"
+        stages += f" | camera_view_hidden={int(logged_stats['camera_view_hidden'])}"
         stages += f" | pending_replaced_frames={int(logged_stats['pending_replaced'])}"
         if logged_stats["hdmi_upload_count"]:
           stages += (f" | hdmi_upload_kbps={logged_stats['hdmi_upload_bytes'] * 8 / (1000 * elapsed):.1f}"
@@ -1066,6 +1112,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   latest_parked_at = getattr(receiver, "parked_at", parked_at)
   nonpark_since = getattr(receiver, "nonpark_since", None)
   set_park_page_visible = getattr(receiver, "set_park_page_visible", None)
+  set_camera_view_hidden = getattr(receiver, "set_camera_view_hidden", None)
   set_park_available = getattr(display, "set_park_available", None)
   set_park_touch = getattr(display, "set_park_touch", None)
   set_park_presented = getattr(display, "set_park_presented", None)
@@ -1077,6 +1124,14 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
   frame_size = hello["width"], hello["height"]
   gpu_policy_logged = False
   slow_frame_logged_at = None
+
+  def sync_camera_visibility():
+    controls = getattr(display, "controls", None)
+    hidden = (park_presented or bool(getattr(display, "screen_off", False)) or bool(getattr(controls, "menu_visible", False))
+              or getattr(controls, "pairing_prompt", None) is not None)
+    if set_camera_view_hidden is not None:
+      set_camera_view_hidden(hidden)
+    return hidden
 
   def refresh_park_controls(now):
     nonlocal last_park_state_at
@@ -1118,6 +1173,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
       refresh_park_controls(time.monotonic())
       if not display.pump_events():
         raise KeyboardInterrupt
+      view_hidden = sync_camera_visibility()
       with receiver.condition:
         receiver.screen_off = bool(getattr(display, "screen_off", False))
         if receiver.screen_off:
@@ -1150,7 +1206,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
       park_visible = refresh_park_controls(now)
       hold_park = not park_visible and last_park_state_at is not None and getattr(display, "park_visible", False) is True
       if rgb is not None:
-        camera_on_screen = not (park_visible or hold_park or receiver.screen_off)
+        camera_on_screen = not (park_visible or hold_park or view_hidden)
         if pending_camera_on_screen and camera_on_screen:
           receiver.record_pending_replacement()
         pending_video_at = rgb[1]
@@ -1236,6 +1292,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
                                                getattr(display, "last_frame_timings", None), pending_video_at)
         with receiver.condition:
           receiver.gpu_camera = getattr(display, "compositor_backend", None) == "pi_gpu_camera"
+          receiver.gpu_yuv = receiver.gpu_camera and bool(getattr(display, "can_present_yuv", False))
         presented = bool(getattr(display, "last_frame_presented", True))
         scene_status = getattr(scene, "last_status", {})
         park_presented = presented and scene_status.get("parked", False)
@@ -1244,7 +1301,10 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         park_rotate_180 = getattr(getattr(scene, "config", None), "rotate_180", False)
         if set_park_page_visible is not None and park_presented:
           refresh_park_controls(displayed_at)
-        camera_visible = scene_status.get("video_fresh", True) and not scene_status.get("parked", False)
+        # send_layers/send_rgb pump touch events before flipping; use the
+        # final overlay state and the camera layer the scene really drew.
+        view_hidden = sync_camera_visibility()
+        camera_visible = scene_status.get("camera_drawn", scene_status.get("video_fresh", True)) and not view_hidden
         receiver.record_display(render_started, rendered_at, displayed_at, pending_video_at, presented,
                                 scene_timings=getattr(scene, "last_frame_timings", None),
                                 display_timings=getattr(display, "last_frame_timings", None),

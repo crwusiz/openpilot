@@ -705,6 +705,52 @@ def test_failed_commit_recheck_disables_git_pull_and_displays_failure(controls):
   assert state.action_label("update") == "Not checked"
 
 
+@pytest.mark.parametrize("phase,korean,english", [
+  ("git_pull", "C4 코드 업데이트", "C4 code update"),
+  ("pi_check", "Pi 버전 확인", "Pi version check"),
+  ("pi_update", "Pi 업데이트", "Pi update"),
+  ("c4_reboot", "C4 재부팅 요청", "C4 reboot request"),
+])
+def test_git_pull_shows_its_current_or_failed_stage(controls, phase, korean, english):
+  state, _, _ = controls
+  state.set_actions_available(True)
+  status = {"action": "git_pull", "state": "running", "phase": phase, "update_available": True}
+  state.set_action_status(status)
+  assert state.action_label("pull", korean=True) == f"{korean} 중…"
+  assert state.action_label("pull") == f"{english} in progress…"
+  assert not state.button_enabled("pull")
+  state.set_action_status({**status, "state": "failed", "retry_pending": True})
+  assert state.action_label("pull", korean=True) == f"{korean} 실패"
+  assert state.action_label("pull") == f"{english} failed"
+  assert state.button_enabled("pull")
+
+
+def test_git_pull_displays_final_reboot_request_or_retry_after_commit_check(controls):
+  state, _, _ = controls
+  state.set_actions_available(True)
+  state.set_action_status({"action": "git_pull", "state": "succeeded", "phase": "c4_reboot"})
+  assert state.action_label("pull", korean=True) == "C4 재부팅 요청 완료"
+  assert state.action_label("pull") == "C4 reboot requested"
+  state.set_action_status({"action": "commit_check", "state": "succeeded", "commit_state": "current",
+                           "retry_pending": True, "update_available": True})
+  assert state.action_label("pull", korean=True) == "업데이트 재시도"
+  assert _tap(state)
+  assert _tap(state, _target(state, "pull"))
+  assert state.take_action() == "git_pull"
+
+
+@pytest.mark.parametrize("phase", ["git_pull", "c4_reboot"])
+@pytest.mark.parametrize("reason,korean,english", [
+  ("controls_engaged", "주행 보조 해제 후 재시도", "Disengage driving assistance to retry"),
+  ("drive_state_unavailable", "주행 상태 확인 후 재시도", "Check driving status and retry"),
+])
+def test_git_pull_displays_drive_interlock_before_stage_failure(controls, phase, reason, korean, english):
+  state, _, _ = controls
+  state.set_action_status({"action": "git_pull", "state": "failed", "phase": phase, "reason": reason})
+  assert state.action_label("pull", korean=True) == korean
+  assert state.action_label("pull") == english
+
+
 @pytest.mark.parametrize("operator, current_commit, expected_commit", [
   ("==", None, "1234567"),
   ("!=", "invalid", "1234567"),

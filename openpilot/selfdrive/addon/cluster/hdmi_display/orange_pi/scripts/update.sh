@@ -22,10 +22,15 @@ fan_rollback_snapshot=''
 udp_rollback_snapshot=''
 navdy_rollback_snapshot=''
 update_action=''
+record_reboot=0
+reboot_pending_file=/run/cluster-receiver-reboot-pending
 # Reserved for deploy.sh: recover any pending transaction, then retry once.
 RETRY_AFTER_RECOVERY=75
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+manifest_digest() {
+  sed 's/^\([a-f0-9]\{64\}\) \*/\1  /' "$1/SHA256SUMS" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
+}
 valid_file() {
   [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_sdi/[a-z][a-z0-9]*(_[a-z0-9]+)*_[1-9][0-9]*\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
 }
@@ -236,7 +241,12 @@ case ${1:-} in
     printf 'Usage: sudo bash scripts/update.sh {apply <staged-payload>|recover|rollback}\n'
     printf 'From C4: bash scripts/deploy.sh [ORANGE_PI_IP]\n'
     exit 0;;
-  apply) [[ $# == 2 ]] || fail 'apply requires the staged payload directory.'; source_dir=$(cd -- "$2" && pwd -P); marker='Cluster receiver ready';;
+  apply)
+    if [[ $# == 3 && $3 == --record-reboot ]]; then record_reboot=1
+    elif [[ $# != 2 ]]; then fail 'apply requires the staged payload directory.'
+    fi
+    source_dir=$(cd -- "$2" && pwd -P)
+    marker='Cluster receiver ready';;
   recover|rollback) [[ $# == 1 ]] || fail "$1 takes no arguments."; marker='Orange Pi HDMI display ready';;
   *) fail 'Unknown update action.';;
 esac
@@ -285,7 +295,7 @@ if [[ $1 == apply ]]; then
   # Rollback manifests may belong to releases predating these helpers. Require
   # the current receiver dependencies only for a newly uploaded package.
   for name in control_socket.py hdmi_profiles.py display_controls.py texture_presenter.py touch_status.py receiver_build.py receiver_resources.py \
-    h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py tbt_icons.py path_worker.py \
+    h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py camera_frame.py tbt_icons.py path_worker.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py receiver_assets.txt \
     assets/fonts/NotoSansKR-Bold.ttf scripts/prepare_h264.sh scripts/package_sources.sh \
     scripts/update.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh scripts/fan_setup.sh scripts/udp_buffer_setup.sh \
@@ -317,6 +327,16 @@ if [[ $1 == apply ]]; then
     if [[ -e "$TARGET/$name" ]]; then unchanged=0; fi
   done
   if [[ $unchanged == 1 && ${#REMOVE[@]} == 0 && -s "$STATE/version" ]]; then
+    if (( record_reboot )); then
+      # Publish a missing legacy version stamp after verifying every installed file.
+      digest=$(manifest_digest "$source_dir")
+      read -r stamp saved_digest < "$STATE/version" || true
+      if [[ ! "$stamp" =~ ^[0-9]{14}$ || "$saved_digest" != "$digest" ]]; then
+        printf '%s %s\n' "$(date -u +%Y%m%d%H%M%S)" "$digest" > "$STATE/version.tmp"
+        mv -f -- "$STATE/version.tmp" "$STATE/version"
+      fi
+      copy_file "$STATE/version" "$TARGET/receiver-version"
+    fi
     printf 'CLUSTER_PI_UNCHANGED: Receiver already up to date; no restart or reboot needed.\n'
     exit 0
   fi
@@ -465,11 +485,18 @@ else
 fi
 printf '%s\n' "${backup##*/}" > "$STATE/latest.tmp"
 mv -f -- "$STATE/latest.tmp" "$STATE/latest"
-rm -f -- "$STATE/recovery-needed"
-pending=0
 # A human-readable UTC apply timestamp plus the exact package identity. The
 # timestamp is informational; incremental decisions always compare file hashes.
-package_hash=$(sed 's/^\([a-f0-9]\{64\}\) \*/\1  /' "$source_dir/SHA256SUMS" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1)
+package_hash=$(manifest_digest "$source_dir")
+if (( record_reboot )); then
+  # A lost SSH reply after installation must leave the reboot due on retry.
+  # /run clears the intent when the Pi actually reboots.
+  printf '%s\n' "$package_hash" > "$reboot_pending_file.tmp"
+  chmod 644 -- "$reboot_pending_file.tmp"
+  mv -f -- "$reboot_pending_file.tmp" "$reboot_pending_file"
+fi
+rm -f -- "$STATE/recovery-needed"
+pending=0
 printf '%s %s\n' "$(date -u +%Y%m%d%H%M%S)" "$package_hash" > "$STATE/version.tmp"
 mv -f -- "$STATE/version.tmp" "$STATE/version"
 copy_file "$STATE/version" "$TARGET/receiver-version"

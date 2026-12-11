@@ -268,13 +268,13 @@ def test_metadata_and_video_have_independent_freshness_and_recover(scene, monkey
   scene.update(snapshot(), received_at=10.0)
   scene.set_video(np.full((720, 1280, 3), 50, np.uint8), received_at=10.0)
   scene.render(now=10.0)
-  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "model_valid": True}
+  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "camera_drawn": True, "model_valid": True}
   assert speeds[-1] == 72
 
   # New video cannot refresh a metadata timestamp or keep old speed/path alive.
   scene.set_video(np.full((720, 1280, 3), 60, np.uint8), received_at=10.6)
   scene.render(now=10.6)
-  assert scene.last_status == {"state_fresh": False, "video_fresh": True, "model_valid": False}
+  assert scene.last_status == {"state_fresh": False, "video_fresh": True, "camera_drawn": True, "model_valid": False}
   assert speeds[-1] == "--"
   scene.update(snapshot(), received_at=10.7)
   scene.render(now=10.7)
@@ -285,7 +285,7 @@ def test_metadata_and_video_have_independent_freshness_and_recover(scene, monkey
   camera = Mock(wraps=scene.renderer._draw_hud)
   monkeypatch.setattr(scene.renderer, "_draw_hud", camera)
   scene.render(now=11.2)
-  assert scene.last_status == {"state_fresh": True, "video_fresh": False, "model_valid": False}
+  assert scene.last_status == {"state_fresh": True, "video_fresh": False, "camera_drawn": False, "model_valid": False}
   assert camera.call_args.args[2] is False
   assert speeds[-1] == 72
 
@@ -333,7 +333,7 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   assert layers.overlay.mode == "RGBA" and layers.overlay.getpixel((0, 0))[3] == 255
   assert layers.to_image().tobytes() == expected.tobytes()
   assert scene.render_layers(now=10.06).overlay is layers.overlay
-  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "model_valid": False, "parked": True}
+  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "camera_drawn": False, "model_valid": False, "parked": True}
 
   scene.set_park_visible(False)
   assert scene.render_layers(now=10.07).camera is not None
@@ -590,7 +590,7 @@ def test_source_model_staleness_hides_path_while_hud_keeps_updating(scene):
   scene.update(snapshot(health={"model_age_ms": 501.0}))
   scene.set_video(np.zeros((720, 1280, 3), np.uint8))
   scene.render()
-  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "model_valid": False}
+  assert scene.last_status == {"state_fresh": True, "video_fresh": True, "camera_drawn": True, "model_valid": False}
 
 
 @pytest.mark.parametrize("location", ["top", "health"])
@@ -760,7 +760,7 @@ def test_renderer_and_scene_run_from_standalone_pi_bundle_without_openpilot(tmp_
                  CLUSTER.parents[1] / "color_support.py",
                  CLUSTER / "hdmi_display/orange_pi/h264_scene.py", CLUSTER / "hdmi_display/orange_pi/h264_protocol.py",
                  CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py",
-                 CLUSTER / "hdmi_display/orange_pi/tbt_icons.py"):
+                 CLUSTER / "hdmi_display/orange_pi/camera_frame.py", CLUSTER / "hdmi_display/orange_pi/tbt_icons.py"):
     shutil.copyfile(source, tmp_path / source.name)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   shutil.copyfile(manifest, tmp_path / manifest.name)

@@ -12,6 +12,7 @@ ask_password=0
 rollback=0
 dry_run=0
 reboot_after_update=0
+sync_before_c4_reboot=0
 full_upload=0
 local_directory=''
 remote_directory=''
@@ -29,6 +30,7 @@ Omit PI_HOST to use the currently connected Orange Pi address.
   --ask-password       Enter the SSH password manually instead of using orangepi
   --rollback           Restore the previous receiver version without uploading
   --reboot             Reboot the Pi 5 seconds after a successful update
+  --sync-before-c4-reboot  Check the installed version and confirm any required Pi reboot
   --full               Upload every file (default: transfer changed files only)
   --dry-run            Print the target and file list without using SSH
   -h, --help           Show this help
@@ -52,12 +54,15 @@ while (( $# )); do
     --ask-password) ask_password=1; shift;;
     --dry-run) dry_run=1; shift;;
     --reboot) reboot_after_update=1; shift;;
+    --sync-before-c4-reboot) sync_before_c4_reboot=1; reboot_after_update=1; shift;;
     --full) full_upload=1; shift;;
     -h|--help) usage; exit 0;;
     -*) fail "Unknown option: $1";;
     *) [[ -z "$pi_host" ]] || fail 'Specify only one Pi host.'; pi_host=$1; shift;;
   esac
 done
+(( ! sync_before_c4_reboot || ! rollback )) || fail 'Cannot synchronize a rollback before a C4 reboot.'
+if (( sync_before_c4_reboot )); then printf 'CLUSTER_PI_SYNC=checking\n'; fi
 [[ "$ssh_user" =~ ^[a-z_][a-z0-9_-]*\$?$ ]] || fail 'Invalid SSH account.'
 [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]] || fail 'Invalid SSH port.'
 ssh_port=$((10#$ssh_port))
@@ -129,6 +134,9 @@ request_reboot() {
     printf 'ERROR: Receiver update succeeded, but Orange Pi reboot scheduling failed.\n' >&2
     return "$result"
   fi
+}
+configure_ssh_port() {
+  ssh "${ssh_options[@]}" -tt "$pi_host" 'if [ $(id -u) -eq 0 ]; then bash /opt/cluster-receiver/scripts/ssh_port.sh; else sudo bash /opt/cluster-receiver/scripts/ssh_port.sh; fi'
 }
 cleanup() {
   local result=$?
@@ -211,6 +219,33 @@ for index in "${!files[@]}"; do
   printf '%s  %s\n' "${digest:0:64}" "$relative" >> "$payload/SHA256SUMS"
 done
 LC_ALL=C sort -o "$payload/SHA256SUMS" "$payload/SHA256SUMS"
+pending_digest=''
+if (( sync_before_c4_reboot )); then
+  expected=$(sha256sum -- "$payload/SHA256SUMS")
+  expected=${expected:0:64}
+  status=$(ssh "${ssh_options[@]}" "$pi_host" 'set -e
+    version=; pending=
+    state=/var/lib/cluster-receiver/updates
+    if [ -x "$state" ] && [ ! -s "$state/recovery-needed" ] && [ -f /opt/cluster-receiver/receiver-version ]; then
+      version=$(cat /opt/cluster-receiver/receiver-version)
+    fi
+    if [ -f /run/cluster-receiver-reboot-pending ]; then pending=$(cat /run/cluster-receiver-reboot-pending); fi
+    printf "version=%s\npending=%s\n" "$version" "$pending"')
+  [[ "$status" == version=*$'\n'pending=* ]] || fail 'Cannot read the receiver sync status.'
+  version=${status%%$'\n'*}
+  pending_digest=${status#*$'\n'pending=}
+  [[ -z "$pending_digest" || "$pending_digest" =~ ^[a-f0-9]{64}$ ]] || fail 'Invalid receiver reboot status.'
+  if [[ "$version" =~ ^version=[0-9]{14}[[:space:]]([a-f0-9]{64})$ && "${BASH_REMATCH[1]}" == "$expected" ]]; then
+    if [[ "$pending_digest" == "$expected" ]]; then
+      printf 'CLUSTER_PI_SYNC=updating\n'
+      if (( ssh_port == 22 )); then configure_ssh_port; fi
+      request_reboot
+    fi
+    printf 'CLUSTER_PI_SYNC=ready\n'
+    exit 0
+  fi
+  printf 'CLUSTER_PI_SYNC=updating\n'
+fi
 remote_directory=$(ssh "${ssh_options[@]}" "$pi_host" 'mktemp -d /tmp/cluster-update.XXXXXXXX')
 if [[ ! "$remote_directory" =~ ^/tmp/cluster-update\.[a-zA-Z0-9]{8}$ ]]; then
   remote_directory=''
@@ -244,7 +279,9 @@ if (( ! full_upload )); then
   ssh "${ssh_options[@]}" "$pi_host" "bash '$remote_directory/incremental.sh' hydrate '$remote_directory/payload' /opt/cluster-receiver"
 fi
 apply_update() {
-  ssh "${ssh_options[@]}" -tt "$pi_host" "if [ \$(id -u) -eq 0 ]; then bash '$remote_directory/payload/scripts/update.sh' apply '$remote_directory/payload'; else sudo bash '$remote_directory/payload/scripts/update.sh' apply '$remote_directory/payload'; fi" | tee "$local_directory/apply.log"
+  local sync_option=''
+  if (( sync_before_c4_reboot )); then sync_option=' --record-reboot'; fi
+  ssh "${ssh_options[@]}" -tt "$pi_host" "if [ \$(id -u) -eq 0 ]; then bash '$remote_directory/payload/scripts/update.sh' apply '$remote_directory/payload'$sync_option; else sudo bash '$remote_directory/payload/scripts/update.sh' apply '$remote_directory/payload'$sync_option; fi" | tee "$local_directory/apply.log"
 }
 if apply_update; then
   :
@@ -271,11 +308,14 @@ else
     exit "$result"
   fi
 fi
-if grep -q '^CLUSTER_PI_UNCHANGED' "$local_directory/apply.log"; then reboot_after_update=0; fi
+if grep -q '^CLUSTER_PI_UNCHANGED' "$local_directory/apply.log"; then
+  if (( ! sync_before_c4_reboot )) || [[ "$pending_digest" != "$expected" ]]; then reboot_after_update=0; fi
+fi
 if (( ssh_port == 22 )); then
   # Finish staging cleanup before changing the listener. The existing SSH
   # session can then complete without opening another connection to port 22.
   if (( reboot_after_update )); then cleanup_remote --strict; else cleanup_remote; fi
-  ssh "${ssh_options[@]}" -tt "$pi_host" 'if [ $(id -u) -eq 0 ]; then bash /opt/cluster-receiver/scripts/ssh_port.sh; else sudo bash /opt/cluster-receiver/scripts/ssh_port.sh; fi'
+  configure_ssh_port
 fi
 if (( reboot_after_update )); then request_reboot; fi
+if (( sync_before_c4_reboot )); then printf 'CLUSTER_PI_SYNC=ready\n'; fi

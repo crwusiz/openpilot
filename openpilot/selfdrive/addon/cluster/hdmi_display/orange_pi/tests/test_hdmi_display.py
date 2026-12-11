@@ -834,6 +834,29 @@ def test_retained_camera_pixels_are_explicit_immutable_upload_tokens(raster_pyga
     display.close()
 
 
+def test_failed_planar_upload_presents_same_picture_and_preserves_gpu_layers(raster_pygame, monkeypatch):
+  av = pytest.importorskip("av")
+  display = _layered_display(raster_pygame, monkeypatch)
+  layers = _layers((93, 51, 167))
+  frame = av.VideoFrame.from_ndarray(layers.camera, format="rgb24").reformat(format="yuv420p")
+  layers.camera = hdmi_display.YuvCameraFrame.from_frame(frame)
+  layers.camera_contrast = 1.08
+  expected = np.asarray(layers.to_image())[40, 80]
+  try:
+    native = display._presenter._layers
+    monkeypatch.setattr(native, "native_yuv", True)
+    monkeypatch.setattr(native.sdl, "SDL_UpdateYUVTexture", Mock(return_value=-1))
+    assert display.can_present_yuv
+    assert display.send_layers(layers) and display.last_frame_presented
+    assert not display.can_present_yuv and display.can_present_layers
+    assert not display.last_frame_timings.get("camera_yuv", 0)
+    pixels = display._presenter.renderer.to_surface()
+    np.testing.assert_allclose(pixels.get_at((80, 40))[:3], expected * 0.8, atol=1)
+    assert display.send_layers(_layers()) and display.compositor_backend == "pi_gpu_camera"
+  finally:
+    display.close()
+
+
 def test_immutable_hud_skips_export_and_upload_with_current_camera_and_brightness(raster_pygame, monkeypatch):
   display = _layered_display(raster_pygame, monkeypatch)
   layers = _layers()

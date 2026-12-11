@@ -11,6 +11,7 @@ from PIL import Image
 from openpilot.selfdrive.addon.cluster.cluster_renderer import (
   CACHE, ClusterRenderer, ColorBlendWorkspace, TextGlyph,
 )
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.camera_frame import YuvCameraFrame
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
 
@@ -178,7 +179,7 @@ def test_hud_preparation_keeps_inputs_filters_and_publication_empty():
   try:
     assert scene._snapshot is scene._video is None
     assert scene._state_received_at is scene._video_received_at is None
-    assert scene.last_status == {"state_fresh": False, "video_fresh": False, "model_valid": False}
+    assert scene.last_status == {"state_fresh": False, "video_fresh": False, "camera_drawn": False, "model_valid": False}
     assert renderer._last_render_at is renderer._blink_started_at is None
     assert renderer._hud_cache_key is renderer._hud_cache_image is None
     assert renderer._path_worker is renderer._path_executor is renderer._path_frame is None
@@ -239,7 +240,7 @@ def test_prepared_hud_keeps_cold_reference_pixels_and_first_live_state(live):
     assert warm.last_status == cold.last_status
     np.testing.assert_array_equal(warm.renderer._source_to_panel, cold.renderer._source_to_panel)
     if live:
-      assert warm.last_status == {"state_fresh": True, "video_fresh": True, "model_valid": True}
+      assert warm.last_status == {"state_fresh": True, "video_fresh": True, "camera_drawn": True, "model_valid": True}
       assert warm._snapshot["hud"]["v_ego"] == 26.5
       np.testing.assert_array_equal(actual.path, reference.path)
       np.testing.assert_array_equal(actual.camera, reference.camera)
@@ -376,6 +377,37 @@ def test_gpu_layers_keep_raw_projection_crop_layout_and_software_fallback(raw_si
   assert layers.overlay.mode == "RGBA" and layers.rotate_180 == rotate
   assert layers.overlay.getpixel((900, 250))[3] == 0
   np.testing.assert_array_equal(rgb[:, :, 2], 100)
+
+
+@pytest.mark.parametrize("contrast,rotate", [(1.08, False), (0.75, True)])
+def test_decoder_planes_stay_native_through_scene_and_keep_same_frame_on_fallback(monkeypatch, contrast, rotate):
+  av = pytest.importorskip("av")
+  height, width = 120, 224
+  y, x = np.indices((height, width))
+  rgb = np.stack((40 + x // 2, 40 + y, 70 + (x + y) // 3), axis=2).astype(np.uint8)
+  frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
+  native = YuvCameraFrame.from_frame(frame)
+  assert native is not None
+  scene = H264Scene(ASSETS, clock=lambda: 10)
+  try:
+    scene.update(_state(rotate_180=rotate, camera_contrast=contrast))
+    scene.set_video(native, take_ownership=True)
+    with monkeypatch.context() as no_rgb:
+      no_rgb.setattr(YuvCameraFrame, "to_rgb", lambda _frame: pytest.fail("native camera requested RGB pixels"))
+      layers = scene.render_layers()
+      assert scene.render_layers().camera is layers.camera is native and scene._camera_executor is None
+    assert layers.camera_contrast == contrast
+    decoded_rgb = frame.to_ndarray(format="rgb24")
+    # Drop GPU support with this very frame still retained. Both layer
+    # fallback and the non-layered scene must preserve the normal RGB view.
+    fallback_pixels = np.asarray(layers.to_image()).astype(int)
+    software = np.asarray(scene.render())
+    scene.set_video(decoded_rgb, take_ownership=True)
+    np.testing.assert_array_equal(scene.render(), software)
+    old_layers = np.asarray(scene.render_layers().to_image()).astype(int)
+    assert np.abs(fallback_pixels - old_layers).max() <= 2
+  finally:
+    scene.close()
 
 
 def test_layer_camera_cache_owns_pixels_and_rebuilds_for_contrast_and_source_changes():

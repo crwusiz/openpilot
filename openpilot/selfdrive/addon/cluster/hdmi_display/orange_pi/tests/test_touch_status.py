@@ -371,3 +371,41 @@ def test_lost_automatic_check_reply_retries_the_same_request_id():
   assert worker.exchange("192.168.0.82")[1]["state"] == "checking"
   assert worker.exchange("192.168.0.82")[1]["state"] == "running"
   assert calls[0] == calls[1]
+
+
+@pytest.mark.parametrize("result", ["succeeded", "failed"])
+def test_long_git_pull_result_is_visible_before_automatic_check(result):
+  now = [1.0]
+  pull = {"action": "git_pull", "request_id": "a" * 32, "state": "running"}
+  request = Mock(side_effect=lambda _host, payload: {**payload, "state": "running"} if payload else dict(pull))
+  worker = _worker(request, clock=lambda: now[0])
+  worker.check_interval = 60.0
+  host = "192.168.0.82"
+  assert worker.exchange(host)[1]["state"] == "running"
+  now[0] += 80.0
+  pull["state"] = result
+  assert worker.exchange(host)[1]["state"] == result
+  now[0] += 59.0
+  assert worker.exchange(host)[1]["action"] == "git_pull"
+  now[0] += 1.0
+  assert worker.exchange(host)[1]["action"] == "commit_check"
+
+
+def test_old_pull_result_does_not_postpone_checks_after_a_rejected_retry():
+  now = [1.0]
+  host = "192.168.0.82"
+  old_pull = {"action": "git_pull", "request_id": "a" * 32, "state": "failed"}
+
+  def request(_host, payload):
+    if payload is None:
+      return old_pull
+    if payload["action"] == "git_pull":
+      raise ActionHTTPError(403)
+    return {**payload, "state": "running"}
+
+  worker = _worker(request, clock=lambda: now[0])
+  worker.check_interval = 60.0
+  assert worker.exchange(host, "git_pull")[1]["reason"] == "not_connected"
+  assert worker.exchange(host)[1]["reason"] == "not_connected"
+  now[0] += 60.0
+  assert worker.exchange(host)[1]["action"] == "commit_check"

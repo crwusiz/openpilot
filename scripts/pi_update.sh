@@ -17,12 +17,13 @@ Omit PI_HOST to use the currently connected Orange Pi address.
   --identity FILE      SSH private key on C4
   --ask-password       Enter the SSH password manually instead of using orangepi
   --rollback           Restore the previous receiver version without uploading
+  --sync-before-c4-reboot  Check the installed version and confirm any required Pi reboot
   --full               Upload every file (default: transfer changed files only)
   --dry-run            Print the target and file list without using SSH
   -h, --help           Show this help
 Password override: set CLUSTER_PI_PASSWORD in the environment.
 Interrupted or failed updates are automatically recovered and retried once.
-Unchanged receiver versions are not restarted or rebooted.
+A current receiver stays running unless a coordinated update still owes a reboot.
 An update over port 22 also migrates the Pi SSH listener to port 9122.
 HELP
   exit 0

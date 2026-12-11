@@ -22,6 +22,7 @@ def log_directory(tmp_path, monkeypatch):
   directory = tmp_path / 'log'
   directory.mkdir()
   monkeypatch.setattr(log_paths, 'LOG_DIR', directory)
+  monkeypatch.setattr(log_paths, 'CLUSTER_PULL_STATE', tmp_path / 'cluster-pull-state')
   calls = []
 
   @contextmanager
@@ -59,6 +60,51 @@ def test_normal_restart_keeps_pending_uploads(log_directory):
   assert (outbox / 'saved.log').read_text() == 'pending original'
   assert not (directory / 'tmux_error.log').exists()
   assert calls == []
+
+
+@pytest.mark.parametrize('stage', ['pull', 'pi', 'reboot'])
+def test_cluster_pull_clears_outbox_only_after_requested_device_reboot(log_directory, monkeypatch, stage):
+  directory, calls = log_directory
+  state = log_paths.CLUSTER_PULL_STATE
+  state.write_text(f"first-boot 192.168.0.84 {'a' * 40} {stage}\n")
+  outbox = directory / '.cluster-pi-pending'
+  outbox.mkdir()
+  saved = outbox / 'saved.log'
+  saved.write_text('before update')
+
+  monkeypatch.setattr(log_paths, 'current_boot_id', lambda: 'first-boot')
+  log_paths.clear_log_files()
+  assert state.exists() and saved.exists() and not calls
+
+  monkeypatch.setattr(log_paths, 'current_boot_id', lambda: 'second-boot')
+  log_paths.clear_log_files()
+  assert not state.exists()
+  assert saved.exists() == (stage != 'reboot')
+  assert bool(calls) == (stage == 'reboot')
+
+  outbox.mkdir(exist_ok=True)
+  saved.write_text('after reboot')
+  log_paths.clear_log_files()
+  assert saved.read_text() == 'after reboot'
+
+
+def test_failed_post_reboot_log_reset_retries_next_manager_start(log_directory, monkeypatch):
+  directory, _ = log_directory
+  state = log_paths.CLUSTER_PULL_STATE
+  state.write_text(f"old-boot 192.168.0.84 {'a' * 40} reboot\n")
+  log = directory / 'previous.log'
+  log.write_text('outstanding upload')
+  monkeypatch.setattr(log_paths, 'current_boot_id', lambda: 'new-boot')
+
+  def blocked():
+    raise TimeoutError('uploader still holds its lock')
+
+  with monkeypatch.context() as patch:
+    patch.setattr(log_paths, 'clear_all_logs', blocked)
+    log_paths.clear_log_files()
+  assert state.exists() and log.exists()
+  log_paths.clear_log_files()
+  assert not state.exists() and not log.exists()
 
 
 @pytest.mark.parametrize('symlink_root', [False, True])
@@ -199,7 +245,8 @@ def test_update_flag_is_forwarded_to_replacement_tmux_pane(restart_sandbox):
 
 
 @pytest.mark.parametrize('mismatch', [False, True])
-def test_gitpull_only_requests_log_reset_after_commit_verification(restart_sandbox, mismatch):
+@pytest.mark.parametrize('prepare_only', [False, True])
+def test_gitpull_only_requests_log_reset_after_commit_verification(restart_sandbox, mismatch, prepare_only):
   root, calls = restart_sandbox
   logs = root / 'log'
   logs.mkdir()
@@ -220,11 +267,18 @@ case "$*" in
 esac
 ''', newline='\n')
   git.chmod(0o755)
-  env = {**os.environ, 'CALL_LOG': calls.as_posix(), 'GITPULL_TMUX_CHILD': '1', 'REMOTE_HASH': 'bbbb' if mismatch else 'aaaa'}
-  result = subprocess.run([BASH, '-c', 'export PATH="../bin:/usr/bin:/bin"; exec bash scripts/gitpull.sh'],
-                          cwd=root, env=env, capture_output=True, text=True, timeout=10, check=False)
+  env = {**os.environ, 'CALL_LOG': calls.as_posix(), 'GITPULL_TMUX_CHILD': '0' if prepare_only else '1',
+         'REMOTE_HASH': 'bbbb' if mismatch else 'aaaa'}
+  arguments = ['--prepare-only'] if prepare_only else []
+  result = subprocess.run([BASH, '-c', 'export PATH="../bin:/usr/bin:/bin"; exec bash scripts/gitpull.sh "$@"', 'test', *arguments],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=30 if os.name == 'nt' else 10, check=False)
   assert result.returncode == (1 if mismatch else 0), result.stderr
   recorded = calls.read_text() if calls.exists() else ''
-  assert ('--handoff --clear-logs' in recorded) is not mismatch
   assert (logs / 'tmux_error.log').read_text() == 'pre-update crash'
-  assert (logs / 'git_pull_exit_flag').read_text().strip() == ('1' if mismatch else '0')
+  if prepare_only:
+    assert recorded == ''
+    assert ('CLUSTER_GIT_READY=aaaa' in result.stdout.splitlines()) == (not mismatch)
+  else:
+    assert ('--handoff --clear-logs' in recorded) is not mismatch
+  if mismatch or not prepare_only:
+    assert (logs / 'git_pull_exit_flag').read_text().strip() == ('1' if mismatch else '0')

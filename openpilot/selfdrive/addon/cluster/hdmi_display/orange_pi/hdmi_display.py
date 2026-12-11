@@ -12,13 +12,13 @@ try:
   from .hdmi_profiles import PROFILE
   from .display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
   from .navdy_confirmation import read_pairing_prompt
-  from .texture_presenter import TexturePresenter
+  from .texture_presenter import TexturePresenter, YuvCameraFrame, YuvPresentationError
   from .touch_status import TouchWorker
 except ImportError:
   from hdmi_profiles import PROFILE
   from display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
   from navdy_confirmation import read_pairing_prompt
-  from texture_presenter import TexturePresenter
+  from texture_presenter import TexturePresenter, YuvCameraFrame, YuvPresentationError
   from touch_status import TouchWorker
 
 
@@ -228,6 +228,10 @@ class HdmiDisplay:
   @property
   def can_present_layers(self):
     return self._presenter is not None and self._presenter.can_present_layers
+
+  @property
+  def can_present_yuv(self):
+    return self._presenter is not None and self._presenter.can_present_yuv
 
   @property
   def compositor_backend(self):
@@ -470,6 +474,10 @@ class HdmiDisplay:
         try:
           self._presenter.redraw(self.controls)
           self._controls_revision = self.controls.revision
+        except YuvPresentationError as error:
+          LOG.warning("[CLUSTER_HDMI_CAMERA_UPLOAD] native YUV redraw unavailable: %s", error)
+          self._presenter.disable_yuv()
+          self._present_retained_frame()
         except Exception as e:
           self._fallback_to_surface(e)
           self._present_retained_frame()
@@ -549,7 +557,7 @@ class HdmiDisplay:
       self.last_frame_timings = dict.fromkeys(("decode", "rgb_surface", "convert", "upload", "draw", "flip"), 0.0)
       return True
     try:
-      if not self.can_present_layers:
+      if not self.can_present_layers or (isinstance(layers.camera, YuvCameraFrame) and not self.can_present_yuv):
         return self.send_rgb(layers.to_image())
       started = time.monotonic()
       overlay_token = getattr(layers, "overlay_token", None)
@@ -560,7 +568,9 @@ class HdmiDisplay:
         self._overlay_cache = (overlay_token, overlay) if overlay_token is not None else None
       camera = None
       path = None
-      if layers.camera is not None:
+      if isinstance(layers.camera, YuvCameraFrame):
+        camera = layers.camera
+      elif layers.camera is not None:
         height, width = layers.camera.shape[:2]
         camera_mode = "RGBA" if layers.camera.shape[2] == 4 else "RGB"
         camera = self._pygame.image.frombuffer(layers.camera, (width, height), camera_mode)
@@ -570,18 +580,24 @@ class HdmiDisplay:
       converted_at = time.monotonic()
       timings = self._presenter.present_layers(overlay, camera, layers.camera_rect, layers.camera_uv,
                                                self.controls, rotate_180=layers.rotate_180, path_surface=path,
-                                               camera_token=layers.camera, path_token=layers.path, overlay_token=overlay_token)
+                                               camera_token=layers.camera, path_token=layers.path, overlay_token=overlay_token,
+                                               camera_contrast=getattr(layers, "camera_contrast", 1.0))
       timings["rgb_surface"] = converted_at - started
       timings["decode"] = 0.0
       self.last_frame_timings = timings
       if self._latest_layers is None:
-        LOG.info("[CLUSTER_H264_COMPOSITOR] camera=pi_gpu | composition=pi_gpu | path_hud_raster=pi_cpu | contrast=cpu_lut")
+        LOG.info("[CLUSTER_H264_COMPOSITOR] camera=pi_gpu | composition=pi_gpu | path_hud_raster=pi_cpu | input=%s",
+                 "iyuv" if timings.get("camera_yuv") else "rgba")
       self._latest_layers, self._latest_frame = layers, None
       self._showing_waiting = False
       self._controls_revision = self.controls.revision
       self.last_frame_presented = True
       self._frame_times.append(time.monotonic())
       return True
+    except YuvPresentationError as error:
+      LOG.warning("[CLUSTER_HDMI_CAMERA_UPLOAD] native YUV unavailable; retaining RGB camera layers: %s", error)
+      self._presenter.disable_yuv()
+      return self.send_rgb(layers.to_image())
     except Exception as error:
       # A missing geometry API or failed layered upload must not blank the
       # display or repeatedly reconnect WebRTC. Retain the existing full-frame

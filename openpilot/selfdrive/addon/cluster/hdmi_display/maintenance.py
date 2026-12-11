@@ -11,6 +11,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
+from openpilot.common.log_paths import CLUSTER_PULL_STATE, current_boot_id, read_cluster_pull_state
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import package_digest
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
@@ -37,7 +38,41 @@ def car_is_parked():
   )
 
 
-async def run_command(command, budget_s):
+def request_device_reboot():
+  from openpilot.common.params import Params
+
+  params = Params()
+  params.put_bool("DoReboot", True, block=True)
+  if not params.get_bool("DoReboot"):
+    raise OSError("C4 device reboot request was not persisted")
+
+
+def device_reboot_pending():
+  from openpilot.common.params import Params
+
+  return Params().get_bool("DoReboot")
+
+
+def reboot_block_reason():
+  from openpilot.cereal import messaging
+
+  def fresh_state(service, timeout, max_age):
+    event = messaging.recv_one(messaging.sub_sock(service, timeout=timeout, conflate=True))
+    if event is not None and event.valid and event.which() == service and 0 <= time.monotonic() - event.logMonoTime / 1e9 <= max_age:
+      return getattr(event, service)
+    return None
+
+  device = fresh_state("deviceState", 1500, 1.5)
+  if device is not None:
+    if not device.started:
+      return None
+    controls = fresh_state("selfdriveState", 300, 0.5)
+    if controls is not None:
+      return "controls_engaged" if controls.enabled else None
+  return "drive_state_unavailable"
+
+
+async def run_command(command, budget_s, on_output=None):
   env = {key: value for key, value in os.environ.items() if key not in ("TMUX", "TMUX_PANE")}
   process = await asyncio.create_subprocess_exec(
     *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
@@ -49,6 +84,8 @@ async def run_command(command, budget_s):
     while chunk := await process.stdout.read(4096):
       output.extend(chunk)
       del output[:-ACTION.max_output_bytes]
+      if on_output:
+        on_output(output)
     return await process.wait(), output.decode("utf-8", errors="replace")
 
   try:
@@ -77,7 +114,8 @@ async def run_command(command, budget_s):
 class ClusterActions:
   def __init__(self, scripts="/data/openpilot/scripts", runner=run_command,
                commit_file="/data/params/d/CommitCompare", package_reader=None,
-               log_file="/data/log/cluster_debug.log", park_check=car_is_parked, segment_targets=current_route_log_targets):
+               log_file="/data/log/cluster_debug.log", park_check=car_is_parked, segment_targets=current_route_log_targets,
+               pull_state=CLUSTER_PULL_STATE, boot_id=current_boot_id, reboot=request_device_reboot, reboot_check=reboot_block_reason):
     self.scripts = Path(scripts)
     self.log_file = Path(log_file)
     self.park_check = park_check
@@ -88,6 +126,10 @@ class ClusterActions:
     self.tasks = set()
     self.commit_file = Path(commit_file)
     self.checks = {}
+    self.pull_state = Path(pull_state)
+    self.boot_id = boot_id
+    self.reboot = reboot
+    self.reboot_check = reboot_check
     package = self.scripts.parent / "openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi"
     self.package_reader = package_reader or (lambda: package_digest(package))
 
@@ -129,6 +171,8 @@ class ClusterActions:
       self.checks[owner].pop("commit_compare", None)
     job = {"job_id": uuid.uuid4().hex, "request_id": request_id, "owner": owner,
            "action": action, "state": "running", "message": ""}
+    if action == "git_pull":
+      job["phase"] = "git_pull"
     self.jobs[job["job_id"]] = job
     while len(self.jobs) > 8:
       self.jobs.popitem(last=False)
@@ -137,6 +181,65 @@ class ClusterActions:
     self.tasks.add(task)
     task.add_done_callback(self.tasks.discard)
     return self._public(job)
+
+  def _save_pull_stage(self, boot, owner, target, stage):
+    temporary = self.pull_state.with_suffix(".tmp")
+    temporary.write_text(f"{boot} {owner} {target} {stage}\n", encoding="ascii")
+    temporary.replace(self.pull_state)
+
+  async def _git_pull(self, job):
+    owner = job["owner"]
+    check = self.checks[owner]
+    target = check["commit_compare"].split('"')[3]
+    boot = self.boot_id()
+    if reason := await asyncio.to_thread(self.reboot_check):
+      job.update(state="failed", reason=reason, message="Check driving state before updating C4")
+      return
+
+    # A Pi/SSH failure can leave a fully synchronized checkout. Resume at the
+    # Pi only if that exact revision and its tracked worktree are still intact.
+    pending = read_cluster_pull_state(self.pull_state)
+    resume = False
+    if pending == [boot, owner, target, "pi"]:
+      git = ["git", "-C", str(self.scripts.parent)]
+      code, head = await self.runner([*git, "rev-parse", "--verify", "HEAD"], 10.0)
+      if code == 0 and head.strip() == target:
+        code, _ = await self.runner([*git, "diff", "--quiet", "--ignore-submodules=none", "HEAD", "--"], 30.0)
+        resume = code == 0
+    if not resume:
+      self._save_pull_stage(boot, owner, target, "pull")
+      code, output = await self.runner(["bash", str(self.scripts / "gitpull.sh"), "--prepare-only"], 900.0)
+      ready = re.search(r"^CLUSTER_GIT_READY=([0-9a-f]{40})\r?$", output, re.MULTILINE)
+      if code or not ready:
+        raise RuntimeError(f"Git checkout failed (exit {code}): {output[-2048:]}")
+      target = ready[1]
+      self._save_pull_stage(boot, owner, target, "pi")
+      check.update(commit_compare=f'"{target}" == "{target}"', current_commit=target)
+    job["phase"] = "pi_check"
+
+    def pi_progress(output_tail):
+      if b"CLUSTER_PI_SYNC=updating\n" in output_tail:
+        job["phase"] = "pi_update"
+
+    # Run the helper from the updated checkout. Its success marker means the
+    # receiver was current or its update finished and the reboot was accepted.
+    code, output = await self.runner(["bash", str(self.scripts / "pi_update.sh"), owner, "--sync-before-c4-reboot"],
+                                     900.0, pi_progress)
+    if code or "CLUSTER_PI_SYNC=ready" not in output.splitlines():
+      raise RuntimeError(f"Pi synchronization failed (exit {code}): {output[-2048:]}")
+
+    job["phase"] = "c4_reboot"
+    if reason := await asyncio.to_thread(self.reboot_check):
+      job.update(state="failed", reason=reason, message="Check driving state before rebooting C4")
+      return
+    self._save_pull_stage(boot, owner, target, "reboot")
+    try:
+      self.reboot()
+    except Exception:
+      self._save_pull_stage(boot, owner, target, "pi")
+      raise
+    check.update(update_available=False, retry_pending=False, commit_state="current", current_commit=target)
+    job.update(state="succeeded", message="C4 device reboot requested")
 
   async def _run(self, job):
     action = job["action"]
@@ -150,6 +253,9 @@ class ClusterActions:
       args.append(str(self.log_file))
     LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=running", action, job["job_id"])
     try:
+      if action == "git_pull":
+        await self._git_pull(job)
+        return
       if action == "commit_check":
         try:
           digest = await asyncio.to_thread(self.package_reader)
@@ -202,12 +308,21 @@ class ClusterActions:
         if match is None or (match[1] == match[3]) != (match[2] == "=="):
           job.update(state="failed", message="Invalid commit comparison; check again")
         else:
-          self.checks[job["owner"]].update(update_available=match[2] == "!=", commit_compare=comparison, current_commit=match[1],
-                                           commit_state="available" if match[2] == "!=" else "current")
+          pending = read_cluster_pull_state(self.pull_state)
+          # Fetch can discover a newer upstream after the commit check, then
+          # fail after resetting HEAD. An unfinished pull must still be retryable.
+          retry = (len(pending) == 4 and pending[1] == job["owner"] and pending[0] == self.boot_id()
+                   and (pending[3] == "pull" or pending[2] == match[3] and pending[3] in ("pi", "reboot")))
+          if retry and pending[3] == "reboot":
+            # Recover a dashboard interruption between writing the log-reset
+            # marker and persisting DoReboot, while ignoring an accepted reboot.
+            retry = not await asyncio.to_thread(device_reboot_pending)
+            if retry:
+              self._save_pull_stage(pending[0], job["owner"], match[3], "pi")
+          available = match[2] == "!=" or retry
+          self.checks[job["owner"]].update(update_available=available, retry_pending=retry, commit_compare=comparison,
+                                           current_commit=match[1], commit_state="available" if available else "current")
           job.update(state="succeeded", message="Commit check completed")
-      elif action == "git_pull":
-        self.checks[job["owner"]]["commit_state"] = "checking"
-        job.update(state="succeeded", message="C4 Git Pull started in tmux; C4 will restart after updating")
       else:
         unchanged = "CLUSTER_PI_UNCHANGED" in output
         job.update(state="succeeded", unchanged=unchanged,
@@ -221,6 +336,11 @@ class ClusterActions:
       LOG.exception("[CLUSTER_TOUCH_ACTION] action=%s job=%s", action, job["job_id"])
       job.update(state="failed", message="Operation could not be started")
     finally:
+      if action == "git_pull" and job["state"] != "succeeded":
+        phase = job["phase"]
+        reason = {"git_pull": "git_pull_failed", "c4_reboot": "c4_reboot_failed"}.get(phase, "pi_sync_failed")
+        job.setdefault("reason", reason)
+        self.checks[job["owner"]].update(update_available=True, retry_pending=True, commit_state="available")
       if action == "commit_check" and job["state"] != "succeeded":
         self.checks[job["owner"]].update(update_available=False, commit_state="failed")
       self.active = None

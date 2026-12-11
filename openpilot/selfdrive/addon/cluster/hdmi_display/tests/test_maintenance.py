@@ -12,6 +12,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display import maintenance
 
 
 PEER = "192.168.0.84"
+TARGET = "b" * 40
 
 
 @pytest.fixture
@@ -21,6 +22,7 @@ def actions(tmp_path):
   return ClusterActions(tmp_path, runner=AsyncMock(return_value=(0, "done")),
                         commit_file=tmp_path / "CommitCompare", package_reader=lambda: "a" * 64,
                         log_file=tmp_path / "cluster_debug.log", park_check=Mock(return_value=True),
+                        pull_state=tmp_path / "pending", boot_id=lambda: "boot-1", reboot=Mock(), reboot_check=Mock(return_value=None),
                         segment_targets=Mock(return_value=((tmp_path / "00000001--0123456789--0",), 0)))
 
 
@@ -258,16 +260,149 @@ def test_git_pull_requires_successful_commit_check_with_different_commits(action
     assert result["commit_state"] == ("available" if available else "current" if state == "succeeded" else "failed")
     assert result.get("current_commit") == (comparison.split('"')[1] if state == "succeeded" else None)
     if available:
+      actions.runner.side_effect = [(0, f"CLUSTER_GIT_READY={TARGET}\n"), (0, "CLUSTER_PI_SYNC=ready\n")]
       first = actions.submit("git_pull", PEER, "c" * 32, PEER)
       assert actions.submit("git_pull", PEER, "c" * 32, None) == first
       await asyncio.gather(*actions.tasks)
-      actions.runner.assert_awaited_with(["bash", str(actions.scripts / "gitpull.sh")], 240.0)
+      assert actions.runner.await_args_list[-2].args == (["bash", str(actions.scripts / "gitpull.sh"), "--prepare-only"], 900.0)
+      assert actions.runner.await_args.args[0] == ["bash", str(actions.scripts / "pi_update.sh"), PEER, "--sync-before-c4-reboot"]
       result = actions.status(PEER, PEER)
-      assert "started in tmux" in result["message"] and not result["update_available"]
+      assert result["state"] == "succeeded" and result["phase"] == "c4_reboot" and not result["update_available"]
+      actions.reboot.assert_called_once_with()
     else:
       with pytest.raises(ValueError, match="Check commits"):
         actions.submit("git_pull", PEER, "c" * 32, PEER)
   asyncio.run(run())
+
+
+@pytest.mark.parametrize(("failure", "phase", "reason"), [
+  ("pull", "git_pull", "git_pull_failed"), ("missing_pull_marker", "git_pull", "git_pull_failed"),
+  ("pi_unreachable", "pi_check", "pi_sync_failed"), ("pi_reboot_denied", "pi_update", "pi_sync_failed"),
+  ("pi_timeout", "pi_check", "pi_sync_failed"), ("missing_ready", "pi_check", "pi_sync_failed"),
+  ("c4_reboot_denied", "c4_reboot", "c4_reboot_failed"),
+])
+def test_failed_git_pull_can_retry_after_commit_check_at_same_head(actions, failure, phase, reason):
+  async def run():
+    actions.commit_file.write_text(f'"1234567" != "{TARGET}"')
+    actions.submit("commit_check", PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+
+    async def command(argv, budget, on_output=None):
+      if on_output is None:
+        assert argv[-1] == "--prepare-only"
+        if failure == "pull":
+          return 1, ""
+        return 0, "" if failure == "missing_pull_marker" else f"CLUSTER_GIT_READY={TARGET}\n"
+      assert argv[-2:] == [PEER, "--sync-before-c4-reboot"]
+      if failure == "pi_timeout":
+        raise TimeoutError
+      if failure == "pi_reboot_denied":
+        on_output(b"CLUSTER_PI_SYNC=updating\n")
+        assert actions.status(PEER, None)["phase"] == "pi_update"
+      if failure in ("pi_unreachable", "pi_reboot_denied"):
+        return 1, ""
+      return 0, "" if failure == "missing_ready" else "CLUSTER_PI_SYNC=ready\n"
+
+    actions.runner.side_effect = command
+    if failure == "c4_reboot_denied":
+      actions.reboot.side_effect = OSError
+    actions.submit("git_pull", PEER, "b" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    result = actions.status(PEER, PEER)
+    assert (result["state"], result["phase"], result["reason"]) == ("failed", phase, reason)
+    assert result["retry_pending"] and result["update_available"]
+    assert actions.reboot.call_count == int(failure == "c4_reboot_denied")
+    assert actions.pull_state.read_text().split()[-1] != "reboot"
+
+    # A restarted dashboard can still offer the retry after the checkout has
+    # reached its upstream revision. A different Pi cannot inherit the job.
+    actions.checks.clear()
+    actions.runner.side_effect = None
+    actions.commit_file.write_text(f'"{TARGET}" == "{TARGET}"')
+    for owner, expected in (("192.168.0.85", False), (PEER, True)):
+      actions.submit("commit_check", owner, "c" * 32, owner)
+      await asyncio.gather(*actions.tasks)
+      result = actions.status(owner, owner)
+      assert result["retry_pending"] is expected and result["update_available"] is expected
+
+    checkout_complete = failure not in ("pull", "missing_pull_marker")
+    prepare = [(0, TARGET), (0, "")] if checkout_complete else [(0, f"CLUSTER_GIT_READY={TARGET}")]
+    actions.runner.reset_mock()
+    actions.runner.side_effect = [*prepare, (0, "CLUSTER_PI_SYNC=ready")]
+    actions.reboot.side_effect = None
+    actions.submit("git_pull", PEER, "d" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    assert actions.status(PEER, None)["state"] == "succeeded"
+    assert actions.pull_state.read_text().split() == ["boot-1", PEER, TARGET, "reboot"]
+    assert any("--prepare-only" in c.args[0] for c in actions.runner.await_args_list) is not checkout_complete
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("phase", ["git_pull", "c4_reboot"])
+def test_engaging_blocks_git_pull_before_checkout_or_before_hardware_reboot(actions, phase):
+  async def run():
+    actions.commit_file.write_text(f'"1234567" != "{TARGET}"')
+    actions.submit("commit_check", PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    actions.runner.reset_mock()
+    actions.runner.side_effect = [(0, f"CLUSTER_GIT_READY={TARGET}"), (0, "CLUSTER_PI_SYNC=ready")]
+    actions.reboot_check.side_effect = ["controls_engaged"] if phase == "git_pull" else [None, "controls_engaged"]
+    actions.submit("git_pull", PEER, "b" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    assert actions.runner.await_count == (0 if phase == "git_pull" else 2)
+    actions.reboot.assert_not_called()
+    result = actions.status(PEER, None)
+    assert (result["state"], result["phase"], result["reason"]) == ("failed", phase, "controls_engaged")
+    assert result["update_available"]
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_reboot_marker_with_or_without_an_accepted_manager_request(actions, monkeypatch, accepted):
+  async def run():
+    actions.pull_state.write_text(f"boot-1 {PEER} {TARGET} reboot")
+    actions.commit_file.write_text(f'"{TARGET}" == "{TARGET}"')
+    monkeypatch.setattr(maintenance, "device_reboot_pending", lambda: accepted)
+    actions.submit("commit_check", PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    check = actions.status(PEER, None)
+    assert check["update_available"] is not accepted and check["retry_pending"] is not accepted
+    assert actions.pull_state.read_text().split()[-1] == ("reboot" if accepted else "pi")
+  asyncio.run(run())
+
+
+def test_checkout_failure_after_fetching_newer_revision_can_retry_at_new_head(actions):
+  async def run():
+    actions.pull_state.write_text(f'boot-1 {PEER} {"0" * 40} pull')
+    actions.commit_file.write_text(f'"{TARGET}" == "{TARGET}"')
+    actions.submit("commit_check", PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    assert actions.status(PEER, PEER)["update_available"]
+    actions.runner.side_effect = [(0, f"CLUSTER_GIT_READY={TARGET}"), (0, "CLUSTER_PI_SYNC=ready")]
+    actions.submit("git_pull", PEER, "b" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    assert "--prepare-only" in actions.runner.await_args_list[-2].args[0]
+    assert actions.status(PEER, PEER)["state"] == "succeeded"
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize(("started", "enabled", "expected"), [
+  (False, None, None), (True, False, None), (True, True, "controls_engaged"),
+  (None, None, "drive_state_unavailable"), (True, None, "drive_state_unavailable"),
+])
+def test_live_reboot_interlock_allows_offroad_and_disengaged(monkeypatch, started, enabled, expected):
+  def receive(service):
+    state = started if service == "deviceState" else enabled
+    if state is None:
+      return None
+    payload = SimpleNamespace(started=state, enabled=state)
+    return SimpleNamespace(valid=True, which=lambda: service, logMonoTime=1_000_000_000, **{service: payload})
+
+  messaging = SimpleNamespace(sub_sock=lambda service, **kwargs: service, recv_one=receive)
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(messaging=messaging))
+  monkeypatch.setattr(maintenance.time, "monotonic", lambda: 1.1)
+  assert maintenance.reboot_block_reason() == expected
 
 
 @pytest.mark.parametrize("failure", ["command", "timeout", "invalid_result", "missing_result"])

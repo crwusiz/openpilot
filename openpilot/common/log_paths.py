@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager
 import errno
+import logging
 import math
 import os
 from pathlib import Path
@@ -9,12 +10,35 @@ import time
 
 
 LOG_DIR = Path('/data/log')
+CLUSTER_PULL_STATE = Path('/data/params/.cluster-git-pull')
 CRASH_UPLOAD_LOCK = Path(tempfile.gettempdir()) / 'openpilot_crash_upload.lock'
 LOG_UPLOAD_LOCK = Path(tempfile.gettempdir()) / 'openpilot_log_upload.lock'
 
 
+def current_boot_id() -> str:
+  return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+
+
+def read_cluster_pull_state(path: Path) -> list[str]:
+  try:
+    return path.read_text(encoding='ascii').split()
+  except FileNotFoundError:
+    return []
+
+
 def clear_log_files() -> None:
   """Start a fresh manager session, including logs that were not uploaded."""
+  try:
+    state = read_cluster_pull_state(CLUSTER_PULL_STATE)
+    if len(state) == 4 and state[0] != current_boot_id():
+      # The previous boot's log producers have stopped. The full reset also
+      # acquires the upload locks before removing their outboxes.
+      if state[3] == 'reboot':
+        clear_all_logs()
+      CLUSTER_PULL_STATE.unlink(missing_ok=True)
+  except (OSError, RuntimeError, UnicodeError):
+    logging.getLogger(__name__).exception("Post-update log reset deferred until next manager start")
+    return
   for path in LOG_DIR.iterdir():
     if path.is_file() or path.is_symlink():
       path.unlink(missing_ok=True)

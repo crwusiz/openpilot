@@ -6,14 +6,24 @@ import threading
 import time
 from types import SimpleNamespace
 
+try:
+  from .camera_frame import YuvCameraFrame
+except ImportError:
+  from camera_frame import YuvCameraFrame
+
 
 SDL = SimpleNamespace(
   argb_masks=(0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000),
   texture_access_streaming=1,
   scale_mode_linear=1,
   blend_factor_one=2,
+  blend_factor_zero=1,
+  blend_factor_dst_color=7,
   blend_factor_one_minus_src_alpha=6,
   blend_operation_add=1,
+  blend_operation_subtract=2,
+  iyuv=int.from_bytes(b"IYUV", "little"),
+  renderer_accelerated=2,
 )
 LOG = logging.getLogger("cluster_receiver.hdmi")
 
@@ -28,6 +38,15 @@ class _Color(ctypes.Structure):
 
 class _Vertex(ctypes.Structure):
   _fields_ = [("position", _Point), ("color", _Color), ("tex_coord", _Point)]
+
+
+class _RendererInfo(ctypes.Structure):
+  _fields_ = [("name", ctypes.c_char_p), ("flags", ctypes.c_uint32), ("num_texture_formats", ctypes.c_uint32),
+              ("texture_formats", ctypes.c_uint32 * 16), ("max_texture_width", ctypes.c_int), ("max_texture_height", ctypes.c_int)]
+
+
+class YuvPresentationError(RuntimeError):
+  """A native planar or contrast operation failed on this renderer."""
 
 
 class _LayerTextures:
@@ -74,6 +93,38 @@ class _LayerTextures:
     self._premultiplied_blend = library.SDL_ComposeCustomBlendMode(*blend, *blend)
     self._vertices = (_Vertex * 4)()
     self._triangles = ((ctypes.c_int * 3)(0, 1, 2), (ctypes.c_int * 3)(0, 2, 3))
+    self.native_yuv = self._configure_yuv()
+
+  def _configure_yuv(self):
+    """SDL can emulate an unsupported FOURCC on CPU; require a native format."""
+    signatures = {
+      "SDL_GetRendererInfo": ([ctypes.c_void_p, ctypes.POINTER(_RendererInfo)], ctypes.c_int),
+      "SDL_UpdateYUVTexture": ([ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_void_p, ctypes.c_int] * 3, ctypes.c_int),
+      "SDL_GetYUVConversionMode": ([], ctypes.c_int),
+      "SDL_SetYUVConversionMode": ([ctypes.c_int], None),
+      "SDL_GetRenderDrawBlendMode": ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int),
+      "SDL_SetRenderDrawBlendMode": ([ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+    }
+    for name, (arguments, result) in signatures.items():
+      function = getattr(self.sdl, name, None)
+      if function is None:
+        return False
+      function.argtypes, function.restype = arguments, result
+    info = _RendererInfo()
+    if self.sdl.SDL_GetRendererInfo(self.renderer, ctypes.byref(info)) < 0:
+      return False
+    # GLES2's built-in planar shader selects the YUV matrix when drawing.
+    available = (info.name == b"opengles2" and bool(info.flags & SDL.renderer_accelerated)
+                 and SDL.iyuv in info.texture_formats[:info.num_texture_formats])
+    if available:
+      # ONE minus ONE, and white times DST_COLOR plus the destination.
+      # These operate entirely on the camera rectangle before drawing the HUD.
+      one, zero, dst_color = SDL.blend_factor_one, SDL.blend_factor_zero, SDL.blend_factor_dst_color
+      add = SDL.blend_operation_add
+      self._subtract = self.sdl.SDL_ComposeCustomBlendMode(one, one, SDL.blend_operation_subtract, one, zero, add)
+      self._double = self.sdl.SDL_ComposeCustomBlendMode(dst_color, one, add, one, zero, add)
+      self._multiply = self.sdl.SDL_ComposeCustomBlendMode(dst_color, zero, add, one, zero, add)
+    return available
 
   def _check(self, result):
     if result < 0:
@@ -93,22 +144,10 @@ class _LayerTextures:
       return 0
     self.sources.pop(name, None)
     if current is None or current[0] != key:
-      if current is not None:
-        self.sdl.SDL_DestroyTexture(current[1])
-        del self.textures[name]
       pixel_format = self.sdl.SDL_MasksToPixelFormatEnum(*format_key)
       if not pixel_format:
         raise RuntimeError("SDL does not support the camera/overlay pixel format")
-      texture = self.sdl.SDL_CreateTexture(self.renderer, pixel_format, SDL.texture_access_streaming, *size)
-      if not texture:
-        self._check(-1)
-      try:
-        self._check(self.sdl.SDL_SetTextureBlendMode(texture, blend))
-        self._check(self.sdl.SDL_SetTextureScaleMode(texture, SDL.scale_mode_linear))
-      except BaseException:
-        self.sdl.SDL_DestroyTexture(texture)
-        raise
-      self.textures[name] = key, texture
+      texture = self._create_texture(name, key, pixel_format, size, blend)
       if name == "camera":
         LOG.info("[CLUSTER_HDMI_CAMERA_UPLOAD] source_depth=%d | pixel_format=%d | size=%dx%d | packed_32=%d",
                  format_key[0], pixel_format, *size, int(format_key[0] == 32))
@@ -123,20 +162,94 @@ class _LayerTextures:
       self.sources[name] = source_token
     return surface.get_pitch() * size[1]
 
+  def _create_texture(self, name, key, pixel_format, size, blend):
+    current = self.textures.pop(name, None)
+    if current is not None:
+      self.sdl.SDL_DestroyTexture(current[1])
+    texture = self.sdl.SDL_CreateTexture(self.renderer, pixel_format, SDL.texture_access_streaming, *size)
+    if not texture:
+      self._check(-1)
+    try:
+      self._check(self.sdl.SDL_SetTextureBlendMode(texture, blend))
+      self._check(self.sdl.SDL_SetTextureScaleMode(texture, SDL.scale_mode_linear))
+    except BaseException:
+      self.sdl.SDL_DestroyTexture(texture)
+      raise
+    self.textures[name] = key, texture
+    return texture
+
+  def upload_yuv(self, picture):
+    if not self.native_yuv:
+      raise YuvPresentationError("Renderer does not advertise native planar textures")
+    if self.sources.get("camera") is picture:
+      return 0
+    self.sources.pop("camera", None)
+    size = picture.frame.width, picture.frame.height
+    key = size, SDL.iyuv
+    current = self.textures.get("camera")
+    try:
+      texture = (current[1] if current is not None and current[0] == key
+                 else self._create_texture("camera", key, SDL.iyuv, size, 0))
+      y, u, v = picture.frame.planes
+      self._check(self.sdl.SDL_UpdateYUVTexture(texture, None, y.buffer_ptr, y.line_size,
+                                                u.buffer_ptr, u.line_size, v.buffer_ptr, v.line_size))
+    except RuntimeError as error:
+      raise YuvPresentationError(str(error)) from error
+    self.sources["camera"] = picture
+    width, height = size
+    return width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
+
   def forget_source(self, name):
     self.sources.pop(name, None)
 
-  def draw(self, name, positions, uv, color):
-    texture = self.textures[name][1]
+  def draw(self, name, positions, uv, color, alpha=255):
+    texture = self.textures[name][1] if name is not None else None
     u0, v0, u1, v1 = uv
     for vertex, position, tex_coord in zip(self._vertices, positions, ((u0, v0), (u1, v0), (u1, v1), (u0, v1)), strict=True):
       vertex.position = _Point(*position)
-      vertex.color = _Color(*color, 255)
+      vertex.color = _Color(*color, alpha)
       vertex.tex_coord = _Point(*tex_coord)
     # Separate triangles also avoid SDL's software rotated-quad shortcut,
     # which drops the UV rotation. The accelerated renderer still batches them.
     for indices in self._triangles:
       self._check(self.sdl.SDL_RenderGeometry(self.renderer, texture, self._vertices, 4, indices, 3))
+
+  def draw_yuv(self, positions, uv, tint, contrast):
+    """Apply the RGB contrast curve on the GPU, keeping path/HUD colors intact."""
+    texture = self.textures["camera"][1]
+    previous_mode = self.sdl.SDL_GetYUVConversionMode()
+    previous_blend = ctypes.c_int()
+
+    def solid(color, blend, alpha=255):
+      self._check(self.sdl.SDL_SetRenderDrawBlendMode(self.renderer, blend))
+      self.draw(None, positions, uv, color, alpha)
+
+    if self.sdl.SDL_GetRenderDrawBlendMode(self.renderer, ctypes.byref(previous_blend)) < 0:
+      raise YuvPresentationError("Cannot save SDL camera blend state")
+    try:
+      self.sdl.SDL_SetYUVConversionMode(self.sources["camera"].conversion_mode)
+      if contrast > 1:
+        # Compute half of contrast * rgb - (contrast - 1)/2 first, then
+        # double and clamp. This preserves bright highlights before dimming.
+        solid((round((contrast - 1) * 255 / 4),) * 3, 0)
+        self._check(self.sdl.SDL_SetTextureBlendMode(texture, self._subtract))
+        self.draw("camera", positions, uv, (round(contrast * 255 / 2),) * 3)
+        solid((255,) * 3, self._double)
+        if tint != (255, 255, 255):
+          solid(tint, self._multiply)
+      else:
+        self._check(self.sdl.SDL_SetTextureBlendMode(texture, 0))
+        self.draw("camera", positions, uv, tint)
+        if contrast < 1:
+          # Interpolate between the tinted camera and its tinted mid-gray.
+          solid(tuple(round(channel / 2) for channel in tint), 1, round((1 - contrast) * 255))
+      # GLES2 selects the conversion matrix when executing its queued draw.
+      self.flush()
+    except RuntimeError as error:
+      raise YuvPresentationError(str(error)) from error
+    finally:
+      self.sdl.SDL_SetYUVConversionMode(previous_mode)
+      self.sdl.SDL_SetRenderDrawBlendMode(self.renderer, previous_blend.value)
 
   def flush(self):
     self._check(self.sdl.SDL_RenderFlush(self.renderer))
@@ -228,6 +341,18 @@ class TexturePresenter:
     if layers is not None:
       layers.close()
 
+  @property
+  def can_present_yuv(self):
+    return self.can_present_layers and self._layers.native_yuv
+
+  def disable_yuv(self):
+    self._check_thread()
+    if self._layers is not None:
+      self._layers.native_yuv = False
+      self._layers.forget_source("camera")
+    self._layered_frame = None
+    self._has_frame = False
+
   def _positions(self, rect, logical_size, rotate_180=False):
     physical_width, physical_height = self.get_size()
     target_width, target_height = ((physical_height, physical_width) if self.rotation in (90, 270)
@@ -305,7 +430,7 @@ class TexturePresenter:
 
   def present_layers(self, overlay_surface, camera_surface=None, camera_rect=None,
                      camera_uv=(0.0, 0.0, 1.0, 1.0), controls=None, rotate_180=False, *, path_surface=None,
-                     camera_token=None, path_token=None, overlay_token=None):
+                     camera_token=None, path_token=None, overlay_token=None, camera_contrast=1.0):
     """Upload raw camera and RGBA HUD separately; let SDL's GPU compose them.
 
     UV bounds retain the original sensor's fractional crop in the scaled H264
@@ -319,6 +444,7 @@ class TexturePresenter:
       raise RuntimeError("SDL GPU camera layers are unavailable")
     started = time.monotonic()
     upload_bytes = camera_skipped = path_skipped = overlay_skipped = 0
+    yuv = isinstance(camera_surface, YuvCameraFrame)
     if controls is None or not controls.screen_off:
       size = tuple(overlay_surface.get_size())
       if camera_surface is not None or path_surface is not None:
@@ -331,7 +457,8 @@ class TexturePresenter:
           raise ValueError("GPU camera UV bounds must be a nonempty normalized crop")
       # Validate all geometry before touching texture/cache state.
       if camera_surface is not None:
-        size_bytes = self._layers.upload("camera", camera_surface, source_token=camera_token)
+        size_bytes = (self._layers.upload_yuv(camera_surface) if yuv
+                      else self._layers.upload("camera", camera_surface, source_token=camera_token))
         upload_bytes += size_bytes
         camera_skipped = int(size_bytes == 0)
       else:
@@ -346,7 +473,8 @@ class TexturePresenter:
       upload_bytes += size_bytes
       overlay_skipped = int(size_bytes == 0)
       self._frame_size = size
-      self._layered_frame = (camera_surface is not None, camera_rect, tuple(camera_uv), bool(rotate_180), path_surface is not None)
+      self._layered_frame = (camera_surface is not None, camera_rect, tuple(camera_uv), bool(rotate_180),
+                             path_surface is not None, camera_contrast if yuv else None)
       self._has_frame = True
     else:
       self._layers.sources.clear()
@@ -354,7 +482,7 @@ class TexturePresenter:
     result = self.redraw(controls)
     result.update(convert=0.0, upload=uploaded_at - started, draw=result["blit"])
     result.update(upload_bytes=upload_bytes, camera_upload_skipped=camera_skipped, path_upload_skipped=path_skipped,
-                  overlay_upload_skipped=overlay_skipped)
+                  overlay_upload_skipped=overlay_skipped, camera_yuv=int(yuv and (controls is None or not controls.screen_off)))
     result["blit"] += uploaded_at - started
     return result
 
@@ -366,12 +494,16 @@ class TexturePresenter:
     if self._has_frame and (controls is None or not controls.screen_off):
       tint = (255, 255, 255) if controls is None else controls.tint_color
       if self._layered_frame is not None:
-        camera_present, camera_rect, uv, rotate_180, path_present = self._layered_frame
+        camera_present, camera_rect, uv, rotate_180, path_present, yuv_contrast = self._layered_frame
         # Flush queued pygame commands before/after the native layer calls.
         # Both APIs use this renderer, with no separate GL context or state.
         self._layers.flush()
         if camera_present:
-          self._layers.draw("camera", self._positions(camera_rect, self._frame_size, rotate_180), uv, tint)
+          positions = self._positions(camera_rect, self._frame_size, rotate_180)
+          if yuv_contrast is None:
+            self._layers.draw("camera", positions, uv, tint)
+          else:
+            self._layers.draw_yuv(positions, uv, tint, yuv_contrast)
         if path_present:
           self._layers.draw("path", self._positions(camera_rect, self._frame_size, rotate_180), (0, 0, 1, 1), tint)
         positions = self._positions((0, 0, *self._frame_size), self._frame_size, rotate_180)

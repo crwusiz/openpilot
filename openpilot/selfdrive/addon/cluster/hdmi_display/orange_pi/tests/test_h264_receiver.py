@@ -586,6 +586,112 @@ def test_camera_gap_restarts_after_presented_park_but_includes_stale_driving_gap
   assert receiver.hidden_video_frames == 2
 
 
+def test_camera_path_counts_only_new_visible_presentations(monkeypatch, caplog):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick != 1:
+      return
+    direct = {"camera_yuv": 1}
+    receiver.record_display(now, now, now, now, display_timings=direct)
+    receiver.record_display(now, now, now, now, display_timings={"camera_yuv": 0})
+    receiver.record_display(now, now, now, display_timings=direct)
+    receiver.record_display(now, now, now, now, display_timings=direct, camera_visible=False, parked=True)
+    receiver.record_display(now, now, now, now, display_timings=direct, presented=False)
+
+  with caplog.at_level(logging.INFO, logger=h264_receiver.LOG.name):
+    reports = run_feedback_ticks(monkeypatch, receiver, 10, update)
+  assert (reports[0]["camera_yuv_frames"], reports[0]["camera_rgb_frames"], reports[0]["camera_display_fps"]) == (1, 1, 2)
+  assert all(report["camera_yuv_frames"] == report["camera_rgb_frames"] == 0 for report in reports[1:])
+  assert "camera_yuv_frames=1 | camera_rgb_frames=1" in caplog.text
+
+
+def test_hidden_view_window_includes_open_close_and_no_frame_intervals(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick in (1, 7, 10):
+      receiver.record_display(now, now, now, now)
+    if tick == 2:
+      receiver.set_camera_view_hidden(True)
+    if tick == 4:
+      receiver.record_display(now, now, now, now, display_timings={"camera_yuv": 1})
+    if tick == 5:
+      receiver.set_camera_view_hidden(False)
+
+  reports = run_feedback_ticks(monkeypatch, receiver, 10, update)
+  assert [r["camera_view_hidden"] for r in reports] == [0, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+  assert reports[3]["camera_display_fps"] == reports[3]["camera_yuv_frames"] == 0
+  assert reports[3]["hidden_camera_fps"] == 1
+  assert reports[6]["camera_display_gap_max_ms"] == 0
+  assert reports[9]["camera_display_gap_max_ms"] == 3000
+
+
+def test_camera_display_age_tracks_an_ongoing_gap_until_hidden(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick == 2:
+      receiver.record_display(now - 0.3, now - 0.2, now - 0.125, now - 0.4)
+    if tick == 3:
+      receiver.record_display(now, now, now)  # HUD-only redraw during the stall.
+    if tick == 5:
+      receiver.set_camera_view_hidden(True)
+    if tick == 6:
+      receiver.set_camera_view_hidden(False)
+
+  reports = run_feedback_ticks(monkeypatch, receiver, 6, update)
+  assert [report["camera_display_age_ms"] for report in reports] == [None, 125, 1125, 2125, None, None]
+  assert all(report["camera_display_gap_max_ms"] == 0 for report in reports)
+
+
+def test_touch_controls_and_missing_source_geometry_exclude_camera_pixels(monkeypatch):
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_scene
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  scene = Mock(spec=h264_scene.H264Scene)
+  scene.parked_at.return_value = False
+  scene.last_frame_timings = {}
+  scene.last_status = {}
+  display = SimpleNamespace(pump_events=lambda: True, controls=SimpleNamespace(menu_visible=False, pairing_prompt=None))
+  now = [1.0]
+  counted = []
+
+  def updates(**kwargs):
+    tick = receiver.received_frames + 1
+    if tick > 4:
+      receiver.done = True
+      return None, None
+    now[0] += 0.2
+    scene.last_status = {"video_fresh": True, "camera_drawn": tick != 1}
+    receiver.last_video_at = now[0]
+    receiver.received_frames = tick
+    return ("camera", now[0]), None
+
+  def present(_image):
+    tick = receiver.received_frames
+    display.controls.menu_visible = tick == 2
+    display.controls.pairing_prompt = ("token", "1234") if tick == 3 else None
+    return True
+
+  record_display = receiver.record_display
+
+  def record_visible(*args, **kwargs):
+    record_display(*args, **kwargs)
+    counted.append(receiver.displayed_video_frames)
+
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_scene, "H264Scene", Mock(return_value=scene))
+  monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
+  monkeypatch.setattr(receiver, "start", lambda: None)
+  monkeypatch.setattr(receiver, "close", lambda: None)
+  monkeypatch.setattr(receiver, "take_updates", updates)
+  monkeypatch.setattr(receiver, "record_display", record_visible)
+  display.send_rgb = present
+  assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == 4
+  assert counted == [0, 0, 0, 1]
+  assert receiver._stats["camera_view_hidden"] == 1
+
+
 def test_camera_gap_and_gpu_upload_savings_are_logged_per_window(monkeypatch, caplog):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
 
@@ -1618,6 +1724,64 @@ def test_rgb_conversion_leaves_signaling_loop_responsive_and_has_only_one_conver
         await task
     if cancel_during_conversion:
       assert receiver.received_frames == 0 and receiver.latest_rgb is None
+  asyncio.run(run())
+
+
+def test_native_frame_bypasses_busy_worker_and_preserves_order_when_gpu_falls_back(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = True
+  old, queued, planar, last = (SimpleNamespace(width=8, height=8, index=i) for i in range(4))
+  native = object()
+  # The first two simulated frames have formats that require RGB.
+  wrap = Mock(side_effect=lambda frame: native if frame is planar or frame is last else None)
+  monkeypatch.setattr(h264_receiver.YuvCameraFrame, "from_frame", wrap)
+  convert = Mock(side_effect=lambda frame: frame.index)
+  monkeypatch.setattr(h264_receiver, "_make_rgb_converter", lambda: convert)
+
+  async def run():
+    receiver.stop_event = asyncio.Event()
+    queue = asyncio.Queue()
+    started, resume = asyncio.Event(), asyncio.Event()
+    displayed = asyncio.Queue()
+    publish = receiver._publish_video
+
+    def observe(pixels, **kwargs):
+      publish(pixels, **kwargs)
+      displayed.put_nowait(pixels)
+
+    async def run_worker(worker, frame):
+      if frame is old:
+        started.set()
+        await resume.wait()
+      return worker(frame)
+
+    monkeypatch.setattr(receiver, "_publish_video", observe)
+    monkeypatch.setattr(h264_receiver.asyncio, "to_thread", run_worker)
+    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=queue.get)))
+    try:
+      queue.put_nowait(old)
+      await asyncio.wait_for(started.wait(), 2)
+      queue.put_nowait(queued)
+      queue.put_nowait(planar)
+      assert await asyncio.wait_for(displayed.get(), 2) is native
+      assert receiver._stats["convert_count"] == 0
+      assert receiver.take_updates(timeout=0)[0][0] is native
+      # Rendering disabled the direct upload. Only subsequent pictures need
+      # worker conversion; the old in-flight picture must never reappear.
+      receiver.gpu_yuv = False
+      queue.put_nowait(last)
+      resume.set()
+      assert await asyncio.wait_for(displayed.get(), 2) == last.index
+      assert displayed.empty()
+      assert [call.args[0].index for call in wrap.call_args_list] == [0, 1, 2]
+      assert [call.args[0].index for call in convert.call_args_list] == [0, 3]
+      assert receiver.received_frames == 2 and receiver.skipped_rgb == 2
+      assert receiver._stats["convert_count"] == 1
+    finally:
+      task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await task
+
   asyncio.run(run())
 
 

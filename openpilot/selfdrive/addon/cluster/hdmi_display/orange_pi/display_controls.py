@@ -44,6 +44,12 @@ PALETTE = SimpleNamespace(
 )
 ACTIONS = SimpleNamespace(
   update={"pull": ("commit_check", "git_pull"), "update": ("pi_update",)},
+  pull_phases={
+    "git_pull": ("C4 코드 업데이트", "C4 code update"),
+    "pi_check": ("Pi 버전 확인", "Pi version check"),
+    "pi_update": ("Pi 업데이트", "Pi update"),
+    "c4_reboot": ("C4 재부팅 요청", "C4 reboot request"),
+  },
 )
 
 
@@ -754,6 +760,20 @@ class DisplayControls:
       return self._version_label(name, korean)
     if state == "checking":
       return "요청 확인 중…" if korean else "Checking request…"
+    if action == "git_pull" and state == "failed":
+      if reason == "controls_engaged":
+        return "주행 보조 해제 후 재시도" if korean else "Disengage driving assistance to retry"
+      if reason == "drive_state_unavailable":
+        return "주행 상태 확인 후 재시도" if korean else "Check driving status and retry"
+    phase = self.action_status.get("phase")
+    if action == "git_pull" and isinstance(phase, str) and phase in ACTIONS.pull_phases:
+      stage = ACTIONS.pull_phases[phase][0 if korean else 1]
+      if state == "running":
+        return f"{stage} 중…" if korean else f"{stage} in progress…"
+      if state == "failed":
+        return f"{stage} 실패" if korean else f"{stage} failed"
+      if state == "succeeded" and phase == "c4_reboot":
+        return "C4 재부팅 요청 완료" if korean else "C4 reboot requested"
     if state == "running":
       if action == "commit_check":
         return "커밋 확인 중…" if korean else "Checking commits…"
@@ -781,6 +801,8 @@ class DisplayControls:
     return self._version_label(name, korean)
 
   def _version_label(self, name, korean):
+    if name == "pull" and self.action_status.get("retry_pending") and self.action_status.get("update_available"):
+      return "업데이트 재시도" if korean else "Retry update"
     labels = {
       "current": ("최신 버전", "Up to date"),
       "available": ("업데이트 가능", "Update available"),

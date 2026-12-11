@@ -827,7 +827,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   telemetry = {"loop_lag_max_ms": 153.25, "loop_wall_ms": 1005, "loop_cpu_ms": 82.75, "loop_samples": 8,
                "decoded_gap_max_ms": 151.25, "rgb_gap_max_ms": 148.5, "rgb_burst_frames": 3, "rgb_intervals": 20,
                "rgb_dispatch_wait_avg_ms": 2.25, "rgb_worker_avg_ms": 5.0, "rgb_resume_wait_avg_ms": 2.75,
-               "rgb_catchup_dequeued": 1, "pending_replaced_frames": 2,
+               "rgb_catchup_dequeued": 1, "pending_replaced_frames": 2, "camera_yuv_frames": 17, "camera_rgb_frames": 0, "camera_display_age_ms": 2100,
                "udp_sockets": 1, "udp_drops_total": 103, "udp_drops_delta": 3,
                "udp_rmem_bytes": 201216, "udp_rcvbuf_bytes": 2097152}
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, telemetry), EOFError()]))
@@ -842,19 +842,20 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   assert server.health == {} and not server.screen_off
 
 
+@pytest.mark.parametrize("key", ["park_page_visible", "camera_view_hidden"])
 @asyncio_test
-async def test_receiver_park_visibility_logs_only_explicit_zero_or_one(monkeypatch):
+async def test_receiver_visibility_logs_only_explicit_zero_or_one(monkeypatch, key):
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
-  reports = [{"display_fps": 19}] + [{"park_page_visible": value} for value in (0, 1, True, 2, 0.5)]
+  reports = [{"display_fps": 19}] + [{key: value} for value in (0, 1, True, 2, 0.5)]
   packets = [(wire.KIND.feedback, 0, report) for report in reports]
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[*packets, EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, SimpleNamespace())
   assert len(messages) == len(reports)
-  assert "park_page_visible=0 |" in messages[1] and "park_page_visible=1 |" in messages[2]
-  assert all("park_page_visible=" not in message for message in [messages[0], *messages[3:]])
+  assert f"{key}=0 |" in messages[1] and f"{key}=1 |" in messages[2]
+  assert all(f"{key}=" not in message for message in [messages[0], *messages[3:]])
 
 
 @pytest.mark.parametrize("invalid", [None, True, -1, float("nan"), float("inf"), 1e9 + 1, "bad\nlog", [], {}])

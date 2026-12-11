@@ -21,9 +21,7 @@ start_update_pane() {
   tmux new-window -t "$session:" -n gitpull -c "$PWD" "$child_command"
 }
 
-# Always run the update in a tmux pane so dashboard and SSH launches behave the
-# same way. The child marker prevents the command started by tmux from creating
-# another pane recursively.
+# Interactive updates run in a tmux pane. The child marker prevents recursion.
 run_in_tmux() {
   if [[ "${GITPULL_TMUX_CHILD:-0}" == "1" ]]; then
     return
@@ -86,7 +84,12 @@ run_in_tmux() {
   exit 0
 }
 
-run_in_tmux "$@"
+prepare_only=0
+if [[ $# == 1 && $1 == --prepare-only ]]; then
+  prepare_only=1
+else
+  run_in_tmux "$@"
+fi
 
 source "${SCRIPT_DIR}/common_utils.sh"
 
@@ -237,6 +240,14 @@ update_repository() {
   log_detail "HEAD is now at $commit_hash $commit_msg"
 }
 
+pull_submodule_lfs() {
+  local name="$1" path="$2"
+  if ! run_with_spinner "Downloading LFS for $name" env GIT_LFS_FORCE_PROGRESS=0 git -C "$path" lfs pull && [[ $prepare_only == 1 ]]; then
+    log "ERROR" "LFS download failed for '$name'."
+    return 1
+  fi
+}
+
 update_submodules() {
   log "INFO" "Processing submodules..."
 
@@ -253,7 +264,7 @@ update_submodules() {
 
     if run_with_spinner "Updating $name" git submodule update --init --force --jobs 4 "$path"; then
 
-      run_with_spinner "Downloading LFS for $name" env GIT_LFS_FORCE_PROGRESS=0 git -C "$path" lfs pull || true
+      pull_submodule_lfs "$name" "$path"
 
       local sub_hash
       sub_hash=$(git -C "$path" rev-parse --short HEAD)
@@ -269,7 +280,7 @@ update_submodules() {
       log "WARNING" "'$name': Update failed. Retrying with force init..."
       git submodule deinit -f "$path" > /dev/null 2>&1 || true
       if run_with_spinner "Force updating $name" git submodule update --init --force --jobs 4 "$path"; then
-         run_with_spinner "Downloading LFS for $name" env GIT_LFS_FORCE_PROGRESS=0 git -C "$path" lfs pull || true
+         pull_submodule_lfs "$name" "$path"
 
          local sub_hash_retry
          sub_hash_retry=$(git -C "$path" rev-parse --short HEAD)
@@ -280,6 +291,7 @@ update_submodules() {
          log_detail "HEAD is now at $sub_hash_retry $sub_msg_retry"
       else
          log "ERROR" "'$name': Recovery failed."
+         if [[ $prepare_only == 1 ]]; then return 1; fi
       fi
     fi
   done
@@ -316,6 +328,10 @@ compare_and_restart() {
   if [ "$local_hash" == "$remote_hash" ]; then
     log "SUCCESS" "Commit synchronized: Match (${local_hash:0:7})"
 
+    if [[ $prepare_only == 1 ]]; then
+      printf 'CLUSTER_GIT_READY=%s\n' "$local_hash"
+      return 0
+    fi
     if [ -f "$RESTART_SCRIPT" ] && [ -r "$RESTART_SCRIPT" ]; then
       log "SUCCESS" "Preparing system restart..."
       echo 0 > "$FLAG"

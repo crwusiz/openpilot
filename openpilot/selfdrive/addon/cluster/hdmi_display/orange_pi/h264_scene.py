@@ -18,11 +18,13 @@ except ImportError:
   from cluster_render_support import IMAGE, LAYOUT, Colors
 
 try:
+  from .camera_frame import YuvCameraFrame
   from .h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
-  from .scene_layers import LAYER, LayeredRenderer, SceneLayers
+  from .scene_layers import LAYER, LayeredRenderer, SceneLayers, camera_contrast_lut
 except ImportError:
+  from camera_frame import YuvCameraFrame
   from h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
-  from scene_layers import LAYER, LayeredRenderer, SceneLayers
+  from scene_layers import LAYER, LayeredRenderer, SceneLayers, camera_contrast_lut
 
 
 def source_panel_geometry(source_size, panel_size):
@@ -122,7 +124,7 @@ class H264Scene:
     self._contrast = self._contrast_lut = None
     self._update_contrast(IMAGE.camera_contrast)
     self.last_frame_timings = {}
-    self.last_status = {"state_fresh": False, "video_fresh": False, "model_valid": False}
+    self.last_status = {"state_fresh": False, "video_fresh": False, "camera_drawn": False, "model_valid": False}
 
   def close(self):
     # A saved receive exception can retain this scene through its traceback
@@ -172,23 +174,18 @@ class H264Scene:
       self._snapshot, self._state_received_at = snapshot, arrival
 
   def set_video(self, rgb, received_at=None, *, take_ownership=False):
-    """Retain RGB pixels, copying unless the caller transfers a private buffer.
-
-    The receiver's RGB conversion returns a distinct buffer for each decoded
-    picture. It can transfer that buffer without copying it a second time;
-    callers that retain or reuse their pixels keep the defensive default.
-    """
-    if hasattr(rgb, "to_ndarray"):
-      rgb = rgb.to_ndarray(format="rgb24")
-    rgb = np.asarray(rgb)
-    if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or any(
-      not 2 <= dimension <= VIDEO.max_decoded_dimension for dimension in rgb.shape[:2]
-    ):
-      raise ValueError("Decoded video must be a bounded RGB24 frame")
-    if take_ownership:
-      rgb = np.ascontiguousarray(rgb)
-    else:
-      rgb = np.array(rgb, copy=True, order="C")
+    """Keep the decoder-owned planes or take a private snapshot of RGB pixels."""
+    if isinstance(rgb, YuvCameraFrame) and not take_ownership:
+      rgb = rgb.to_rgb()
+    if not isinstance(rgb, YuvCameraFrame):
+      if hasattr(rgb, "to_ndarray"):
+        rgb = rgb.to_ndarray(format="rgb24")
+      rgb = np.asarray(rgb)
+      if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or any(
+        not 2 <= dimension <= VIDEO.max_decoded_dimension for dimension in rgb.shape[:2]
+      ):
+        raise ValueError("Decoded video must be a bounded RGB24 frame")
+      rgb = np.ascontiguousarray(rgb) if take_ownership else np.array(rgb, copy=True, order="C")
     arrival = _arrival_time(received_at, self.clock)
     with self._lock:
       self._video, self._video_received_at = rgb, arrival
@@ -197,8 +194,7 @@ class H264Scene:
   def _update_contrast(self, value):
     contrast = float(value) if type(value) in (float, int) and IMAGE.min_contrast <= value <= IMAGE.max_contrast else IMAGE.camera_contrast
     if self._contrast != contrast:
-      values = np.arange(256, dtype=np.float32)
-      self._contrast_lut = np.clip((values - 127.5) * contrast + 127.5, 0, 255).astype(np.uint8)
+      self._contrast_lut = camera_contrast_lut(contrast)
       self._contrast = contrast
 
   def _fresh_car_state(self, snapshot, state_at, now):
@@ -216,6 +212,8 @@ class H264Scene:
       panel_size = self.renderer.camera_w, self.renderer.camera_h
       (crop_x, crop_y, crop_w, crop_h), transform = source_panel_geometry(source_size, panel_size)
       raw_w, raw_h = source_size
+      if isinstance(rgb, YuvCameraFrame):
+        rgb = rgb.to_rgb()
       decoded_h, decoded_w = rgb.shape[:2]
       if (decoded_w, decoded_h) == source_size:
         panel = cv2.resize(rgb[crop_y:crop_y + crop_h, crop_x:crop_x + crop_w], panel_size,
@@ -306,8 +304,14 @@ class H264Scene:
     if video_fresh and snapshot.get("source_size") is not None:
       if layered:
         source_size = snapshot["source_size"]
-        transform = source_panel_geometry(source_size, (self.renderer.camera_w, self.renderer.camera_h))[1]
-        if self._layer_key != (video_generation, source_size, self._contrast):
+        crop, transform = source_panel_geometry(source_size, (self.renderer.camera_w, self.renderer.camera_h))
+        if isinstance(rgb, YuvCameraFrame):
+          # The GPU samples the full decoder planes. Keep the same sensor-space
+          # crop and projection as the RGB renderer without staging any pixels.
+          x, y, width, height = crop
+          raw_w, raw_h = source_size
+          pixels, uv = rgb, (x / raw_w, y / raw_h, (x + width) / raw_w, (y + height) / raw_h)
+        elif self._layer_key != (video_generation, source_size, self._contrast):
           # One CPU-only preparation job overlaps contrast/crop-buffer work
           # with path/HUD rasterization. Every frame joins its job: there is
           # never a queue of camera work or SDL work on this worker.
@@ -340,11 +344,11 @@ class H264Scene:
                               stroke_width=2, stroke_fill=Colors.BLACK)
     self.last_frame_timings = dict(self.renderer.last_frame_timings)
     self.last_frame_timings["camera_panel"] = panel_elapsed
-    self.last_status = {"state_fresh": state_fresh, "video_fresh": video_fresh, "model_valid": bool(model_valid)}
+    self.last_status = {"state_fresh": state_fresh, "video_fresh": video_fresh, "camera_drawn": panel is not None, "model_valid": bool(model_valid)}
     if layered:
       return SceneLayers(image, pixels, (self.renderer.camera_x, self.renderer.camera_y,
                                         self.renderer.camera_w, self.renderer.camera_h), uv, self.config.rotate_180, path_pixels,
-                         overlay_token=image)
+                         overlay_token=image, camera_contrast=self._contrast)
     return image.transpose(Image.Transpose.ROTATE_180) if self.config.rotate_180 else image
 
   def _render_park(self, hud, video_fresh, layered):
@@ -363,7 +367,7 @@ class H264Scene:
     if image is not self._park_image:
       self._park_image, self._park_overlay = image, None
     self.last_frame_timings = {"hud": time.monotonic() - started}
-    self.last_status = {"state_fresh": True, "video_fresh": video_fresh, "model_valid": False, "parked": True}
+    self.last_status = {"state_fresh": True, "video_fresh": video_fresh, "camera_drawn": False, "model_valid": False, "parked": True}
     if layered:
       if self._park_overlay is None:
         self._park_overlay = image.convert("RGBA")
