@@ -22,12 +22,13 @@ class CabinCameraView(CameraView):
 
 class BaseCabinCameraDialog(Widget):
   # Not a NavWidget so training guide can use this without back navigation
-  def __init__(self):
+  def __init__(self, driver_state_renderer: DriverStateRenderer | None = None):
     super().__init__()
     self._camera_view = CabinCameraView("camerad", VisionStreamType.VISION_STREAM_CABIN)
-    self.driver_state_renderer = DriverStateRenderer(lines=True)
-    self.driver_state_renderer.set_rect(rl.Rectangle(0, 0, 200, 200))
-    self.driver_state_renderer.load_icons()
+    if driver_state_renderer is None:
+      driver_state_renderer = DriverStateRenderer(lines=True, size=200)
+      driver_state_renderer.set_force_active(True)
+    self.driver_state_renderer = driver_state_renderer
     self._pm: messaging.PubMaster | None = None
 
     # Load eye icons
@@ -65,7 +66,6 @@ class BaseCabinCameraDialog(Widget):
       self._camera_view._update_state()
     # Enable driver state renderer to show Dmoji in preview
     self.driver_state_renderer.set_should_draw(True)
-    self.driver_state_renderer.set_force_active(True)
     super()._update_state()
 
   def _render(self, rect):
@@ -89,6 +89,10 @@ class BaseCabinCameraDialog(Widget):
       rect.y + (rect.height - self.driver_state_renderer.rect.height) / 2,
     )
     self.driver_state_renderer.set_position(*driver_state_rect)
+    dm_state = ui_state.sm["driverMonitoringState"]
+    alert_level = log.DriverMonitoringState.AlertLevel
+    self.driver_state_renderer.set_warning(dm_state.activePolicy == log.DriverMonitoringState.MonitoringPolicy.vision and
+                                           dm_state.alertLevel in (alert_level.two, alert_level.three))
     self.driver_state_renderer.render()
 
     # Render driver monitoring alerts

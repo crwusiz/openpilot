@@ -21,10 +21,7 @@ from openpilot.selfdrive.ui.mici.onroad.cabin_camera_dialog import BaseCabinCame
 
 class CabinCameraSetupDialog(BaseCabinCameraDialog):
   def __init__(self):
-    super().__init__()
-    self.driver_state_renderer = DriverStateRenderer(inset=True)
-    self.driver_state_renderer.set_rect(rl.Rectangle(0, 0, 120, 120))
-    self.driver_state_renderer.load_icons()
+    super().__init__(driver_state_renderer=DriverStateRenderer(inset=True, size=120))
 
   def _render(self, rect):
     rl.begin_scissor_mode(int(rect.x), int(rect.y), int(rect.width), int(rect.height))

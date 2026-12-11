@@ -234,7 +234,7 @@ class AugmentedRoadView(CameraView):
     # Update calibration before rendering
     self._update_calibration()
 
-    alert_to_render, not_animating_out = self._alert_renderer.will_render()
+    alert_to_render, animating_out = self._alert_renderer.will_render()
     show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
 
     # Reserve space only for the navigation panel; the HUD overlays the full camera view.
@@ -267,14 +267,18 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
     # critical alerts show a warning icon where the torque bar is
     self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
-    self._hud_renderer.set_wheel_critical_icon(alert_to_render is not None and not not_animating_out and
-                                               alert_to_render.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired)
+    showing_alert = alert_to_render is not None and not animating_out
+    steer_required = showing_alert and alert_to_render.visual_alert == car.CarControl.HUDControl.VisualAlert.steerRequired
+    self._hud_renderer.set_wheel_critical_icon(steer_required)
+    dm_warning = (showing_alert and alert_to_render.alert_type.partition('/')[0] in ('driverDistracted2', 'driverDistracted3')
+                  and (alert_to_render.status != log.SelfdriveState.AlertStatus.normal or steer_required))
+    self._driver_state_renderer.set_warning(dm_warning and (ui_state.status != UIStatus.DISENGAGED or ui_state.always_on_dm))
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
     self._render_side_icons()
 
     #if not show_navigation:
-    #  self._confidence_ball.set_hidden(alert_to_render is not None and not not_animating_out)
+    #  self._confidence_ball.set_hidden(showing_alert)
     #  self._confidence_ball.render(self._content_rect)
 
     # Draw fake rounded border

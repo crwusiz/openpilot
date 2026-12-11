@@ -3,8 +3,11 @@ import numpy as np
 import math
 from openpilot.cereal import log
 from openpilot.common.filter_simple import FirstOrderFilter
+from openpilot.selfdrive.monitoring.policy import DRIVER_MONITOR_SETTINGS
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
+from openpilot.selfdrive.ui.mici.onroad import glow_highlight_texture
+from openpilot.selfdrive.ui.mici.onroad.status import lerp_color
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 from openpilot.selfdrive.ui import Colors
@@ -20,6 +23,9 @@ LOOKING_CENTER_THRESHOLD_LOWER = math.radians(3)
 
 CONE_COLOR_GREEN = (0, 255, 64)
 CONE_COLOR_ORANGE = (255, 115, 0)
+PERSON_WHITE = rl.Color(255, 255, 255, 255)
+PERSON_ORANGE = rl.Color(*CONE_COLOR_ORANGE, 255)
+NATURAL_YAW = DRIVER_MONITOR_SETTINGS()._YAW_NATURAL_OFFSET
 
 
 class DriverStateRenderer(Widget):
@@ -28,6 +34,7 @@ class DriverStateRenderer(Widget):
   AWARENESS_UNFULL_PERCENT = 95  # ~0.5s
 
   def __init__(self, lines: bool = False, inset: bool = False, background: bool = True, always_visible: bool = False, size: int = BASE_SIZE):
+    self._dm_person_highlight = None
     super().__init__()
     self._background = background
     self.set_rect(rl.Rectangle(0, 0, size, size))
@@ -76,7 +83,19 @@ class DriverStateRenderer(Widget):
 
     self._dm_person = gui_app.texture("icons_mici/onroad/driver_monitoring/dm_person.png", cone_and_person_size, cone_and_person_size)
     self._dm_cone = gui_app.texture("icons_mici/onroad/driver_monitoring/dm_cone.png", cone_and_person_size, cone_and_person_size)
+    self._unload_highlight()
+    self._dm_person_highlight = glow_highlight_texture("icons_mici/onroad/driver_monitoring/dm_person.png", cone_and_person_size,
+                                                       center=(64.42 / 128, 79 / 128), radius=(40.82 / 128, 49 / 128))
     self._dm_background = gui_app.texture("icons_mici/onroad/driver_monitoring/dm_background.png", int(self._rect.width), int(self._rect.height))
+
+  def _unload_highlight(self):
+    if self._dm_person_highlight is not None:
+      if rl.is_window_ready():
+        rl.unload_texture(self._dm_person_highlight)
+      self._dm_person_highlight = None
+
+  def __del__(self):
+    self._unload_highlight()
 
   def set_should_draw(self, should_draw: bool):
     self._should_draw = should_draw
@@ -119,12 +138,17 @@ class DriverStateRenderer(Widget):
                          rl.Vector2(self._rect.x, self._rect.y), 0.0, 1.0,
                          rl.Color(255, 255, 255, int(255 * self._fade_filter.x)))
 
-    rl.draw_texture_ex(self._dm_person,
-                       rl.Vector2(self._rect.x + (self._rect.width - self._dm_person.width) / 2,
-                                  self._rect.y + (self._rect.height - self._dm_person.height) / 2), 0.0, 1.0,
-                       rl.Color(255, 255, 255, int(255 * 0.9 * self._fade_filter.x)))
+    warning = self._warning_filter.update(self._warning)
+    person_pos = rl.Vector2(self._rect.x + (self._rect.width - self._dm_person.width) / 2,
+                            self._rect.y + (self._rect.height - self._dm_person.height) / 2)
+    person_color = lerp_color(PERSON_WHITE, PERSON_ORANGE, warning)
+    person_alpha = 255 * 0.9 * self._fade_filter.x
+    rl.draw_texture_ex(self._dm_person, person_pos, 0.0, 1.0, rl.Color(person_color.r, person_color.g, person_color.b, int(person_alpha)))
+    highlight_alpha = int(person_alpha * warning)
+    if highlight_alpha and self._dm_person_highlight is not None:
+      rl.draw_texture_ex(self._dm_person_highlight, person_pos, 0.0, 1.0, rl.Color(255, 255, 255, highlight_alpha))
 
-    green_amount = self._color_fade_filter.update(0.0 if self._awareness_unfull else 1.0)
+    green_amount = self._color_fade_filter.update(0.0 if self._awareness_unfull or self._warning else 1.0)
     if self.effective_active and self._dimmed < 1:
       source_rect = rl.Rectangle(0, 0, self._dm_cone.width, self._dm_cone.height)
       dest_rect = rl.Rectangle(
@@ -197,9 +221,9 @@ class DriverStateRenderer(Widget):
     self._is_active = sm.valid["driverMonitoringState"] and dm_state.activePolicy == log.DriverMonitoringState.MonitoringPolicy.vision
     self._is_rhd = dm_state.isRHD
     self._face_detected = dm_state.visionPolicyState.faceDetected
-    self._awareness_unfull = self.effective_active and dm_state.visionPolicyState.awarenessPercent < self.AWARENESS_UNFULL_PERCENT
-    self._face_pitch = dm_state.visionPolicyState.pose.pitch + math.radians(6)  # calib or DM pose is not accurate, add a fake upward pitch to bias forward
-    self._face_yaw = dm_state.visionPolicyState.pose.yaw * (1 if self._is_rhd else -1)  # undo sign flip in face_orientation_from_model to match UI convention
+    self._awareness_unfull = self.effective_active and not self._force_active and dm_state.visionPolicyState.awarenessPercent < self.AWARENESS_UNFULL_PERCENT
+    self._face_pitch = dm_state.visionPolicyState.pose.pitch + math.radians(10)  # calib or DM pose is not accurate, add a fake upward pitch to bias forward
+    self._face_yaw = (dm_state.visionPolicyState.pose.yaw - NATURAL_YAW) * (1 if self._is_rhd else -1)  # undo sign flip in face_orientation_from_model
 
     driverstate = sm["driverStateV2"]
     driver_data = driverstate.rightDriverData if self._is_rhd else driverstate.leftDriverData

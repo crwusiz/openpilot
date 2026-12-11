@@ -1,6 +1,6 @@
 """
 Engaged and override can flap every frame (gas taps, steer override on driver torque near the threshold),
-so widgets fade through StatusFade instead of switching directly on ui_state.status.
+so anything that looks different between them fades with a StatusFade instead of switching on ui_state.status.
 Override holds until engaged for OVERRIDE_HOLD, so flapping shows a steady override.
 """
 import numpy as np
@@ -21,7 +21,7 @@ def lerp_color(a: rl.Color, b: rl.Color, t: float) -> rl.Color:
 
 
 class StatusFade:
-  """Fade a widget's status weights once per frame."""
+  """ui_state.status as weights, faded with rc and stepped once per frame"""
   def __init__(self, rc: float):
     self._weights = FirstOrderFilter(np.zeros(len(STATUSES)), rc, 1 / gui_app.target_fps, initialized=False)
     self._frame = -1
