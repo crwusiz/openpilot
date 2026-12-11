@@ -457,7 +457,7 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     hud = state["hud"]
     hud.update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
                navdy_turn_type=117, navdy_distance=750, navdy_next_turn_type=119, navdy_next_distance=227,
-               navdy_arrival_time=1_700_000_000, navdy_utc_offset_s=32400, navdy_destination_distance=96000,
+               navdy_arrival_time=1_700_000_000, navdy_utc_offset_s=32400, navdy_remaining_seconds=3961, navdy_destination_distance=96000,
                wifi_strength=3, gps_satellites=10)
     scene.update(state)
     scene.render_layers()
@@ -467,7 +467,9 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     last_cell = renderer.content_y + 2 * renderer.row_h
     assert current_x == next_x and current_size > next_size
     assert renderer.camera_x <= current_x - current_size / 2 < current_x + current_size / 2 <= renderer.camera_x + renderer.panel_w
-    assert renderer.content_y < current_y < renderer.content_y + renderer.row_h < next_y < last_cell
+    middle_start = renderer.content_y + renderer.row_h
+    middle_split = middle_start + renderer.row_h / 2
+    assert renderer.content_y < current_y < middle_start < next_y - next_size / 2 < next_y + next_size / 2 < middle_split
     for name, row_y in zip((ICONS.wifi[3], "gps", "compass"), renderer.row_centers, strict=True):
       x, y, size = drawn[name]
       assert renderer.right_aux_x <= x - size / 2 < x + size / 2 <= renderer.right_aux_x + renderer.panel_w
@@ -479,9 +481,11 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     panel_center = renderer.camera_x + renderer.panel_w / 2
     cell_middle = last_cell + renderer.row_h / 2
     fonts = {call.args[3]: call.args[4] for call in centered.call_args_list}
+    assert labels["다음 안내"][1] + fonts["다음 안내"].getbbox("다음 안내", anchor="mm")[3] < next_y - next_size / 2
     for title, value, top, bottom in (
-      ("도착 시간", "07:13", last_cell, cell_middle),  # The C4's UTC+9 crosses local midnight.
-      ("남은 거리", "96.0 km", cell_middle, renderer.content_y + renderer.content_h),
+      ("남은 거리", "96.0 km", middle_split, last_cell),
+      ("남은 시간", "1시간 7분", last_cell, cell_middle),
+      ("도착 시간", "07:13", cell_middle, renderer.content_y + renderer.content_h),  # The C4's UTC+9 crosses local midnight.
     ):
       title_x, title_y = labels[title]
       value_x, value_y = labels[value]
@@ -492,6 +496,7 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
       assert int(value_y) + value_bounds[3] <= bottom
 
     # Later packets may omit a step or just one of the destination fields.
+    hud.pop("navdy_remaining_seconds")  # Earlier senders omit this field.
     hud.update(navdy_next_turn_type=0, navdy_arrival_time=0, navdy_destination_distance=750)
     scene.update(state)
     centered.reset_mock()
@@ -501,6 +506,7 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     assert "750 m" in texts and "0.75 km" in texts and "--:--" in texts
     assert "227 m" not in texts and "07:13" not in texts
     assert any(call.args[1:4] == (*labels["07:13"], "--:--") for call in centered.call_args_list)
+    assert any(call.args[1:4] == (*labels["1시간 7분"], "—") for call in centered.call_args_list)
     assert "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png" not in [call.args[1] for call in icons.call_args_list]
     hud.update(navdy_arrival_time=1_700_000_000, navdy_destination_distance=-1)
     scene.update(state)
@@ -511,6 +517,23 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     assert any(call.args[1:4] == (*labels["96.0 km"], "—") for call in centered.call_args_list)
   finally:
     scene.close()
+
+
+def test_remaining_time_reuses_hud_until_displayed_minute_changes(scene):
+  state = snapshot()
+  hud = state["hud"]
+  hud.update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_turn_type=13,
+             navdy_distance=400, navdy_remaining_seconds=119)
+  scene.update(state)
+  first = scene.render_layers().overlay
+  hud["navdy_remaining_seconds"] = 61
+  scene.update(state)
+  assert scene.render_layers().overlay is first
+  hud["navdy_remaining_seconds"] = 60
+  scene.update(state)
+  second = scene.render_layers().overlay
+  assert second is not first
+  assert ImageChops.difference(first.convert("RGB"), second.convert("RGB")).getbbox() is not None
 
 
 @pytest.mark.parametrize("height", [480, 720])

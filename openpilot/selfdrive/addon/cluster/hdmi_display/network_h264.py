@@ -143,8 +143,11 @@ def scene_snapshot(config, models, health, degraded=False):
   if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
     hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
   arrival = hud.get("navdy_arrival_time")
-  if type(arrival) is int and arrival > 0:
-    # The Pi may use UTC while the C4 follows the driver's local timezone.
+  if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
+    # Use the C4 clock and timezone that produced the ETA.
+    remaining = arrival - int(time.time())  # noqa: TID251
+    if remaining >= 0:
+      hud["navdy_remaining_seconds"] = remaining
     with contextlib.suppress(OverflowError, OSError, ValueError):
       utc_offset = getattr(time.localtime(arrival), "tm_gmtoff", None)
       if utc_offset is not None:

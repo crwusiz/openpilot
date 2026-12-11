@@ -325,6 +325,13 @@ class LayeredRenderer(ClusterRenderer):
     if type(turn) is int and turn > 0 and label is not None:
       return TBT_IMAGE_BY_CODE.get(turn), label
 
+  @staticmethod
+  def _tbt_duration(seconds):
+    if type(seconds) is not int or seconds < 0:
+      return None
+    hours, minutes = divmod((seconds + 59) // 60, 60)
+    return f"{hours}시간 {minutes}분" if hours else f"{minutes}분"
+
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
@@ -337,7 +344,9 @@ class LayeredRenderer(ClusterRenderer):
     if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
       local = time.gmtime(arrival + offset) if type(offset) is int and abs(offset) < 86400 else time.localtime(arrival)
       clock = time.strftime("%H:%M", local)
-    return current, following, clock, self._tbt_distance(data.get("navdy_destination_distance"), destination=True)
+    duration = self._tbt_duration(data.get("navdy_remaining_seconds"))
+    distance = self._tbt_distance(data.get("navdy_destination_distance"), destination=True)
+    return current, following, clock, duration, distance
 
   def _tbt_text(self, draw, x, y, text, size, width, color):
     for candidate, font in reversed(self._tbt_fonts.items()):
@@ -352,7 +361,7 @@ class LayeredRenderer(ClusterRenderer):
     self._draw_right_aux_panel(image, data)
     if value is None:
       return
-    current, following, clock, remaining = value
+    current, following, clock, duration, distance = value
     x, y, w, h = self.camera_x, self.content_y, min(self.panel_w, self.camera_w), self.row_h
     accent = (148, 214, 255)
     muted = (190, 206, 220)
@@ -362,11 +371,13 @@ class LayeredRenderer(ClusterRenderer):
     split = y + round(h)
     background_draw.rectangle((x, y, x + w - 1, split - 1), fill=highlight)
     background_draw.rectangle((x, split, x + w - 1, y + self.content_h - 1), fill=panel)
-    for maneuver, title, row, icon_width, text_size, background in (
-      (current, "현재 안내", 0, 0.40, 32, highlight), (following, "다음 안내", 1, 0.30, 24, panel),
+    half_h = h / 2
+    for maneuver, title, top, height, icon_width, text_size, background in (
+      (current, "현재 안내", y, h, 0.40, 32, highlight),
+      (following, "다음 안내", y + h, half_h, 0.22, 24, panel),
     ):
-      self._tbt_text(draw, x + w / 2, y + (row + 0.22) * h, title, 15, w - 8, accent)
-      cy = y + (row + 0.59) * h
+      self._tbt_text(draw, x + w / 2, top + 0.22 * height, title, 15, w - 8, accent)
+      cy = top + 0.59 * height
       if maneuver is None:
         self._tbt_text(draw, x + w / 2, cy, "—", 24, w - 8, muted)
         continue
@@ -381,9 +392,11 @@ class LayeredRenderer(ClusterRenderer):
       else:
         self._icon(image, icon, cx, cy, size)
       self._tbt_text(draw, x + w * 0.69, cy, label, text_size, w * 0.56, Colors.WHITE)
-    half_h = h / 2
-    for index, (title, value) in enumerate((("도착 시간", clock or "--:--"), ("남은 거리", remaining or "—"))):
-      top = y + 2 * h + index * half_h
+    for title, value, top in (
+      ("남은 거리", distance or "—", y + 1.5 * h),
+      ("남은 시간", duration or "—", y + 2 * h),
+      ("도착 시간", clock or "--:--", y + 2.5 * h),
+    ):
       draw.line((x + w * 0.07, top, x + w * 0.93, top), fill=(95, 120, 138))
       self._tbt_text(draw, x + w / 2, top + half_h * 0.27, title, 15, w - 8, accent)
       self._tbt_text(draw, x + w / 2, top + half_h * 0.68, value, 24, w - 8, Colors.WHITE)
@@ -393,11 +406,11 @@ class LayeredRenderer(ClusterRenderer):
     # Keep every other field conservative, including future/unknown fields.
     # The path painter and vehicle inputs retain the original unrounded HUD.
     # Bluetooth publishes raw metres and route bookkeeping. The Pi HUD only
-    # compares the icons, formatted distances and local arrival minute.
+    # compares the icons, formatted distances and times shown on screen.
     values = dict(hud)
     for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance",
                  "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",
-                 "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_destination_distance"):
+                 "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_remaining_seconds", "navdy_destination_distance"):
       values.pop(name, None)
     values["v_ego"] = self._current_speed_text(hud), self._get_border_color(hud)
     values["accel"] = self._current_speed_color(hud)

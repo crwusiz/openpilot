@@ -278,16 +278,21 @@ def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   assert not network.scene_snapshot(config(), data, {})["model_valid"]
 
 
-def test_tbt_scene_preserves_both_steps_and_sender_arrival_timezone(monkeypatch):
+@pytest.mark.parametrize("now,seconds", [(1_800_000_000.8, 4020), (1_800_004_020, 0), (1_800_004_021, None)])
+def test_tbt_scene_preserves_both_steps_and_uses_sender_clock_for_trip_times(monkeypatch, now, seconds):
   source = models()
   nav = {"navdy_connected": True, "navdy_turn_type": 17, "navdy_distance": 750, "navdy_next_turn_type": 12,
          "navdy_next_distance": 227, "navdy_arrival_time": 1_800_004_020, "navdy_destination_distance": 96000}
   source.get_render_data.return_value = True, nav, {}
   localtime = Mock(return_value=SimpleNamespace(tm_gmtoff=32400))
   monkeypatch.setattr(network.time, "localtime", localtime)
+  monkeypatch.setattr(network.time, "time", lambda: now)
   state = network.scene_snapshot(config(), source, {})
   hud = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL.header.size:])["hud"]
-  assert hud == {**nav, "navdy_utc_offset_s": 32400}
+  expected = {**nav, "navdy_utc_offset_s": 32400}
+  if seconds is not None:
+    expected["navdy_remaining_seconds"] = seconds
+  assert hud == expected
   localtime.assert_called_once_with(nav["navdy_arrival_time"])
 
 
