@@ -582,6 +582,29 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
     assert f"video_track_age_ms={track_age}" in recovery
 
 
+@pytest.mark.parametrize("rtp_age,last_idr,reason,requested", [
+  (370, 9.8, "video_stale", False),  # A periodic IDR was sent while packets were silent.
+  (15, 9.8, "video_stale", True),  # RTP resumed but decoding is still stalled.
+  (370, 9.1, "video_stale", True),
+  (370, None, "video_stale", True),
+  (None, 9.8, "video_stale", True),
+  (370, 9.8, "decoder_error", True),
+  (370, 9.8, "video_startup", True),
+])
+@asyncio_test
+async def test_quiet_rtp_with_recent_submitted_idr(monkeypatch, rtp_age, last_idr, reason, requested):
+  server = network.H264NetworkServer(config(), models())
+  track = SimpleNamespace(last_submitted_idr_at=last_idr, request_recovery=Mock())
+  payload = {"keyframe_request": True, "screen_off": False, "recovery_reason": reason,
+             "latest_rtp_age_ms": rtp_age, "video_age_ms": 395}
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  monkeypatch.setattr(server, "_read_feedback", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
+  with pytest.raises(EOFError):
+    await server._feedback(None, track)
+  assert track.request_recovery.called is requested
+  assert server.receiver_stall_pending is (reason == "video_stale")
+
+
 @pytest.mark.parametrize("changes", [
   {"keyframe_request": False},
   {"recovery_reason": "unknown\nfield"},
@@ -1196,6 +1219,54 @@ async def test_state_write_continues_same_packet_once_after_a_new_pi_display_rep
   assert sum("CONTROL_GRACE" in line for line in messages) == 1
 
 
+@pytest.mark.parametrize("operation,finishes_at,expected_end", [
+  ("feedback", 19.0, 19.0), ("feedback", None, 24.0),
+  ("write", 7.0, 7.0), ("write", None, 11.0),
+])
+@asyncio_test
+async def test_delayed_control_keeps_live_rtp_session_only_until_hard_deadline(monkeypatch, operation, finishes_at, expected_end, display_readiness):
+  server = network.H264NetworkServer(config(), models())
+  clock = [100.0]
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  reader = asyncio.StreamReader()
+  packet = wire.pack_control(wire.KIND.feedback, {"state_stale": False}, 19)
+  split = wire.CONTROL.header.size + 1
+  reader.feed_data(packet[:split])
+  released = asyncio.Event()
+  writer = SimpleNamespace(drain=AsyncMock(side_effect=released.wait), transport=SimpleNamespace(get_write_buffer_size=lambda: 1200))
+
+  async def wait(tasks, **kwargs):
+    task, = tasks
+    deadline = clock[0] + kwargs["timeout"]
+    if finishes_at is not None and deadline >= 100.0 + finishes_at:
+      clock[0] = 100.0 + finishes_at
+      reader.feed_data(packet[split:])
+      released.set()
+      await task
+      return {task}, set()
+    clock[0] = deadline
+    # The independent RTCP sequence advances while the same TCP packet is pending.
+    server.bitrate.report_samples += 2
+    server.bitrate.report_at = deadline - 0.01
+    if operation == "feedback":
+      server.last_state_drained_at = deadline - 0.02
+    return set(), tasks
+
+  monkeypatch.setattr(network.asyncio, "wait", wait)
+  action = server._read_feedback(reader) if operation == "feedback" else network.drain_state(writer, peer_progress=server._state_peer_progress)
+  if finishes_at is None:
+    with pytest.raises(TimeoutError, match=f"stalled for {expected_end:g} seconds"):
+      await action
+  elif operation == "feedback":
+    assert await action == (wire.KIND.feedback, 19, {"state_stale": False})
+  else:
+    assert await action == finishes_at
+  assert clock[0] == 100.0 + expected_end
+  if operation == "write":
+    writer.drain.assert_called_once()
+  display_readiness.assert_not_called()
+
+
 @pytest.mark.parametrize("pressure", ["tcp_only", "video_send", "receiver", "expired_receiver"])
 @asyncio_test
 async def test_network_budget_runs_while_state_drain_is_pending_and_survives_reconnect(monkeypatch, pressure):
@@ -1283,16 +1354,18 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
     await asyncio.wait_for(sampled.wait(), 1)
     assert server.state_congestion_until == 14.0
 
-    # Renewed overlap extends the hold, but expiry restores the regular rate.
+    # Repeated overlap cuts the encoder below its normal floor. Give video
+    # more bandwidth, then return through 10 Hz to the regular scene rate.
     sampled.clear()
     clock[0] = 13.0
     server.receiver_stall_at = 13.0
     server.state_drain_started = 12.75
     await asyncio.wait_for(sampled.wait(), 1)
-    assert server.state_congestion_until == 17.0
-    assert server._state_hz(16.99) == 10
-    assert server._state_hz(17.0) == 20
-    assert log.call_count == 1
+    assert server.bitrate.current < network.BITRATE.minimum_bps
+    assert server._state_hz(24.99) == 5
+    assert server._state_hz(25.0) == 10
+    assert server._state_hz(29.0) == 20
+    assert log.call_args.args[0] == "[CLUSTER_H264_STATE_RATE] hz=5 | reason=receiver_tcp_at_bitrate_floor"
   finally:
     monitor.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1344,6 +1417,24 @@ async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drain
     monitor.cancel()
     with pytest.raises(asyncio.CancelledError):
       await monitor
+
+
+def test_scene_traffic_steps_down_at_emergency_bitrate_then_recovers():
+  settings = config()
+  settings.params = SimpleNamespace(get=lambda _key: None, put=Mock())
+  server = network.H264NetworkServer(settings, models())
+  server.bitrate.current = 1_000_000
+  assert server._state_hz(2) == 20
+  server._reduce_state_rate(2, "receiver_tcp_at_bitrate_floor")
+  assert server._state_hz(2) == 5
+  server._reduce_state_rate(10, "recovered_slow_state_write")
+  assert server._state_hz(20) == 5
+  assert server._state_hz(23) == 10
+  assert server._state_hz(27) == 20
+  # A user-selected low ceiling on a healthy link is not an emergency cut.
+  server.bitrate.ceiling = 1_000_000
+  server._reduce_state_rate(30, "recovered_slow_state_write")
+  assert server._state_hz(30) == 10
 
 
 @pytest.mark.parametrize("feedback_first", [False, True])
@@ -1786,6 +1877,7 @@ async def test_recovery_after_idr_ack_is_deferred_without_gating_healthy_video_o
   camera_backend.packets.append(camera_backend.packet(2, eof_ns=network.camera_clock_ns()))
   assert bytes(await track.recv()) == b"encoded"
   track.note_video_submission(False)
+  assert track.last_submitted_idr_at is None
   assert len(camera_backend.requests) == 1
   clock[0] = 1.0
   camera_backend.packets.append(camera_backend.packet(3, eof_ns=network.camera_clock_ns()))
@@ -1798,6 +1890,7 @@ async def test_recovery_after_idr_ack_is_deferred_without_gating_healthy_video_o
   camera_backend.packets.append(camera_backend.packet(4, key=True, eof_ns=network.camera_clock_ns()))
   await track.recv()
   track.note_video_submission(True)
+  assert track.last_submitted_idr_at == clock[0]
   assert track._keyframe_requested_ns is None and track._deferred_keyframe_ns is None
   assert track.keyframe_deferred_satisfied == 0
   # Stopping with only deferred intent must not issue a real request or leave

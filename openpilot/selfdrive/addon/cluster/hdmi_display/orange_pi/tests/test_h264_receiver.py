@@ -766,7 +766,10 @@ def test_negotiation_timeout_can_be_retried_by_receiver_main(monkeypatch, fake_a
 
 @pytest.mark.parametrize("stalled, expected_seconds, message", [
   ("video", 8, "WebRTC video stalled for eight seconds"),
-  ("state", 8, "H.264 metadata stalled for eight seconds"),
+  ("state", 16, "H.264 metadata stalled"),
+  ("first_state", 8, "H.264 metadata stalled"),
+  ("stale_video", 8, "H.264 metadata stalled"),
+  ("lost_in_grace", 10, "H.264 metadata stalled"),
   ("startup", 15, "No decoded WebRTC video within 15 seconds"),
 ])
 def test_receive_watchdog_detects_actual_stalls_even_when_the_other_stream_keeps_arriving(
@@ -775,13 +778,15 @@ def test_receive_watchdog_detects_actual_stalls_even_when_the_other_stream_keeps
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   now = [10.0]
   receiver.last_video_at = None if stalled == "startup" else now[0]
-  receiver.last_state_at = now[0]
+  receiver.last_state_at = None if stalled == "first_state" else now[0]
 
   async def tick(_interval):
     now[0] += 1.0
-    if stalled == "state":
+    assert now[0] <= 10.0 + expected_seconds
+    if (stalled in ("state", "first_state") or (stalled == "stale_video" and now[0] <= 14)
+        or (stalled == "lost_in_grace" and now[0] <= 18)):
       receiver.publish_rgb("live pixels", received_at=now[0])
-    else:
+    elif stalled in ("video", "startup"):
       receiver.publish_state({"state_seq": int(now[0])}, received_at=now[0])
 
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
@@ -789,6 +794,61 @@ def test_receive_watchdog_detects_actual_stalls_even_when_the_other_stream_keeps
   with pytest.raises(TimeoutError, match=message):
     asyncio.run(receiver._watchdog(started=10.0))
   assert now[0] == 10.0 + expected_seconds
+
+
+@pytest.mark.parametrize("prefix_length", [3, -3])
+def test_camera_keeps_partial_state_packet_through_metadata_grace(monkeypatch, caplog, prefix_length):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  now = [10.0]
+  receiver.publish_state({"state_seq": 1}, received_at=now[0])
+  packet = pack_control(KIND.state, {"state_seq": 2}, 2)
+
+  async def run():
+    pending = asyncio.Event()
+    resume = asyncio.Event()
+    chunks = bytearray(packet[:prefix_length])
+
+    async def recv(_sock, size):
+      if not chunks:
+        if resume.is_set():
+          return b""
+        pending.set()
+        await resume.wait()
+        chunks.extend(packet[prefix_length:])
+      data = bytes(chunks[:size])
+      del chunks[:size]
+      return data
+
+    async def tick(_interval):
+      if now[0] == 10.0:
+        await pending.wait()
+        now[0] += 8.1
+        receiver.publish_rgb("live pixels", received_at=now[0] - 0.531)
+      else:
+        resume.set()
+        await asyncio.Event().wait()
+
+    receiver.loop = SimpleNamespace(sock_recv=recv)
+    monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": tick}))
+    timed_io = AsyncMock(wraps=h264_receiver._wait_for_io)
+    monkeypatch.setattr(h264_receiver, "_wait_for_io", timed_io)
+    reader = asyncio.create_task(receiver._read_states())
+    watchdog = asyncio.create_task(receiver._watchdog(started=10.0))
+    try:
+      complete, _ = await asyncio.wait([reader, watchdog], timeout=1, return_when=asyncio.FIRST_COMPLETED)
+      assert complete == {reader}
+      with pytest.raises(ConnectionError, match="C4 closed"):
+        reader.result()
+      assert receiver.latest_state == ({"state_seq": 2}, now[0])
+      timed_io.assert_not_awaited()
+      assert "[CLUSTER_H264_PI_STATE_GRACE]" in caplog.text
+    finally:
+      for task in (reader, watchdog):
+        task.cancel()
+      await asyncio.gather(reader, watchdog, return_exceptions=True)
+
+  asyncio.run(run())
 
 
 def test_receive_watchdog_keeps_video_that_recovers_after_more_than_two_seconds(monkeypatch):

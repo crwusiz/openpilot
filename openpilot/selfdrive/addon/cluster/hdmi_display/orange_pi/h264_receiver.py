@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 try:
   from .camera_frame import YuvCameraFrame
+  from .h264_jitter import install_h264_jitter_recovery
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
     CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
@@ -23,6 +24,7 @@ try:
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
 except ImportError:
   from camera_frame import YuvCameraFrame
+  from h264_jitter import install_h264_jitter_recovery
   from hdmi_profiles import PROFILE
   from h264_protocol import (
     CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
@@ -34,6 +36,7 @@ LOG = logging.getLogger("cluster_receiver")
 STREAM = SimpleNamespace(
   negotiation_timeout_s=15.0,
   timeout_s=8.0,
+  metadata_grace_video_age_s=1.0,
   feedback_interval_s=1.0,
   rtp_source_max_age_s=10.0,
   loop_heartbeat_s=0.1,
@@ -298,6 +301,7 @@ class H264Receiver:
     self._async_error = None
     self._send_lock = None
     self._rtp_receiver = None
+    self._jitter_recovery = None
     self._recovery_event = None
     self._recovered_decoder_errors = 0
     self._last_recovery_at = None
@@ -533,7 +537,7 @@ class H264Receiver:
       packet = pack_control(kind, payload, self._sequence)
       await _wait_for_io(self.loop.sock_sendall(self.sock, packet), STREAM.timeout_s, "H.264 control send")
 
-  async def _read_control(self, budget_s=STREAM.timeout_s):
+  async def _read_control(self, budget_s=None):
     async def read_exact(size):
       data = bytearray()
       while len(data) < size:
@@ -552,6 +556,10 @@ class H264Receiver:
         return KIND.state, decode_state_payload(kind, data)
       return kind, decode_payload(data)
 
+    # After negotiation the watchdog owns the deadline for completed state
+    # packets. Keep reading the same header/body while the camera is live.
+    if budget_s is None:
+      return await read_packet()
     return await _wait_for_io(read_packet(), budget_s, "H.264 control packet")
 
   def _fail_async(self, error):
@@ -812,6 +820,7 @@ class H264Receiver:
           "hidden_camera_fps": (hidden_video - previous_hidden_video) / max(now - previous_at, 0.001),
           "park_page_visible": int(self._park_page_visible and not self.screen_off and self.parked_at(now)),
           "decoder_backend": "aiortc_pyav_software",
+          "jitter_idr_resyncs": self._jitter_recovery.resyncs if self._jitter_recovery is not None else None,
           "decoder_errors": decoder_errors,
           "keyframe_request": False,
           "dropped_display": self.dropped_frames,
@@ -850,6 +859,8 @@ class H264Receiver:
           stages += " | path_async_frames=" + str(int(logged_stats["path_async_frames"]))
           stages += "".join(f" | {name}={int(logged_stats[name])}" for name in DIAGNOSTICS.path_counters)
         stages += f" | camera_display_gap_max={logged_stats['camera_gap'] * 1000:.1f}ms"
+        if self._jitter_recovery is not None:
+          stages += f" | jitter_idr_resyncs={self._jitter_recovery.resyncs}"
         stages += f" | camera_yuv_frames={int(logged_stats['camera_yuv_frames'])} | camera_rgb_frames={int(logged_stats['camera_rgb_frames'])}"
         stages += f" | camera_view_hidden={int(logged_stats['camera_view_hidden'])}"
         stages += f" | pending_replaced_frames={int(logged_stats['pending_replaced'])}"
@@ -904,6 +915,7 @@ class H264Receiver:
     # CPU belongs to this RTC thread; wall time also includes sleeps and time
     # waiting for scheduling/GIL. Neither identifies the cause by itself.
     previous_at, previous_cpu = time.monotonic(), thread_time()
+    grace_state_at = None
     while True:
       await asyncio.sleep(STREAM.loop_heartbeat_s)
       now, cpu_now = time.monotonic(), thread_time()
@@ -923,8 +935,18 @@ class H264Receiver:
             raise TimeoutError("No decoded WebRTC video within 15 seconds")
         elif now - video_at >= STREAM.timeout_s:
           raise TimeoutError("WebRTC video stalled for eight seconds")
-      if state_at is not None and now - state_at >= STREAM.timeout_s:
-        raise TimeoutError("H.264 metadata stalled for eight seconds")
+      state_age = now - (state_at if state_at is not None else started)
+      if state_age >= STREAM.timeout_s:
+        # Keep an established video stream for one extra control interval.
+        # Stale HUD/path data still expire on their own presentation deadlines.
+        video_progress = (state_at is not None and video_at is not None and video_at > state_at
+                          and 0 <= now - video_at <= STREAM.metadata_grace_video_age_s)
+        if not video_progress or state_age >= 2 * STREAM.timeout_s:
+          raise TimeoutError(f"H.264 metadata stalled for {state_age:.1f} seconds")
+        if grace_state_at != state_at:
+          grace_state_at = state_at
+          LOG.warning("[CLUSTER_H264_PI_STATE_GRACE] state_age_ms=%.1f | video_age_ms=%.1f | max_state_age_s=%.1f",
+                      state_age * 1000, (now - video_at) * 1000, 2 * STREAM.timeout_s)
 
   async def _run(self):
     self.loop = asyncio.get_running_loop()
@@ -966,6 +988,9 @@ class H264Receiver:
       if not h264:
         raise H264ConfigurationError("Pi WebRTC stack has no H.264 decoder")
       transceiver.setCodecPreferences(h264)
+      self._jitter_recovery = install_h264_jitter_recovery(self._rtp_receiver)
+      LOG.info("[CLUSTER_H264_JITTER] aiortc=%s | recovery=%s", getattr(sys.modules["aiortc"], "__version__", "unknown"),
+               "complete_idr" if self._jitter_recovery is not None else "native")
 
       async def negotiate():
         await peer.setLocalDescription(await peer.createOffer())
@@ -1010,6 +1035,7 @@ class H264Receiver:
     finally:
       self._tearing_down = True
       self._rtp_receiver = None
+      self._jitter_recovery = None
       for task in tasks + video_tasks:
         task.cancel()
       await asyncio.gather(*(tasks + video_tasks), return_exceptions=True)

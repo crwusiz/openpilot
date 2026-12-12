@@ -29,11 +29,15 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol impo
 STATE = SimpleNamespace(
   drain_warn_s=BITRATE.video_tcp_pressure_s,
   drain_timeout_s=5.0,
-  drain_grace_s=3.0,  # The Pi independently expires missing metadata after eight seconds.
+  drain_grace_s=3.0,
   send_buffer_bytes=16 * 1024,
   invalid_log_interval_s=5.0,
   congestion_hz=10,
   congestion_hold_s=4.0,
+  # Keep fresh HUD snapshots every 200 ms when the link remains congested
+  # even below the normal encoder floor. Step through 10 Hz on recovery.
+  low_bandwidth_hz=5,
+  low_bandwidth_hold_s=12.0,
 )
 
 VIDEO = SimpleNamespace(
@@ -52,6 +56,7 @@ SESSION = SimpleNamespace(
   scene_preparation_timeout_s=90.0,
   feedback_timeout_s=8.0,
   feedback_grace_s=8.0,
+  control_grace_windows=2,
 )
 
 
@@ -68,18 +73,19 @@ def configure_state_transport(writer):
 
 
 async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage):
-  remaining = max(0.0, timeout_s - (time.monotonic() - started))
-  done, _ = await asyncio.wait({task}, timeout=remaining)
-  if done:
-    return task.result()
-  if progressing is not None and progressing(started):
-    flog(f"[CLUSTER_H264_CONTROL_GRACE] stage={stage} | grace_s={grace_s:g}")
-    # Continue the same framed read/write so a partial packet cannot lose alignment.
-    remaining = max(0.0, started + timeout_s + grace_s - time.monotonic())
+  since = started
+  for window in range(SESSION.control_grace_windows + 1):
+    remaining = max(0.0, started + timeout_s - time.monotonic())
     done, _ = await asyncio.wait({task}, timeout=remaining)
     if done:
       return task.result()
+    if window == SESSION.control_grace_windows or progressing is None or not progressing(since):
+      break
+    # Keep one framed operation. A second extension requires new peer progress
+    # after this check, even if the last observation is still considered fresh.
+    since = time.monotonic()
     timeout_s += grace_s
+    flog(f"[CLUSTER_H264_CONTROL_GRACE] stage={stage} | grace_s={grace_s:g} | window={window + 1}")
   raise TimeoutError(f"{stage} stalled for {timeout_s:g} seconds")
 
 
@@ -276,6 +282,7 @@ def create_camera_stream(offer_sdp):
       self.video_frames = self.video_bytes = self.resyncs = 0
       self.video_frame_id = self.video_timestamp_eof = None
       self.last_video_at = None
+      self.last_submitted_idr_at = None
       self._source_last_input_at = None
       self._source_last_publish_ns = None
       self._source_window = self._new_source_window()
@@ -359,6 +366,8 @@ def create_camera_stream(offer_sdp):
       super().request_keyframe()
 
     def note_video_submission(self, submitted_idr):
+      if submitted_idr:
+        self.last_submitted_idr_at = self.last_video_at
       deferred_ns = self._deferred_keyframe_ns
       if deferred_ns is None or self._stopped:
         return
@@ -505,6 +514,7 @@ class H264NetworkServer:
     self.state_drain_started = None
     self.last_state_drained_at = self.last_display_report_at = None
     self.state_congestion_until = 0.0
+    self.state_low_bandwidth_until = 0.0
     self.receiver_stall_at = None
     self.receiver_stall_pending = False
     self._bitrate_sample_requested = asyncio.Event()
@@ -541,11 +551,15 @@ class H264NetworkServer:
   def _state_hz(self, now):
     if self.degraded or self.screen_off:
       return 5
+    if now < self.state_low_bandwidth_until:
+      return min(self.config.fps, STATE.low_bandwidth_hz)
     return min(self.config.fps, STATE.congestion_hz if now < self.state_congestion_until else 20)
 
   def _reduce_state_rate(self, now, reason):
     previous = self._state_hz(now)
-    self.state_congestion_until = now + STATE.congestion_hold_s
+    if not self.bitrate.disabled and self.bitrate.current < min(BITRATE.minimum_bps, self.bitrate.ceiling):
+      self.state_low_bandwidth_until = now + STATE.low_bandwidth_hold_s
+    self.state_congestion_until = max(now, self.state_low_bandwidth_until) + STATE.congestion_hold_s
     if self._state_hz(now) < previous:
       flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason={reason}")
 
@@ -611,18 +625,22 @@ class H264NetworkServer:
       # the same congested link at 5 Mbps. Fresh reports are required to raise it.
       self.bitrate.reset_connection()
 
-  def _feedback_peer_progress(self, started):
-    # A locally queued video frame says nothing about delivery. Require both
-    # a recently advancing RTCP receiver report and a drained scene snapshot.
-    now = time.monotonic()
-    return self.bitrate.report_samples >= 2 and all(
-      stamp is not None and started < stamp <= now and now - stamp <= BITRATE.report_max_age_s
-      for stamp in (self.bitrate.report_at, self.last_state_drained_at))
+  def _rtcp_peer_progress(self, since, now):
+    stamp = self.bitrate.report_at
+    return (self.bitrate.report_samples >= 2 and stamp is not None
+            and since < stamp <= now and now - stamp <= BITRATE.report_max_age_s)
 
-  def _state_peer_progress(self, started):
+  def _feedback_peer_progress(self, since):
+    now = time.monotonic()
+    stamp = self.last_state_drained_at
+    return (self._rtcp_peer_progress(since, now) and stamp is not None
+            and since < stamp <= now and now - stamp <= BITRATE.report_max_age_s)
+
+  def _state_peer_progress(self, since):
     now = time.monotonic()
     stamp = self.last_display_report_at
-    return stamp is not None and started < stamp <= now and now - stamp <= BITRATE.report_max_age_s
+    display_progress = stamp is not None and since < stamp <= now and now - stamp <= BITRATE.report_max_age_s
+    return display_progress or self._rtcp_peer_progress(since, now)
 
   async def _read_feedback(self, reader):
     started = time.monotonic()
@@ -671,6 +689,7 @@ class H264NetworkServer:
       recovery_requested = payload.get("keyframe_request") is True
       recovery_reason = payload.get("recovery_reason")
       fresh_stall = False
+      wait_for_rtp = False
       if recovery_requested:
         now = time.monotonic()
         if recovery_reason == "video_stale":
@@ -683,7 +702,15 @@ class H264NetworkServer:
             self._request_bitrate_sample(now)
             fresh_stall = visible_decode_at is not None and 0 <= now - visible_decode_at <= BITRATE.report_max_age_s
           visible_decode_at = None
-        if last_keyframe_request is None or now - last_keyframe_request >= 0.5:
+        # A new IDR adds a large burst while RTP is silent. A recently
+        # submitted IDR already covers this gap. Request again when packets
+        # resume without decoded pictures, or when the sender has no fresh IDR.
+        rtp_age_ms = payload.get("latest_rtp_age_ms")
+        idr_at = getattr(track, "last_submitted_idr_at", None)
+        wait_for_rtp = (recovery_reason == "video_stale" and type(rtp_age_ms) in (int, float)
+                        and VIDEO.receiver_stall_min_ms <= rtp_age_ms <= 10_000
+                        and type(idr_at) in (int, float) and 0 <= (now - idr_at) * 1000 <= VIDEO.receiver_stall_min_ms)
+        if not wait_for_rtp and (last_keyframe_request is None or now - last_keyframe_request >= 0.5):
           resync = getattr(track, "request_recovery", None)
           if callable(resync):
             resync()
@@ -694,6 +721,8 @@ class H264NetworkServer:
       fields = []
       if recovery_requested and recovery_reason in ("video_stale", "video_startup", "decoder_error"):
         fields.append(f"recovery_reason={recovery_reason}")
+        if wait_for_rtp:
+          fields.append("idr_action=wait_for_rtp")
         for key, maximum in (("decode_age_ms", 60_000), ("latest_rtp_age_ms", 10_000)):
           value = payload.get(key)
           if type(value) in (float, int) and 0 <= value <= maximum:
@@ -720,7 +749,7 @@ class H264NetworkServer:
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
-                  "dropped_display", "pending_replaced_frames", "decoder_errors"):
+                  "dropped_display", "pending_replaced_frames", "decoder_errors", "jitter_idr_resyncs"):
         value = payload.get(key)
         if key in ("park_page_visible", "camera_view_hidden"):
           if type(value) is int and value in (0, 1):
@@ -921,6 +950,7 @@ class H264NetworkServer:
             self.peer_ip = None
             self.screen_off = False
             self.state_congestion_until = 0.0
+            self.state_low_bandwidth_until = 0.0
             self.receiver_stall_at = None
             self.receiver_stall_pending = False
             self._bitrate_sample_requested.clear()

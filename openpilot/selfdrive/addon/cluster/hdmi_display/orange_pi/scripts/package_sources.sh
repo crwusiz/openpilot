@@ -60,7 +60,7 @@ package_collect_files() {
     package_add_file "$relative" "$asset_root"
   done < "$PACKAGE_DIR/receiver_assets.txt"
   for required in cluster_receiver.py control_socket.py hdmi_display.py hdmi_profiles.py display_controls.py texture_presenter.py touch_status.py \
-    receiver_build.py receiver_resources.py h264_receiver.py h264_protocol.py h264_scene.py scene_layers.py camera_frame.py tbt_icons.py path_worker.py \
+    receiver_build.py receiver_resources.py h264_receiver.py h264_protocol.py h264_jitter.py h264_scene.py scene_layers.py camera_frame.py tbt_icons.py path_worker.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py \
     assets/fonts/NotoSansKR-Bold.ttf scripts/common.sh scripts/package_sources.sh scripts/prepare_h264.sh \
     scripts/update.sh scripts/incremental.sh scripts/ssh_port.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh \

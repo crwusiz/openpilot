@@ -480,7 +480,8 @@ def update_sandbox(script_sandbox):
   shutil.copyfile(updater, incoming / "scripts" / "update.sh")
   for name in ("control_socket.py", "hdmi_profiles.py", "display_controls.py", "texture_presenter.py", "touch_status.py",
                "receiver_build.py", "receiver_resources.py",
-               "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
+               "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py",
+               "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
                "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                "navi_tbt_bridge.py", "navdy_pairing.py", "navdy_protocol.py", "navdy_confirmation.py"):
     (incoming / name).write_text("# current runtime dependency\n", encoding="utf-8", newline="\n")
@@ -872,7 +873,7 @@ def test_invalid_update_does_not_stop_running_receiver(update_sandbox, failure):
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py", "display_controls.py", "texture_presenter.py", "receiver_build.py", "receiver_resources.py",
-  "h264_receiver.py", "h264_protocol.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
+  "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py",
   "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh", "navdy_confirmation.py",
 ])
