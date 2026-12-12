@@ -34,6 +34,15 @@ log = logging.getLogger("navi_tbt")
 
 
 class NaviTbtController:
+  connected: bool
+  active: bool
+  route: bytes
+  guidance: navdy_protocol.Guidance | None
+  guidance_at: float | None
+  arrival_time: int
+  guidance_log_at: float
+  error_log_at: float
+
   def __init__(self):
     self.writer = None
     self.seen_connection = False

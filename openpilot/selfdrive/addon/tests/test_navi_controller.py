@@ -309,7 +309,7 @@ def test_udp_diagnostics_report_schema_rejections_and_link_gap(monkeypatch, capl
 
   def report():
     server.check()
-    server._log_udp_diagnostics(
+    server.log_udp_diagnostics(
       now, connected=server.remote_addr is not None, road_present=server.json_road_limit is not None,
       road_at=server.last_updated, heartbeat_at=server.last_updated_active,
       source_age=None, source_expired=False, active=server.active,

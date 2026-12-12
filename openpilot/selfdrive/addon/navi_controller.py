@@ -15,6 +15,7 @@ import math
 from collections import Counter, deque
 from threading import Thread
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 from openpilot.cereal import messaging
 from openpilot.common.realtime import Ratekeeper
@@ -24,6 +25,15 @@ from openpilot.selfdrive.addon.navi_helpers import (
   CAMERA_SOURCE_TIMEOUT, NAVI_SERVICE_MESSAGE, REAR_CAMERA_TYPES, ROAD_EVENT, CameraDistanceTracker,
   camera_limit_active, camera_limit_distance, rear_camera_hold_active,
 )
+
+if TYPE_CHECKING:
+  from typing import Protocol
+  from openpilot.cereal import custom
+
+  class _NaviEvent(Protocol):
+    valid: bool
+    logMonoTime: int
+    naviData: custom.NaviData
 
 DEBUG = SimpleNamespace(
   log_path="/data/log/navi_debug.log",
@@ -138,7 +148,8 @@ class NaviServer:
     if start_broadcast:
       Thread(target=self.broadcast_thread, daemon=True).start()
 
-  def get_broadcast_address(self):
+  @staticmethod
+  def get_broadcast_address():
     try:
       with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         ip = fcntl.ioctl(
@@ -155,9 +166,8 @@ class NaviServer:
     broadcast_address = None
     frame = 0
 
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-      try:
-        # sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         while not terminate_flag.is_set():
           try:
             if broadcast_address is None or frame % UDP.address_refresh_cycles == 0:
@@ -167,19 +177,18 @@ class NaviServer:
               remote_addr = self.remote_addr
             if broadcast_address is not None and remote_addr is None:
               log.debug(f"Broadcasting to {broadcast_address}")
-              msg = NAVI_SERVICE_MESSAGE
+              subnet = socket.inet_aton(broadcast_address)[:-1]
               for i in range(1, 255):
-                ip_tuple = socket.inet_aton(broadcast_address)
-                new_ip = ip_tuple[:-1] + bytes([i])
+                new_ip = subnet + bytes([i])
                 address = (socket.inet_ntoa(new_ip), UDP.broadcast_port)
-                sock.sendto(msg, address)
+                sock.sendto(NAVI_SERVICE_MESSAGE, address)
           except Exception as e:
             log.debug(f"Error in broadcast loop: {e}")
 
           time.sleep(UDP.broadcast_interval_s)
           frame += 1
-      except Exception:
-        log.exception("Broadcast thread exited with error")
+    except OSError:
+      log.exception("Broadcast thread exited with error")
 
   def send_sdp(self, sock):
     try:
@@ -275,7 +284,6 @@ class NaviServer:
     return True
 
   def udp_recv(self, sock):
-    ret = False
     result = ""
     packet_size = 0
     json_obj = None
@@ -342,8 +350,8 @@ class NaviServer:
       else:
         self._udp_log_rejections[result] += 1
 
-  def _log_udp_diagnostics(self, now, *, connected, road_present, road_at, heartbeat_at,
-                           source_age, source_expired, active):
+  def log_udp_diagnostics(self, now, *, connected, road_present, road_at, heartbeat_at,
+                          source_age, source_expired, active):
     with self.lock:
       old_connected, old_road_present, old_source_expired = self._udp_log_state or (False, False, False)
       gap = (old_connected and not connected) or (old_road_present and not road_present)
@@ -413,7 +421,8 @@ class NaviServer:
   def get_ts_val(self, key, default=None):
     return self.get_json_val(self.json_traffic_signal, key, default)
 
-  def get_json_val(self, json_data, key, default=None):
+  @staticmethod
+  def get_json_val(json_data, key, default=None):
     if json_data is None:
       return default
     return json_data.get(key, default)
@@ -421,7 +430,7 @@ class NaviServer:
 
 def publish_thread(server):
   sm = messaging.SubMaster(['carState'])
-  naviData = messaging.pub_sock('naviData')
+  navi_sock = messaging.pub_sock('naviData')
   rk = Ratekeeper(PUBLISH.rate_hz, print_delay_threshold=None)
   v_ego_q = deque(maxlen=PUBLISH.speed_window_samples)
   car_state_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -508,8 +517,8 @@ def publish_thread(server):
     if navi.sectionLeftDist > 0:
       navi.sectionLeftDist = int(max(navi.sectionLeftDist - t_since_last_update * v_ego, 0))
 
-    naviData.send(dat.to_bytes())
-    server._log_udp_diagnostics(
+    navi_sock.send(dat.to_bytes())
+    server.log_udp_diagnostics(
       now, connected=connected, road_present=road_present, road_at=last_updated, heartbeat_at=last_updated_active,
       source_age=camera_age if navi.camDistanceId > 0 else None, source_expired=source_expired, active=navi.active,
     )
@@ -536,7 +545,7 @@ def main():
         while not terminate_flag.is_set():
           server.udp_recv(sock)
           server.send_sdp(sock)
-      except Exception:
+      except OSError:
         log.exception("UDP Server encountered a critical error")
 
 
@@ -559,7 +568,7 @@ class SpeedLimiter:
     self._navi_expires_ns = 0
     self._first_navidata_logged = False
     self._last_reset_log_msg = None
-    self._last_log_time = {}
+    self._last_log_time: dict[str, float] = {}
     log.info("SpeedLimiter initialized, waiting for first naviData...")
 
   @classmethod
@@ -569,6 +578,7 @@ class SpeedLimiter:
     return cls._instance
 
   def recv(self):
+    dat: _NaviEvent | None
     try:
       dat = messaging.recv_one_or_none(self.sock)
     except Exception as e:
@@ -646,8 +656,8 @@ class SpeedLimiter:
 
   def _log_throttled(self, key, msg, *args, force=False):
     now = time.monotonic()
-    last = self._last_log_time.get(key)
-    if force or last is None or now - last >= DEBUG.event_interval_s:
+    last = self._last_log_time.get(key, -math.inf)
+    if force or now - last >= DEBUG.event_interval_s:
       log.debug(msg, *args)
       self._last_log_time[key] = now
 
@@ -809,17 +819,18 @@ class SpeedLimiter:
 
           return target_speed, is_limit_zone
 
-    except Exception:
-      log.exception("Error calculating max speed")
+    except Exception as error:
+      # A navigation failure must release the current speed limit for the controls loop.
+      log.exception("Error calculating max speed", exc_info=error)
 
     self._reset_decel_states()
     return default_return_value
 
-  def get_camera_limit_speed_stock(self, CS, cluster_speed_clu):
-    navi_speed_kph = float(getattr(CS, 'naviSpeed', 0.) or 0.)
+  def get_camera_limit_speed_stock(self, car_state, cluster_speed_clu):
+    navi_speed_kph = float(getattr(car_state, 'naviSpeed', 0.) or 0.)
     speed_limit = self.conv.kph_to_clu(navi_speed_kph) \
-      if getattr(CS, 'naviActive', False) and navi_speed_kph > 0 else CS.speedLimit
-    speed_limit_distance = CS.speedLimitDistance
+      if getattr(car_state, 'naviActive', False) and navi_speed_kph > 0 else car_state.speedLimit
+    speed_limit_distance = car_state.speedLimitDistance
     cluster_speed_ms = self.conv.clu_to_ms(cluster_speed_clu)
     speed_limit_ms = self.conv.clu_to_ms(speed_limit)
 
@@ -848,7 +859,7 @@ class SpeedLimiter:
 
     return target_speed, is_limit_zone
 
-def signal_handler(sig, frame):
+def signal_handler(_sig, _frame):
   log.info('Ctrl+C pressed, exiting.')
   terminate_flag.set()
   sys.exit(0)

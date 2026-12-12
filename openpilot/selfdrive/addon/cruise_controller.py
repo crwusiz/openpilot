@@ -132,31 +132,31 @@ def _get_stock_cruise_speed(speed_ms: float, conv) -> float:
   return conv.ms_to_clu(speed_ms)
 
 
-def _get_stock_road_limit(CS):
-  road_limit = float(CS.naviLimitSpeed or 0.)
+def _get_stock_road_limit(car_state):
+  road_limit = float(car_state.naviLimitSpeed or 0.)
   return road_limit if 0 < road_limit < SPEED_LIMIT.stock_navi_unlimited else 0.
 
 
-def _get_stock_button_limit(CS, conv):
-  navi_active = bool(getattr(CS, 'naviActive', False))
-  navi_section_active = bool(getattr(CS, 'naviSectionActive', False))
-  navi_speed_kph = float(getattr(CS, 'naviSpeed', 0.) or 0.)
+def _get_stock_button_limit(car_state, conv):
+  navi_active = bool(getattr(car_state, 'naviActive', False))
+  navi_section_active = bool(getattr(car_state, 'naviSectionActive', False))
+  navi_speed_kph = float(getattr(car_state, 'naviSpeed', 0.) or 0.)
   navi_speed_clu = conv.kph_to_clu(navi_speed_kph) if 0 < navi_speed_kph < SPEED_LIMIT.no_active else 0.
-  camera_active = bool(0 < CS.speedLimit < SPEED_LIMIT.no_active and CS.speedLimitDistance > 0)
-  school_zone_active = bool(CS.schoolZoneActive)
+  camera_active = bool(0 < car_state.speedLimit < SPEED_LIMIT.no_active and car_state.speedLimitDistance > 0)
+  school_zone_active = bool(car_state.schoolZoneActive)
 
   enforcement_active = school_zone_active or camera_active or (
     navi_active and navi_section_active
   )
   if enforcement_active:
-    enforcement_speed = navi_speed_clu or float(CS.speedLimit or 0.)
+    enforcement_speed = navi_speed_clu or float(car_state.speedLimit or 0.)
     if 0 < enforcement_speed < SPEED_LIMIT.no_active:
       return enforcement_speed, True
 
-  return _get_stock_road_limit(CS), False
+  return _get_stock_road_limit(car_state), False
 
 
-def _get_button_limit(speed_limiter, CS):
+def _get_button_limit(speed_limiter, car_state):
   nda_active = bool(speed_limiter.get_active())
   if nda_active:
     navi_data = speed_limiter.naviData
@@ -175,7 +175,7 @@ def _get_button_limit(speed_limiter, CS):
     road_limit = float(speed_limiter.get_road_limit_speed() or 0.)
     return (road_limit, False) if 0 < road_limit < SPEED_LIMIT.no_active else (0., False)
 
-  return _get_stock_button_limit(CS, speed_limiter.conv)
+  return _get_stock_button_limit(car_state, speed_limiter.conv)
 
 
 class CruiseButtonHandler:
@@ -231,9 +231,9 @@ class CruiseButtonHandler:
 
 
 class CruiseController:
-  def __init__(self, CP, CI):
-    self.CP = CP
-    self.CI = CI
+  def __init__(self, car_params, car_interface):
+    self.CP = car_params
+    self.CI = car_interface
 
     self.conv = UnitConverter()
     self.btn_handler = CruiseButtonHandler()
@@ -245,7 +245,7 @@ class CruiseController:
     self.override_speed_clu = 0.
     self.apply_limit_speed_clu = 0.
     self.applied_speed_clu = 0.
-    self.requested_speed_clu = V_CRUISE_UNSET
+    self.requested_speed_clu: float = V_CRUISE_UNSET
     self.requested_speed_clu_last = 0.
     self.lead_decel_active = False
     self.prev_steering_angle = 0.
@@ -308,7 +308,7 @@ class CruiseController:
 
   def _reset_curve_state(self):
     self._model_path_source = None
-    self._model_path_data = None
+    self._model_path_data: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     self.prev_model_mono_time = 0
     self.prev_curve_requested_speed_clu: float | None = None
     self.cached_curve_speed_ms: float | None = None
@@ -373,10 +373,10 @@ class CruiseController:
     return True
 
   @staticmethod
-  def _debug_speed(value) -> str:
-    if value is None or value == SPEED_LIMIT.no_active:
+  def _debug_speed(value: float | None) -> str:
+    if value == SPEED_LIMIT.no_active:
       return "-"
-    return f"{float(value):.1f}"
+    return f"{value:.1f}" if value is not None else "-"
 
   def _update_applied_limit(self, target_speed_clu: float, *, immediate: bool,
                             curve_is_binding: bool, non_curve_limit_clu: float = SPEED_LIMIT.no_active) -> None:
@@ -402,7 +402,7 @@ class CruiseController:
       # steering or driver-requested limit that also applies this cycle.
       self.apply_limit_speed_clu = min(self.apply_limit_speed_clu, non_curve_limit_clu)
 
-  def _debug_limit_state(self, *, CS, cluster_speed_clu, requested_speed, nda_active,
+  def _debug_limit_state(self, *, car_state, cluster_speed_clu, requested_speed, nda_active,
                          section_active, section_limit_speed, section_left_dist,
                          camera_event_active, stock_navi_active,
                          stock_navi_section_active, stock_navi_speed_clu,
@@ -445,6 +445,8 @@ class CruiseController:
       getattr(self, 'curve_estimates', None) or (SPEED_LIMIT.no_active, 0.0, SPEED_LIMIT.no_active, 0.0)
     )
     geometry = getattr(self, 'model_curve_geometry', None)
+    model_curvature: float | None = getattr(self, 'stock_curve_model_curvature', None)
+    model_window: tuple[float, float] | None = getattr(self, 'stock_curve_model_window', None)
     log_format = " ".join((
       "LIMIT source=%s ego=%.1f requested=%.1f calculated=%.1f applied=%.1f prev_output=%.1f",
       "candidates[road=%s camera=%s lead=%s curve=%s steer=%s]",
@@ -468,7 +470,7 @@ class CruiseController:
       stock_navi_active, stock_navi_section_active, stock_navi_speed_clu,
       is_limit_zone, is_school_zone, lead.present, lead.dRel, lead.vRel,
       self.ignore_road_limit_temporarily, self.ignore_limit_timer, TIMING.ignore_limit_ticks,
-      CS.steeringAngleDeg, ",".join(immediate_reasons) or "smooth",
+      car_state.steeringAngleDeg, ",".join(immediate_reasons) or "smooth",
       self._debug_speed(model_curve_speed_clu), self._debug_speed(stock_navi_curve_speed_clu),
       self._debug_speed(self.conv.ms_to_clu(self.steer_decel_entry_speed_ms)
                         if self.steer_decel_entry_speed_ms is not None else None),
@@ -476,24 +478,23 @@ class CruiseController:
       self._debug_speed(self.conv.ms_to_clu(yaw_speed) if yaw_speed != SPEED_LIMIT.no_active else None), yaw_confidence,
       f"{geometry[0]:.6f}" if geometry is not None else "-",
       f"{geometry[1]:.1f}" if geometry is not None else "-",
-      float(getattr(CS, 'naviCurveDistance', 0.0)), float(getattr(CS, 'naviCurveSpeed', 0.0)),
-      float(getattr(CS, 'naviCurveCurvature', 0.0)), int(getattr(CS, 'naviCurveRouteState', 3)),
-      (f"{self.stock_curve_model_curvature:.6f}"
-       if getattr(self, 'stock_curve_model_curvature', None) is not None else "-"),
+      float(getattr(car_state, 'naviCurveDistance', 0.0)), float(getattr(car_state, 'naviCurveSpeed', 0.0)),
+      float(getattr(car_state, 'naviCurveCurvature', 0.0)), int(getattr(car_state, 'naviCurveRouteState', 3)),
+      f"{model_curvature:.6f}" if model_curvature is not None else "-",
       bool(getattr(self, 'stock_curve_rejected', False)),
       getattr(self, 'stock_curve_validation', 'inactive'),
-      *(f"{value:.1f}" if value is not None else "-"
-        for value in (getattr(self, 'stock_curve_model_window', None) or (None, None))),
+      f"{model_window[0]:.1f}" if model_window is not None else "-",
+      f"{model_window[1]:.1f}" if model_window is not None else "-",
     )
 
-  def _cal_limit_speed(self, CS, sm, current_speed_ms: float, cluster_speed_clu: float, requested_speed_clu: float,
+  def _cal_limit_speed(self, car_state, sm, current_speed_ms: float, cluster_speed_clu: float, requested_speed_clu: float,
                        double_pressed: bool = False):
     speed_limiter = SpeedLimiter.instance()
     speed_limiter.recv()
     nda_active = bool(speed_limiter.get_active())
-    stock_navi_active = bool(getattr(CS, 'naviActive', False))
-    stock_navi_section_active = bool(getattr(CS, 'naviSectionActive', False))
-    stock_navi_speed_kph = float(getattr(CS, 'naviSpeed', 0.) or 0.)
+    stock_navi_active = bool(getattr(car_state, 'naviActive', False))
+    stock_navi_section_active = bool(getattr(car_state, 'naviSectionActive', False))
+    stock_navi_speed_kph = float(getattr(car_state, 'naviSpeed', 0.) or 0.)
     stock_navi_speed_clu = self.conv.kph_to_clu(stock_navi_speed_kph) if 0 < stock_navi_speed_kph < SPEED_LIMIT.no_active else 0.
 
     if nda_active:
@@ -509,14 +510,14 @@ class CruiseController:
     section_ended = self.prev_section_active and not section_active
     nda_camera_active = bool(nda_active and speed_limiter.get_camera_limit_active())
     stock_camera_active = bool(
-      not nda_active and 0 < CS.speedLimit < SPEED_LIMIT.no_active and CS.speedLimitDistance > 0
+      not nda_active and 0 < car_state.speedLimit < SPEED_LIMIT.no_active and car_state.speedLimitDistance > 0
     )
     camera_event_active = nda_camera_active or stock_camera_active or section_active
 
     road_limit_speed_nda = speed_limiter.get_road_limit_speed()
     if not 0 < road_limit_speed_nda < SPEED_LIMIT.no_active:
       road_limit_speed_nda = 0.
-    road_limit_speed_stock = _get_stock_road_limit(CS)
+    road_limit_speed_stock = _get_stock_road_limit(car_state)
     is_limit_zone = False
     lead = sm['radarState'].leadOne
 
@@ -527,11 +528,11 @@ class CruiseController:
       is_school_zone = speed_limiter.get_in_school_zone()
       camera_limit_speed_clu = section_limit_speed if section_active else camera_limit_speed
     else:
-      is_school_zone = CS.schoolZoneActive
+      is_school_zone = car_state.schoolZoneActive
       if section_active:
         camera_limit_speed_clu = section_limit_speed
       elif stock_camera_active:
-        camera_limit_speed_clu, is_limit_zone = speed_limiter.get_camera_limit_speed_stock(CS, cluster_speed_clu)
+        camera_limit_speed_clu, is_limit_zone = speed_limiter.get_camera_limit_speed_stock(car_state, cluster_speed_clu)
 
     # A camera event may be advertised before its deceleration target is available.
     # Keep the school-zone fallback in that gap, since the road limit is suspended.
@@ -645,7 +646,7 @@ class CruiseController:
 
     # 4. Curve limit speed
     model_curve_speed_clu = self._cal_curve_speed_adaptive(sm, current_speed_ms, requested_speed_clu)
-    stock_navi_curve_speed_clu = self._cal_stock_navi_curve_speed(CS, sm)
+    stock_navi_curve_speed_clu = self._cal_stock_navi_curve_speed(car_state, sm)
     curve_speeds = [speed for speed in (model_curve_speed_clu, stock_navi_curve_speed_clu)
                     if speed != SPEED_LIMIT.no_active]
     curve_limit_speed_clu = max(
@@ -653,7 +654,7 @@ class CruiseController:
     ) if curve_speeds else SPEED_LIMIT.no_active
 
     # 5. Steering angle based limit speed
-    steer_limit_speed_clu = self._cal_steer_based_speed(current_speed_ms, CS.steeringAngleDeg)
+    steer_limit_speed_clu = self._cal_steer_based_speed(current_speed_ms, car_state.steeringAngleDeg)
 
     speed_candidates = [
       road_limit_speed_clu,
@@ -695,7 +696,7 @@ class CruiseController:
     )
 
     self._debug_limit_state(
-      CS=CS, cluster_speed_clu=cluster_speed_clu, requested_speed=requested_speed_clu,
+      car_state=car_state, cluster_speed_clu=cluster_speed_clu, requested_speed=requested_speed_clu,
       nda_active=nda_active, section_active=section_active, section_limit_speed=section_limit_speed,
       section_left_dist=section_left_dist, camera_event_active=camera_event_active,
       stock_navi_active=stock_navi_active,
@@ -738,17 +739,17 @@ class CruiseController:
 
     return lead_limit_speed_clu
 
-  def _cal_stock_navi_curve_speed(self, CS, sm):
+  def _cal_stock_navi_curve_speed(self, car_state, sm):
     self.stock_curve_model_curvature = None
     self.stock_curve_rejected = False
     self.stock_curve_validation = "inactive"
     self.stock_curve_model_window = None
 
-    distance = float(getattr(CS, "naviCurveDistance", 0.0) or 0.0)
-    reference_speed = float(getattr(CS, "naviCurveSpeed", 0.0) or 0.0)
-    curvature = float(getattr(CS, "naviCurveCurvature", 0.0) or 0.0)
-    route_active = bool(getattr(CS, "naviCurveRouteActive", False))
-    route_state = int(getattr(CS, "naviCurveRouteState", 1 if route_active else 3))
+    distance = float(getattr(car_state, "naviCurveDistance", 0.0) or 0.0)
+    reference_speed = float(getattr(car_state, "naviCurveSpeed", 0.0) or 0.0)
+    curvature = float(getattr(car_state, "naviCurveCurvature", 0.0) or 0.0)
+    route_active = bool(getattr(car_state, "naviCurveRouteActive", False))
+    route_state = int(getattr(car_state, "naviCurveRouteState", 1 if route_active else 3))
     route_allowed = route_active or (STOCK_CURVE.mpp_control and route_state == 0)
     if (not all(math.isfinite(value) for value in (distance, reference_speed, curvature)) or
         not STOCK_CURVE.control or not route_allowed or distance <= 0.0 or
@@ -941,7 +942,7 @@ class CruiseController:
         [self.conv.clu_to_ms(30.0), self.conv.clu_to_ms(60.0), self.conv.clu_to_ms(100.0)],
         [0.3, 0.5, 0.7],
       ))
-      estimates = []
+      estimates: list[tuple[float, float]] = []
       for speed, base_weight, confidence in (
         (model_speed, base_model_weight, model_confidence),
         (acc_speed, 1.0 - base_model_weight, acc_confidence),
@@ -1013,16 +1014,16 @@ class CruiseController:
     steer_based_speed_ms = max(target_speed_ms, self.conv.clu_to_ms(min_allowed_speed_clu))
     return self.conv.ms_to_clu(steer_based_speed_ms)
 
-  def _override_speed(self, CS, cluster_speed_clu: float, requested_speed_clu: float, cruise_btn_pressed: bool):
-    syncing = CS.gasPressed and not cruise_btn_pressed
+  def _override_speed(self, car_state, cluster_speed_clu: float, requested_speed_clu: float, cruise_btn_pressed: bool):
+    syncing = car_state.gasPressed and not cruise_btn_pressed
     sync_margin = GAS_OVERRIDE.sync_margin_clu
     self.gas_override_active = False
 
     if not self.CP.openpilotLongitudinalControl:
       initial_speed_clu = self.conv.kph_to_clu(V_CRUISE_INITIAL)
       if syncing and cluster_speed_clu + sync_margin > requested_speed_clu:
-        set_speed = np.clip(cluster_speed_clu + sync_margin, initial_speed_clu, self.max_set_speed_clu)
-        requested_speed_clu = int(round(set_speed))
+        set_speed = float(np.clip(cluster_speed_clu + sync_margin, initial_speed_clu, self.max_set_speed_clu))
+        requested_speed_clu = round(set_speed)
 
       self.override_speed_clu = requested_speed_clu
       if self.apply_limit_speed_clu > 0:
@@ -1030,20 +1031,20 @@ class CruiseController:
           self.override_speed_clu, initial_speed_clu, max(initial_speed_clu, self.apply_limit_speed_clu),
         )
 
-    elif CS.cruiseState.enabled:
+    elif car_state.cruiseState.enabled:
       if syncing:
         self.gas_pressed_count += 1
         if self.gas_pressed_count > GAS_OVERRIDE.pressed_ticks:
           previous_set_speed = self.requested_speed_clu
           self.ignore_road_limit_temporarily = True
           self.ignore_limit_timer = 0
-          set_speed = np.clip(cluster_speed_clu + sync_margin, self.min_set_speed_clu, self.max_set_speed_clu)
+          set_speed = float(np.clip(cluster_speed_clu + sync_margin, self.min_set_speed_clu, self.max_set_speed_clu))
           requested_speed_clu = float(np.clip(max(requested_speed_clu, set_speed), self.min_set_speed_clu, self.max_set_speed_clu))
           self.override_speed_clu = requested_speed_clu
           # Accelerator use may raise SET but must not lower it during a slow
           # restart. Keep the temporary control target near ego speed so pedal
           # release ramps back to SET through the normal limit-release filter.
-          self.apply_limit_speed_clu = float(set_speed)
+          self.apply_limit_speed_clu = set_speed
           self.gas_override_active = True
           if self.steer_decel_active:
             # An accepted driver override replaces a stale low-speed entry
@@ -1070,7 +1071,7 @@ class CruiseController:
 
     return requested_speed_clu
 
-  def _get_button_to_adjust_speed(self, current_set_speed: float) -> Buttons:
+  def _get_button_to_adjust_speed(self, current_set_speed: float) -> int:
     if self.override_speed_clu < self.conv.kph_to_clu(V_CRUISE_INITIAL):
       return Buttons.NONE
     error = self.override_speed_clu - current_set_speed
@@ -1079,35 +1080,35 @@ class CruiseController:
 
     return Buttons.RES_ACCEL if error > 0 else Buttons.SET_DECEL
 
-  def _initialize_v_cruise(self, CS):
+  def _initialize_v_cruise(self, car_state):
     initial_speed_clu = self.conv.kph_to_clu(V_CRUISE_INITIAL)
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and \
+    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in car_state.buttonEvents) and \
        self.conv.kph_to_clu(V_CRUISE_MIN) <= self.requested_speed_clu_last <= self.max_set_speed_clu:
       self.requested_speed_clu = self.requested_speed_clu_last
     else:
       self.requested_speed_clu = int(round(np.clip(
-        self.conv.ms_to_clu(CS.vEgo), initial_speed_clu, self.max_set_speed_clu,
+        self.conv.ms_to_clu(car_state.vEgo), initial_speed_clu, self.max_set_speed_clu,
       )))
 
     return self.requested_speed_clu
 
-  def update_v_cruise(self, CS, sm, enabled: bool):
+  def update_v_cruise(self, car_state, sm, enabled: bool):
     min_cruise_speed_clu = self.conv.kph_to_clu(V_CRUISE_MIN)
     if min_cruise_speed_clu <= self.requested_speed_clu <= self.max_set_speed_clu:
       self.requested_speed_clu_last = self.requested_speed_clu
     requested_speed_clu = self.requested_speed_clu
-    current_speed_ms = CS.vEgo
-    cluster_speed_clu = self.conv.ms_to_clu(CS.vEgoCluster)
+    current_speed_ms = car_state.vEgo
+    cluster_speed_clu = self.conv.ms_to_clu(car_state.vEgoCluster)
 
-    btn, long_pressed, double_pressed = self.btn_handler.update(CS.buttonEvents)
-    cruise_state = CS.cruiseState
+    btn, long_pressed, double_pressed = self.btn_handler.update(car_state.buttonEvents)
+    cruise_state = car_state.cruiseState
     cruise_enabled = cruise_state.enabled
 
     if cruise_enabled:
       if not self.CP.openpilotLongitudinalControl or not self.CP.pcmCruise:
         requested_speed_clu = self._update_cruise_button(
-          CS, requested_speed_clu, btn, long_pressed, double_pressed, enabled,
+          car_state, requested_speed_clu, btn, long_pressed, double_pressed, enabled,
         )
       else:
         requested_speed_clu = _get_stock_cruise_speed(cruise_state.speed, self.conv)
@@ -1120,11 +1121,11 @@ class CruiseController:
       cruise_log.info(
         "CRUISE enabled=%d available=%d stock_set=%.1f ego=%.1f gas=%d brake=%d",
         cruise_enabled, cruise_state.available,
-        self.conv.ms_to_clu(cruise_state.speed), cluster_speed_clu, CS.gasPressed, CS.brakePressed,
+        self.conv.ms_to_clu(cruise_state.speed), cluster_speed_clu, car_state.gasPressed, car_state.brakePressed,
       )
       if cruise_enabled:
         if not self.CP.pcmCruise:
-          requested_speed_clu = self._initialize_v_cruise(CS)
+          requested_speed_clu = self._initialize_v_cruise(car_state)
         else:
           requested_speed_clu = _get_stock_cruise_speed(cruise_state.speed, self.conv)
 
@@ -1134,7 +1135,7 @@ class CruiseController:
       self.requested_speed_clu = requested_speed_clu
 
       self.limit_speed_updated = False
-      self._cal_limit_speed(CS, sm, current_speed_ms, cluster_speed_clu, requested_speed_clu, double_pressed)
+      self._cal_limit_speed(car_state, sm, current_speed_ms, cluster_speed_clu, requested_speed_clu, double_pressed)
 
       if self.limit_speed_updated:
         requested_speed_clu = self.requested_speed_clu
@@ -1142,7 +1143,7 @@ class CruiseController:
       applied_max_speed_clu = max(self.apply_limit_speed_clu, min_cruise_speed_clu)
       self.applied_speed_clu = float(min(applied_max_speed_clu, max(requested_speed_clu, min_cruise_speed_clu)))
       requested_speed_clu_from_override = self._override_speed(
-        CS, cluster_speed_clu, self.requested_speed_clu, self.CI.CS.cruise_buttons[-1] != Buttons.NONE,
+        car_state, cluster_speed_clu, self.requested_speed_clu, self.CI.CS.cruise_buttons[-1] != Buttons.NONE,
       )
 
       if requested_speed_clu_from_override != self.requested_speed_clu:
@@ -1166,9 +1167,9 @@ class CruiseController:
       else self.conv.clu_to_kph(self.requested_speed_clu)
     )
     self.cruise_just_enabled = False
-    CS.ignoreLimitTimer = float(self.ignore_limit_timer)
+    car_state.ignoreLimitTimer = float(self.ignore_limit_timer)
 
-  def _update_cruise_button(self, CS, requested_speed_clu, btn, long_pressed, double_pressed, enabled):
+  def _update_cruise_button(self, car_state, requested_speed_clu: float, btn, long_pressed, double_pressed, enabled) -> float:
     if btn == ButtonType.unknown:
       # The main limit update polls navigation every active control cycle.
       if not enabled:
@@ -1181,11 +1182,11 @@ class CruiseController:
     speed_limiter = SpeedLimiter.instance()
     speed_limiter.recv()
     nda_active = bool(speed_limiter.get_active())
-    button_limit, enforcement_limit = _get_button_limit(speed_limiter, CS)
+    button_limit, enforcement_limit = _get_button_limit(speed_limiter, car_state)
     actual_limit = button_limit if enforcement_limit else (
       self.prev_road_limit_speed if button_limit > 0 and button_limit == self.prev_road_limit_speed else 0.
     )
-    is_school_zone = speed_limiter.get_in_school_zone() if nda_active else CS.schoolZoneActive
+    is_school_zone = speed_limiter.get_in_school_zone() if nda_active else car_state.schoolZoneActive
 
     if enabled:
       if btn != Buttons.NONE:
@@ -1219,12 +1220,12 @@ class CruiseController:
 
     return requested_speed_clu
 
-  def spam_message(self, CS, can_sends):
-    ascc_enabled = CS.cruiseState.enabled and 1 < CS.cruiseState.speed < V_CRUISE_UNSET and not CS.brakePressed
+  def spam_message(self, car_state, can_sends):
+    ascc_enabled = car_state.cruiseState.enabled and 1 < car_state.cruiseState.speed < V_CRUISE_UNSET and not car_state.brakePressed
     btn_pressed = self.CI.CS.cruise_buttons[-1] != Buttons.NONE
 
     if (self.CP.openpilotLongitudinalControl and CruiseStateManager.instance().cruise_state_control and
-        CS.cruiseState.enabled and not CS.brakePressed):
+        car_state.cruiseState.enabled and not car_state.brakePressed):
       # CruiseStateManager publishes a software SET value, not a stock SCC
       # acknowledgement. It already received the requested speed directly.
       self._finish_button_spam()
@@ -1242,7 +1243,7 @@ class CruiseController:
       return
 
     if not ascc_enabled:
-      if CS.cruiseState.enabled and not CS.brakePressed:
+      if car_state.cruiseState.enabled and not car_state.brakePressed:
         # Non-PCM longitudinal control can have no stock SET value. Stop CAN
         # buttons without erasing the speed limiter's smoothing state.
         self._finish_button_spam()
@@ -1253,13 +1254,13 @@ class CruiseController:
 
     if self.button_spam_wait_timer > 0:
       self.button_spam_wait_timer -= 1
-    elif CS.vEgo > 0.1:
-      current_set_speed_clu = round(self.conv.ms_to_clu(CS.cruiseState.speed))
+    elif car_state.vEgo > 0.1:
+      current_set_speed_clu = round(self.conv.ms_to_clu(car_state.cruiseState.speed))
 
       if self.button_spam_count > 0 and current_set_speed_clu != self.button_spam_start_speed_clu:
         cruise_log.debug(
           "BUTTON_SPAM_ACK type=%s speed=%d->%d sent=%d wait=%d",
-          getattr(self.btn, 'name', str(self.btn)), self.button_spam_start_speed_clu,
+          getattr(self.btn, 'name', self.btn), self.button_spam_start_speed_clu,
           current_set_speed_clu, self.button_spam_count, BUTTON.spam_ticks,
         )
         self._finish_button_spam()
@@ -1275,7 +1276,7 @@ class CruiseController:
           self.button_spam_start_speed_clu = current_set_speed_clu
           cruise_log.debug(
             "BUTTON_SPAM type=%s current=%d target=%.1f max=%d wait=%d",
-            getattr(self.btn, 'name', str(self.btn)), current_set_speed_clu,
+            getattr(self.btn, 'name', self.btn), current_set_speed_clu,
             self.override_speed_clu, BUTTON.spam_ticks, BUTTON.spam_ticks,
           )
 
@@ -1319,57 +1320,57 @@ class CruiseStateManager:
     self.available = False
     self.available_timer = TIMING.available_ticks
 
-  def _reset_speed(self, CS):
+  def _reset_speed(self, car_state):
     self.enabled = False
     self.speed_ms_last = self.speed_ms
-    self.speed_ms = CS.vEgoCluster
+    self.speed_ms = car_state.vEgoCluster
 
-  def update(self, CS, main_buttons):
+  def update(self, car_state, main_buttons):
     if self.available_timer > 0:
       self.available_timer -= 1
       if self.available_timer == 0:
         self.available = True
 
-    btn, long_pressed, double_pressed = self.btn_handler.update(CS.buttonEvents)
+    btn, long_pressed, double_pressed = self.btn_handler.update(car_state.buttonEvents)
 
     if btn != ButtonType.unknown:
-      self._button_press(CS, btn, long_pressed, double_pressed)
+      self._button_press(car_state, btn, long_pressed, double_pressed)
 
     self._main_button_toggle(main_buttons[-1])
 
     if not self.available:
-      self._reset_speed(CS)
+      self._reset_speed(car_state)
 
-    if not self.prev_brake_pressed and CS.brakePressed:
-      self._reset_speed(CS)
-    self.prev_brake_pressed = CS.brakePressed
+    if not self.prev_brake_pressed and car_state.brakePressed:
+      self._reset_speed(car_state)
+    self.prev_brake_pressed = car_state.brakePressed
 
-    if CS.gearShifter == GearShifter.park:
-      self._reset_speed(CS)
+    if car_state.gearShifter == GearShifter.park:
+      self._reset_speed(car_state)
 
-    CS.cruiseState.available = self.available
-    CS.cruiseState.enabled = self.enabled
-    CS.cruiseState.standstill = False
-    CS.cruiseState.speed = float(self.speed_ms)
+    car_state.cruiseState.available = self.available
+    car_state.cruiseState.enabled = self.enabled
+    car_state.cruiseState.standstill = False
+    car_state.cruiseState.speed = float(self.speed_ms)
 
   def _main_button_toggle(self, current_main_button: bool) -> None:
     if current_main_button != self.prev_main_button and current_main_button:
       self.available = not self.available
     self.prev_main_button = current_main_button
 
-  def _button_press(self, CS, btn, long_pressed, double_pressed):
+  def _button_press(self, car_state, btn, long_pressed, double_pressed):
     speed_limiter = SpeedLimiter.instance()
     speed_limiter.recv()
     nda_active = bool(speed_limiter.get_active())
-    button_limit, enforcement_limit = _get_button_limit(speed_limiter, CS)
-    is_school_zone = speed_limiter.get_in_school_zone() if nda_active else CS.schoolZoneActive
+    button_limit, enforcement_limit = _get_button_limit(speed_limiter, car_state)
+    is_school_zone = speed_limiter.get_in_school_zone() if nda_active else car_state.schoolZoneActive
 
     min_speed_clu = self.conv.kph_to_clu(V_CRUISE_MIN)
     max_speed_clu = self.conv.kph_to_clu(V_CRUISE_MAX)
     initial_speed_clu = self.conv.kph_to_clu(V_CRUISE_INITIAL)
     v_cruise_delta = BUTTON.long_step_metric if self.conv.is_metric else BUTTON.long_step_imperial
     v_cruise_kph = int(round(self.conv.ms_to_clu(self.speed_ms)))
-    cluster_speed_clu = self.conv.ms_to_clu(CS.vEgoCluster)
+    cluster_speed_clu = self.conv.ms_to_clu(car_state.vEgoCluster)
 
     if btn == ButtonType.accelCruise:
       if self.enabled:
@@ -1383,7 +1384,7 @@ class CruiseStateManager:
           v_cruise_kph += BUTTON.speed_step_clu
         else:
           v_cruise_kph += (v_cruise_delta - v_cruise_kph % v_cruise_delta)
-      elif self.available and not CS.brakePressed and CS.gearShifter != GearShifter.park:
+      elif self.available and not car_state.brakePressed and car_state.gearShifter != GearShifter.park:
         self.enabled = True
         v_cruise_kph = max(np.clip(round(self.conv.ms_to_clu(self.speed_ms_last)), initial_speed_clu, max_speed_clu),
                            round(cluster_speed_clu))
@@ -1397,14 +1398,14 @@ class CruiseStateManager:
           v_cruise_kph -= BUTTON.speed_step_clu
         else:
           v_cruise_kph -= (v_cruise_delta - (-v_cruise_kph) % v_cruise_delta)
-      elif self.available and not CS.brakePressed and CS.gearShifter != GearShifter.park:
+      elif self.available and not car_state.brakePressed and car_state.gearShifter != GearShifter.park:
         self.enabled = True
         v_cruise_kph = max(np.clip(round(cluster_speed_clu), min_speed_clu, max_speed_clu), initial_speed_clu)
 
     elif btn == ButtonType.cancel:
       if long_pressed:
         self._reset_available()
-      self._reset_speed(CS)
+      self._reset_speed(car_state)
 
     v_cruise_kph = np.clip(round(v_cruise_kph), min_speed_clu, max_speed_clu)
     self.speed_ms = self.conv.clu_to_ms(v_cruise_kph)

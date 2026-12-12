@@ -2,7 +2,7 @@ import math
 from types import SimpleNamespace
 
 
-NAVI_SERVICE_MESSAGE = b"EON:ROAD_LIMIT_SERVICE:v2"
+NAVI_SERVICE_MESSAGE: bytes = b"EON:ROAD_LIMIT_SERVICE:v2"
 ROAD_EVENT = SimpleNamespace(school_zone_start=20, school_zone_end=21, speed_bump=22)
 CAMERA_SOURCE_TIMEOUT = 3.0
 REAR_CAMERA_TYPES = {
@@ -50,6 +50,19 @@ def rear_camera_hold_active(navi_data):
 
 class CameraDistanceTracker:
   """Keep a source distance sample alive only for its own lifetime, even on UDP retransmission."""
+  last_time: float | None
+  last_raw_distance: float | None
+  last_camera_signature: tuple[int, int, float] | None
+  frozen_time: float
+  legacy_sample: tuple[float, int, int] | None
+  legacy_distance: float
+  source_id: int
+  source_distance: float
+  source_signature: tuple[int, int, float] | None
+  travelled: float
+  effective_age: float
+  expired: bool
+
   def __init__(self):
     self.reset()
 
@@ -67,7 +80,8 @@ class CameraDistanceTracker:
     self.effective_age = 0.0
     self.expired = False
 
-  def update(self, raw_distance, cam_type, cam_speed, rear_hold_dist, source_age, source_id, received_at, now, v_ego):
+  def update(self, raw_distance: float, cam_type: int, cam_speed: int, rear_hold_dist: float, source_age: float,
+             source_id: int, received_at: float, now: float, v_ego: float) -> tuple[float, float, bool]:
     dt = max(now - self.last_time, 0.0) if self.last_time is not None else 0.0
     self.last_time = now
     speed = max(float(v_ego), 0.0) if math.isfinite(v_ego) else 0.0
