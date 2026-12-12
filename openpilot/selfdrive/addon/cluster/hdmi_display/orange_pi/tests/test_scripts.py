@@ -908,20 +908,33 @@ def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox, 
   old_turn = target / "assets/nav_tbt/by_type" / previous_icon
   old_turn.parent.mkdir(parents=True)
   old_turn.write_bytes(b"old turn")
-  old_manifest = f"assets/fonts/Inter-Bold.ttf\nassets/nav_tbt/by_type/{previous_icon}\n"
+  old_names = ["assets/nav_tbt/direction_turn_left_day_current_white_64x62.png", "assets/nav_sdi/school_zone_day_252.png",
+               "assets/nav_sdi/speed_bump_96.png"]
+  for name in old_names:
+    path = target / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(name.encode())
+  unlisted = target / "assets/nav_sdi/school_zone_night_252.png"
+  unlisted.write_bytes(b"unlisted")
+  old_manifest = "\n".join(["assets/fonts/Inter-Bold.ttf", f"assets/nav_tbt/by_type/{previous_icon}", *old_names, ""])
   (target / "receiver_assets.txt").write_text(old_manifest)
   indicator_name = "assets/icons_mici/longitudinal/distance_4_green.png"
   indicator = incoming / indicator_name
   indicator.parent.mkdir(parents=True)
   indicator.write_bytes(b"new icon\x00\r\n")
-  turn_name = "assets/nav_tbt/direction_turn_left_day_current_white_48x48.png"
+  turn_name = "assets/nav_tbt/direction_turn_left.png"
   turn = incoming / turn_name
   turn.parent.mkdir(parents=True)
   turn.write_bytes(b"new turn")
+  school_name = "assets/nav_sdi/school_zone.png"
+  school = incoming / school_name
+  school.parent.mkdir(parents=True)
+  school.write_bytes(b"school zone")
   with (incoming / "receiver_assets.txt").open("a") as manifest:
-    manifest.write(f"{indicator_name}\n{turn_name}\n")
+    manifest.write(f"{indicator_name}\n{turn_name}\n{school_name}\n")
   _write_checksums(incoming)
-  result = _update(update_sandbox)
+  timeout = 180 if os.name == "nt" else 30
+  result = _update(update_sandbox, timeout=timeout)
   assert result.returncode == 0, result.stdout + result.stderr
   new_font = target / "assets/fonts/NotoSansKR-Bold.ttf"
   assert new_font.read_bytes() == (incoming / "assets/fonts/NotoSansKR-Bold.ttf").read_bytes()
@@ -929,12 +942,18 @@ def test_update_and_rollback_restore_binary_assets_with_runtime(update_sandbox, 
   assert (target / "assets/icons/steer.png").exists()
   assert (target / indicator_name).read_bytes() == indicator.read_bytes()
   assert (target / turn_name).read_bytes() == turn.read_bytes()
+  assert (target / school_name).read_bytes() == school.read_bytes()
+  assert all(not (target / name).exists() for name in old_names)
+  assert unlisted.read_bytes() == b"unlisted"
   assert not old_turn.parent.exists()
-  result = _update(update_sandbox, "rollback")
+  result = _update(update_sandbox, "rollback", timeout=timeout)
   assert result.returncode == 0, result.stdout + result.stderr
   assert old_font.read_bytes() == b"old font\x00\r\n"
   assert (target / "receiver_assets.txt").read_text() == old_manifest
   assert old_turn.read_bytes() == b"old turn"
+  assert all((target / name).read_bytes() == name.encode() for name in old_names)
+  assert unlisted.read_bytes() == b"unlisted"
+  assert not (target / school_name).exists()
   assert not (target / turn_name).exists()
   assert not new_font.exists()
   assert not (target / "assets/icons/steer.png").exists()

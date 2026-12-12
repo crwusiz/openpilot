@@ -15,10 +15,13 @@ PACKAGE = SimpleNamespace(
   ),
   retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"},
   max_assets=256,
-  asset_path=re.compile(r"assets/(?:fonts/[a-zA-Z0-9_-]+\.ttf|(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png"
-                        r"|nav_sdi/[a-z][a-z0-9]*(?:_[a-z0-9]+)*_[1-9][0-9]*\.png"
-                        r"|navigation/direction_[a-z_]+\.png|nav_tbt/(?:direction_[a-z][a-z0-9]*(?:_[a-z0-9]+)*"
-                        r"|by_type/(?:1[0-9]{3}|day_2_tbt_guide(?:[1-9][0-9]{0,2}|85_1)_color0))\.png)"),
+  asset_path=re.compile(r"""assets/(?:
+    fonts/[a-zA-Z0-9_-]+\.ttf
+    |(?:icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png
+    |nav_sdi/(?:roadLlimit_speed|school_zone|speed_(?:bump|camera(?:_limit)?|signal_camera)|[a-z][a-z0-9]*(?:_[a-z0-9]+)*_[1-9][0-9]*)\.png
+    |navigation/direction_[a-z_]+\.png
+    |nav_tbt/(?:direction_[a-z][a-z0-9]*(?:_[a-z0-9]+)*|by_type/(?:1[0-9]{3}|day_2_tbt_guide(?:[1-9][0-9]{0,2}|85_1)_color0))\.png
+  )""", re.VERBOSE),
   checkout_sources={
     "cluster_renderer.py": "../../cluster_renderer.py",
     "cluster_render_support.py": "../../cluster_render_support.py",

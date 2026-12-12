@@ -4,19 +4,20 @@
 
 | 안내 | PNG | 원본 리소스 | 크기 |
 | --- | --- | --- | --- |
-| 속도 단속 · 중앙 카메라 | [주간](speed_camera_day_252.png) · [야간](speed_camera_night_252.png) | `mapds_navigation_sign_board_speedcam_unknown{,_night}.webp` | 252×252 |
-| 속도 단속 · 제한속도 표시용 | [주간](speed_camera_limit_day_252.png) · [야간](speed_camera_limit_night_252.png) | `mapds_navigation_sign_board_speedcam{,_night}.webp` | 252×252 |
-| 신호·속도 단속 | [주간](speed_signal_camera_day_252.png) · [야간](speed_signal_camera_night_252.png) | `mapds_navigation_sign_board_speedsignalcam{,_night}.webp` | 252×252 |
-| 어린이 보호구역 | [주간](school_zone_day_252.png) · [야간](school_zone_night_252.png) | `mapds_navigation_sign_board_schoolzone{,_night}.webp` | 252×252 |
-| 과속방지턱 | [주야간 공용](speed_bump_96.png) | `mapds_navigation_route_pole_speed_bump_s.png` | 96×90 |
+| 일반 도로 제한속도 | [공용 표지](roadLlimit_speed.png) | 주간 제한속도 단속 표지에서 카메라 그림을 지운 도안. 클러스터가 현재 제한속도 숫자를 중앙에 표시한다. | 252×252 |
+| 속도 단속 · 중앙 카메라 | [speed_camera.png](speed_camera.png) | `mapds_navigation_sign_board_speedcam_unknown.webp` | 252×252 |
+| 속도 단속 · 제한속도 표시용 | [speed_camera_limit.png](speed_camera_limit.png) | `mapds_navigation_sign_board_speedcam.webp` | 252×252 |
+| 신호·속도 단속 | [speed_signal_camera.png](speed_signal_camera.png) | `mapds_navigation_sign_board_speedsignalcam.webp` | 252×252 |
+| 어린이 보호구역 | [school_zone.png](school_zone.png) | `mapds_navigation_sign_board_schoolzone.webp` | 252×252 |
+| 과속방지턱 | [speed_bump.png](speed_bump.png) | `mapds_navigation_route_pole_speed_bump_s.png`의 방지턱 기호와 어린이 보호구역 표지 테두리 | 252×252 |
 
 클러스터 좌측 두 번째 열의 상단에는 제한속도와 남은 거리가 표시된다. 신호·과속 안내는 숫자 위에 작은 신호등을, 이동식·박스형·구간단속은 작은 카메라를 표시한다. 중단에는 [기존 카메라 그림](../icons/speed_camera.png)과 단속 종류를 표시한다.
 
-어린이보호구역 삼각 표지의 배경은 주간용 흰색과 야간용 흰색으로 조정했다. 과속방지턱은 주야간에 같은 삼각 표지를 사용한다.
+어린이보호구역과 과속방지턱은 같은 삼각 테두리와 흰색 바탕을 쓴다.
 
 ## 수신 코드와 화면 표시
 
-아래 숫자는 외부 안내에서 수신한 `naviData.camType`이다. 원본 지도 리소스에는 별도 번호 체계가 있다. 클러스터와 일반 주행 HUD는 주간 도안을 사용하고, 구분할 수 있는 단속 종류는 표지 아래에 표시한다.
+아래 숫자는 외부 안내에서 수신한 `naviData.camType`이다. 원본 지도 리소스에는 별도 번호 체계가 있다. 클러스터와 일반 주행 HUD는 주야간에 같은 도안을 사용하고, 구분할 수 있는 단속 종류는 표지 아래에 표시한다.
 
 | 수신 코드 또는 차량 신호 | 표시 |
 | --- | --- |

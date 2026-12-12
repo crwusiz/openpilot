@@ -56,28 +56,32 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
   }
 
 
-def test_naver_icon_catalog_contains_all_styles_and_labels():
-  styles = {"day_current": set(), "day_detail": set(), "night_detail": set()}
-  for path in (ASSETS / "nav_tbt").glob("direction_*.png"):
-    match = re.fullmatch(r"direction_(\w+?)_(day_current|day_detail|night_detail)_([a-z_]+)_(\d+x\d+)", path.stem)
-    assert match, path.name
-    maneuver, style, _, size = match.groups()
-    assert maneuver not in styles[style], path.name
-    styles[style].add(maneuver)
+def test_tbt_catalog_keeps_named_visual_and_language_variants():
+  catalog = ASSETS / "nav_tbt"
+  paths = {path.stem: path for path in catalog.glob("direction_*.png")}
+  variants = {stem for stem in paths if stem.endswith("_dark")}
+  base = paths.keys() - variants
+  assert len(base) == 83
+  assert len(variants) == 45
+  assert {"direction_rotary_exit_12_oclock_dark", "direction_turn_unprotected_left_ko_dark", "direction_turn_unprotected_left_en_dark"} <= variants
+  for name in ("turn_unprotected_left", "waypoint", "destination"):
+    assert {f"direction_{name}_ko", f"direction_{name}_en"} <= base
+  for stem, path in paths.items():
+    assert not re.search(r"_(?:day|night|detail|dark_gray)(?:_|$)|_(?:small|alt|\d+x\d+)$", stem)
     with Image.open(path) as icon:
       assert icon.size == (72, 72)
-      left, top, right, bottom = icon.getchannel("A").getbbox()
-      assert f"{right - left}x{bottom - top}" == size, path.name
-  assert styles["day_current"] == styles["day_detail"] == styles["night_detail"]
-  assert len(styles["day_current"]) == 83
-  for maneuver in ("turn_unprotected_left", "waypoint", "destination"):
-    assert {f"{maneuver}_ko", f"{maneuver}_en"} <= styles["day_current"]
+      assert icon.getchannel("A").getbbox(), path.name
+      if stem in variants:
+        primary_stem = stem.removesuffix("_dark")
+        assert primary_stem in base, path.name
+        with Image.open(paths[primary_stem]) as primary:
+          assert icon.convert("RGBA").tobytes() != primary.convert("RGBA").tobytes(), path.name
 
 
 def test_cluster_selects_current_korean_icons_and_preserves_converted_codes():
   assert sum(map(len, TBT_CODES_BY_IMAGE.values())) == len(TBT_IMAGE_BY_CODE)
-  expected = {p.relative_to(ASSETS).as_posix() for p in (ASSETS / "nav_tbt").glob("direction_*_day_current_*.png")
-              if "_en_day_current_" not in p.name and "service_area_cafe" not in p.name}
+  expected = {p.relative_to(ASSETS).as_posix() for p in (ASSETS / "nav_tbt").glob("direction_*.png")
+              if not p.stem.endswith(("_en", "_dark")) and p.stem != "direction_service_area_cafe"}
   packaged = {path for path in LayeredRenderer.icon_paths.values() if path.startswith("nav_tbt/")}
   assert len(expected) == 79
   assert expected == packaged == {path for code, path in TBT_IMAGE_BY_CODE.items() if code >= 1000}
@@ -96,10 +100,10 @@ def test_carrot_legacy_groups_and_naver_guide_codes_stay_distinct():
   assert all(code not in TBT_IMAGE_BY_CODE for code in range(51, 56))
   # The same numbers in Carrot's synthetic maneuver table have different meanings.
   assert 1000 not in TBT_IMAGE_BY_CODE and 1007 not in TBT_IMAGE_BY_CODE
-  assert TBT_IMAGE_BY_CODE[1001] == "nav_tbt/direction_turn_straight_day_current_white_40x65.png"
-  assert TBT_IMAGE_BY_CODE[1002] == "nav_tbt/direction_turn_left_day_current_white_64x62.png"
-  assert TBT_IMAGE_BY_CODE[1003] == "nav_tbt/direction_turn_right_day_current_white_64x62.png"
-  assert TBT_IMAGE_BY_CODE[1006] == "nav_tbt/direction_turn_uturn_day_current_white_58x64.png"
+  assert TBT_IMAGE_BY_CODE[1001] == "nav_tbt/direction_turn_straight.png"
+  assert TBT_IMAGE_BY_CODE[1002] == "nav_tbt/direction_turn_left.png"
+  assert TBT_IMAGE_BY_CODE[1003] == "nav_tbt/direction_turn_right.png"
+  assert TBT_IMAGE_BY_CODE[1006] == "nav_tbt/direction_turn_uturn.png"
 
 
 @pytest.mark.parametrize("pedal_state, expected", [
@@ -119,8 +123,9 @@ def test_cluster_pedal_cell_shows_auto_hold_with_priority(scene, monkeypatch, pe
 
 
 _CAMERA_BADGE = "icons/speed_camera.png"
-_CAMERA_LIMIT = "nav_sdi/speed_camera_limit_day_252.png"
-_SIGNAL_LIMIT = "nav_sdi/speed_signal_camera_day_252.png"
+_CAMERA_LIMIT = "nav_sdi/speed_camera_limit.png"
+_SIGNAL_LIMIT = "nav_sdi/speed_signal_camera.png"
+_ROAD_LIMIT = "nav_sdi/roadLlimit_speed.png"
 
 
 @pytest.mark.parametrize("hud, top_icon, top_text, middle_icon, caption", [
@@ -132,16 +137,17 @@ _SIGNAL_LIMIT = "nav_sdi/speed_signal_camera_day_252.png"
   ({"cam_type": 76, "cam_limit_speed_left_dist": -10}, _SIGNAL_LIMIT, ["60"], _CAMERA_BADGE, "후면 신호·과속"),
   ({"cam_type": 0, "section_limit_speed": 80, "section_left_dist": 1500}, _CAMERA_LIMIT, ["80", "1.5 km"], _CAMERA_BADGE, "구간"),
   ({"nda_state": 0, "stock_section_active": True, "stock_limit_speed": 80}, _CAMERA_LIMIT, ["80"], _CAMERA_BADGE, "구간"),
-  ({"cam_type": 87, "cam_limit_active": False, "cam_limit_speed": 0}, None, ["50"], _CAMERA_BADGE, "구간"),
+  ({"cam_type": 87, "cam_limit_active": False, "cam_limit_speed": 0}, _ROAD_LIMIT, ["50"], _CAMERA_BADGE, "구간"),
   ({"cam_type": 999}, None, ["60", "280 m"], _CAMERA_BADGE, "단속"),
   ({"nda_state": 0, "cam_type": 0, "stock_limit_speed": 90}, None, ["90"], _CAMERA_BADGE, "과속"),
-  ({"cam_type": 0, "cam_limit_active": False, "speed_camera": False}, None, ["50"], None, None),
+  ({"nda_state": 0, "stock_limit_speed": 80, "speed_camera": False}, _ROAD_LIMIT, ["80"], None, None),
+  ({"cam_type": 0, "cam_limit_active": False, "speed_camera": False}, _ROAD_LIMIT, ["50"], None, None),
   ({"cam_type": 20, "school_zone": True, "cam_limit_speed": 30, "cam_limit_speed_left_dist": 1},
-   None, ["30", "1 m"], "nav_sdi/school_zone_day_252.png", "어린이보호"),
-  ({"cam_type": 21, "cam_limit_active": False}, None, ["50"], None, None),
-  ({"nda_state": 0, "stock_road_limit_speed": 30, "school_zone": True}, None, ["30"], "nav_sdi/school_zone_day_252.png", "어린이보호"),
-  ({"cam_type": 22, "speed_bump": True, "school_zone": True}, None, ["60", "280 m"], "nav_sdi/speed_bump_96.png", "과속방지턱"),
-  ({"nda_state": 0, "stock_road_limit_speed": 30, "speed_bump": True}, None, ["30"], "nav_sdi/speed_bump_96.png", "과속방지턱"),
+   None, ["30", "1 m"], "nav_sdi/school_zone.png", "어린이보호"),
+  ({"cam_type": 21, "cam_limit_active": False}, _ROAD_LIMIT, ["50"], None, None),
+  ({"nda_state": 0, "stock_road_limit_speed": 30, "school_zone": True}, _ROAD_LIMIT, ["30"], "nav_sdi/school_zone.png", "어린이보호"),
+  ({"cam_type": 22, "speed_bump": True, "school_zone": True}, None, ["60", "280 m"], "nav_sdi/speed_bump.png", "과속방지턱"),
+  ({"nda_state": 0, "stock_road_limit_speed": 30, "speed_bump": True}, _ROAD_LIMIT, ["30"], "nav_sdi/speed_bump.png", "과속방지턱"),
 ])
 def test_cluster_sdi_speed_distance_and_category_rows(scene, monkeypatch, hud, top_icon, top_text, middle_icon, caption):
   renderer = scene.renderer
@@ -161,10 +167,35 @@ def test_cluster_sdi_speed_distance_and_category_rows(scene, monkeypatch, hud, t
     labels = [call.args for call in draw_text.call_args_list if call.args[1] == center_x and top <= call.args[2] < bottom]
     assert [renderer.icon_paths[args[1]] for args in icons] == ([icon] if icon else [])
     assert [args[3] for args in labels] == texts
+    if row == 0 and icon == _ROAD_LIMIT:
+      assert labels[0][2] == renderer.row_centers[0]
     if row == 0 and len(labels) == 2:
       assert labels[0][2] < labels[1][2]  # Distance below the speed.
     if row == 1 and icons and labels:
       assert icons[0][3] < labels[0][2]   # Caption below the camera.
+
+
+def test_camera_distance_updates_between_uses_of_the_same_road_limit(scene):
+  renderer = scene.renderer
+  cx = int(renderer.left_aux_x + renderer.panel_w / 2)
+  cy = int(renderer.row_centers[0])
+
+  def sign(distance, road_limit=80):
+    scene.update(snapshot(hud={"nda_state": 1, "nav_limit_speed": road_limit, "cam_type": 7, "cam_limit_speed": 80,
+                               "cam_limit_active": distance > 0, "speed_camera": distance > 0, "cam_limit_speed_left_dist": distance}))
+    return scene.render().crop((cx - 50, cy - 50, cx + 50, int(renderer.content_y + renderer.row_h)))
+
+  road = sign(0)
+  other_road = sign(0, 110)
+  # A new road limit changes only the number inside the same face.
+  diff = ImageChops.difference(road, other_road)
+  left, top, right, bottom = diff.getbbox()
+  assert 10 < left < right < 90 and 20 < top < bottom < 78
+  far, near = sign(300), sign(100)
+  assert far.crop((0, 0, 100, 75)).tobytes() == near.crop((0, 0, 100, 75)).tobytes()
+  assert road.crop((0, 0, 100, 75)).tobytes() != near.crop((0, 0, 100, 75)).tobytes()
+  assert far.tobytes() != near.tobytes()
+  assert sign(0).tobytes() == road.tobytes()
 
 
 @pytest.mark.parametrize("relative", ["fonts/NotoSansKR-Bold.ttf", "icons/steer_green.png", "icons/wifi_strength_full.png",
@@ -374,15 +405,15 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
 
 
 @pytest.mark.parametrize("height,turn,distance,metric,icon,label", [
-  (480, 1002, 0, True, "nav_tbt/direction_turn_left_day_current_white_64x62.png", "0 m"),
-  (720, 1003, 1265, True, "nav_tbt/direction_turn_right_day_current_white_64x62.png", "1.3 km"),
+  (480, 1002, 0, True, "nav_tbt/direction_turn_left.png", "0 m"),
+  (720, 1003, 1265, True, "nav_tbt/direction_turn_right.png", "1.3 km"),
   (480, 7, 200, True, "navigation/direction_fork_left.png", "200 m"),
-  (480, 117, 750, True, "nav_tbt/direction_turn_slight_right_day_current_white_50x64.png", "750 m"),  # Seopyeongtaek IC, 1 o'clock branch
-  (480, 104, 6900, True, "nav_tbt/direction_highway_exit_right_day_current_blue_red_69x70.png", "6.9 km"),  # Highway exit, OUT shield
-  (480, 101, 321, True, "nav_tbt/direction_highway_entrance_right_day_current_blue_red_69x70.png", "321 m"),  # Highway entry, IN shield
+  (480, 117, 750, True, "nav_tbt/direction_turn_slight_right.png", "750 m"),  # Seopyeongtaek IC, 1 o'clock branch
+  (480, 104, 6900, True, "nav_tbt/direction_highway_exit_right.png", "6.9 km"),  # Highway exit, OUT shield
+  (480, 101, 321, True, "nav_tbt/direction_highway_entrance_right.png", "321 m"),  # Highway entry, IN shield
   (480, 13, 209, True, "navigation/direction_turn_right.png", "209 m"),
-  (480, 119, 10737, True, "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png", "10.7 km"),  # Dangjin underpass
-  (480, 151, 7940, True, "nav_tbt/direction_service_area_dining_day_current_blue_52x52.png", "7.9 km"),  # Gongju service area
+  (480, 119, 10737, True, "nav_tbt/direction_underpass_entrance_straight.png", "10.7 km"),  # Dangjin underpass
+  (480, 151, 7940, True, "nav_tbt/direction_service_area_dining.png", "7.9 km"),  # Gongju service area
   (480, 1000, 120, True, None, "120 m"),
   (480, 1007, 120, True, None, "120 m"),
   (720, 138, 80, True, "navigation/direction_rotary_sharp_left.png", "80 m"),
@@ -391,12 +422,12 @@ def test_pi_park_pairing_button_updates_only_its_own_pixels(scene):
   (720, 249, 140, True, "navigation/direction_tollgate.png", "140 m"),
   (480, 51, 90, True, None, "90 m"),  # Road notifications do not direct a turn.
   (720, 14, 1609, False, "navigation/direction_turn_uturn.png", "1.0 mi"),
-  (480, 1056, 300, True, "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png", "300 m"),
-  (480, 1064, 30, False, "nav_tbt/direction_underpass_entrance_left_day_current_grayscale_66x68.png", "98 ft"),
-  (720, 1088, 0, True, "nav_tbt/direction_destination_ko_day_current_red_49x64.png", "0 m"),
-  (720, 1085, 8900, True, "nav_tbt/direction_service_area_dining_day_current_blue_52x52.png", "8.9 km"),
-  (720, 1121, 1234500, True, "nav_tbt/direction_tollgate_day_current_blue_71x72.png", "1234.5 km"),
-  (480, 1121, 50, True, "nav_tbt/direction_tollgate_day_current_blue_71x72.png", "50 m"),
+  (480, 1056, 300, True, "nav_tbt/direction_underpass_entrance_straight.png", "300 m"),
+  (480, 1064, 30, False, "nav_tbt/direction_underpass_entrance_left.png", "98 ft"),
+  (720, 1088, 0, True, "nav_tbt/direction_destination_ko.png", "0 m"),
+  (720, 1085, 8900, True, "nav_tbt/direction_service_area_dining.png", "8.9 km"),
+  (720, 1121, 1234500, True, "nav_tbt/direction_tollgate.png", "1234.5 km"),
+  (480, 1121, 50, True, "nav_tbt/direction_tollgate.png", "50 m"),
   (480, 1999, 30, False, None, "98 ft"),  # An unknown code still carries a distance.
 ])
 def test_navdy_maneuver_and_distance_fit_in_first_camera_column(height, turn, distance, metric, icon, label, monkeypatch):
@@ -462,8 +493,8 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     scene.update(state)
     scene.render_layers()
     drawn = {call.args[1]: call.args[2:5] for call in icons.call_args_list}
-    current_x, current_y, current_size = drawn["nav_tbt/direction_turn_slight_right_day_current_white_50x64.png"]
-    next_x, next_y, next_size = drawn["nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png"]
+    current_x, current_y, current_size = drawn["nav_tbt/direction_turn_slight_right.png"]
+    next_x, next_y, next_size = drawn["nav_tbt/direction_underpass_entrance_straight.png"]
     last_cell = renderer.content_y + 2 * renderer.row_h
     assert current_x == next_x and current_size > next_size
     assert renderer.camera_x <= current_x - current_size / 2 < current_x + current_size / 2 <= renderer.camera_x + renderer.panel_w
@@ -507,7 +538,7 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     assert "227 m" not in texts and "07:13" not in texts
     assert any(call.args[1:4] == (*labels["07:13"], "--:--") for call in centered.call_args_list)
     assert any(call.args[1:4] == (*labels["1시간 7분"], "—") for call in centered.call_args_list)
-    assert "nav_tbt/direction_underpass_entrance_straight_day_current_grayscale_68x68.png" not in [call.args[1] for call in icons.call_args_list]
+    assert "nav_tbt/direction_underpass_entrance_straight.png" not in [call.args[1] for call in icons.call_args_list]
     hud.update(navdy_arrival_time=1_700_000_000, navdy_destination_distance=-1)
     scene.update(state)
     centered.reset_mock()

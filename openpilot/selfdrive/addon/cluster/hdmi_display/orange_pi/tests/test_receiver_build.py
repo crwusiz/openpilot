@@ -110,13 +110,13 @@ def test_receiver_fingerprints_over_128_guidance_assets(tmp_path):
   count = 130
   with (tmp_path / "receiver_assets.txt").open("a", encoding="ascii") as manifest:
     for guide in range(1, count + 1):
-      path = folder / f"direction_roundabout_{guide}_ko_day_current_white_48x48.png"
+      path = folder / f"direction_roundabout_{guide}_ko.png"
       path.write_bytes(b"turn icon")
       manifest.write(path.relative_to(tmp_path).as_posix() + "\n")
 
   assert f"asset_files={count + 3} | missing_assets=none" in source_fingerprint(tmp_path)
   initial = package_digest(tmp_path)
-  (folder / "direction_roundabout_1_ko_day_current_white_48x48.png").write_bytes(b"new turn icon")
+  (folder / "direction_roundabout_1_ko.png").write_bytes(b"new turn icon")
   assert package_digest(tmp_path) != initial
 
 

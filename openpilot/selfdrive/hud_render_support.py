@@ -8,11 +8,11 @@ KM_TO_MILE = 0.621371
 
 SPEED_CAMERA_BADGE_RGB = (217, 30, 0)
 SDI_ICON_PATHS = {
-  "speed_camera": "nav_sdi/speed_camera_day_252.png",
-  "speed_camera_limit": "nav_sdi/speed_camera_limit_day_252.png",
-  "speed_signal_camera": "nav_sdi/speed_signal_camera_day_252.png",
-  "school_zone": "nav_sdi/school_zone_day_252.png",
-  "speed_bump": "nav_sdi/speed_bump_96.png",
+  "speed_camera": "nav_sdi/speed_camera.png",
+  "speed_camera_limit": "nav_sdi/speed_camera_limit.png",
+  "speed_signal_camera": "nav_sdi/speed_signal_camera.png",
+  "school_zone": "nav_sdi/school_zone.png",
+  "speed_bump": "nav_sdi/speed_bump.png",
 }
 _POINT_CAMERA_SIGNS = {
   0: ("speed_signal_camera", "신호·과속"),

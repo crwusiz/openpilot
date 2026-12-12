@@ -205,10 +205,10 @@ class HudRenderer(Widget):
       opacity = 0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0))
     elif ui_state.chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED):
       icon = self._chestnut_orange
-      opacity = 1.0
+      opacity = 0.8
     elif ui_state.chestnut_state == ChestnutState.ACTIVE:
       icon = self._chestnut_green
-      opacity = 1.0
+      opacity = 0.8
     else:
       self._chestnut_alpha_filter.update(0.0)
       return

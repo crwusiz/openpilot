@@ -32,7 +32,7 @@ manifest_digest() {
   sed 's/^\([a-f0-9]\{64\}\) \*/\1  /' "$1/SHA256SUMS" | LC_ALL=C sort | sha256sum | cut -d ' ' -f 1
 }
 valid_file() {
-  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_sdi/[a-z][a-z0-9]*(_[a-z0-9]+)*_[1-9][0-9]*\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
+  [[ "$1" =~ ^([a-zA-Z0-9_]+\.py|README\.md|requirements\.txt|receiver_assets\.txt|cluster-(hdmi|navdy)\.service|scripts/[a-zA-Z0-9_-]+\.sh|assets/fonts/[a-zA-Z0-9_-]+\.ttf|assets/(icons|icons_mici/longitudinal)/[a-zA-Z0-9_-]+\.png|assets/navigation/direction_[a-z_]+\.png|assets/nav_sdi/(roadLlimit_speed|school_zone|speed_(bump|camera(_limit)?|signal_camera)|[a-z][a-z0-9]*(_[a-z0-9]+)*_[1-9][0-9]*)\.png|assets/nav_tbt/(direction_[a-z][a-z0-9]*(_[a-z0-9]+)*|by_type/(1[0-9]{3}|day_2_tbt_guide([1-9][0-9]{0,2}|85_1)_color0))\.png)$ ]]
 }
 safe_parents() {
   local directory=$1 name=$2 parent=$2
@@ -307,11 +307,13 @@ if [[ $1 == apply ]]; then
     [[ "$name" == assets/* ]] && valid_file "$name" || fail 'Invalid receiver asset path.'
     [[ " ${FILES[*]} " == *" $name "* ]] || fail "Payload is missing $name."
   done < "$source_dir/receiver_assets.txt"
-  # Retire manifest-listed icons from both older by_type layouts after backing them up.
+  # Retire only navigation icons owned by the previous install. The backup
+  # captures their original paths and bytes before the new package is applied.
   if [[ -f "$TARGET/receiver_assets.txt" && ! -L "$TARGET/receiver_assets.txt" ]]; then
     while IFS= read -r name || [[ -n "$name" ]]; do
       name=${name%$'\r'}
-      if [[ "$name" == assets/nav_tbt/by_type/* && " ${FILES[*]} " != *" $name "* && -f "$TARGET/$name" ]] && valid_file "$name"; then
+      if [[ ( "$name" == assets/nav_tbt/* || "$name" == assets/nav_sdi/* ) && " ${FILES[*]} " != *" $name "* ]] &&
+         valid_file "$name" && [[ -f "$TARGET/$name" ]]; then
         REMOVE+=("$name")
       fi
     done < "$TARGET/receiver_assets.txt"

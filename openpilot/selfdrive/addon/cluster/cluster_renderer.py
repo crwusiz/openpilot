@@ -60,6 +60,7 @@ ICONS.paths = {
     "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
   )},
   **hud_render_support.SDI_ICON_PATHS,
+  "road_speed_limit": "nav_sdi/roadLlimit_speed.png",
   "speed_camera": "icons/speed_camera.png",
   **{name: f"{hud_render_support.LONG_INDICATOR_ASSET_DIR}/{name}.png" for name, _, _ in hud_render_support.LONG_INDICATOR_ICONS},
 }
@@ -1395,7 +1396,7 @@ class ClusterRenderer:
   def _draw_left_aux_panel(self, image, draw, data, white, red):
     left_cx = self.left_aux_x + self.panel_w / 2
     limit, left_dist = self._active_speed_limit(data)
-    limit_icon, event_icon, caption = self._sdi_icons(data)
+    limit_icon, event_icon, caption = self._sdi_icons(data, limit)
     self._draw_speed_limit_sign(image, draw, left_cx, self.row_centers[0], limit, left_dist, limit_icon, white, red)
     self._draw_sdi_sign(image, draw, left_cx, self.row_centers[1], event_icon, caption)
 
@@ -1419,9 +1420,10 @@ class ClusterRenderer:
     number_y = cy
     if icon in self.icons:
       self._icon(image, icon, cx, cy, size)
-      number_y += size * 0.06  # Leave room for the camera or traffic light above the number.
-      if len(value) >= 3 and isinstance(font, ImageFont.FreeTypeFont):
-        font = _resized_font(font, round(size * 0.39))
+      if icon != "road_speed_limit":
+        number_y += size * 0.06  # Leave room for the camera or traffic light above the number.
+        if len(value) >= 3 and isinstance(font, ImageFont.FreeTypeFont):
+          font = _resized_font(font, round(size * 0.39))
     else:
       inner_radius = 39
       draw.ellipse((cx - outer_radius, cy - outer_radius, cx + outer_radius, cy + outer_radius), fill=red)
@@ -1441,7 +1443,7 @@ class ClusterRenderer:
       self._centered(draw, cx, y + height / 2, dist_text, font, white)
 
   @staticmethod
-  def _sdi_icons(data):
+  def _sdi_icons(data, active_limit):
     external = data.get("nda_state", 0) > 0
     if external:
       section = data.get("section_limit_speed", 0) > 0 and data.get("section_left_dist", 0) > 0
@@ -1450,7 +1452,8 @@ class ClusterRenderer:
         limit = 0
     else:
       section = data.get("stock_section_active", False)
-      limit = data.get("stock_limit_speed", 0)
+      stock_advisory = section or data.get("speed_camera") or data.get("stock_limit_speed_left_dist", 0) > 0
+      limit = data.get("stock_limit_speed", 0) if stock_advisory else 0
     icon, caption = hud_render_support.sdi_sign(
       speed_bump=data.get("speed_bump", False), school_zone=data.get("school_zone", False),
       speed_camera=data.get("speed_camera", False), cam_type=data.get("cam_type") if external else None,
@@ -1458,6 +1461,8 @@ class ClusterRenderer:
     )
     if icon in ("speed_camera_limit", "speed_signal_camera"):
       return icon, "speed_camera", caption
+    if limit <= 0 and hud_render_support.is_cruise_speed_set(active_limit):
+      return "road_speed_limit", icon, caption
     return None, icon, caption
 
   def _draw_sdi_sign(self, image, draw, cx, cy, icon, caption):
