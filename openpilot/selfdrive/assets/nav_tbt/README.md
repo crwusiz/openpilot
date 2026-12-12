@@ -14,6 +14,10 @@
 
 | 안내 | 수신 코드 | 클러스터 이미지 |
 | --- | --- | --- |
+| 좌측으로 진행 | 네이버 `75`, `1041` | [왼쪽으로 이동 후 직진](direction_keep_left.png) |
+| 우측으로 진행 | 네이버 `73`, `1042` | [오른쪽으로 이동 후 직진](direction_keep_right.png) |
+| 고가도로 진입 | 네이버 `120`, `1055` | [고가도로 입구](direction_overpass_entrance_straight.png) |
+| 비보호 좌회전 | 네이버 `12`에 비보호 안내가 명시된 경우, `1008` | [비보호 좌회전](direction_turn_unprotected_left_ko.png) |
 | 1시 방향 | `117`, `1005` | [오른쪽 대각선 화살표](direction_turn_slight_right.png) |
 | 지하차도 진입 | `119`, `1056` | [지하차도 입구](direction_underpass_entrance_straight.png) |
 | 지하차도 오른쪽 옆길 | 네이버 `123`, `1074` | [지하차도 오른쪽 옆길](direction_underpass_side_road_right.png) |
@@ -28,4 +32,8 @@
 
 빌드 504의 네이버 안내(`naviType=1`)에서는 좌측 대각선과 좌측 고가·지하차도 안내(원본 4·62·63·64·65)가 모두 `118`로 전달된다. 클러스터는 이 코드에 공통 좌측 분기 그림을 사용한다. 원본 번호를 전달하는 형식에서는 `1064`로 왼쪽 지하차도 진입을 구분할 수 있다. 다음 안내 거리에는 차량에서 각 안내 지점까지의 거리 차이를 표시한다. 예를 들어 719 m와 859 m가 수신되면 다음 안내는 140 m다.
 
-주행 사진과 대조할 때는 rlog의 `naviTbt`에서 `naviType`, `turnType`, `nextTurnType`, `distance`, `nextDistance`를 확인한다. 두 거리는 송신기가 보낸 값으로 기록한다. 같은 시각의 단속·보호구역 코드는 `naviData.camType`에서 확인할 수 있다. 두 메시지는 qlog에도 초당 한 번씩 기록한다.
+네이버 안내에서 일반 좌회전과 비보호 좌회전은 모두 `12`로 수신될 수 있다. 현재와 다음 안내의 `szTBTMainText`에 비보호 지시가 명시된 경우에만 해당 칸에 비보호 표식을 붙인다. 문구가 누락되면 일반 좌회전을 표시한다. 네이버의 10 km 이상 거리는 화면에서만 km 단위로 반올림한다. 남은 시간은 수신한 `remainingSeconds`를 분 단위로 반올림하고 1~59초는 1분으로 표시한다.
+
+주행 사진과 대조할 때는 rlog의 `naviTbt`에서 `naviType`, `turnType`, `nextTurnType`, `distance`, `nextDistance`를 확인한다. 두 거리는 송신기가 보낸 값으로 기록한다. 안내 문구 원문을 저장하지 않고 `unprotectedLeft`, `nextUnprotectedLeft`에 각 칸의 비보호 지시 인식 여부만 기록한다. 같은 시각의 단속·보호구역 코드는 `naviData.camType`에서 확인할 수 있다. 두 메시지는 qlog에도 초당 한 번씩 기록한다.
+
+네이버 코드 `12`의 경우 `navi_tbt_debug.log`의 `unprotected_left`와 `next_unprotected_left`에서 문구 수신 여부도 구분한다. `None`은 유효한 문구 없음, `False`는 문구가 있으나 비보호 지시 미인식, `True`는 비보호 지시 인식을 뜻한다.

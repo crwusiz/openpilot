@@ -296,6 +296,18 @@ def test_tbt_scene_preserves_both_steps_and_uses_sender_clock_for_trip_times(mon
   localtime.assert_called_once_with(nav["navdy_arrival_time"])
 
 
+def test_tbt_preserves_sender_estimate_across_clock_ticks(monkeypatch):
+  source = models()
+  source.get_render_data.return_value[1].update(navdy_navi_type=1, navdy_remaining_seconds=570, navdy_arrival_time=1_800_000_570)
+  for delta in (0, 1, 2):
+    monkeypatch.setattr(network.time, "time", lambda delta=delta: 1_800_000_000 + delta)
+    assert network.scene_snapshot(config(), source, {})["hud"]["navdy_remaining_seconds"] == 570
+  settings = config()
+  settings.show_tbt = False
+  source.get_render_data.return_value[1]["navdy_connected"] = True
+  assert "navdy_remaining_seconds" not in network.scene_snapshot(settings, source, {})["hud"]
+
+
 def test_driving_fault_guard_omits_path_serialization_while_retaining_current_hud_and_source_ages():
   source = models()
   class UnusedPath:
@@ -372,7 +384,7 @@ def test_fast_float_list_rounding_cannot_bypass_wire_numeric_checks(bad):
     wire.pack_scene(network.scene_snapshot(config(), source, {}))
 
 
-@pytest.mark.parametrize("compression", [None, "zlib"])
+@pytest.mark.parametrize("compression", [None, "zlib", "zlib-prev"])
 @pytest.mark.parametrize("model_valid", [False, True])
 @pytest.mark.parametrize("bad_field", ["path_nan", "calibration_inf", "oversized_path", "hud_speed", "hud_tpms",
                                        "model_age_ms", "car_state_age_ms", "source_size", "camera_contrast"])
@@ -410,10 +422,12 @@ async def test_invalid_current_scene_recovers_over_same_real_socket(monkeypatch,
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
 
+  dictionary = wire.SceneDictionary() if compression == "zlib-prev" else None
+
   async def read_scene():
     kind, sequence, size = wire.unpack_control_header(await asyncio.wait_for(reader.readexactly(wire.CONTROL.header.size), 1))
     assert kind in (wire.KIND.state, wire.KIND.state_zlib)
-    payload = wire.decode_state_payload(kind, await reader.readexactly(size))
+    payload = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary)
     return sequence, wire.validate_scene(payload)
 
   try:
@@ -848,6 +862,8 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   telemetry = {"loop_lag_max_ms": 153.25, "loop_wall_ms": 1005, "loop_cpu_ms": 82.75, "loop_samples": 8,
+               "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
+               "jitter_late_discards": 7, "jitter_broken_references": 4,
                "decoded_gap_max_ms": 151.25, "rgb_gap_max_ms": 148.5, "rgb_burst_frames": 3, "rgb_intervals": 20,
                "rgb_dispatch_wait_avg_ms": 2.25, "rgb_worker_avg_ms": 5.0, "rgb_resume_wait_avg_ms": 2.75,
                "rgb_catchup_dequeued": 1, "pending_replaced_frames": 2, "camera_yuv_frames": 17, "camera_rgb_frames": 0, "camera_display_age_ms": 2100,
@@ -887,6 +903,8 @@ async def test_unavailable_or_malformed_receiver_network_telemetry_is_omitted(mo
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   keys = ("loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples", "udp_sockets",
+          "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries",
+          "jitter_late_discards", "jitter_broken_references",
           "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
           "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued", "pending_replaced_frames",
           "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes")
@@ -948,7 +966,7 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
   assert display_readiness.call_args == call("network", False)
 
 
-@pytest.mark.parametrize("offered", [None, "zlib", "unsupported"])
+@pytest.mark.parametrize("offered", [None, "zlib", "zlib-prev", "unsupported"])
 @asyncio_test
 async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(monkeypatch, offered):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
@@ -959,17 +977,20 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
   try:
     kind, _, hello = await network.read_control(reader)
     assert kind == wire.KIND.hello and hello["state_compression"] == "zlib"
+    assert hello["state_dictionary"] == "zlib-prev"
     offer = {"type": "offer", "sdp": "v=0\r\noffer"}
     if offered is not None:
       offer["state_compression"] = offered
     await network.write_control(writer, wire.KIND.offer, offer)
     kind, _, answer = await network.read_control(reader)
     assert kind == wire.KIND.answer
-    assert answer.get("state_compression") == ("zlib" if offered == "zlib" else None)
+    compressed = offered in ("zlib", "zlib-prev")
+    dictionary = wire.SceneDictionary() if offered == "zlib-prev" else None
+    assert answer.get("state_compression") == (offered if compressed else None)
     for _ in range(2):
       kind, sequence, size = wire.unpack_control_header(await reader.readexactly(wire.CONTROL.header.size))
-      assert kind == (wire.KIND.state_zlib if offered == "zlib" else wire.KIND.state)
-      scene = wire.decode_state_payload(kind, await reader.readexactly(size))
+      assert kind == (wire.KIND.state_zlib if compressed else wire.KIND.state)
+      scene = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary)
       assert scene["state_seq"] == sequence and scene["hud"]["v_ego"] == 12.5
       assert wire.validate_scene(scene)
   finally:

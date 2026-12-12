@@ -54,6 +54,10 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   destinationDistance @9 :Int32 = -1;
   arrivalTime @10 :Int64;  # Unix seconds, zero when the navigation app has no estimate.
   naviType @11 :Int32 = -1;  # Source of the guidance, -1 if absent.
+  # The two points can have identical turn codes but different instruction text.
+  unprotectedLeft @12 :Bool;
+  nextUnprotectedLeft @13 :Bool;
+  remainingSeconds @14 :Int32 = -1;  # Original route estimate, before local ETA conversion.
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

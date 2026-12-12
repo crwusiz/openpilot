@@ -9,6 +9,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import
 aiortc = pytest.importorskip("aiortc")
 from aiortc.codecs.h264 import H264Decoder, H264Encoder, h264_depayload
 from aiortc.jitterbuffer import JitterBuffer
+from aiortc.rtcrtpreceiver import NackGenerator
 from aiortc.rtp import RtpPacket
 import av
 
@@ -53,6 +54,11 @@ def replay(stream, recover, *, loss_at=None, repair=False):
   decoder = H264Decoder()
   presentation_times = []
   decoded = {}
+  # The native single-frame API retains the last image until the first
+  # packet of the next one. Flush it so we can compare every pixel.
+  if not recover and hasattr(native, "_prefetch"):
+    last = stream[-1][-1]
+    stream = [*stream, [packet(last.sequence_number + 1, last.timestamp + 4500, b"\x61\xb0")]]
   for index, packets in enumerate(stream):
     arrivals = list(packets)
     if index == loss_at:
@@ -85,8 +91,175 @@ def test_missing_p_fragment_resumes_at_complete_idr_with_valid_decoded_pixels(en
 @pytest.mark.parametrize("reordered", (False, True))
 def test_healthy_and_promptly_repaired_streams_keep_every_native_frame(encoded_video, reordered):
   loss = 6 if reordered else None
-  expected = replay(encoded_video, False, loss_at=loss, repair=reordered)
-  assert replay(encoded_video, True, loss_at=loss, repair=reordered) == expected
+  expected = replay(encoded_video, False)[1]
+  gap, decoded, resyncs = replay(encoded_video, True, loss_at=loss, repair=reordered)
+  assert len(expected) == len(encoded_video)
+  assert decoded == expected and resyncs == 0
+  assert gap <= (0.101 if reordered else 0.051)
+
+
+@pytest.mark.parametrize("arrival", ("header_last", "marker_first", "duplicate"))
+def test_first_idr_reordering_across_sequence_wrap_keeps_every_picture(encoded_video, arrival):
+  first = encoded_video[0]
+  assert first[0].sequence_number > first[-1].sequence_number
+  changed = {"header_last": [*first[1:], first[0]],
+             "marker_first": list(reversed(first)),
+             "duplicate": [first[-1], first[1], *first]}[arrival]
+  expected = replay(encoded_video, False)[1]
+  gap, decoded, _ = replay([changed, *encoded_video[1:]], True)
+  assert decoded == expected
+  assert gap <= 0.051
+
+
+def test_missing_initial_header_cannot_feed_dependent_pictures_to_the_decoder(encoded_video):
+  clock = [0.0]
+  jitter = adapter(clock)
+  for i, packets in enumerate(encoded_video[:6]):
+    clock[0] = i * 0.05
+    for p in packets[1:] if i == 0 else packets:
+      _, frames = jitter.add(p)
+      if i < 5:
+        assert not frames
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.timestamp == encoded_video[5][0].timestamp
+  assert not jitter.waiting_for_idr and not jitter.initial_fragments
+
+
+def test_startup_keeps_only_bounded_fragments_of_the_same_source_and_timestamp():
+  jitter = adapter([0.0], capacity=8)
+  for seq in range(20):
+    assert not jitter.add(packet(seq, 0, b"\x65\x11"))[1]
+  other = packet(21, 9000, b"\x65\x22")
+  other.ssrc += 1
+  assert not jitter.add(other)[1]
+  assert not jitter.add(packet(21, 4500, b"\x65\x33"))[1]
+  assert len(jitter.initial_fragments) == 8
+  headers = packet(20, 9000, b"\x78\x00\x02\x67\x01\x00\x02\x68\x01", False)
+  assert not jitter.add(headers)[1]
+  correct = packet(21, 9000, b"\x65\x44")
+  frames = jitter.add(correct)[1]
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.data == headers._data + correct._data
+  assert not jitter.initial_fragments
+
+
+def test_complete_marker_releases_last_picture_and_measures_packet_and_picture_gaps():
+  clock = [0.0]
+  jitter = adapter(clock)
+  headers = packet(65534, 0, b"\x78\x00\x02\x67\x01\x00\x02\x68\x01", False)
+  first = packet(65535, 0, b"\x7c\x85\xb0", False)
+  last = packet(0, 0, b"\x7c\x45\xb0")
+  assert not jitter.add(headers)[1]
+  assert not jitter.add(last)[1]
+  frames = jitter.add(first)[1]
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.timestamp == 0 and frame.data == headers._data + first._data + last._data
+  assert jitter.native._origin == 1
+  assert not jitter.add(last)[1]
+  clock[0] = 0.06
+  assert not jitter.add(packet(1, 4500, b"\x7c\x81\x11", False))[1]
+  clock[0] = 0.08
+  assert jitter.add(packet(2, 4500, b"\x7c\x41\x22"))[1]
+  stats = jitter.take_metrics()
+  assert stats["rtp_gap_max_ms"] == pytest.approx(60)
+  assert stats["jitter_output_gap_max_ms"] == pytest.approx(80)
+  assert stats["jitter_marker_frames"] == (0 if isinstance(frames, list) else 2)
+  assert jitter.take_metrics() == {**stats, "rtp_gap_max_ms": 0, "jitter_output_gap_max_ms": 0}
+  clock[0] = 0.48
+  assert jitter.add(packet(3, 9000, b"\x61\xb0"))[1]
+  assert jitter.take_metrics()["rtp_gap_max_ms"] == pytest.approx(400)
+
+
+def test_complete_idr_after_a_stall_does_not_wait_another_repair_interval(encoded_video):
+  clock = [0.0]
+  jitter = adapter(clock)
+  for item in encoded_video[0]:
+    _, frames = jitter.add(item)
+  assert frames
+  clock[0] = 0.4
+  for item in encoded_video[5]:
+    _, frames = jitter.add(item)
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.timestamp == encoded_video[5][0].timestamp
+  assert jitter.resyncs == 1
+
+
+@pytest.mark.parametrize("lost_packets", (128, 600))
+def test_native_overflow_cannot_deliver_a_picture_from_a_broken_reference_chain(encoded_video, lost_packets):
+  clock = [0.0]
+  jitter = adapter(clock)
+  stream = encoded_video
+  for item in stream[0]:
+    _, frames = jitter.add(item)
+  assert frames
+  first = stream[0][-1].sequence_number + lost_packets + 1
+  emitted = []
+  resets = 0
+  for i in range(1, 8):
+    clock[0] = 1.0 + i * 0.05
+    for item in stream[i]:
+      pli, frames = jitter.add(packet(first, item.timestamp, item.payload, item.marker))
+      resets += int(pli)
+      first += 1
+      if frames:
+        emitted.extend(frame.timestamp // 4500 for frame in (frames if isinstance(frames, list) else [frames]))
+  assert resets >= 1
+  assert emitted == [5, 6, 7]
+  assert jitter.take_metrics()["jitter_broken_references"] == 4
+  clock[0] += 0.2
+  late = packet(stream[0][-1].sequence_number + 1, stream[1][0].timestamp, stream[1][0].payload, False)
+  pli, frames = jitter.add(late)
+  assert not pli and not frames and jitter.native._origin == first & 0xffff
+  assert jitter.take_metrics()["jitter_late_discards"] == 1
+
+
+def nack_adapter(clock):
+  receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True),
+                             _RTCRtpReceiver__nack_generator=NackGenerator())
+  recovery = install_h264_jitter_recovery(receiver)
+  if recovery is None:
+    pytest.skip("native adapter disabled for this aiortc version")
+  recovery.clock = lambda: clock[0]
+  return recovery, receiver._RTCRtpReceiver__nack_generator
+
+
+def test_small_loss_requests_one_retry_per_packet_including_sequence_wrap():
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  assert not nack.add(packet(65534, 0, b"\x61\xb0"))
+  assert nack.add(packet(0, 4500, b"\x61\xb0")) and nack.missing == {65535}
+  clock[0] = 0.02
+  assert not nack.add(packet(1, 4500, b"\x61\xb0"))
+  clock[0] = 0.05
+  assert nack.add(packet(2, 9000, b"\x61\xb0")) and nack.missing == {65535}
+  assert nack.add(packet(4, 9000, b"\x61\xb0"))
+  clock[0] = 0.1
+  assert nack.add(packet(5, 13500, b"\x61\xb0")) and nack.missing == {3}
+  clock[0] = 0.15
+  assert not nack.add(packet(6, 18000, b"\x61\xb0"))
+  assert recovery.take_metrics()["jitter_nack_retries"] == 2
+
+
+@pytest.mark.parametrize("reason", ("repaired", "expired", "ssrc", "large", "resynced", "uncached"))
+def test_no_retry_for_repaired_superseded_or_unrecoverable_packets(reason):
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  assert not nack.add(packet(10, 0, b"\x61\xb0"))
+  seq = 16 if reason == "large" else 12
+  assert nack.add(packet(seq, 4500, b"\x61\xb0"))
+  if reason == "repaired":
+    assert not nack.add(packet(11, 0, b"\x61\xb0"))
+  if reason == "resynced":
+    recovery.native._origin = seq
+  if reason == "uncached":
+    for seq in range(13, 107):
+      assert not nack.add(packet(seq, 4500, b"\x61\xb0"))
+  clock[0] = 0.2 if reason == "expired" else 0.05
+  next_packet = packet(seq + 1, 9000, b"\x61\xb0")
+  if reason == "ssrc":
+    next_packet.ssrc = 2
+  assert not nack.add(next_packet)
+  assert recovery.nack_retries == 0
 
 
 def test_large_idr_with_reordered_marker_resumes_only_after_all_fragments_arrive():
@@ -114,6 +287,34 @@ def test_large_idr_with_reordered_marker_resumes_only_after_all_fragments_arrive
   origin = jitter.native._origin
   pli, frames = jitter.add(packet(base + 2, timebase + 2 * 4500, b"\x61\xb0"))
   assert not pli and not frames and jitter.native._origin == origin
+
+
+@pytest.mark.parametrize("restart", ("expired", "timestamp", "ssrc"))
+def test_late_original_after_two_repairs_cannot_reset_the_live_stream(restart):
+  clock = [0.0]
+  jitter = adapter(clock)
+  base, ts = 65530, 0xffff8000
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\xb0"
+  assert jitter.add(packet(base, ts, key))[1]
+  for offset, frame in ((52, 6), (104, 12)):
+    clock[0] += 0.3
+    assert jitter.add(packet(base + offset, ts + frame * 4500, key))[1]
+  assert jitter.resyncs == 2
+  clock[0] = 1.5
+  original = packet(base + 1, ts + 4500, b"\x61\xb0")
+  pli, frames = jitter.add(original)
+  assert not pli and not frames and jitter.native._origin == (base + 105) & 0xffff
+  assert jitter.take_metrics()["jitter_late_discards"] == 1
+  assert jitter.add(packet(base + 105, ts + 13 * 4500, b"\x61\xb0"))[1]
+
+  # A real sender restart must still reach the native buffer.
+  if restart == "expired":
+    clock[0] = 4.0
+  elif restart == "timestamp":
+    original.timestamp = (ts + 14 * 4500) & 0xffffffff
+  else:
+    original.ssrc += 1
+  assert jitter.add(original)[0]
 
 
 @pytest.mark.parametrize("payloads", (

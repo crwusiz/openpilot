@@ -1,6 +1,7 @@
 """Compare Orange Pi road-camera presentation against the 2026-12-11 driving clip."""
 
 import argparse
+from collections import Counter
 from collections.abc import Iterable
 from datetime import time
 from math import isfinite
@@ -15,6 +16,7 @@ BASELINE_WINDOW = "2026-12-11 15:59:31 to 16:00:27"
 BASELINE_REPORTS = 57
 BASELINE_FPS = 8.99
 BASELINE_GAP_MS = 2744.31
+STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"))
 REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
 
 
@@ -39,17 +41,25 @@ def number(fields: dict[str, str], key: str) -> float | None:
 def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
   rates = []
   longest_gap = 0.0
+  longest_clock = None
+  stage_peaks = {}
+  stage_reports, stage_pauses = Counter(), Counter()
+  previous = {}
+  pauses = long_pauses = 0
   peak_display_age = None
   hidden = invalid = mode_reports = 0
   yuv_frames = rgb_frames = 0
   for line in lines:
     match = REPORT.match(line)
     if match is None:
+      if "[CLUSTER_H264_CONNECTED]" in line:
+        previous = {}
       continue
     if window is not None:
       start, end = window
       clock = match[1]
       if (start <= end and not start <= clock <= end) or (start > end and end < clock < start):
+        previous = {}
         continue
     fields = dict(field.split("=", 1) for field in line[match.end():].strip().split(" | ") if "=" in field)
     if "camera_display_fps" not in fields and "recovery_reason" in fields:
@@ -59,15 +69,34 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
     if (view_hidden == 1 or fields.get("park_page_visible") == "1" or fields.get("screen_off") == "1"
         or legacy_hidden):
       hidden += 1
+      previous = {}
       continue
     rate = number(fields, "camera_display_fps")
     gap = number(fields, "camera_display_gap_max_ms")
     if (rate is None or gap is None or fields.get("screen_off") != "0" or fields.get("park_page_visible") != "0"
         or ("camera_view_hidden" in fields and view_hidden != 0)):
       invalid += 1
+      previous = {}
       continue
     rates.append(rate)
-    longest_gap = max(longest_gap, gap)
+    if gap > longest_gap:
+      longest_gap, longest_clock = gap, match[1]
+    pauses += gap >= 500
+    long_pauses += gap >= 1000
+    current = {}
+    for name, key in STAGES:
+      value = number(fields, key)
+      if value is None:
+        continue
+      current[name] = value
+      if value > stage_peaks.get(name, (0, None))[0]:
+        stage_peaks[name] = value, match[1]
+      if gap >= 500:
+        # The gap can finish at the decoder one report before presentation.
+        # Allow one camera period for the difference at a 20 Hz source.
+        stage_reports[name] += 1
+        stage_pauses[name] += max(value, previous.get(name, 0)) >= 450
+    previous = current
     age = number(fields, "camera_display_age_ms")
     if age is not None and (peak_display_age is None or age > peak_display_age):
       peak_display_age = age
@@ -92,8 +121,15 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
     f"Reference: {BASELINE_WINDOW} ({BASELINE_REPORTS} eligible reports; the old log has no separate touch-menu flag)",
     f"Comparison: {current_window} ({len(rates)} eligible reports, {hidden} hidden, {invalid} incomplete)",
     f"Median camera display FPS: {BASELINE_FPS:.2f} -> {rate:.2f} ({rate - BASELINE_FPS:+.2f} fps)",
-    f"Longest completed camera display gap: {BASELINE_GAP_MS:.2f} ms -> {gap_result}",
+    f"Longest completed camera display gap: {BASELINE_GAP_MS:.2f} ms -> {gap_result}" + (f" at {longest_clock}" if longest_clock else ""),
+    f"Reports with a completed display gap >= 500 ms: {pauses}/{len(rates)} ({pauses/len(rates):.2%})",
+    f"Reports with a completed display gap >= 1000 ms: {long_pauses}/{len(rates)} ({long_pauses/len(rates):.2%})",
   ]
+  for name, (value, clock) in stage_peaks.items():
+    rows.append(f"Longest completed {name} gap: {value:.2f} ms at {clock}")
+  if stage_reports:
+    counts = ", ".join(f"{name} {stage_pauses[name]}/{total}" for name, total in stage_reports.items())
+    rows.append(f"Display gaps >= 500 ms with a stage gap >= 450 ms in the same or preceding report: {counts}")
   if peak_display_age is not None and (not longest_gap or peak_display_age > longest_gap):
     rows.append(f"Sampled gap still in progress: at least {peak_display_age:.2f} ms since the last camera presentation.")
   rows.append(f"Presented camera frames by path: {mode}")

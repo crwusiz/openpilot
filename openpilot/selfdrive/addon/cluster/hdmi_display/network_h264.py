@@ -22,7 +22,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRA
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  CONTROL, KIND, SCENE,
+  CONTROL, KIND, SCENE, SceneDictionary,
   decode_payload, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
@@ -153,7 +153,9 @@ def scene_snapshot(config, models, health, degraded=False):
     # Use the C4 clock and timezone that produced the ETA.
     remaining = arrival - int(time.time())  # noqa: TID251
     if remaining >= 0:
-      hud["navdy_remaining_seconds"] = remaining
+      # Retain the navigation estimate between updates. Clock subtraction
+      # can otherwise oscillate across a minute boundary at the HUD rate.
+      hud.setdefault("navdy_remaining_seconds", remaining)
     with contextlib.suppress(OverflowError, OSError, ValueError):
       utc_offset = getattr(time.localtime(arrival), "tm_gmtoff", None)
       if utc_offset is not None:
@@ -744,6 +746,8 @@ class H264NetworkServer:
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "park_page_visible", "camera_view_hidden", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
+                  "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries",
+                  "jitter_late_discards", "jitter_broken_references",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
@@ -760,6 +764,7 @@ class H264NetworkServer:
            + f" | screen_off={int(self.screen_off)}")
 
   async def _states(self, writer, track, stream, compression=None):
+    dictionary = SceneDictionary() if compression == SCENE.dictionary_encoding else None
     sequence, total_bytes = 0, 0
     started = time.monotonic()
     last_frames = last_video_bytes = 0
@@ -773,13 +778,13 @@ class H264NetworkServer:
       scene = scene_snapshot(self.config, self.models, self.health, self.degraded)
       scene.update(video_frame_id=track.video_frame_id, video_timestamp_eof=track.video_timestamp_eof, state_seq=sequence)
       try:
-        packet = pack_scene(scene, sequence, compression=compression)
+        packet = pack_scene(scene, sequence, compression=compression, dictionary=dictionary)
       except ValueError as error:
         # A transient NaN/invalid model sample is unrelated to the healthy
         # H.264 reference chain. Publish invalid geometry immediately while
         # retaining only usable fields from this exact current HUD snapshot.
         fallback, dropped = invalid_scene_fallback(scene)
-        packet = pack_scene(fallback, sequence, compression=compression)
+        packet = pack_scene(fallback, sequence, compression=compression, dictionary=dictionary)
         invalid_total += 1
         invalid_streak += 1
         if last_invalid_log is None or before - last_invalid_log >= STATE.invalid_log_interval_s:
@@ -878,7 +883,8 @@ class H264NetworkServer:
       await write_control(writer, KIND.hello, {"protocol": CONTROL.version, "codec": "h264", "transport": "webrtc", "camera": "road",
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
-                                        "state_hz": 20, "state_compression": "zlib", "scene_prepare": True}, budget_s=2)
+                                        "state_hz": 20, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
+                                        "scene_prepare": True}, budget_s=2)
       phase = "offer"
       # The Pi prepares fonts/scene assets and imports its decoder before
       # sending the first offer. Keep this cold-start allowance separate
@@ -888,7 +894,9 @@ class H264NetworkServer:
         raise RuntimeError(f"Pi H.264 unavailable: {offer.get('error', 'unknown')} | {str(offer.get('detail', ''))[:512]}")
       if kind != KIND.offer or offer.get("type") != "offer" or not isinstance(offer.get("sdp"), str) or not offer["sdp"].startswith("v=0"):
         raise ValueError("Expected a WebRTC H.264 offer")
-      compression = "zlib" if offer.get("state_compression") == "zlib" else None
+      compression = offer.get("state_compression")
+      if compression not in ("zlib", SCENE.dictionary_encoding):
+        compression = None
       phase = "start_stream"
       stream, track = self.stream_factory(offer["sdp"])
       answer = await asyncio.wait_for(stream.start(), 15)

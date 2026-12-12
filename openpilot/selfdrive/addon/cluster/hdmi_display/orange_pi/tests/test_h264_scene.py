@@ -550,6 +550,30 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     scene.close()
 
 
+@pytest.mark.parametrize(("turn", "distance", "following", "leg", "total", "expected"), [
+  (1055, 1665, 117, 12847, 38505, ("overpass_entrance_straight", "1.7 km", "turn_slight_right", "13 km", "39 km")),
+  (1041, 406, 1041, 3656, 15866, ("keep_left", "406 m", "keep_left", "3.7 km", "16 km")),
+  (1041, 1354, 117, 3080, 13159, ("keep_left", "1.4 km", "turn_slight_right", "3.1 km", "13 km")),
+  (1008, 158, 1002, 952, 2356, ("turn_unprotected_left_ko", "158 m", "turn_left", "952 m", "2.4 km")),
+])
+def test_naver_maneuver_icons_and_distance_precision(scene, turn, distance, following, leg, total, expected):
+  data = {"navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True, "navdy_navi_type": 1,
+          "navdy_turn_type": turn, "navdy_distance": distance, "navdy_next_turn_type": following,
+          "navdy_next_distance": leg, "navdy_destination_distance": total}
+  current, following_icon, _, _, remaining = scene.renderer._tbt_display_value(data)
+  assert current == (f"nav_tbt/direction_{expected[0]}.png", expected[1])
+  assert following_icon == (f"nav_tbt/direction_{expected[2]}.png", expected[3])
+  assert remaining == expected[4]
+
+
+@pytest.mark.parametrize(("seconds", "expected"), [
+  (2822, "47분"), (1544, "26분"), (1348, "22분"), (570, "10분"), (569, "9분"),
+  (1, "1분"), (0, "0분"), (3570, "1시간 0분"),
+])
+def test_naver_duration_uses_the_reported_minutes(scene, seconds, expected):
+  assert scene.renderer._tbt_duration(seconds, naver=True) == expected
+
+
 def test_remaining_time_reuses_hud_until_displayed_minute_changes(scene):
   state = snapshot()
   hud = state["hud"]

@@ -73,6 +73,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   assert receiver.status(3) == {
     "connected": False, "active": True, "guidanceValid": True, "turnType": 13, "distance": 3, "routePoints": 2, "guidanceAge": 1.0,
     "naviType": -1, "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
+    "unprotectedLeft": False, "nextUnprotectedLeft": False, "remainingSeconds": -1,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
   assert not stale["guidanceValid"]
@@ -97,16 +98,26 @@ def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
   status = receiver.status(3)
   assert (status["nextTurnType"], status["nextDistance"]) == (1004, 227)
   assert (status["arrivalTime"], status["destinationDistance"]) == (1_800_004_020, 96000)
+  assert status["remainingSeconds"] == 4020
 
   data["rgData"].update(nGoPosTime=0, stGuidePointNext={"nTBTTurnType": 12, "nTBTDist": -1})
   receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 4)
   status = receiver.status(4)
   assert status["guidanceValid"] and status["distance"] == 750
   assert (status["nextTurnType"], status["nextDistance"], status["arrivalTime"], status["destinationDistance"]) == (0, -1, 0, 96000)
+  assert status["remainingSeconds"] == -1
   assert receiver.status(4 + STATUS.guidance_timeout_s)["destinationDistance"] == -1
 
 
 @pytest.mark.parametrize(("source", "current", "following", "expected"), [
+  (1, (120, 1665), (117, 14512), (1055, 117, 12847)),
+  (1, (75, 406), (75, 4062), (1041, 1041, 3656)),
+  (1, (75, 1354), (117, 4434), (1041, 117, 3080)),
+  (1, (73, 900), (120, 1800), (1042, 1055, 900)),
+  (1, (12, 158), (12, 1110), (1002, 1002, 952)),
+  (1, (1008, 158), (12, 1110), (1008, 1002, 952)),
+  (0, (75, 406), (73, 4062), (75, 73, 4062)),
+  (None, (120, 1665), (75, 14512), (120, 75, 14512)),
   (1, (118, 644), (123, 3893), (118, 1074, 3249)),
   (1, (123, 719), (13, 859), (1074, 1003, 140)),
   (1, (12, 1821), (13, 2352), (1002, 1003, 531)),
@@ -129,6 +140,53 @@ def test_source_specific_display_preserves_wire_codes_and_distances(source, curr
   assert (status["turnType"], status["distance"], status["nextTurnType"], status["nextDistance"]) == (*current, *following)
   assert status["naviType"] == (-1 if source is None else source)
   assert cluster_guidance(status["naviType"], *current, *following) == expected
+
+
+@pytest.mark.parametrize(("source", "text", "next_text", "icons"), [
+  (1, "비보호 좌회전", "좌회전", (1008, 1002)),
+  (1, "좌회전", "비보호좌회전", (1002, 1008)),
+  (1, "비보호", "좌회전(비보호)", (1008, 1008)),
+  (1, "비보호 좌회전 금지", None, (1002, 1002)),
+  (1, ["비보호"], "비보호사거리", (1002, 1002)),
+  (0, "비보호 좌회전", "비보호", (12, 12)),
+])
+def test_unprotected_instruction_is_scoped_to_one_step_and_expires(source, text, next_text, icons, caplog):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  data = json.loads(guidance_payload(turn_type=12, distance=158, remaining=2356))
+  rg = data["rgData"]
+  rg["naviType"] = source
+  rg["stGuidePoint"].update(szTBTMainText=text, szCrossName="비보호 좌회전")
+  rg["stGuidePointNext"].update(nTBTDist=1110, szTBTMainText=next_text)
+  with caplog.at_level("INFO", logger="navi_tbt"):
+    receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 1)
+  status = receiver.status(1)
+  assert (status["turnType"], status["nextTurnType"]) == (12, 12)
+  assert "비보호" not in caplog.text
+  assert cluster_guidance(source, 12, 158, 12, 1110, unprotected_left=status["unprotectedLeft"],
+                          next_unprotected_left=status["nextUnprotectedLeft"]) == (*icons, 952 if source == 1 else 1110)
+  stale = receiver.status(1 + STATUS.guidance_timeout_s)
+  assert not stale["unprotectedLeft"] and not stale["nextUnprotectedLeft"]
+  rg["stGuidePoint"].pop("szTBTMainText")
+  rg.pop("stGuidePointNext")
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 10)
+  assert not receiver.status(10)["unprotectedLeft"] and not receiver.status(10)["nextUnprotectedLeft"]
+
+
+def test_left_turn_log_distinguishes_missing_text_without_saving_labels(caplog):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  data = json.loads(guidance_payload(turn_type=12))
+  data["rgData"]["naviType"] = 1
+  data["rgData"]["stGuidePointNext"]["szTBTMainText"] = "비보호 좌회전"
+  with caplog.at_level("INFO", logger="navi_tbt"):
+    for text in ("  ", "임의의 지명", "비보호 좌회전"):
+      data["rgData"]["stGuidePoint"]["szTBTMainText"] = text
+      receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 1)
+  assert [line.split("unprotected_left=", 1)[1] for line in caplog.messages] == [
+    "None next_unprotected_left=True", "False next_unprotected_left=True", "True next_unprotected_left=True",
+  ]
+  assert "지명" not in caplog.text and "비보호" not in caplog.text
 
 
 def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):

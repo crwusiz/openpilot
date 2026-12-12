@@ -776,12 +776,15 @@ class ClusterModels:
     if self.sm.logMonoTime['naviTbt']:
       navi_tbt = self.sm['naviTbt']
       turn, next_turn, next_distance = cluster_guidance(navi_tbt.naviType, navi_tbt.turnType, navi_tbt.distance,
-                                                       navi_tbt.nextTurnType, navi_tbt.nextDistance)
+                                                       navi_tbt.nextTurnType, navi_tbt.nextDistance,
+                                                       unprotected_left=navi_tbt.unprotectedLeft,
+                                                       next_unprotected_left=navi_tbt.nextUnprotectedLeft)
       hud.update(
         navdy_connected=self.sm.alive['naviTbt'] and self.sm.valid['naviTbt'] and navi_tbt.connected,
         navdy_active=navi_tbt.active,
         navdy_guidance_valid=navi_tbt.guidanceValid,
         navdy_guidance_seen=navi_tbt.guidanceAge >= 0,
+        navdy_navi_type=navi_tbt.naviType,
         navdy_turn_type=turn,
         navdy_distance=navi_tbt.distance,
         navdy_next_turn_type=next_turn,
@@ -790,6 +793,8 @@ class ClusterModels:
         navdy_arrival_time=navi_tbt.arrivalTime,
         navdy_route_points=navi_tbt.routePoints,
       )
+      if navi_tbt.naviType == 1 and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
+        hud["navdy_remaining_seconds"] = navi_tbt.remainingSeconds
     return hud
 
   def get_path_data(self):

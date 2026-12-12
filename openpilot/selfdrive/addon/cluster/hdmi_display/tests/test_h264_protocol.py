@@ -80,6 +80,48 @@ def test_negotiated_compression_is_lossless_and_smaller_for_real_lane_geometry()
   assert wire.decode_state_payload(wire.KIND.state, legacy[wire.CONTROL.header.size:]) == restored
 
 
+def test_previous_scene_dictionary_roundtrips_with_plain_reset_and_no_shared_connection_state():
+  tx, rx = wire.SceneDictionary(), wire.SceneDictionary()
+  header_size = wire.CONTROL.header.size
+  for index in range(42):
+    state = realistic_scene()
+    state["hud"]["v_ego"] = 10 + index / 10
+    if index == 20:
+      state = {"model_valid": False, "hud": {}, "path": {}}
+    packet = wire.pack_scene(state, index, compression=wire.SCENE.dictionary_encoding, dictionary=tx)
+    kind, _, _ = wire.unpack_control_header(packet[:header_size])
+    raw = bytearray(packet[header_size:])
+    if index == 20:
+      assert kind == wire.KIND.state
+    elif index % 20 == 0:
+      assert wire.decode_state_payload(kind, raw) == state
+    elif index == 1:
+      assert len(packet) < len(wire.pack_scene(state, index, compression="zlib")) / 2
+      for other in (None, wire.SceneDictionary()):
+        with pytest.raises(ValueError):
+          wire.decode_state_payload(kind, raw, dictionary=other)
+      with pytest.raises(ValueError):
+        wire.decode_state_payload(kind, raw[:-1], dictionary=rx)
+    restored = wire.decode_state_payload(kind, raw, dictionary=rx)
+    assert restored == state
+    assert tx.previous == rx.previous and isinstance(rx.previous, bytes)
+
+
+def test_previous_scene_dictionary_is_bounded_and_requires_negotiated_encoding():
+  tx = wire.SceneDictionary()
+  state = {**scene(), "extra": "x" * 42000}
+  with pytest.raises(ValueError):
+    wire.pack_scene(state, compression="zlib", dictionary=tx)
+  with pytest.raises(ValueError):
+    wire.pack_scene(state, compression=wire.SCENE.dictionary_encoding)
+  wire.pack_scene(state, compression=wire.SCENE.dictionary_encoding, dictionary=tx)
+  previous = tx.previous
+  assert len(previous) == 32768
+  with pytest.raises(ValueError):
+    wire.pack_scene({**state, "extra": "x" * 65536}, compression=wire.SCENE.dictionary_encoding, dictionary=tx)
+  assert tx.previous == previous
+
+
 def test_compression_checks_numeric_tree_once_and_encodes_json_once(monkeypatch):
   state = realistic_scene()
   check_value, dumps = wire._check_value, wire.json.dumps
@@ -152,6 +194,11 @@ def test_compressed_state_accepts_exact_uncompressed_boundary():
 def test_bad_or_unbounded_compressed_state_is_rejected(payload):
   with pytest.raises(ValueError):
     wire.decode_state_payload(wire.KIND.state_zlib, payload)
+  dictionary = wire.SceneDictionary()
+  dictionary.remember(b"prior")
+  with pytest.raises(ValueError):
+    wire.decode_state_payload(wire.KIND.state_zlib, payload, dictionary=dictionary)
+  assert dictionary.previous == b"prior"
 
 
 @pytest.mark.parametrize("kind", [wire.KIND.hello, wire.KIND.offer, wire.KIND.answer, wire.KIND.feedback, wire.KIND.error, 8])

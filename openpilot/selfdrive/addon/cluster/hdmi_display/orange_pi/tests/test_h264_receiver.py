@@ -20,7 +20,7 @@ import pytest
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import cluster_receiver, h264_receiver
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import recv_exact
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  CONTROL, KIND, decode_payload, pack_control, pack_scene, unpack_control_header,
+  CONTROL, KIND, SceneDictionary, decode_payload, pack_control, pack_scene, unpack_control_header,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import ResourceSampleWorker
 
@@ -523,26 +523,36 @@ def test_camera_display_count_excludes_metadata_only_stale_and_unpresented_frame
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, acknowledged):
+@pytest.mark.parametrize("compression", ["zlib", "zlib-prev"])
+def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, acknowledged, compression):
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2)
-  receiver = h264_receiver.H264Receiver(pi_sock, {**HELLO_DATA, "state_compression": "zlib"})
+  hello = {**HELLO_DATA, "state_compression": "zlib"}
+  dictionary = None
+  if compression == "zlib-prev":
+    hello["state_dictionary"] = compression
+    dictionary = SceneDictionary()
+  receiver = h264_receiver.H264Receiver(pi_sock, hello)
   snapshot = {"model_valid": True, "source_size": [1344, 760], "hud": {"v_ego": 25},
               "path": {"path_x": [1.0, 2.0], "path_y": [0.0, 0.0], "path_z": [0.0, 0.0]}}
   try:
     receiver.start()
     kind, _, offer = read_control(c4_sock)
-    assert kind == KIND.offer and offer["state_compression"] == "zlib"
+    assert kind == KIND.offer and offer["state_compression"] == compression
     answer = {"type": "answer", "sdp": "v=0\r\n"}
     if acknowledged:
-      answer["state_compression"] = "zlib"
+      answer["state_compression"] = compression
     c4_sock.sendall(pack_control(KIND.answer, answer))
-    packet = pack_scene(snapshot, compression="zlib")
+    packet = pack_scene(snapshot, compression=compression, dictionary=dictionary)
     assert unpack_control_header(packet[:CONTROL.header.size])[0] == KIND.state_zlib
     c4_sock.sendall(packet)
     if acknowledged:
       wait_until(lambda: receiver.state_revision == 1)
-      assert receiver.state_compression == "zlib"
+      assert receiver.state_compression == compression
+      assert receiver.take_updates(timeout=0)[1][0] == snapshot
+      snapshot["hud"]["v_ego"] = 31
+      c4_sock.sendall(pack_scene(snapshot, 1, compression=compression, dictionary=dictionary))
+      wait_until(lambda: receiver.state_revision == 2)
       assert receiver.take_updates(timeout=0)[1][0] == snapshot
     else:
       wait_until(lambda: receiver.done)
@@ -1366,6 +1376,21 @@ def run_feedback_ticks(monkeypatch, receiver, tick_count, update, resource_worke
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._feedback())
   return feedbacks
+
+
+def test_feedback_includes_per_tick_jitter_metrics_and_pi_logs_window_peaks(monkeypatch, caplog):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  stats = {"rtp_gap_max_ms": 55, "jitter_output_gap_max_ms": 60, "jitter_marker_frames": 100, "jitter_nack_retries": 3}
+  peak = {**stats, "rtp_gap_max_ms": 450, "jitter_output_gap_max_ms": 590, "jitter_marker_frames": 90}
+  receiver._jitter_recovery = SimpleNamespace(resyncs=2, take_metrics=Mock(side_effect=[peak, *([stats] * 19)]))
+  with caplog.at_level(logging.INFO):
+    feedbacks = run_feedback_ticks(monkeypatch, receiver, 20, lambda *_args: None)
+  for expected, report in zip((peak, stats), feedbacks[:2], strict=True):
+    assert all(report[key] == value for key, value in expected.items())
+    assert report["jitter_idr_resyncs"] == 2
+  messages = [r.getMessage() for r in caplog.records if "[CLUSTER_H264_RX_PERF]" in r.getMessage()]
+  assert "rtp_gap_max_ms=450.00 | jitter_output_gap_max_ms=590.00 | jitter_marker_frames=100.00" in messages[0]
+  assert "rtp_gap_max_ms=55.00 | jitter_output_gap_max_ms=60.00" in messages[1]
 
 
 def test_keyframe_feedback_only_requests_new_decode_errors_or_existing_video_staleness(monkeypatch):

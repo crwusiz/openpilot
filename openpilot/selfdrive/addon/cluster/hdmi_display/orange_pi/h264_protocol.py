@@ -29,6 +29,8 @@ SCENE = SimpleNamespace(
   ),
   park_weather_fields=("code", "temperature_c", "max_c", "min_c", "dust_grade"),
   state_freshness_s=0.5,
+  dictionary_encoding="zlib-prev",
+  dictionary_reset_interval=20,
 )
 VIDEO = SimpleNamespace(
   max_output_width=4096,
@@ -128,30 +130,56 @@ def _pack_validated_control(kind, payload, sequence):
   return _pack_encoded_control(kind, _encode_validated_payload(payload), sequence)
 
 
-def pack_scene(state, sequence=0, *, compression=None):
+class SceneDictionary:
+  """One ordered TCP direction per connection. Never reuse across sessions."""
+
+  def __init__(self):
+    self.previous = b""
+
+  def remember(self, data):
+    self.previous = bytes(data[-32768:])  # One DEFLATE window, including plain fallback snapshots.
+
+  def compress(self, data, sequence):
+    # Each packet remains an independently checksummed zlib stream. Refresh
+    # periodically with no dictionary, including at connection/sequence reset.
+    previous = self.previous if sequence % SCENE.dictionary_reset_interval else b""
+    encoder = zlib.compressobj(level=4, zdict=previous)
+    compressed = encoder.compress(data) + encoder.flush()
+    self.remember(data)
+    return compressed
+
+
+def pack_scene(state, sequence=0, *, compression=None, dictionary=None):
   # validate_scene includes the same recursive numeric/nesting checks as
   # pack_control, plus geometry limits. Avoid walking every coordinate twice
   # on the C4's 20 Hz path while retaining the full checks before encoding.
-  if compression not in (None, "zlib"):
+  if compression not in (None, "zlib", SCENE.dictionary_encoding) or (compression == SCENE.dictionary_encoding) != (dictionary is not None):
     raise ValueError("Unsupported cluster state compression")
   data = _encode_validated_payload(validate_scene(state))
-  if compression == "zlib":
-    compressed = zlib.compress(data, level=1)
+  if compression is not None:
+    compressed = dictionary.compress(data, sequence) if dictionary is not None else zlib.compress(data, level=1)
     if len(compressed) < len(data):
       return _pack_encoded_control(KIND.state_zlib, compressed, sequence)
   return _pack_encoded_control(KIND.state, data, sequence)
 
 
-def decode_state_payload(kind, data):
+def decode_state_payload(kind, data, *, dictionary=None):
   """Decode one bounded state; compressed input never lifts the JSON limit."""
-  if kind == KIND.state:
-    return decode_payload(data)
-  if kind != KIND.state_zlib:
+  if kind == KIND.state_zlib:
+    data = _decompress_state(data, dictionary)
+  elif kind != KIND.state:
     raise ValueError("Expected cluster scene state")
+  state = decode_payload(data)
+  if dictionary is not None:
+    dictionary.remember(data)
+  return state
+
+
+def _decompress_state(data, dictionary):
   if not 0 < len(data) <= CONTROL.max_size:
     raise ValueError("Invalid compressed cluster state size")
   try:
-    decoder = zlib.decompressobj()
+    decoder = zlib.decompressobj(zdict=dictionary.previous) if dictionary is not None else zlib.decompressobj()
     payload = decoder.decompress(data, CONTROL.max_size + 1)
   except zlib.error as error:
     raise ValueError("Invalid compressed cluster state") from error
@@ -159,7 +187,7 @@ def decode_state_payload(kind, data):
   # uncompressed budget. Reject unfinished, concatenated or trailing streams.
   if (len(payload) > CONTROL.max_size or not decoder.eof or decoder.unconsumed_tail or decoder.unused_data):
     raise ValueError("Invalid or oversized compressed cluster state")
-  return decode_payload(payload)
+  return payload
 
 
 def unpack_control_header(data):

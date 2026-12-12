@@ -321,42 +321,48 @@ class LayeredRenderer(ClusterRenderer):
       self._async_path_failed = True
       return None, "failed"
 
-  def _tbt_distance(self, distance, *, destination=False):
+  def _tbt_distance(self, distance, *, destination=False, naver=False):
     if type(distance) is not int or not 0 <= distance < 2**31:
       return
     if self.config.is_metric:
       if distance < 1000:
         return f"{distance / 1000:g} km" if destination else f"{distance} m"
+      if naver:
+        if distance >= 10_000:
+          return f"{(distance + 500) // 1000} km"
+        return f"{(distance + 50) // 100 / 10:.1f} km"
       return f"{distance / 1000:.1f} km"
     miles = distance / 1609.344
     return f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
 
-  def _tbt_maneuver(self, turn, distance):
-    label = self._tbt_distance(distance)
+  def _tbt_maneuver(self, turn, distance, *, naver=False):
+    label = self._tbt_distance(distance, naver=naver)
     if type(turn) is int and turn > 0 and label is not None:
       return TBT_IMAGE_BY_CODE.get(turn), label
 
   @staticmethod
-  def _tbt_duration(seconds):
+  def _tbt_duration(seconds, *, naver=False):
     if type(seconds) is not int or seconds < 0:
       return None
-    hours, minutes = divmod((seconds + 59) // 60, 60)
+    rounding = 30 if naver and seconds >= 60 else 59
+    hours, minutes = divmod((seconds + rounding) // 60, 60)
     return f"{hours}시간 {minutes}분" if hours else f"{minutes}분"
 
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
-    current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"))
+    naver = data.get("navdy_navi_type") == 1
+    current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"), naver=naver)
     if current is None:
       return
-    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"))
+    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"), naver=naver)
     arrival, offset = data.get("navdy_arrival_time"), data.get("navdy_utc_offset_s")
     clock = None
     if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
       local = time.gmtime(arrival + offset) if type(offset) is int and abs(offset) < 86400 else time.localtime(arrival)
       clock = time.strftime("%H:%M", local)
-    duration = self._tbt_duration(data.get("navdy_remaining_seconds"))
-    distance = self._tbt_distance(data.get("navdy_destination_distance"), destination=True)
+    duration = self._tbt_duration(data.get("navdy_remaining_seconds"), naver=naver)
+    distance = self._tbt_distance(data.get("navdy_destination_distance"), destination=True, naver=naver)
     return current, following, clock, duration, distance
 
   def _tbt_text(self, draw, x, y, text, size, width, color):
@@ -419,7 +425,7 @@ class LayeredRenderer(ClusterRenderer):
     # Bluetooth publishes raw metres and route bookkeeping. The Pi HUD only
     # compares the icons, formatted distances and times shown on screen.
     values = dict(hud)
-    for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance",
+    for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance", "navdy_navi_type",
                  "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",
                  "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_remaining_seconds", "navdy_destination_distance"):
       values.pop(name, None)

@@ -19,7 +19,7 @@ try:
   from .h264_jitter import install_h264_jitter_recovery
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
-    CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
 except ImportError:
@@ -27,7 +27,7 @@ except ImportError:
   from h264_jitter import install_h264_jitter_recovery
   from hdmi_profiles import PROFILE
   from h264_protocol import (
-    CONTROL, KIND, VIDEO, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
 
@@ -293,6 +293,7 @@ class H264Receiver:
     self.gpu_camera = False
     self.gpu_yuv = False
     self.state_compression = None
+    self._state_dictionary = None
     self.error = None
     self.done = self.closing = False
     self.loop = self.stop_event = None
@@ -550,10 +551,10 @@ class H264Receiver:
     async def read_packet():
       kind, _sequence, size = unpack_control_header(await read_exact(CONTROL.header.size))
       data = await read_exact(size)
-      if kind == KIND.state_zlib:
-        if self.state_compression != "zlib":
+      if kind in (KIND.state, KIND.state_zlib):
+        if kind == KIND.state_zlib and self.state_compression not in ("zlib", SCENE.dictionary_encoding):
           raise ValueError("Compressed state was not negotiated")
-        return KIND.state, decode_state_payload(kind, data)
+        return KIND.state, decode_state_payload(kind, data, dictionary=self._state_dictionary)
       return kind, decode_payload(data)
 
     # After negotiation the watchdog owns the deadline for completed state
@@ -781,6 +782,7 @@ class H264Receiver:
     logged_decoder_errors = 0
     logged_decoded = logged_skipped = 0
     logged_stats = self._empty_stats()
+    logged_jitter = {}
     logged_udp_drops = 0
     logged_udp_complete = True
     logged_udp_peak = None
@@ -842,6 +844,11 @@ class H264Receiver:
           **_arrival_metrics(stats),
           **udp,
         }
+      if self._jitter_recovery is not None:
+        jitter = self._jitter_recovery.take_metrics()
+        payload.update(jitter)
+        for key, value in jitter.items():
+          logged_jitter[key] = max(logged_jitter.get(key, 0), value)
       recovery = self._take_recovery_request(now)
       if recovery is not None:
         payload.update(recovery)
@@ -861,6 +868,7 @@ class H264Receiver:
         stages += f" | camera_display_gap_max={logged_stats['camera_gap'] * 1000:.1f}ms"
         if self._jitter_recovery is not None:
           stages += f" | jitter_idr_resyncs={self._jitter_recovery.resyncs}"
+          stages += "".join(f" | {key}={value:.2f}" for key, value in logged_jitter.items())
         stages += f" | camera_yuv_frames={int(logged_stats['camera_yuv_frames'])} | camera_rgb_frames={int(logged_stats['camera_rgb_frames'])}"
         stages += f" | camera_view_hidden={int(logged_stats['camera_view_hidden'])}"
         stages += f" | pending_replaced_frames={int(logged_stats['pending_replaced'])}"
@@ -902,6 +910,7 @@ class H264Receiver:
         logged_decoder_errors = decoder_errors
         logged_decoded, logged_skipped = decoded, skipped
         logged_stats = self._empty_stats()
+        logged_jitter.clear()
         logged_udp_drops = 0
         logged_udp_complete = True
         logged_udp_peak = None
@@ -998,7 +1007,9 @@ class H264Receiver:
         if callable(configure_buffers):
           configure_buffers()
         offer = {"type": "offer", "sdp": peer.localDescription.sdp}
-        if self.hello.get("state_compression") == "zlib":
+        if self.hello.get("state_dictionary") == SCENE.dictionary_encoding:
+          offer["state_compression"] = SCENE.dictionary_encoding
+        elif self.hello.get("state_compression") == "zlib":
           offer["state_compression"] = "zlib"
         await self._send_control(KIND.offer, offer)
         while True:
@@ -1007,9 +1018,10 @@ class H264Receiver:
             if payload.get("type") != "answer" or not isinstance(payload.get("sdp"), str):
               raise ValueError("Invalid C4 WebRTC answer")
             selected = payload.get("state_compression")
-            if selected not in (None, "zlib") or (selected is not None and offer.get("state_compression") != selected):
+            if selected is not None and offer.get("state_compression") != selected:
               raise ValueError("C4 selected unoffered state compression")
             self.state_compression = selected
+            self._state_dictionary = SceneDictionary() if selected == SCENE.dictionary_encoding else None
             await peer.setRemoteDescription(RTCSessionDescription(sdp=payload["sdp"], type="answer"))
             return
           if kind == KIND.state:

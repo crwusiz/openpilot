@@ -34,6 +34,41 @@ def test_gap_is_unknown_until_presentation_resumes():
   result = compare([report("12:00:00", 0, 0)])
   assert "no completed interval" in result
   assert "Presented camera frames by path: unavailable" in result
+  assert "Longest completed RTP gap" not in result
+
+
+def test_stage_peaks_are_independent_and_stall_fraction_counts_only_visible_reports():
+  rows = [
+    report("17:00:00", 18, 499, extra=" | rtp_gap_max_ms=125 | jitter_output_gap_max_ms=350 | decoded_gap_max_ms=405"),
+    report("17:00:01", 9, 500, extra=" | rtp_gap_max_ms=210 | jitter_output_gap_max_ms=330 | decoded_gap_max_ms=450"),
+    report("17:00:02", 0, 5000, parked=1, extra=" | rtp_gap_max_ms=4999"),
+    report("17:00:03", 0, 0, extra=" | rtp_gap_max_ms=nan | jitter_output_gap_max_ms=-1"),
+  ]
+  result = compare(rows)
+  assert ">= 500 ms: 1/3 (33.33%)" in result
+  assert "Longest completed RTP gap: 210.00 ms at 17:00:01" in result
+  assert "Longest completed reassembly gap: 350.00 ms at 17:00:00" in result
+  assert "Longest completed decode gap: 450.00 ms at 17:00:01" in result
+  assert "500.00 ms (-2244.31 ms) at 17:00:01" in result
+  assert "RTP 0/1, reassembly 0/1, decode 1/1" in result
+
+
+@pytest.mark.parametrize("boundary", [
+  report("17:00:01", 10, 50, hidden=1), report("17:00:01", "nan", 50),
+  "[17:00:01] [CLUSTER_H264_CONNECTED] new session",
+])
+def test_stage_gaps_do_not_cross_hidden_invalid_or_reconnected_reports(boundary):
+  result = compare([
+    report("17:00:00", 10, 50, extra=" | decoded_gap_max_ms=485"),
+    boundary,
+    report("17:00:02", 5, 1000, extra=" | decoded_gap_max_ms=12"),
+    report("17:00:03", 17, 100, extra=" | decoded_gap_max_ms=540"),
+    "[17:00:03] [CLUSTER_H264_PI_PERF] recovery_reason=video_stale",
+    report("17:00:04", 1, 510, extra=" | decoded_gap_max_ms=15 | rtp_gap_max_ms=550"),
+    report("17:00:05", 14, 800),
+  ])
+  assert ">= 1000 ms: 1/5 (20.00%)" in result
+  assert "decode 1/2, RTP 1/1" in result
 
 
 def test_sender_stats_or_an_empty_selected_window_cannot_stand_in_for_camera_presentation():

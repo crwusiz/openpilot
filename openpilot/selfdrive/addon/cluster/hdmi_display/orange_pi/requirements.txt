@@ -2,7 +2,7 @@
 # Orange Pi uses Ubuntu packages with /usr/bin/python3.14 via scripts/install.sh.
 pygame==2.6.1
 aiortc==1.17.2
-av==19.0.2
+av==19.1.0
 numpy==2.5.5
 Pillow==13.0.0
 opencv-python-headless==5.1.0.95

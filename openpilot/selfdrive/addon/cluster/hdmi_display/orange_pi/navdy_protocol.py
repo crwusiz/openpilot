@@ -91,6 +91,9 @@ class Guidance:
   destination_distance: int
   remaining_seconds: int | None
   navi_type: int | None
+  # None distinguishes missing instructions from an unrecognized or ordinary turn.
+  unprotected_left: bool | None = None
+  next_unprotected_left: bool | None = None
 
 
 def _navdy_int(value) -> int | None:
@@ -118,6 +121,19 @@ def _maneuver(point) -> tuple[int, int] | None:
   return turn_type, distance
 
 
+def _unprotected_left(source: int | None, point, turn_type: int) -> bool | None:
+  # Guide 8 and ordinary left turns can both arrive as 12. Only accept
+  # explicit instructions for this step, never a road or intersection name.
+  if source != 1 or turn_type != 12 or not isinstance(point, dict):
+    return None
+  text = point.get("szTBTMainText")
+  if not isinstance(text, str) or not text.strip():
+    return None
+  return len(text) <= 64 and "".join(text.split()) in (
+    "비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전",
+  )
+
+
 def decode_guidance(payload: bytes) -> Guidance | None:
   try:
     data = json.loads(payload.decode("utf-8"))
@@ -129,13 +145,15 @@ def decode_guidance(payload: bytes) -> Guidance | None:
 
   status = _navdy_int(guidance.get("eRgStatus"))
   remaining = _navdy_int(guidance.get("nGoPosDist"))
-  current = _maneuver(guidance.get("stGuidePoint"))
+  point, following = guidance.get("stGuidePoint"), guidance.get("stGuidePointNext")
+  current = _maneuver(point)
   if status is None or status <= 0 or remaining is None or remaining <= 0 or current is None:
     return None
-  next_turn, next_distance = _maneuver(guidance.get("stGuidePointNext")) or (0, -1)
+  next_turn, next_distance = _maneuver(following) or (0, -1)
   seconds = _navdy_int(guidance.get("nGoPosTime"))
+  source = _navdy_int(guidance.get("naviType"))
   return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None,
-                  _navdy_int(guidance.get("naviType")))
+                  source, _unprotected_left(source, point, current[0]), _unprotected_left(source, following, next_turn))
 
 
 def decode_active(payload: bytes) -> bool:

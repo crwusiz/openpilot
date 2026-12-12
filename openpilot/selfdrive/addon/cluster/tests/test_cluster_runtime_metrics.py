@@ -647,6 +647,26 @@ def test_each_render_getter_flushes_infrequent_calibration_params_and_navigation
   assert not state.models._pending_render_services
 
 
+def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(cluster_models):
+  state = cluster_models
+  guidance = SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0.5, naviType=1, routePoints=25,
+                             turnType=12, distance=158, nextTurnType=12, nextDistance=1110, destinationDistance=2356,
+                             arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=True, nextUnprotectedLeft=False)
+  state.messages["naviTbt"] = guidance
+  state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
+  state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
+  hud = state.models.get_hud_data()
+  assert hud["navdy_connected"] and hud["navdy_navi_type"] == 1
+  assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (1008, 1002, 952)
+  assert (hud["navdy_remaining_seconds"], hud["navdy_arrival_time"]) == (570, guidance.arrivalTime)
+  guidance.remainingSeconds = -1
+  assert "navdy_remaining_seconds" not in state.models.get_hud_data()
+  guidance.naviType, guidance.remainingSeconds = 0, 570
+  hud = state.models.get_hud_data()
+  assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (12, 12, 1110)
+  assert "navdy_remaining_seconds" not in hud
+
+
 @pytest.mark.parametrize('cluster_models', [True], indirect=True)
 def test_deferred_navigation_retains_transient_zone_markers_between_renders(cluster_models):
   state = cluster_models
