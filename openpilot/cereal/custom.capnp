@@ -58,6 +58,9 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   unprotectedLeft @12 :Bool;
   nextUnprotectedLeft @13 :Bool;
   remainingSeconds @14 :Int32 = -1;  # Original route estimate, before local ETA conversion.
+  # Naver guide inferred from an explicit instruction. Zero means no extra detail.
+  naverGuideHint @15 :UInt16;
+  nextNaverGuideHint @16 :UInt16;
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

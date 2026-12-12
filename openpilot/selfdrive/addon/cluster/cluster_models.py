@@ -778,7 +778,8 @@ class ClusterModels:
       turn, next_turn, next_distance = cluster_guidance(navi_tbt.naviType, navi_tbt.turnType, navi_tbt.distance,
                                                        navi_tbt.nextTurnType, navi_tbt.nextDistance,
                                                        unprotected_left=navi_tbt.unprotectedLeft,
-                                                       next_unprotected_left=navi_tbt.nextUnprotectedLeft)
+                                                       next_unprotected_left=navi_tbt.nextUnprotectedLeft,
+                                                       guide_hint=navi_tbt.naverGuideHint, next_guide_hint=navi_tbt.nextNaverGuideHint)
       hud.update(
         navdy_connected=self.sm.alive['naviTbt'] and self.sm.valid['naviTbt'] and navi_tbt.connected,
         navdy_active=navi_tbt.active,

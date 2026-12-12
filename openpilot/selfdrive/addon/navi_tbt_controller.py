@@ -79,12 +79,13 @@ class NaviTbtController:
         previous = self.guidance
         if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
             or guidance.next_turn_type != previous.next_turn_type or guidance.unprotected_left != previous.unprotected_left
+            or guidance.guide_hint != previous.guide_hint or guidance.next_guide_hint != previous.next_guide_hint
             or guidance.next_unprotected_left != previous.next_unprotected_left or now - self.guidance_log_at >= DEBUG.interval_s):
           log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s navi_type=%s "
-                   + "unprotected_left=%s next_unprotected_left=%s",
+                   + "guide_hint=%d next_guide_hint=%d unprotected_left=%s next_unprotected_left=%s",
                    guidance.turn_type, guidance.distance, guidance.next_turn_type, guidance.next_distance,
                    guidance.destination_distance, guidance.remaining_seconds, guidance.navi_type,
-                   guidance.unprotected_left, guidance.next_unprotected_left)
+                   guidance.guide_hint, guidance.next_guide_hint, guidance.unprotected_left, guidance.next_unprotected_left)
           self.guidance_log_at = now
         self.guidance = guidance
         self.guidance_at = now
@@ -113,6 +114,8 @@ class NaviTbtController:
       "nextTurnType": guidance.next_turn_type if guidance is not None else STATUS.unknown_turn_type,
       "unprotectedLeft": guidance is not None and guidance.unprotected_left is True,
       "nextUnprotectedLeft": guidance is not None and guidance.next_unprotected_left is True,
+      "naverGuideHint": guidance.guide_hint if guidance is not None else 0,
+      "nextNaverGuideHint": guidance.next_guide_hint if guidance is not None else 0,
       "nextDistance": guidance.next_distance if guidance is not None else STATUS.unknown_distance_m,
       "destinationDistance": guidance.destination_distance if guidance is not None else STATUS.unknown_distance_m,
       "arrivalTime": self.arrival_time if guidance is not None else 0,

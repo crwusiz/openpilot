@@ -74,6 +74,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
     "connected": False, "active": True, "guidanceValid": True, "turnType": 13, "distance": 3, "routePoints": 2, "guidanceAge": 1.0,
     "naviType": -1, "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
     "unprotectedLeft": False, "nextUnprotectedLeft": False, "remainingSeconds": -1,
+    "naverGuideHint": 0, "nextNaverGuideHint": 0,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
   assert not stale["guidanceValid"]
@@ -187,6 +188,66 @@ def test_left_turn_log_distinguishes_missing_text_without_saving_labels(caplog):
     "None next_unprotected_left=True", "False next_unprotected_left=True", "True next_unprotected_left=True",
   ]
   assert "지명" not in caplog.text and "비보호" not in caplog.text
+
+
+@pytest.mark.parametrize(("turn", "text", "hint", "icon"), [
+  (117, "오른쪽에 고가차로 진입", 71, 1071),
+  (117, "지하차도 진입", 73, 1073),
+  (118, "왼쪽 방향", 4, 1004),
+  (118, "좌측 고가도로 진입", 62, 1062),
+  (118, "왼쪽 고가차도 옆길", 63, 1063),
+  (118, "왼쪽에 지하차도 진입", 64, 1064),
+  (118, "지하차도 옆길", 65, 1065),
+  (11, "분기 도로 진입", 54, 1054),
+  (11, "자동차전용도로 진입", 75, 1052),
+  (136, "회전교차로에서 유턴", 92, 1092),
+  (141, "회전교차로에서 왼쪽 11시 방향", 97, 1097),
+  (142, "로터리에서 직진 방향", 21, 1021),
+  (151, "졸음쉼터", 86, 1086),
+  (249, "하이패스 전용 요금소", 122, 1122),
+  (249, "원톨링", 123, 1123),
+  (117, "왼쪽 지하차도 진입", 0, 117),
+  (118, "지하차도 진입 금지", 0, 118),
+  (118, "지하차도사거리", 0, 118),
+  (151, "졸음쉼터로", 0, 151),
+  (249, ["원톨링"], 0, 1121),
+])
+def test_naver_hint_is_specific_to_the_indicated_step(turn, text, hint, icon):
+  data = json.loads(guidance_payload(turn_type=turn))
+  rg = data["rgData"]
+  rg["naviType"] = 1
+  rg["stGuidePointNext"].update(nTBTTurnType=turn, szTBTMainText=text)
+  entry = decode_guidance(json.dumps(data).encode())
+  assert (entry.guide_hint, entry.next_guide_hint) == (0, hint)
+  assert cluster_guidance(1, turn, 3, turn, 150, next_guide_hint=entry.next_guide_hint)[1] == icon
+  rg["naviType"] = 0
+  assert decode_guidance(json.dumps(data).encode()).next_guide_hint == 0
+
+
+def test_guide_hints_expire_and_preserve_raw_turns_without_logging_names(caplog):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  data = json.loads(guidance_payload(turn_type=118))
+  rg = data["rgData"]
+  rg["naviType"] = 1
+  rg["stGuidePoint"].update(szTBTMainText="지하차도 진입")
+  rg["stGuidePointNext"].update(nTBTTurnType=118, szTBTMainText="지하차도 옆길")
+  with caplog.at_level("INFO", logger="navi_tbt"):
+    receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 1)
+    status = receiver.status(1)
+    assert (status["turnType"], status["nextTurnType"]) == (118, 118)
+    assert (status["naverGuideHint"], status["nextNaverGuideHint"]) == (64, 65)
+    rg["stGuidePoint"].update(szRoadName="지하차도 진입", szCrossName="지하차도 진입")
+    rg.pop("stGuidePointNext")
+    receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 2)
+  assert "guide_hint=64 next_guide_hint=65" in caplog.text
+  assert "guide_hint=0 next_guide_hint=0" in caplog.text
+  assert "지하차도" not in caplog.text
+  assert receiver.status(2)["naverGuideHint"] == receiver.status(2)["nextNaverGuideHint"] == 0
+  rg["stGuidePoint"]["szTBTMainText"] = "고가도로 진입"
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3)
+  assert receiver.status(3)["naverGuideHint"] == 62
+  assert receiver.status(3 + STATUS.guidance_timeout_s)["naverGuideHint"] == 0
 
 
 def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):

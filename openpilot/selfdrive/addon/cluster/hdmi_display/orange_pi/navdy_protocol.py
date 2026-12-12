@@ -94,6 +94,8 @@ class Guidance:
   # None distinguishes missing instructions from an unrecognized or ordinary turn.
   unprotected_left: bool | None = None
   next_unprotected_left: bool | None = None
+  guide_hint: int = 0
+  next_guide_hint: int = 0
 
 
 def _navdy_int(value) -> int | None:
@@ -121,17 +123,42 @@ def _maneuver(point) -> tuple[int, int] | None:
   return turn_type, distance
 
 
-def _unprotected_left(source: int | None, point, turn_type: int) -> bool | None:
-  # Guide 8 and ordinary left turns can both arrive as 12. Only accept
-  # explicit instructions for this step, never a road or intersection name.
-  if source != 1 or turn_type != 12 or not isinstance(point, dict):
-    return None
+# Only full instructions can resolve the different symbols sharing a turn.
+_NAVER_INSTRUCTIONS = {
+  11: {"분기도로진입": 54, "전방에분기도로진입": 54, "자동차전용도로진입": 75, "전방에자동차전용도로진입": 75},
+  117: {"고가도로진입": 71, "고가차도진입": 71, "고가차로진입": 71, "지하차도진입": 73},
+  118: {"왼쪽방향": 4, "좌측방향": 4, "고가도로진입": 62, "고가차도진입": 62, "고가차로진입": 62,
+        "고가도로옆길": 63, "고가차도옆길": 63, "지하차도진입": 64, "지하차도옆길": 65},
+  136: {"유턴": 22, "U턴": 22, "로터리에서유턴": 22, "로터리에서U턴": 22, "회전교차로에서유턴": 92, "회전교차로에서U턴": 92},
+  # Of the numbered exits, only the 11 o'clock rotary and roundabout PNGs differ.
+  141: {"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97},
+  142: {"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91},
+  151: {"졸음쉼터": 86, "졸음쉼터진입": 86},
+  249: {"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
+        "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123},
+}
+
+
+def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool | None, int]:
+  if source != 1 or (turn_type != 12 and turn_type not in _NAVER_INSTRUCTIONS) or not isinstance(point, dict):
+    return None, 0
   text = point.get("szTBTMainText")
   if not isinstance(text, str) or not text.strip():
-    return None
-  return len(text) <= 64 and "".join(text.split()) in (
-    "비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전",
-  )
+    return None, 0
+  # When the instruction is blank, build 504 copies the same name into all three fields.
+  if text == point.get("szCrossName") == point.get("szRoadName"):
+    return None, 0
+  instruction = "".join(text.split()) if len(text) <= 64 else ""
+  if turn_type == 12:
+    return instruction in ("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전"), 0
+  choices = _NAVER_INSTRUCTIONS[turn_type]
+  if turn_type in (117, 118) and instruction not in choices:
+    prefixes = ("오른쪽에", "오른쪽", "우측") if turn_type == 117 else ("왼쪽에", "왼쪽", "좌측")
+    for prefix in prefixes:
+      if instruction.startswith(prefix):
+        instruction = instruction[len(prefix):]
+        break
+  return None, choices.get(instruction, 0)
 
 
 def decode_guidance(payload: bytes) -> Guidance | None:
@@ -152,8 +179,10 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   next_turn, next_distance = _maneuver(following) or (0, -1)
   seconds = _navdy_int(guidance.get("nGoPosTime"))
   source = _navdy_int(guidance.get("naviType"))
+  unprotected, hint = _naver_instruction(source, point, current[0])
+  next_unprotected, next_hint = _naver_instruction(source, following, next_turn)
   return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None,
-                  source, _unprotected_left(source, point, current[0]), _unprotected_left(source, following, next_turn))
+                  source, unprotected, next_unprotected, hint, next_hint)
 
 
 def decode_active(payload: bytes) -> bool:

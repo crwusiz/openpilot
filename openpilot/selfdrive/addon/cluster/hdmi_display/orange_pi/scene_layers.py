@@ -28,11 +28,11 @@ except ImportError:
 try:
   from .camera_frame import YuvCameraFrame
   from .path_worker import LatestPathWorker, PathRequest
-  from .tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
+  from .tbt_icons import NAVER_TURN_LABELS, TBT_CODES_BY_IMAGE, tbt_symbol
 except ImportError:
   from camera_frame import YuvCameraFrame
   from path_worker import LatestPathWorker, PathRequest
-  from tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
+  from tbt_icons import NAVER_TURN_LABELS, TBT_CODES_BY_IMAGE, tbt_symbol
 
 
 LAYER = SimpleNamespace(
@@ -338,7 +338,7 @@ class LayeredRenderer(ClusterRenderer):
   def _tbt_maneuver(self, turn, distance, *, naver=False):
     label = self._tbt_distance(distance, naver=naver)
     if type(turn) is int and turn > 0 and label is not None:
-      return TBT_IMAGE_BY_CODE.get(turn), label
+      return tbt_symbol(turn, naver=naver), label
 
   @staticmethod
   def _tbt_duration(seconds, *, naver=False):
@@ -406,6 +406,8 @@ class LayeredRenderer(ClusterRenderer):
         draw.polygon(((cx - r, cy), (cx + r, cy), (cx, cy + 1.5 * r)), fill=muted)
         draw.ellipse((cx - r, cy - 1.5 * r, cx + r, cy + 0.5 * r), fill=muted)
         draw.ellipse((cx - 0.4 * r, cy - 0.9 * r, cx + 0.4 * r, cy - 0.1 * r), fill=background)
+      elif icon in NAVER_TURN_LABELS.values():
+        self._tbt_text(draw, cx, cy, icon, text_size, w * 0.36, Colors.WHITE)
       else:
         self._icon(image, icon, cx, cy, size)
       self._tbt_text(draw, x + w * 0.69, cy, label, text_size, w * 0.56, Colors.WHITE)

@@ -651,7 +651,8 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
   state = cluster_models
   guidance = SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0.5, naviType=1, routePoints=25,
                              turnType=12, distance=158, nextTurnType=12, nextDistance=1110, destinationDistance=2356,
-                             arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=True, nextUnprotectedLeft=False)
+                             arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=True, nextUnprotectedLeft=False,
+                             naverGuideHint=0, nextNaverGuideHint=0)
   state.messages["naviTbt"] = guidance
   state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
   state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
@@ -661,6 +662,11 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
   assert (hud["navdy_remaining_seconds"], hud["navdy_arrival_time"]) == (570, guidance.arrivalTime)
   guidance.remainingSeconds = -1
   assert "navdy_remaining_seconds" not in state.models.get_hud_data()
+  guidance.turnType, guidance.nextTurnType = 118, 118
+  guidance.naverGuideHint, guidance.nextNaverGuideHint = 64, 65
+  hud = state.models.get_hud_data()
+  assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (1064, 1065, 952)
+  guidance.turnType, guidance.nextTurnType = 12, 12
   guidance.naviType, guidance.remainingSeconds = 0, 570
   hud = state.models.get_hud_data()
   assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (12, 12, 1110)

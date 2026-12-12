@@ -566,6 +566,28 @@ def test_naver_maneuver_icons_and_distance_precision(scene, turn, distance, foll
   assert remaining == expected[4]
 
 
+@pytest.mark.parametrize("height", [480, 720])
+def test_naver_text_symbols_fit_both_steps_without_affecting_unknown_legacy_codes(height, monkeypatch):
+  scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
+  try:
+    renderer = scene.renderer
+    centered = Mock(wraps=renderer._centered)
+    monkeypatch.setattr(renderer, "_centered", centered)
+    state = snapshot()
+    for current, following in ((1007, 1045), (1045, 1007)):
+      state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_navi_type=1,
+                          navdy_turn_type=current, navdy_distance=120, navdy_next_turn_type=following, navdy_next_distance=650)
+      scene.update(state)
+      centered.reset_mock()
+      scene.render_layers()
+      labels = {call.args[3] for call in centered.call_args_list}
+      assert {"P턴", "교량", "120 m", "650 m"} <= labels
+    assert renderer._tbt_maneuver(1007, 120) == (None, "120 m")
+    assert renderer._tbt_maneuver(1999, 120, naver=True) == (None, "120 m")
+  finally:
+    scene.close()
+
+
 @pytest.mark.parametrize(("seconds", "expected"), [
   (2822, "47분"), (1544, "26분"), (1348, "22분"), (570, "10분"), (569, "9분"),
   (1, "1분"), (0, "0분"), (3570, "1시간 0분"),
