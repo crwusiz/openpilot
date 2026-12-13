@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import logging
+import secrets
 import time
 from contextlib import suppress
 from types import SimpleNamespace
@@ -33,6 +34,10 @@ DEBUG = SimpleNamespace(
 log = logging.getLogger("navi_tbt")
 
 
+def _next_counter(value: int) -> int:
+  return ((value + 1) & 0xffffffff) or 1
+
+
 class NaviTbtController:
   connected: bool
   active: bool
@@ -50,6 +55,10 @@ class NaviTbtController:
 
   def reset_session(self):
     self.connected = False
+    self.session_id = 0
+    self.route_epoch = 0
+    self.guidance_seq = 0
+    self.guidance_mono_time = 0
     self.active = False
     self.route = b""
     self.guidance = None
@@ -58,9 +67,24 @@ class NaviTbtController:
     self.guidance_log_at = float("-inf")
     self.error_log_at = float("-inf")
 
+  def _advance_route_epoch(self):
+    # The cluster can keep its last display until its existing timeout. Observers
+    # must wait for a new guidance frame even if a whole reset occurred between publications.
+    self.route_epoch = _next_counter(self.route_epoch)
+    self.guidance_mono_time = 0
+
   def receive(self, command: int, payload: bytes, now: float):
+    try:
+      self._receive(command, payload, now)
+    except ValueError:
+      self._advance_route_epoch()
+      raise
+
+  def _receive(self, command: int, payload: bytes, now: float):
     if command == navdy_protocol.COMMAND.active:
       active = navdy_protocol.decode_active(payload)
+      if self.active != active or (not active and self.route):
+        self._advance_route_epoch()
       if self.active != active:
         log.info("[NAVDY ACTIVE] active=%d", active)
       self.active = active
@@ -72,11 +96,18 @@ class NaviTbtController:
     elif command == navdy_protocol.COMMAND.guidance:
       guidance = navdy_protocol.decode_guidance(payload)
       if guidance is None:
+        self._advance_route_epoch()
         if self.guidance is not None:
           log.info("[TBT] guidance unavailable")
         self.guidance = None
       elif self.active:
         previous = self.guidance
+        # A gap can cross the timeout and recover before the next status tick.
+        expired = self.guidance_at is not None and now - self.guidance_at >= STATUS.guidance_timeout_s
+        if self.guidance_mono_time and previous is not None and (expired or previous.navi_type != guidance.navi_type):
+          self._advance_route_epoch()
+        self.guidance_seq = _next_counter(self.guidance_seq)
+        self.guidance_mono_time = int(now * 1e9)
         if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
             or guidance.next_turn_type != previous.next_turn_type or guidance.unprotected_left != previous.unprotected_left
             or guidance.guide_hint != previous.guide_hint or guidance.next_guide_hint != previous.next_guide_hint
@@ -92,8 +123,10 @@ class NaviTbtController:
         # Anchor the ETA to the receipt time, even when the same frame is published repeatedly.
         self.arrival_time = int(time.time()) + guidance.remaining_seconds if guidance.remaining_seconds is not None else 0  # noqa: TID251
     elif command == navdy_protocol.COMMAND.route:
-      if payload != self.route:
+      if not payload or payload != self.route:
         route = navdy_protocol.decode_route(payload)
+        if route != self.route or (not route and self.guidance_mono_time):
+          self._advance_route_epoch()
         if route != self.route:
           self.route = route
           log.info("[NAVDY ROUTE] points=%d", len(route) // navdy_protocol.WIRE.route_point.size)
@@ -103,6 +136,8 @@ class NaviTbtController:
     guidance = self.guidance
     if guidance is not None and age >= STATUS.guidance_timeout_s:
       log.info("[TBT] guidance stale age_s=%.1f", age)
+      if self.guidance_mono_time:
+        self._advance_route_epoch()
       self.guidance = guidance = None
     return {
       "connected": self.connected,
@@ -122,6 +157,10 @@ class NaviTbtController:
       "remainingSeconds": guidance.remaining_seconds if guidance is not None and guidance.remaining_seconds is not None else -1,
       "routePoints": len(self.route) // navdy_protocol.WIRE.route_point.size,
       "guidanceAge": age,
+      "sessionId": self.session_id,
+      "routeEpoch": self.route_epoch,
+      "guidanceSeq": self.guidance_seq,
+      "guidanceMonoTime": self.guidance_mono_time,
     }
 
   async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
@@ -135,6 +174,7 @@ class NaviTbtController:
       hello = await asyncio.wait_for(reader.readexactly(navdy_protocol.WIRE.header.size), TCP.frame_timeout_s)
       if hello != navdy_protocol.WIRE.header.pack(navdy_protocol.COMMAND.heartbeat, 0):
         return
+      self.session_id = secrets.randbits(64) or 1
       self.connected = self.seen_connection = True
       log.info("[NAVDY LINK] connected peer=%s", peer)
       while True:

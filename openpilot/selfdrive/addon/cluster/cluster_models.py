@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
+from openpilot.selfdrive.controls.lib.atc_observer import SAMPLE_TIMEOUT_NS, SERVICES as ATC_SERVICES, ATCObserver
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import GUARD, parse_comm_issue
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import parse_modeld_failure
@@ -179,9 +180,13 @@ class ClusterModels:
     self._panda_tx_start = None
     self._panda_tx_reported_at = -math.inf
     self.conv = UnitConverter()
+    self._params = Params()
+    self._atc = None
+    self._atc_result = None
+    self._next_atc_check = 0.
 
     try:
-      personality = min(max(int(Params().get("LongitudinalPersonality") or 0), 0), MODEL.max_distance_bars - 1)
+      personality = min(max(int(self._params.get("LongitudinalPersonality") or 0), 0), MODEL.max_distance_bars - 1)
       self.distance_level = personality + 1
     except (TypeError, ValueError):
       self.distance_level = 1
@@ -232,6 +237,23 @@ class ClusterModels:
         self._update_calibration(self.sm['extrinsicsCalibration'])
     else:
       self._update_render_data(updated)
+    self._update_atc()
+
+  def _update_atc(self):
+    # Observe before the next input poll, even when HDMI coalesces render updates.
+    # Stalk edges can be shorter than one rendered frame.
+    now = time.monotonic()
+    if now >= self._next_atc_check:
+      self._next_atc_check = now + 1.
+      if self._params.get("ClusterShowAtc") is not True:
+        self._atc = self._atc_result = None
+      elif self._atc is None:
+        self._atc = ATCObserver()
+    if self._atc is not None:
+      sm = self.sm
+      messages = {name: sm[name] for name in ATC_SERVICES if sm.alive[name] and sm.valid[name]}
+      self._atc_result = None
+      self._atc_result = self._atc.update(int(now * 1e9), messages, sm.logMonoTime, sm.valid)
 
   @staticmethod
   def _last_weather_position():
@@ -739,7 +761,8 @@ class ClusterModels:
       return self._get_hud_data_unlocked()
 
   def _get_hud_data_unlocked(self):
-    car_state_age = time.monotonic() - self.sm.logMonoTime['carState'] / 1e9
+    now = time.monotonic()
+    car_state_age = now - self.sm.logMonoTime['carState'] / 1e9
     parked = self._parked if self.sm.alive['carState'] and 0 <= car_state_age <= INPUT.car_state_fresh_s else None
     plan = self.sm['longitudinalPlan'] if self.sm.alive['longitudinalPlan'] and self.sm.valid['longitudinalPlan'] else None
     lead_present = bool(getattr(plan, 'hasLead', False))
@@ -820,6 +843,8 @@ class ClusterModels:
       )
       if navi_tbt.naviType == 1 and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
         hud["navdy_remaining_seconds"] = navi_tbt.remainingSeconds
+    if self._atc_result is not None and self._atc is not None and 0 <= int(now * 1e9) - self._atc.last_ns < SAMPLE_TIMEOUT_NS:
+      hud["atc"] = self._atc_result.hud()
     return hud
 
   def get_path_data(self):

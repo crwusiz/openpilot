@@ -4,7 +4,7 @@ import capnp
 import pytest
 
 
-# The original wire layout, before the rear-camera fields were appended.
+# The original wire layouts before the rear-camera and guidance receipt fields.
 LEGACY_SCHEMA = """
 @0xb526ba661d550a59;
 struct NaviData @0x81c2f05a394cf4af {
@@ -32,6 +32,25 @@ struct NaviData @0x81c2f05a394cf4af {
     distance @6 :Int16;
   }
 }
+struct NaviTbt @0xaedffd8f31e7b55d {
+  connected @0 :Bool;
+  active @1 :Bool;
+  guidanceValid @2 :Bool;
+  turnType @3 :Int32;
+  distance @4 :Int32 = -1;
+  routePoints @5 :UInt32;
+  guidanceAge @6 :Float32 = -1;
+  nextTurnType @7 :Int32;
+  nextDistance @8 :Int32 = -1;
+  destinationDistance @9 :Int32 = -1;
+  arrivalTime @10 :Int64;
+  naviType @11 :Int32 = -1;
+  unprotectedLeft @12 :Bool;
+  nextUnprotectedLeft @13 :Bool;
+  remainingSeconds @14 :Int32 = -1;
+  naverGuideHint @15 :UInt16;
+  nextNaverGuideHint @16 :UInt16;
+}
 """
 
 
@@ -44,11 +63,11 @@ def schemas(tmp_path_factory):
   old_parser = capnp.SchemaParser()
   new = new_parser.load(str(cereal / "custom.capnp"), imports=[str(cereal)])
   old = old_parser.load(str(legacy_path))
-  yield new.NaviData, old.NaviData
+  yield new, old
 
 
 def test_rear_metadata_roundtrips_and_legacy_reader_keeps_original_fields(schemas):
-  new, old = schemas
+  new, old = (schema.NaviData for schema in schemas)
   message = new.new_message(
     active=1, roadLimitSpeed=70, camType=75, camLimitSpeed=70, camLimitSpeedLeftDist=-10,
     camRearHoldDist=87.5, camDistanceAge=0.25, camDistanceId=2**63 - 1, camLimitSpeedLeftDistPrecise=-10.5,
@@ -69,7 +88,7 @@ def test_rear_metadata_roundtrips_and_legacy_reader_keeps_original_fields(schema
 
 
 def test_legacy_message_reads_with_zero_defaults_for_new_fields(schemas):
-  new, old = schemas
+  new, old = (schema.NaviData for schema in schemas)
   message = old.new_message(active=1, camType=3, camLimitSpeed=70, camLimitSpeedLeftDist=100)
   with new.from_bytes(message.to_bytes()) as reader:
     assert (reader.camType, reader.camLimitSpeed, reader.camLimitSpeedLeftDist) == (3, 70, 100)
@@ -77,3 +96,17 @@ def test_legacy_message_reads_with_zero_defaults_for_new_fields(schemas):
     assert reader.camDistanceAge == 0
     assert reader.camDistanceId == 0
     assert reader.camLimitSpeedLeftDistPrecise == 0
+
+
+def test_tbt_receipt_metadata_is_compatible_with_legacy_messages(schemas):
+  new, old = (schema.NaviTbt for schema in schemas)
+  display = {"connected": True, "active": True, "guidanceValid": True, "turnType": 118, "distance": 91,
+             "guidanceAge": 0.25, "naviType": 1, "naverGuideHint": 63, "nextNaverGuideHint": 64}
+  receipt = {"sessionId": 2**64 - 1, "routeEpoch": 2**32 - 1, "guidanceSeq": 2**32 - 1, "guidanceMonoTime": 12_000_000_000}
+  encoded = new.new_message(**display, **receipt).to_bytes()
+  with new.from_bytes(encoded) as reader:
+    assert all(getattr(reader, key) == value for key, value in receipt.items())
+  with old.from_bytes(encoded) as reader:
+    assert all(getattr(reader, key) == value for key, value in display.items())
+  with new.from_bytes(old.new_message(**display).to_bytes()) as reader:
+    assert all(getattr(reader, key) == 0 for key in receipt)

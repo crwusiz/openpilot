@@ -14,6 +14,7 @@ from PIL import Image, ImageChops
 
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
@@ -474,6 +475,36 @@ def test_navdy_maneuver_and_distance_fit_in_first_camera_column(height, turn, di
 
 
 @pytest.mark.parametrize("height", [480, 720])
+def test_atc_updates_independently_of_guidance_and_disappears_on_stale_input(height):
+  scene = H264Scene(ASSETS, height=height, clock=lambda: 10.0)
+  try:
+    hud = {"navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True, "navdy_turn_type": 1067, "navdy_distance": 250,
+           "right_blindspot": True}
+    scene.set_video(np.zeros((720, 1280, 3), np.uint8))
+    scene.update(snapshot(hud=hud))
+    baseline = scene.render_layers().overlay
+    atc = {"state": "blocked", "status": "차단", "title": "우측 출구", "reason": "우측 사각지대", "distance": 250}
+    scene.update(snapshot(hud={**hud, **encode_atc(atc)}))
+    fresh = scene.render_layers().overlay
+    assert scene.render_layers().overlay is fresh
+    renderer = scene.renderer
+    bounds = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
+    assert renderer is not None and bounds is not None
+    x0, y0, x1, y1 = bounds
+    assert renderer.camera_x + renderer.camera_w / 2 < x0 < x1 < renderer.right_aux_x
+    assert renderer.camera_y + renderer.camera_h * 0.7 < y0 < y1 < renderer.camera_y + renderer.camera_h
+    scene.update(snapshot(hud={**hud, **encode_atc({**atc, "reason": "우측 실선"})}))
+    assert scene.render_layers().overlay.tobytes() != fresh.tobytes()
+    scene.update(snapshot(hud={**hud, **encode_atc(atc), "atc_reason": -1}))
+    assert scene.render_layers().overlay.tobytes() == baseline.tobytes()
+    scene.update(snapshot(hud={**hud, **encode_atc(atc)}))
+    scene.set_video(np.zeros((720, 1280, 3), np.uint8), received_at=12.0)
+    assert scene.render_layers(now=12.0).overlay.crop((x0, y0, x1, y1)).getbbox() is None
+  finally:
+    scene.close()
+
+
+@pytest.mark.parametrize("height", [480, 720])
 def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(height, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10)
   try:
@@ -835,7 +866,8 @@ def test_renderer_and_scene_run_from_standalone_pi_bundle_without_openpilot(tmp_
                  CLUSTER.parents[1] / "color_support.py",
                  CLUSTER / "hdmi_display/orange_pi/h264_scene.py", CLUSTER / "hdmi_display/orange_pi/h264_protocol.py",
                  CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py",
-                 CLUSTER / "hdmi_display/orange_pi/camera_frame.py", CLUSTER / "hdmi_display/orange_pi/tbt_icons.py"):
+                 CLUSTER / "hdmi_display/orange_pi/camera_frame.py", CLUSTER / "hdmi_display/orange_pi/tbt_icons.py",
+                 CLUSTER / "hdmi_display/orange_pi/atc_labels.py"):
     shutil.copyfile(source, tmp_path / source.name)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   shutil.copyfile(manifest, tmp_path / manifest.name)

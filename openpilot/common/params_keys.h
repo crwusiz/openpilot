@@ -160,6 +160,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClusterDisplayTransport", {PERSISTENT, STRING, "network"}},
     {"ClusterHdmiProfile", {PERSISTENT, STRING, "1920x480"}},
     {"ClusterShowTbt", {PERSISTENT, BOOL, "1"}},
+    {"ClusterShowAtc", {PERSISTENT, BOOL, "0"}},
 
     {"SelectedManufacturer", {PERSISTENT, STRING}},
     {"SelectedCar", {PERSISTENT, STRING}},

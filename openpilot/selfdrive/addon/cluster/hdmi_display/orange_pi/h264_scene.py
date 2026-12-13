@@ -18,10 +18,12 @@ except ImportError:
   from cluster_render_support import IMAGE, LAYOUT, Colors
 
 try:
+  from .atc_labels import decode_atc
   from .camera_frame import YuvCameraFrame
   from .h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
   from .scene_layers import LAYER, LayeredRenderer, SceneLayers, camera_contrast_lut
 except ImportError:
+  from atc_labels import decode_atc  # ty: ignore[import-not-found]  # Flat directory in the standalone receiver package.
   from camera_frame import YuvCameraFrame
   from h264_protocol import SCENE, VIDEO, park_state_deadline, source_input_deadline, validate_scene
   from scene_layers import LAYER, LayeredRenderer, SceneLayers, camera_contrast_lut
@@ -160,6 +162,8 @@ class H264Scene:
     source_size = snapshot.get("source_size")
     if not take_ownership:
       snapshot = deepcopy(snapshot)
+    if "atc_state" in snapshot["hud"]:
+      snapshot["hud"]["atc"] = decode_atc(snapshot["hud"])
     snapshot["source_size"] = None if source_size is None else tuple(source_size)
     path = snapshot["path"]
     for name in ("path_x", "path_y", "path_z"):

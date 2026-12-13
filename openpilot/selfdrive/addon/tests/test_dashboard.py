@@ -179,6 +179,8 @@ class TestDashboardHelpers(unittest.TestCase):
           self.assertEqual(len(monitors), int(enabled and transport == 'network'))
           tbt = [e for e in client.elements.values() if isinstance(e, ui.switch) and e.text == 'TBT 길안내 표시']
           self.assertEqual(len(tbt), len(monitors))
+          atc = [e for e in client.elements.values() if isinstance(e, ui.switch) and e.text == 'ATC 판단 상태 표시']
+          self.assertEqual(len(atc), int(enabled))
           if monitors:
             self.assertGreater(tbt[0].id, monitors[0].id)
             self.assertEqual(monitors[0].value, '1920x480')
@@ -202,12 +204,18 @@ class TestDashboardHelpers(unittest.TestCase):
       switches = [e for e in client.elements.values() if isinstance(e, ui.switch)]
       blinker = next(e for e in switches if e.props.get('aria-label') == 'CAN-FD SPAS Blinkers')
       tbt = next(e for e in switches if e.text == 'TBT 길안내 표시')
+      atc = next(e for e in switches if e.text == 'ATC 판단 상태 표시')
+      self.assertFalse(atc.value)
+      atc.set_value(True)
+      self.assertTrue(params.get_bool('ClusterShowAtc'))
+      self.assertFalse(params.get_bool('CanfdBlinkerControl'))
       self.assertFalse(blinker.value)
       self.assertTrue(tbt.value)
       blinker.set_value(True)
       tbt.set_value(False)
       self.assertTrue(params.get_bool('CanfdBlinkerControl'))
       self.assertFalse(params.get_bool('ClusterShowTbt'))
+      self.assertTrue(params.get_bool('ClusterShowAtc'))
 
   def test_transport_change_persists_and_reports_restart(self):
     async def exercise():

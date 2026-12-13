@@ -3,6 +3,7 @@ import io
 import json
 import socket
 import struct
+import time
 
 import pytest
 
@@ -75,6 +76,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
     "naviType": -1, "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
     "unprotectedLeft": False, "nextUnprotectedLeft": False, "remainingSeconds": -1,
     "naverGuideHint": 0, "nextNaverGuideHint": 0,
+    "sessionId": 0, "routeEpoch": 2, "guidanceSeq": 1, "guidanceMonoTime": 2_000_000_000,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
   assert not stale["guidanceValid"]
@@ -87,6 +89,83 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   assert receiver.status(10)["routePoints"] == 0
   assert receiver.status(10)["guidanceAge"] == -1.0
   assert decode_route(b"\0" * 4) == b""
+
+
+def test_receipt_metadata_counts_only_active_guidance_and_detects_short_resets():
+  receiver = NaviTbtController()
+  payload = guidance_payload()
+  receiver.receive(COMMAND.guidance, payload, 1)
+  assert receiver.status(1)["guidanceSeq"] == 0
+  receiver.receive(COMMAND.active, b"\x01", 2)
+  receiver.receive(COMMAND.guidance, payload, 2.25)
+  receiver.receive(COMMAND.active, b"\x01", 2.3)
+  receiver.receive(COMMAND.heartbeat, b"", 2.4)
+  for now in (2.5, 3):
+    status = receiver.status(now)
+    assert (status["routeEpoch"], status["guidanceSeq"], status["guidanceMonoTime"]) == (1, 1, 2_250_000_000)
+  receiver.receive(COMMAND.guidance, payload, 3.1)
+  assert receiver.status(3.2)["guidanceSeq"] == 2
+  receiver.receive(COMMAND.active, b"\x00", 3.3)
+  receiver.receive(COMMAND.active, b"\x01", 3.4)
+  receiver.receive(COMMAND.guidance, payload, 3.5)
+  status = receiver.status(3.6)
+  assert (status["routeEpoch"], status["guidanceSeq"], status["guidanceMonoTime"]) == (3, 3, 3_500_000_000)
+
+
+def test_route_bytes_change_invalidates_receipt_even_if_point_count_is_unchanged():
+  receiver = NaviTbtController()
+  first = WIRE.route_point.pack(37.5, 127.0)
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.route, first, 2)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 3)
+  receiver.receive(COMMAND.route, first, 3.1)
+  original = receiver.status(3.2)
+  assert (original["routeEpoch"], original["guidanceMonoTime"]) == (2, 3_000_000_000)
+  receiver.receive(COMMAND.route, WIRE.route_point.pack(37.6, 127.0), 3.3)
+  changed = receiver.status(3.4)
+  assert changed["guidanceValid"] and changed["routePoints"] == 1
+  assert (changed["routeEpoch"], changed["guidanceSeq"], changed["guidanceMonoTime"]) == (3, 1, 0)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 4)
+  assert receiver.status(4)["guidanceMonoTime"] == 4_000_000_000
+  receiver.receive(COMMAND.route, b"\0" * 4, 4.1)
+  assert receiver.status(4.2)["guidanceMonoTime"] == 0
+
+
+@pytest.mark.parametrize(("command", "payload"), [
+  (COMMAND.active, b"broken"), (COMMAND.guidance, b"\xff"), (COMMAND.route, b""), (COMMAND.route, b"broken"),
+])
+def test_bad_frame_invalidates_receipt_without_clearing_the_cluster(command, payload):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 2)
+  with pytest.raises(ValueError):
+    receiver.receive(command, payload, 2.1)
+  status = receiver.status(2.2)
+  assert status["guidanceValid"] and status["distance"] == 3
+  assert (status["routeEpoch"], status["guidanceSeq"], status["guidanceMonoTime"]) == (2, 1, 0)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 2.25)
+  assert receiver.status(2.3)["guidanceMonoTime"] == 2_250_000_000
+
+
+@pytest.mark.parametrize("publish_at_expiry", [False, True])
+def test_timeout_and_source_change_survive_recovery_between_publications(publish_at_expiry):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 2)
+  now = 2 + STATUS.guidance_timeout_s
+  if publish_at_expiry:
+    assert receiver.status(now)["guidanceMonoTime"] == 0
+  receiver.receive(COMMAND.guidance, guidance_payload(), now)
+  assert receiver.status(now)["routeEpoch"] == 2
+  data = json.loads(guidance_payload())
+  data["rgData"]["naviType"] = 1
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), now + 0.1)
+  assert receiver.status(now + 0.1)["routeEpoch"] == 3
+  receiver.receive(COMMAND.guidance, guidance_payload(remaining=0), now + 0.2)
+  assert receiver.status(now + 0.2)["guidanceMonoTime"] == 0
+  receiver.receive(COMMAND.guidance, guidance_payload(), now + 0.3)
+  status = receiver.status(now + 0.4)
+  assert (status["routeEpoch"], status["guidanceSeq"]) == (4, 4)
 
 
 def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
@@ -298,6 +377,7 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
       session.worker.start()
       try:
         with phone_socket:
+          started_ns = time.monotonic_ns()
           phone_socket.sendall(
             encode_frame(COMMAND.route, route)
             + encode_frame(COMMAND.active, b"\x01")
@@ -307,6 +387,10 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
           assert receiver.connected
           assert receiver.route == route
           assert receiver.guidance.distance == 3
+          status = receiver.status(time.monotonic())
+          assert started_ns <= status["guidanceMonoTime"] <= time.monotonic_ns()
+          first_session = status["sessionId"]
+          assert first_session > 0
         await asyncio.wait_for(session_closed.wait(), 2)
       finally:
         session.stop()
@@ -314,6 +398,20 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
       assert receiver.seen_connection
       assert receiver.route == b""
       assert receiver.guidance is None
+      assert receiver.status(time.monotonic())["sessionId"] == 0
+      guidance_received.clear()
+      session_closed.clear()
+      _, writer = await asyncio.open_connection("127.0.0.1", port)
+      writer.write(encode_frame(COMMAND.heartbeat, b"") + encode_frame(COMMAND.active, b"\x01")
+                   + encode_frame(COMMAND.guidance, guidance_payload()))
+      await writer.drain()
+      await asyncio.wait_for(guidance_received.wait(), 2)
+      status = receiver.status(time.monotonic())
+      assert status["sessionId"] not in (0, first_session)
+      assert (status["routeEpoch"], status["guidanceSeq"]) == (1, 1)
+      writer.close()
+      await writer.wait_closed()
+      await asyncio.wait_for(session_closed.wait(), 2)
 
   with caplog.at_level("INFO", logger="navi_tbt"):
     asyncio.run(exercise())

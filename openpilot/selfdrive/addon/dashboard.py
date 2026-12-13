@@ -1524,6 +1524,15 @@ def render_tab_toggles(tabs=None):
               on_change=lambda event: params.put_bool('ClusterShowTbt', event.value, block=True),
             ).classes('custom-toggle')
 
+          ui.switch(
+            'ATC 판단 상태 표시',
+            value=params.get_bool('ClusterShowAtc'),
+            on_change=lambda event: params.put_bool('ClusterShowAtc', event.value, block=True),
+          ).classes('custom-toggle')
+          ui.label('네이버 길안내에 따른 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다.').classes(
+            'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
+          )
+
         if key == "ClusterEnable":
           pi_status = ui.label(get_orange_pi_status_text()).classes('text-sm text-blue-200 break-words w-full')
 

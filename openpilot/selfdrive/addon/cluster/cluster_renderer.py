@@ -1245,6 +1245,8 @@ class ClusterRenderer:
     self._draw_left_panel(image, draw, data, Colors.MUTED_TEXT)
     self._draw_left_aux_panel(image, draw, data, Colors.WHITE, Colors.RED)
     self._draw_navigation_panel(image, draw, data)
+    if isinstance(data.get("atc"), dict) and not data.get("_state_stale"):
+      self._draw_atc(image, draw, data["atc"])
     self._draw_camera_overlays(draw, data, Colors.WHITE)
     self._draw_blinkers(image, data)
     self._draw_blind_spot_detect(image, data)
@@ -1258,6 +1260,35 @@ class ClusterRenderer:
     draw.rectangle([0, 0, self.target_w - 1, self.target_h - 1],
                    outline=status_color, width=self.border_size)
     self._draw_ignore_limit_timer(image, data)
+
+  def _draw_atc(self, image, draw, atc):
+    # Keep the Pi guidance column, USB bottom-centre TBT and central alerts clear.
+    if self.camera_w < 800 or self.camera_h < 320:
+      return
+    right = self.camera_x + self.camera_w - 12
+    bottom = self.camera_y + self.camera_h - 12
+    left, top = right - 300, bottom - (76 if atc["reason"] else 42)
+    background = ImageDraw.Draw(image, "RGBA") if image.mode == "RGB" else draw
+    background.rounded_rectangle((left, top, right, bottom), radius=10, fill=(12, 24, 38, 224))
+    accent = Colors.CAUTION if atc["state"] in ("blocked", "canceled") else (148, 214, 255)
+    self._centered(draw, left + 62, top + 20, f'ATC  {atc["status"]}', self.font_label, accent)
+    title = atc["title"]
+    # The observer subtracts travel since the fix. The main TBT still shows the original distance.
+    distance = atc["distance"]
+    if distance > 0:
+      if self.config.is_metric:
+        label = hud_render_support.format_speed_limit_distance(distance)
+      else:
+        miles = distance / 1609.344
+        label = f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
+      detail = f"{title}  약 {label}"
+      x0, _, x1, _ = self._text_glyph(detail, self.font_label, 0).bbox
+      if x1 - x0 <= 164:
+        title = detail
+    draw.line((left + 122, top + 12, left + 122, top + 31), fill=Colors.DIVIDER, width=2)
+    self._centered(draw, left + 210, top + 20, title, self.font_label, Colors.WHITE)
+    if atc["reason"]:
+      self._centered(draw, left + 150, top + 50, atc["reason"], self.font_current_unit, Colors.WHITE)
 
   def _draw_navigation_panel(self, image, draw, data):
     self._draw_right_aux_panel(image, data)

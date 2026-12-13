@@ -30,7 +30,7 @@ def deploy_sandbox(tmp_path):
                         "h264_receiver.py": "# H264 receiver\n", "h264_protocol.py": "# H264 protocol\n",
                         "h264_jitter.py": "# H264 jitter\n", "h264_scene.py": "# H264 scene\n",
                         "scene_layers.py": "# GPU scene layers\n", "camera_frame.py": "# camera planes\n",
-                        "tbt_icons.py": "# guidance icons\n", "path_worker.py": "# latest completed path\n",
+                        "tbt_icons.py": "# guidance icons\n", "atc_labels.py": "# ATC labels\n", "path_worker.py": "# latest completed path\n",
                         "cluster_renderer.py": "# shared renderer\n", "cluster_render_support.py": "# shared support\n",
                         "model_render_support.py": "# base UI model rendering support\n",
                         "hud_render_support.py": "# base UI HUD rendering support\n",
@@ -196,7 +196,7 @@ def test_c4_update_packages_receiver_only_with_checksums_and_cleans_staging(depl
                    "display_controls.py", "texture_presenter.py", "touch_status.py",  "receiver_build.py", "receiver_resources.py",
                    "control_socket.py", "hdmi_profiles.py",
                    "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py",
-                   "scene_layers.py", "camera_frame.py", "tbt_icons.py", "path_worker.py",
+                   "scene_layers.py", "camera_frame.py", "tbt_icons.py", "atc_labels.py", "path_worker.py",
                    "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                    "receiver_assets.txt", "navi_tbt_bridge.py", "navdy_protocol.py", "navdy_pairing.py", "navdy_confirmation.py",
                    *(deploy_sandbox / "receiver_assets.txt").read_text().splitlines(),
@@ -583,7 +583,8 @@ def test_incomplete_boot_setup_payload_is_rejected_before_ssh(deploy_sandbox, he
 
 
 @pytest.mark.parametrize("helper", [
-  "control_socket.py",  "display_controls.py", "texture_presenter.py",  "receiver_build.py", "receiver_resources.py", "path_worker.py", "tbt_icons.py",
+  "control_socket.py",  "display_controls.py", "texture_presenter.py",  "receiver_build.py", "receiver_resources.py", "path_worker.py",
+  "tbt_icons.py", "atc_labels.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py", "camera_frame.py", "h264_jitter.py",
 ])
 def test_incomplete_runtime_payload_is_rejected_before_ssh(deploy_sandbox, helper):

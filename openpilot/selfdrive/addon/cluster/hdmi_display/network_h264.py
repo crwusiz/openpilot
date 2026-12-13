@@ -20,6 +20,7 @@ from openpilot.selfdrive.addon.cluster.cluster_logging import flog, record_shutd
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRATE, ClusterBitrateController
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
   CONTROL, KIND, SCENE, SceneDictionary,
@@ -146,6 +147,9 @@ def scene_snapshot(config, models, health, degraded=False):
   """Build plain scene data; pack_scene validates it once before transmission."""
   valid, hud, path = models.get_render_data()
   hud = _plain(hud)
+  if "atc" in hud:
+    # Older Pi receivers accept additional numbers, but reject nested HUD objects.
+    hud.update(encode_atc(hud.pop("atc")))
   if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
     hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
   arrival = hud.get("navdy_arrival_time")

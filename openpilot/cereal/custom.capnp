@@ -61,6 +61,11 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   # Naver guide inferred from an explicit instruction. Zero means no extra detail.
   naverGuideHint @15 :UInt16;
   nextNaverGuideHint @16 :UInt16;
+  # Receipt metadata for observers. Legacy messages have all four values zero.
+  sessionId @17 :UInt64;  # Nonzero per relay connection.
+  routeEpoch @18 :UInt32;  # Changes on navigation boundaries, including invalidation.
+  guidanceSeq @19 :UInt32;  # Valid active guidance frames received in this session.
+  guidanceMonoTime @20 :UInt64;  # Receiver monotonic ns. Zero until fresh guidance in this epoch.
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

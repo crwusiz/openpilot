@@ -14,6 +14,7 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_h264 as network
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_protocol as wire
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import decode_atc
 
 
 @pytest.fixture(autouse=True)
@@ -276,6 +277,21 @@ def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   assert not network.scene_snapshot(config(), data, {}, degraded=True)["model_valid"]
   data.get_camera_source_size.return_value = None
   assert not network.scene_snapshot(config(), data, {})["model_valid"]
+
+
+def test_atc_uses_numeric_scene_fields_independent_of_the_tbt_toggle():
+  source, settings = models(), config()
+  settings.show_tbt = False
+  original = source.get_render_data.return_value[1]
+  atc = {"state": "blocked", "status": "차단", "title": "우측 출구", "reason": "우측 사각지대", "distance": 250}
+  original.update(atc=atc, navdy_connected=True, navdy_turn_type=1067)
+  scene = network.scene_snapshot(settings, source, {})
+  hud = wire.decode_payload(wire.pack_scene(scene)[wire.CONTROL.header.size:])["hud"]
+  assert "navdy_connected" not in hud and "atc" not in hud
+  assert all(type(hud[field]) is int for field in ("atc_state", "atc_kind", "atc_reason", "atc_distance"))
+  assert decode_atc(hud) == atc and original["atc"] is atc
+  del original["atc"]
+  assert not any(key.startswith("atc") for key in network.scene_snapshot(settings, source, {})["hud"])
 
 
 @pytest.mark.parametrize("now,seconds", [(1_800_000_000.8, 4020), (1_800_004_020, 0), (1_800_004_021, None)])

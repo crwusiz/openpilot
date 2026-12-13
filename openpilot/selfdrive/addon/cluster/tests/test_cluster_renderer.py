@@ -396,6 +396,34 @@ def test_park_trip_duration_omits_seconds_at_minute_and_hour_boundaries(renderer
   assert renderer_module.ParkScreen._duration(seconds) == label
 
 
+@pytest.mark.parametrize("metric,distance", [(True, "200 m"), (False, "0.1 mi")])
+def test_usb_atc_keeps_tbt_and_camera_warning_visible(renderer_module, metric, distance):
+  assets = Path(__file__).parents[3] / "assets"
+  font_path = str(assets / "fonts" / "NotoSansKR-Bold.ttf")
+  config = SimpleNamespace(width=1920, height=462, fps=20, asset_dir=assets, require_assets=True,
+                           font_bold=font_path, font_regular=font_path, is_metric=metric, speed_unit="km/h" if metric else "mph")
+  renderer = renderer_module.ClusterRenderer(config)
+  renderer._centered = Mock(wraps=renderer._centered)
+  hud = {"navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True, "navdy_turn_type": 6, "navdy_distance": 208}
+
+  def render(**extra):
+    image = Image.fromarray(renderer.base_canvas)
+    renderer._draw_hud(image, {**hud, **extra}, False)
+    return np.asarray(image)
+
+  before = render()
+  renderer._centered.reset_mock()
+  atc = {"state": "unknown", "status": "미확인", "title": "우측 분기", "reason": "후방 감시 미확인", "distance": 200}
+  visible = render(atc=atc)
+  labels = {call.args[3] for call in renderer._centered.call_args_list}
+  assert {"ATC  미확인", f"우측 분기  약 {distance}", "후방 감시 미확인", "WAITING FOR CAMERA SIGNAL..."} <= labels
+  assert renderer_module._navdy_tbt_text(hud) in labels
+  y, x = np.where(np.any(before != visible, axis=2))
+  assert renderer.camera_x + renderer.camera_w * 0.7 < x.min() < x.max() < renderer.right_aux_x
+  assert renderer.camera_y + renderer.camera_h * 0.7 < y.min() < y.max() < renderer.camera_y + renderer.camera_h
+  np.testing.assert_array_equal(before, render())
+
+
 @pytest.mark.parametrize("size", [(1920, 462), (1920, 480), (1920, 720)])
 def test_park_replaces_the_camera_and_restores_the_previous_driving_view(renderer_module, monkeypatch, size):
   assets = Path(__file__).parents[3] / "assets"
