@@ -635,6 +635,29 @@ def test_hidden_view_window_includes_open_close_and_no_frame_intervals(monkeypat
   assert reports[3]["hidden_camera_fps"] == 1
   assert reports[6]["camera_display_gap_max_ms"] == 0
   assert reports[9]["camera_display_gap_max_ms"] == 3000
+  assert [r["camera_stalls_500ms"] for r in reports] == [0] * 9 + [1]
+
+
+def test_feedback_counts_completed_stalls_and_separates_state_gaps_from_local_display_delay(monkeypatch, caplog):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick == 1:
+      receiver.publish_state({}, received_at=now)
+      receiver.record_display(now - 0.02, now - 0.01, now, now - 0.03)
+    if tick == 2:
+      receiver.publish_state({}, received_at=now - 0.3)
+      receiver.record_display(now - 0.52, now - 0.51, now - 0.5, now - 0.6)
+      receiver.record_display(now - 0.4, now - 0.35, now - 0.3, now - 1.2, presented=False)
+      receiver.record_display(now - 0.02, now - 0.01, now, now - 0.04)
+
+  with caplog.at_level(logging.INFO):
+    reports = run_feedback_ticks(monkeypatch, receiver, 11, update)
+  assert reports[1]["state_gap_max_ms"] == pytest.approx(700)
+  assert reports[1]["camera_decode_to_display_max_ms"] == pytest.approx(100)
+  assert reports[1]["camera_stalls_500ms"] == 2 and reports[1]["camera_display_gap_max_ms"] == 500
+  assert reports[2]["state_gap_max_ms"] == reports[2]["camera_decode_to_display_max_ms"] == reports[2]["camera_stalls_500ms"] == 0
+  assert "camera_stalls_500ms=2 | camera_decode_to_display_max_ms=100.00 | state_gap_max_ms=700.00" in caplog.text
 
 
 def test_camera_display_age_tracks_an_ongoing_gap_until_hidden(monkeypatch):
@@ -1902,13 +1925,47 @@ def test_gpu_catchup_keeps_at_most_two_recent_rgb_frames_without_waiting(monkeyp
   assert receiver._stats["rgb_catchup_dequeued"] == 1
 
 
-@pytest.mark.parametrize("skip", ["expired", "render_not_due", "pending_picture", "cpu", "screen_off", "outside_burst"])
+@pytest.mark.parametrize("age,expected", [(0.035, "first"), (0.041, "second")])
+def test_yuv_burst_expires_before_one_source_interval(monkeypatch, age, expected):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video("first")
+  now[0] += 0.012
+  receiver._publish_video("second")
+  now[0] = 10.0 + age
+  assert receiver.take_updates(timeout=0)[0][0] == expected
+  assert receiver.dropped_frames == int(expected == "second")
+
+
+def test_yuv_burst_waits_for_existing_slot_without_blocking_state_or_changing_source_timestamps(monkeypatch):
+  now = [10.004]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video("first", 10.0)
+  now[0] = 10.012
+  receiver._publish_video("second", 10.011)
+  receiver.publish_state({"state_seq": 7})
+  assert receiver.take_updates(timeout=0, catchup_at=10.016) == (None, ({"state_seq": 7}, 10.012))
+  assert receiver.take_updates(timeout=0, catchup_at=10.016) == (None, None)
+  now[0] = 10.016
+  assert receiver.take_updates(timeout=0, catchup_at=10.016) == (("first", 10.0), None)
+  assert receiver.take_updates(timeout=0) == (("second", 10.011), None)
+  assert receiver.dropped_frames == 0
+
+
+@pytest.mark.parametrize("skip", ["expired", "render_not_due", "pending_picture", "cpu", "screen_off", "outside_burst", "parked", "menu"])
 def test_rgb_catchup_uses_latest_when_previous_frame_is_not_eligible(monkeypatch, skip):
   now = [10.004]
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_camera = skip != "cpu"
   receiver.screen_off = skip == "screen_off"
+  receiver.gpu_yuv = skip in ("parked", "menu", "pending_picture")
+  receiver._park_page_visible = skip == "parked"
+  receiver.set_camera_view_hidden(skip == "menu")
   receiver.publish_rgb("previous", received_at=10.0)
   decoded_at = 10.026 if skip == "outside_burst" else 10.012
   now[0] = decoded_at + 0.004

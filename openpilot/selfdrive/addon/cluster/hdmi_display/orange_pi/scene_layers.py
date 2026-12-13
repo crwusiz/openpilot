@@ -129,6 +129,7 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
+    self._tbt_cache_key = self._tbt_cache_image = None
     scale = self.panel_w / 152
     self._tbt_fonts = {size: self.font_value.font_variant(size=max(1, round(size * scale)))
                        for size in (10, 12, 15, 18, 21, 24, 28, 32)}
@@ -154,7 +155,7 @@ class LayeredRenderer(ClusterRenderer):
     self._overlay_base[:, :, 3] = 255
     self._overlay_camera_base = self._overlay_base.copy()
     self._overlay_camera_base[self.camera_y:self.camera_y + self.camera_h, self.camera_x:self.camera_x + self.camera_w] = 0
-    self._draw_hud(Image.fromarray(self._overlay_base.copy()), {"_state_stale": True}, False)
+    self._draw_hud(Image.fromarray(self._overlay_base).copy(), {"_state_stale": True}, False)
 
   def close(self):
     self._stop_path_pipeline()
@@ -168,6 +169,7 @@ class LayeredRenderer(ClusterRenderer):
     self._path_lead_font = None
     self._sync_path = None
     self._hud_cache_key = self._hud_cache_image = None
+    self._tbt_cache_key = self._tbt_cache_image = None
 
   def configure_path_pipeline(self, asynchronous, received_at, valid_until, clock=time.monotonic):
     enabled = bool(asynchronous) and self._parallel_path and not self._async_path_failed
@@ -374,12 +376,17 @@ class LayeredRenderer(ClusterRenderer):
           return
 
   def _draw_navigation_panel(self, image, draw, data):
-    value = self._tbt_display_value(data)
+    guidance = self._tbt_display_value(data)
     self._draw_right_aux_panel(image, data)
-    if value is None:
+    if guidance is None:
       return
-    current, following, clock, duration, distance = value
+    current, following, clock, duration, distance = guidance
     x, y, w, h = self.camera_x, self.content_y, min(self.panel_w, self.camera_w), self.row_h
+    # Only the RGBA path completely replaces this rectangle. RGB blends with
+    # a different camera image each time and must always draw it afresh.
+    if image.mode == "RGBA" and guidance == self._tbt_cache_key:
+      image.paste(self._tbt_cache_image, (x, y))
+      return
     accent = (148, 214, 255)
     muted = (190, 206, 220)
     panel, highlight = (17, 30, 45, 164), (22, 55, 82, 178)
@@ -419,6 +426,9 @@ class LayeredRenderer(ClusterRenderer):
       draw.line((x + w * 0.07, top, x + w * 0.93, top), fill=(95, 120, 138))
       self._tbt_text(draw, x + w / 2, top + half_h * 0.27, title, 15, w - 8, accent)
       self._tbt_text(draw, x + w / 2, top + half_h * 0.68, value, 24, w - 8, Colors.WHITE)
+    if image.mode == "RGBA":
+      self._tbt_cache_image = image.crop((x, y, x + w, y + self.content_h))
+      self._tbt_cache_key = guidance
 
   def _hud_cache_values(self, hud):
     # Compare the exact display outputs for continuously changing values.
@@ -454,7 +464,9 @@ class LayeredRenderer(ClusterRenderer):
     cacheable = not (hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"))
     hud_key = (bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas) if cacheable else None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
-    frame = None if hud_reused else (self._overlay_camera_base if has_camera else self._overlay_base).copy()
+    # PIL makes a writable copy on drawing into a shared NumPy view. Make
+    # just the one PIL copy and keep the two background arrays immutable.
+    image = self._hud_cache_image if hud_reused else Image.fromarray(self._overlay_camera_base if has_camera else self._overlay_base).copy()
     copied_at = time.monotonic()
     path_pixels = None
     path_future = None
@@ -509,10 +521,7 @@ class LayeredRenderer(ClusterRenderer):
     hud_started = time.monotonic()
     hud_cpu_started = thread_time()
     try:
-      if hud_reused:
-        image = self._hud_cache_image
-      else:
-        image = Image.fromarray(frame)
+      if not hud_reused:
         self._draw_hud(image, hud, has_camera)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None

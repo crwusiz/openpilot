@@ -23,8 +23,8 @@ def _has_log(segment: Path, basename: str) -> bool:
   return False
 
 
-def current_route_log_targets(root=None, route=None) -> tuple[tuple[Path, ...], int]:
-  """Return chronologically sorted closed segment directories and the active count."""
+def current_route_log_targets(root=None, route=None, *, include_recording=False) -> tuple[tuple[Path, ...], int]:
+  """Freeze one drive's paths. The combined uploader waits for recording tails last."""
   if route is None:
     from openpilot.common.params import Params
     route = Params().get("CurrentRoute")
@@ -35,7 +35,7 @@ def current_route_log_targets(root=None, route=None) -> tuple[tuple[Path, ...], 
     root = Paths.log_root()
 
   targets = []
-  active = 0
+  active = []
   try:
     for segment in Path(root).iterdir():
       name, _, number = segment.name.rpartition("--")
@@ -44,9 +44,14 @@ def current_route_log_targets(root=None, route=None) -> tuple[tuple[Path, ...], 
       if segment.is_symlink() or not segment.is_dir():
         continue
       if any(segment.glob("*.lock")):
-        active += 1
-      elif _has_log(segment, "rlog") or _has_log(segment, "qlog"):
+        active.append((int(number), segment))
+      # The combined job checks every known segment at transfer time. An
+      # empty pair must show up as skipped instead of disappearing silently.
+      elif include_recording or _has_log(segment, "rlog") or _has_log(segment, "qlog"):
         targets.append((int(number), segment))
   except FileNotFoundError:
     pass  # A missing log root has no completed segments.
-  return tuple(segment for _, segment in sorted(targets)), active
+  ordered = sorted(targets)
+  if include_recording:
+    ordered.extend(sorted(active))
+  return tuple(segment for _, segment in ordered), len(active)

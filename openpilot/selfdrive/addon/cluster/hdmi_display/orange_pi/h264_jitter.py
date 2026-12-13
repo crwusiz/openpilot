@@ -1,5 +1,6 @@
 """Release complete H.264 pictures promptly and recover small RTP gaps."""
 
+import asyncio
 import time
 from collections import deque
 
@@ -9,7 +10,9 @@ STALE_FRAME_S = 0.25  # One group of five pictures at 20 Hz.
 NACK_RETRY_S = 0.04
 MAX_RETRY_PACKETS = 4
 REPAIR_HISTORY = 96  # C4 retains this many RTP packets.
+REASSEMBLY_PACKETS = 256  # Headroom for a burst of two GOPs, with zero prefetch.
 DISCARD_TTL_S = 3.0  # Cover delayed originals across multiple keyframe recoveries.
+RECENT_PACKETS = 2048  # Identities only; do not retain RTP payloads.
 SUPPORTED_VERSIONS = ("1.14.0", "1.15.0", "1.17.2")
 ANNEX_B = b"\x00\x00\x00\x01"
 
@@ -99,7 +102,8 @@ class _NackRetry:
     # A keyframe may have advanced the decoder beyond a missing range.
     # Do not ask for that old chain again on the next unrelated loss.
     origin = self.recovery.native._origin
-    self.missing = {seq for seq in self.native.missing if origin is None or ((seq - origin) & 0xffff) < 0x8000}
+    self.missing = {seq for seq in self.native.missing if (origin is None or ((seq - origin) & 0xffff) < 0x8000)
+                    and ((self.native.max_seq - seq) & 0xffff) < REPAIR_HISTORY}
     self.pending = None
     if not self.missing:
       return False
@@ -108,7 +112,7 @@ class _NackRetry:
       if len(self.missing) <= MAX_RETRY_PACKETS:
         self.pending = now, packet.ssrc
     else:
-      self.missing = {seq for seq in self.missing - self.retried if ((self.native.max_seq - seq) & 0xffff) < REPAIR_HISTORY}
+      self.missing.difference_update(self.retried)
       if not self.missing:
         return False
       self.retried.update(self.missing)
@@ -120,11 +124,14 @@ class H264JitterRecovery:
   def __init__(self, native, clock=time.monotonic):
     self.native = native
     self.clock = clock
+    self.receiver = self.loop = self._timer = None
+    self.drained_frames = self.deadline_releases = 0
     self.missing_seq = None
     self.missing_since = 0.0
     self.pending_marker = None
     self.complete_marker = None
     self.discarded = deque(maxlen=16)
+    self._received = [None] * RECENT_PACKETS
     self.waiting_for_idr = True
     self.initial_fragments = deque(maxlen=native.capacity)
     self.late_discards = self.broken_references = 0
@@ -142,7 +149,8 @@ class H264JitterRecovery:
   def take_metrics(self):
     fields = {"rtp_gap_max_ms": self.packet_gap * 1000, "jitter_output_gap_max_ms": self.picture_gap * 1000,
               "jitter_marker_frames": self.marker_frames, "jitter_nack_retries": self.nack_retries,
-              "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references}
+              "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
+              "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases}
     self.packet_gap = self.picture_gap = 0.0
     return fields
 
@@ -151,10 +159,26 @@ class H264JitterRecovery:
     if self.last_packet_at is not None:
       self.packet_gap = max(self.packet_gap, now - self.last_packet_at)
     self.last_packet_at = now
+    retained = self.complete_marker
     if self.native._origin is None:
       pli, frames = self._start(packet, now, **kwargs)
     else:
       pli, frames = self._add(packet, now, **kwargs)
+    frames = self._check_references(now, pli, frames)
+    if self.loop is not None and (pli or frames):
+      self._cancel_timer()
+      if not pli:
+        ring = self.native._packets
+        # Repairing the first of several gaps can release an older picture.
+        # Preserve the independent picture still blocked by the next gap.
+        if retained is not None and ring[retained.sequence_number % len(ring)] is retained:
+          self.complete_marker = retained
+        if self.complete_marker is not None or (self.frame_class and ring[self.native._origin % len(ring)] is not None):
+          # Let aiortc enqueue its own picture before draining any more.
+          self._timer = self.loop.call_soon(self._flush, packet)
+    return pli, frames
+
+  def _check_references(self, now, pli, frames):
     if pli:
       # Native overflow can return a perfectly assembled P picture whose
       # references have been discarded. A decoder may conceal that loss
@@ -166,7 +190,87 @@ class H264JitterRecovery:
       if self.last_picture_at is not None:
         self.picture_gap = max(self.picture_gap, now - self.last_picture_at)
       self.last_picture_at = now
-    return pli, frames
+    return frames
+
+  def _cancel_timer(self):
+    if self._timer is not None:
+      self._timer.cancel()
+      self._timer = None
+
+  def close(self):
+    self._cancel_timer()
+    self.receiver = self.loop = None
+
+  def _arm_deadline(self, marker, now):
+    if self.loop is None:
+      return
+    self._cancel_timer()
+    self._timer = self.loop.call_later(max(0.001, self._repair_deadline() - now), self._flush, marker)
+
+  def _flush(self, packet):
+    """Release ready pictures on the receiver loop, even if the radio goes quiet."""
+    self._timer = None
+    receiver = self.receiver
+    if (receiver is None or receiver._RTCRtpReceiver__jitter_buffer is not self
+        or not receiver._RTCRtpReceiver__decoder_thread or not getattr(receiver, "_enabled", True)):
+      return
+    codec = receiver._RTCRtpReceiver__codecs.get(packet.payload_type)
+    if codec is None or codec.mimeType.lower() != "video/h264":
+      return
+
+    def enqueue(frame):
+      frame.timestamp = receiver._RTCRtpReceiver__timestamp_mapper.map(frame.timestamp)
+      receiver._RTCRtpReceiver__decoder_queue.put_nowait((codec, frame))
+
+    marker = self.complete_marker
+    self._drain_ready(packet, enqueue)
+    if (marker is None or marker.ssrc != packet.ssrc or marker.payload_type != packet.payload_type
+        or self.native._packets[marker.sequence_number % self.native.capacity] is not marker):
+      return
+    now = self.clock()
+    if now < self._repair_deadline():
+      self.complete_marker = marker
+      self._arm_deadline(marker, now)
+      return
+    # Revalidate the retained IDR after any partial repair, without
+    # generating a new packet, NACK or sequence number.
+    self.complete_marker = None
+    pli, frames = self._check_marker(marker, now, False, None if self.frame_class else [], retained=True)
+    frames = self._check_references(now, pli, frames)
+    if frames:
+      self.deadline_releases += 1
+      for frame in frames if isinstance(frames, list) else (frames,):
+        enqueue(frame)
+      self._drain_ready(marker, enqueue)
+
+  def _drain_ready(self, packet, enqueue):
+    if self.frame_class is None or self.waiting_for_idr:
+      return
+    # The single-picture API can leave a contiguous run in the ring after
+    # one delayed fragment repairs several pictures. Stop at the first hole.
+    ring = self.native._packets
+    for _ in range(len(ring)):
+      first = ring[self.native._origin % len(ring)]
+      if first is None or first.ssrc != packet.ssrc or first.payload_type != packet.payload_type:
+        break
+      marker = self._picture_tail(first)
+      if marker is None:
+        break
+      frame = self._release_marker(marker, ((marker.sequence_number - first.sequence_number) & 0xffff) + 1)
+      if frame is None:
+        break
+      enqueue(frame)
+      self.drained_frames += 1
+
+  def _picture_tail(self, first):
+    ring = self.native._packets
+    for offset in range(len(ring)):
+      part = ring[(first.sequence_number + offset) % len(ring)]
+      if part is None or part.timestamp != first.timestamp or part.ssrc != first.ssrc or part.payload_type != first.payload_type:
+        return None
+      if part.marker:
+        return part
+    return None
 
   def _start(self, packet, now, **kwargs):
     # The first sequence number fixes the native buffer's lower bound. An
@@ -215,11 +319,18 @@ class H264JitterRecovery:
     self.pending_marker = self.complete_marker = self.missing_seq = None
     return frame
 
-  def _wait_for_repair(self, now):
+  def _repair_deadline(self):
     # A burst after radio silence can contain a whole new GOP. An intact
     # IDR can end an existing stall without another full repair timeout.
-    return (now - self.missing_since < REPAIR_GRACE_S
-            and (self.last_picture_at is None or now - self.last_picture_at < STALE_FRAME_S))
+    due = self.missing_since + REPAIR_GRACE_S
+    return due if self.last_picture_at is None else min(due, self.last_picture_at + STALE_FRAME_S)
+
+  def _wait_for_repair(self, packet, now):
+    # Only bypass the grace for an already verified independent picture.
+    # Earlier packets beyond C4's cache cannot be requested again.
+    if self.missing_seq is not None and REPAIR_HISTORY <= ((packet.sequence_number - self.missing_seq) & 0xffff) < 0x8000:
+      return False
+    return now < self._repair_deadline()
 
   def _remember_discard(self, now, origin, length, packet, frames):
     self.discarded.append((now + DISCARD_TTL_S, origin, length, packet.ssrc, packet.timestamp, isinstance(frames, list)))
@@ -229,12 +340,21 @@ class H264JitterRecovery:
     # several successful repairs. Native aiortc treats it as a sender restart.
     while self.discarded and now >= self.discarded[0][0]:
       self.discarded.popleft()
-    if self.discarded and ((self.native._origin - packet.sequence_number) & 0xffff) < 0x8000:
+    slot = packet.sequence_number % RECENT_PACKETS
+    identity = packet.ssrc, packet.sequence_number, packet.timestamp
+    if self.native._origin is not None and 0 < ((self.native._origin - packet.sequence_number) & 0xffff) < 0x8000:
+      # A retransmission can finish the frame long before its original gets
+      # here. An exact duplicate behind the read head is not a sender restart.
+      seen = self._received[slot]
+      if seen is not None and seen[0] == identity and 0 <= now - seen[1] < DISCARD_TTL_S:
+        self.late_discards += 1
+        return False, None if self.frame_class else []
       for _, origin, length, ssrc, timestamp, batch_api in self.discarded:
         if (packet.ssrc == ssrc and ((packet.sequence_number - origin) & 0xffff) < length
             and ((timestamp - packet.timestamp) & 0xffffffff) <= 90000 * DISCARD_TTL_S):
           self.late_discards += 1
           return False, [] if batch_api else None
+    self._received[slot] = identity, now
     before = self.native._origin
     pli, frames = self.native.add(packet, **kwargs)
     if pli and before is not None:
@@ -245,6 +365,8 @@ class H264JitterRecovery:
         self._remember_discard(now, before, skipped, packet, frames)
       else:
         self.discarded.clear()
+        self._received = [None] * RECENT_PACKETS
+        self._received[slot] = identity, now
     if frames or pli:
       self.pending_marker = self.complete_marker = self.missing_seq = None
     if frames:
@@ -252,15 +374,23 @@ class H264JitterRecovery:
     if packet.marker:
       self.pending_marker = packet
     marker = self.complete_marker or self.pending_marker
-    if self.complete_marker is not None:
+    retained = self.complete_marker is not None
+    if retained:
       # An IDR can arrive during the repair grace. Recheck it as soon as
       # that grace expires without waiting for another group of pictures.
-      if self._wait_for_repair(now):
+      if self._wait_for_repair(packet, now):
         return pli, frames
       self.complete_marker = None
     elif marker is None or (packet.timestamp, packet.ssrc) != (marker.timestamp, marker.ssrc):
-      return pli, frames
+      # A later frame's marker can arrive before an earlier IDR's final
+      # repair. Look only at the contiguous tail of the repaired picture.
+      marker = self._picture_tail(packet)
+      if marker is None:
+        return pli, frames
 
+    return self._check_marker(marker, now, pli, frames, retained=retained, **kwargs)
+
+  def _check_marker(self, marker, now, pli, frames, *, retained=False, **kwargs):
     # Examine only a marked frame still held by the native jitter buffer.
     # A successful repair before the grace expires follows the native path.
     origin = self.native._origin
@@ -274,7 +404,7 @@ class H264JitterRecovery:
       self.complete_marker = None
       return pli, self._release_marker(marker, end + 1) if frames is None else frames
     sequence = (origin + missing) & 0xffff
-    if sequence != self.missing_seq:
+    if not retained and sequence != self.missing_seq:
       self.missing_seq, self.missing_since = sequence, now
 
     # Scan backwards within this timestamp. A gap inside a fragmented IDR
@@ -290,8 +420,9 @@ class H264JitterRecovery:
     if any(earlier is not None and earlier.timestamp == marker.timestamp and earlier.ssrc == marker.ssrc
            for earlier in (ring[(origin + i) % len(ring)] for i in range(start))):
       return pli, frames
-    if self._wait_for_repair(now):
+    if self._wait_for_repair(marker, now):
       self.complete_marker = marker
+      self._arm_deadline(marker, now)
       return pli, frames
 
     # Native reassembly owns the verified frame and all following packets.
@@ -313,7 +444,7 @@ def install_h264_jitter_recovery(receiver):
   try:
     from aiortc import __version__
     from aiortc.jitterbuffer import JitterBuffer
-    from aiortc.rtcrtpreceiver import NackGenerator
+    from aiortc.rtcrtpreceiver import NackGenerator, RTCRtpReceiver
   except ImportError:
     return None
   native = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
@@ -321,7 +452,19 @@ def install_h264_jitter_recovery(receiver):
       or getattr(native, "_origin", False) is not None or not isinstance(getattr(native, "_packets", None), list)
       or len(native._packets) != getattr(native, "capacity", 0) or not callable(getattr(native, "remove", None))):
     return None
+  if native.capacity == 128 and getattr(native, "_prefetch", None) == 0:
+    # Replace only an empty legacy ring. Capacity limits reordering, not playout.
+    native = JitterBuffer(capacity=REASSEMBLY_PACKETS, prefetch=0, is_video=True)
   adapter = H264JitterRecovery(native)
+  if (type(receiver) is RTCRtpReceiver and isinstance(getattr(receiver, '_RTCRtpReceiver__codecs', None), dict)
+      and callable(getattr(getattr(receiver, '_RTCRtpReceiver__timestamp_mapper', None), 'map', None))
+      and getattr(getattr(receiver, '_RTCRtpReceiver__decoder_queue', None), 'maxsize', None) == 0
+      and hasattr(receiver, '_RTCRtpReceiver__decoder_thread')):
+    try:
+      adapter.loop = asyncio.get_running_loop()
+      adapter.receiver = receiver
+    except RuntimeError:
+      pass
   nack = getattr(receiver, "_RTCRtpReceiver__nack_generator", None)
   if type(nack) is NackGenerator and nack.max_seq is None and not nack.missing:
     receiver._RTCRtpReceiver__nack_generator = _NackRetry(nack, adapter)

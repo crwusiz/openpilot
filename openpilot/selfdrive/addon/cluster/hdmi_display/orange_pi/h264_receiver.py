@@ -51,6 +51,7 @@ RECOVERY = SimpleNamespace(
 PRESENTATION = SimpleNamespace(
   rgb_burst_interval_s=0.025,
   rgb_catchup_age_s=0.030,
+  yuv_catchup_age_s=0.040,  # Retain a burst pair for less than one 20 Hz source interval.
   video_stale_s=0.5,
   hud_refresh_s=0.1,
   park_hud_refresh_s=0.25,
@@ -322,6 +323,7 @@ class H264Receiver:
   @staticmethod
   def _empty_stats():
     keys = ["render_count", "render", "display", "queue_count", "queue", "convert_count", "convert", "gap", "camera_gap",
+            "camera_stalls", "decode_to_display", "state_gap",
             "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait", "camera_yuv_frames", "camera_rgb_frames", "camera_view_hidden",
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
@@ -370,6 +372,12 @@ class H264Receiver:
   def publish_rgb(self, rgb, received_at=None, convert_elapsed=0.0, *, convert_timing=None):
     self._publish_video(rgb, received_at=received_at, convert_elapsed=convert_elapsed, convert_timing=convert_timing)
 
+  def _can_catch_up(self):
+    return self.gpu_camera and not (self.screen_off or self._park_page_visible or self._camera_view_hidden)
+
+  def _catchup_age(self):
+    return PRESENTATION.yuv_catchup_age_s if self.gpu_yuv else PRESENTATION.rgb_catchup_age_s
+
   def _publish_video(self, pixels, received_at=None, convert_elapsed=None, *, convert_timing=None):
     published_at = time.monotonic()
     received_at = published_at if received_at is None else received_at
@@ -386,9 +394,9 @@ class H264Receiver:
       self._last_rgb_published_at = published_at
       if self.latest_rgb is not None:
         last_decoded_at = self.latest_rgb[1]
-        keep_previous = (self.gpu_camera and not self.screen_off
+        keep_previous = (self._can_catch_up()
                          and 0 < received_at - last_decoded_at < PRESENTATION.rgb_burst_interval_s
-                         and 0 <= published_at - last_decoded_at <= PRESENTATION.rgb_catchup_age_s)
+                         and 0 <= published_at - last_decoded_at <= self._catchup_age())
         self.dropped_frames += int(self._previous_rgb is not None) + int(not keep_previous)
         self._previous_rgb = self.latest_rgb if keep_previous else None
       self.latest_rgb = (pixels, received_at)
@@ -454,8 +462,11 @@ class H264Receiver:
         elif video_received_at is not None and camera_visible:
           direct_yuv = isinstance(display_timings, dict) and display_timings.get("camera_yuv") == 1
           self._stats["camera_yuv_frames" if direct_yuv else "camera_rgb_frames"] += 1
+          self._stats["decode_to_display"] = max(self._stats["decode_to_display"], displayed_at - video_received_at)
           if self._last_camera_display_at is not None:
-            self._stats["camera_gap"] = max(self._stats["camera_gap"], displayed_at - self._last_camera_display_at)
+            gap = displayed_at - self._last_camera_display_at
+            self._stats["camera_gap"] = max(self._stats["camera_gap"], gap)
+            self._stats["camera_stalls"] += gap >= 0.5
           self._last_camera_display_at = displayed_at
         if isinstance(scene_timings, dict) and scene_timings.get("path_async") == 1:
           self._stats["path_async_frames"] += 1
@@ -476,6 +487,8 @@ class H264Receiver:
         return
       self.latest_state = (state, received_at)
       self.state_revision += 1
+      if self.last_state_at is not None:
+        self._stats["state_gap"] = max(self._stats["state_gap"], received_at - self.last_state_at)
       self.last_state_at = received_at
       previous_deadline = self._park_state_deadline
       self._park_state_deadline = park_state_deadline(state, received_at)
@@ -514,18 +527,24 @@ class H264Receiver:
 
   def take_updates(self, timeout=0.02, *, catchup_at=None):
     with self.condition:
-      self.condition.wait_for(lambda: self.latest_rgb is not None or self.latest_state is not None
+      # A burst may reach the owner just before its next 60 Hz slot. Keep
+      # those planes together until that slot, without delaying HUD or input.
+      slot = (catchup_at if self.gpu_yuv and self._can_catch_up() and catchup_at is not None
+              and time.monotonic() < catchup_at < math.inf else None)
+      if slot is not None:
+        timeout = min(timeout, max(0.0, slot - time.monotonic()))
+      self.condition.wait_for(lambda: (self.latest_rgb is not None and (slot is None or time.monotonic() >= slot)) or self.latest_state is not None
                               or self.error is not None or self.done, timeout=timeout)
       if self.error is not None:
         raise self.error
       state, self.latest_state = self.latest_state, None
+      if slot is not None and time.monotonic() < slot and not self.done:
+        return None, state
       previous, self._previous_rgb = self._previous_rgb, None
       if previous is not None:
         now = time.monotonic()
-        # GPU can drain a short burst if it has a display slot now. Never
-        # wait for the extra picture or take it ahead of a pending render.
-        if (self.gpu_camera and not self.screen_off and (catchup_at is None or now >= catchup_at)
-            and 0 <= now - previous[1] <= PRESENTATION.rgb_catchup_age_s):
+        if (self._can_catch_up() and (catchup_at is None or now >= catchup_at)
+            and 0 <= now - previous[1] <= self._catchup_age()):
           self._stats["rgb_catchup_dequeued"] += 1
           return previous, state
         self.dropped_frames += 1
@@ -833,6 +852,9 @@ class H264Receiver:
           "rgb_convert_avg_ms": stats["convert"] * 1000 / max(stats["convert_count"], 1),
           "display_gap_max_ms": stats["gap"] * 1000,
           "camera_display_gap_max_ms": stats["camera_gap"] * 1000,
+          "camera_stalls_500ms": int(stats["camera_stalls"]),
+          "camera_decode_to_display_max_ms": stats["decode_to_display"] * 1000,
+          "state_gap_max_ms": stats["state_gap"] * 1000,
           "camera_display_age_ms": (None if self._camera_view_hidden or self._last_camera_display_at is None else
                                     max(0, now - self._last_camera_display_at) * 1000),
           "video_age_ms": None if self.last_video_at is None else max(0, now - self.last_video_at) * 1000,
@@ -855,8 +877,10 @@ class H264Receiver:
       await self._send_control(KIND.feedback, payload)
       self._poll_resources()
       for key in stats:
-        logged_stats[key] = (max(logged_stats[key], stats[key]) if key in ("gap", "camera_gap", "loop_lag", "decoded_gap", "rgb_gap", "camera_view_hidden")
-                             else logged_stats[key] + stats[key])
+        if key in ("gap", "camera_gap", "loop_lag", "decoded_gap", "rgb_gap", "camera_view_hidden", "decode_to_display", "state_gap"):
+          logged_stats[key] = max(logged_stats[key], stats[key])
+        else:
+          logged_stats[key] += stats[key]
       if now - logged_at >= 10.0:
         elapsed = now - logged_at
         stages = "".join(f" | {prefix}_{name}_avg={logged_stats[f'{prefix}_{name}'] * 1000 / count:.1f}ms"
@@ -866,6 +890,9 @@ class H264Receiver:
           stages += " | path_async_frames=" + str(int(logged_stats["path_async_frames"]))
           stages += "".join(f" | {name}={int(logged_stats[name])}" for name in DIAGNOSTICS.path_counters)
         stages += f" | camera_display_gap_max={logged_stats['camera_gap'] * 1000:.1f}ms"
+        stages += (f" | camera_stalls_500ms={int(logged_stats['camera_stalls'])}"
+                   + f" | camera_decode_to_display_max_ms={logged_stats['decode_to_display'] * 1000:.2f}"
+                   + f" | state_gap_max_ms={logged_stats['state_gap'] * 1000:.2f}")
         if self._jitter_recovery is not None:
           stages += f" | jitter_idr_resyncs={self._jitter_recovery.resyncs}"
           stages += "".join(f" | {key}={value:.2f}" for key, value in logged_jitter.items())
@@ -1047,6 +1074,8 @@ class H264Receiver:
     finally:
       self._tearing_down = True
       self._rtp_receiver = None
+      if self._jitter_recovery is not None:
+        self._jitter_recovery.close()
       self._jitter_recovery = None
       for task in tasks + video_tasks:
         task.cancel()

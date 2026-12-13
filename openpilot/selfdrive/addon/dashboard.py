@@ -16,6 +16,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
@@ -1551,7 +1552,7 @@ def _read_log_preview(path: Path) -> tuple[str, bool]:
 def render_tab_logs(tabs):
   converter = Ansi2HTMLConverter(inline=True, dark_bg=True)
   log_read_lock = asyncio.Lock()
-  driving_log_content: str | None = None
+  driving_snapshot: tuple[str, str] | None = None
   with ui.column().classes('w-full mt-2 gap-6'):
     with ui.column().classes('w-full gap-2'):
       ui.label('📂 Route Data Upload').classes('text-green-200 text-lg font-bold')
@@ -1560,21 +1561,37 @@ def render_tab_logs(tabs):
       with ui.element('div').classes('w-full grid grid-cols-4 gap-2 items-center') as route_controls:
         sel_route = ui.select({}, label="Select Route to Upload").classes('col-span-3 min-w-0')
 
-        def upload_route():
+        async def upload_route():
           route = route_map.get(sel_route.value)
-          if route is None:
+          if route is None or not upload_button.enabled:
             return
           targets = [str(path) for path in route.paths]
+          upload_button.disable()
           try:
-            subprocess.Popen(
-              _script_command(f"{PATHS.scripts}/realdata_upload.sh", targets),
+            process = await asyncio.create_subprocess_exec(
+              *_script_command(f"{PATHS.scripts}/realdata_upload.sh", targets),
               start_new_session=True, env=_subprocess_env(),
             )
-            ui.notify(f"✅ Upload started in background! ({len(targets)} segments)", type='positive', position='top')
+            if not upload_button.is_deleted:
+              ui.notify(f"Uploading {route.name} ({len(targets)} segments)", type='info', position='top')
+            code = await process.wait()
+            if upload_button.is_deleted:
+              return
+            if code == 0:
+              ui.notify(f"Route upload complete ({route.name})", type='positive', position='top')
+            elif code == 2:
+              ui.notify(f"Incomplete upload ({route.name}). Check for missing logs or active segments and retry.",
+                        type='warning', position='top')
+            else:
+              ui.notify(f"Route upload failed ({route.name}). Check the connection and recorded files.", type='negative', position='top')
           except OSError as upload_error:
-            ui.notify(f"❌ Failed to start upload: {upload_error}", type='negative', position='top')
+            if not upload_button.is_deleted:
+              ui.notify(f"Failed to start upload: {upload_error}", type='negative', position='top')
+          finally:
+            if not upload_button.is_deleted:
+              upload_button.enable()
 
-        ui.button('ROUTE UPLOAD', on_click=upload_route, color=None).classes('custom-btn btn-green-route col-span-1')
+        upload_button = ui.button('ROUTE UPLOAD', on_click=upload_route, color=None).classes('custom-btn btn-green-route col-span-1')
       route_controls.set_visibility(False)
       route_scan = asyncio.Lock()
 
@@ -1612,9 +1629,12 @@ def render_tab_logs(tabs):
         sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value=LOGS.driving_debug, label="Select Log File").classes('col-span-2 min-w-0')
 
         async def view_log():
-          nonlocal driving_log_content
+          name = sel_log.value
+          await load_log(name, get_param_text('CurrentRoute') if name == LOGS.driving_debug else '')
+
+        async def load_log(name, route):
+          nonlocal driving_snapshot
           async with log_read_lock:
-            name = sel_log.value
             try:
               if name == LOGS.driving_debug:
                 snapshot = await asyncio.to_thread(read_driving_log, LOGS.directory, LOGS.directory)
@@ -1630,33 +1650,48 @@ def render_tab_logs(tabs):
                   count += f' (latest {LOGS.preview_bytes // 1024} KiB)'
             except (OSError, RuntimeError, TimeoutError) as log_read_error:
               if not viewer_container.is_deleted and name == sel_log.value:
-                driving_log_content = None
+                driving_snapshot = None
                 viewer_container.content = f'<div style="color:#FCA5A5; font-weight:bold;">❌ {html_lib.escape(str(log_read_error))}</div>'
                 status_container.content = '<div class="log-statusbar log-error">⚠️ 파일을 불러오지 못했습니다.</div>'
               return
             if viewer_container.is_deleted or name != sel_log.value:
-              return
+              return content
             if name == LOGS.driving_debug:
-              driving_log_content = content
+              driving_snapshot = content, route
               viewer_container.content = html_lib.escape(content)
             else:
               viewer_container.content = converter.convert(content, full=False)
             status_container.content = f'<div class="log-statusbar">📄 {name} | {count} | {len(content):,} chars</div>'
-            _ = ui.run_javascript('var v=document.getElementById("logContainer");if(v)v.scrollTop=v.scrollHeight;')
+            _ = viewer_container.client.run_javascript('var v=document.getElementById("logContainer");if(v)v.scrollTop=v.scrollHeight;')
+            return content
 
         async def upload_log():
           if sel_log.value == LOGS.driving_debug:
-            if driving_log_content is None:
-              await view_log()
-            if sel_log.value == LOGS.driving_debug and driving_log_content is not None:
-              try:
-                with TemporaryDirectory(prefix='driving-log-') as directory:
-                  path = Path(directory) / 'driving_debug.log'
-                  await asyncio.to_thread(path.write_text, driving_log_content, encoding='utf-8', newline='\n')
-                  await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh",
-                                         args=['--driving', str(path), str(LOGS.directory / 'cluster_debug.log')])
-              except OSError as snapshot_error:
-                ui.notify(f"❌ Failed to prepare Driving Debug: {snapshot_error}", type='negative', position='top')
+            if not log_upload_button.enabled:
+              return
+            log_upload_button.disable()
+            try:
+              # Hand off before reading the files. Closing the page must not
+              # drop an accepted upload while its first preview is loading.
+              request = driving_snapshot
+              if request is None:
+                route = get_param_text('CurrentRoute')
+                request = partial(load_log, LOGS.driving_debug, route), route
+              ui.notify('주행 로그를 전송한 뒤 같은 주행의 구간 로그를 전송합니다.', type='info', position='top')
+              result = await CLUSTER_ACTIONS.upload_driving_log(*request)
+              if not log_upload_button.is_deleted:
+                status = {'succeeded': '완료', 'warning': '일부 누락', 'failed': '실패'}
+                summary = status.get(result.get('summary_state'), '실패')
+                segments = {'no_current_route': '주행 정보 없음', 'no_closed_segments': '전송할 구간 없음'}.get(
+                  result.get('reason'), status.get(result.get('segment_state'), '실패'))
+                level = {'succeeded': 'positive', 'warning': 'warning', 'failed': 'negative'}[result['state']]
+                ui.notify(f'주행 로그 {summary} · 주행구간 로그 {segments}', type=level, position='top')
+            except RuntimeError:
+              if not log_upload_button.is_deleted:
+                ui.notify('다른 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.', type='warning', position='top')
+            finally:
+              if not log_upload_button.is_deleted:
+                log_upload_button.enable()
             return
 
           path = LOGS.files[sel_log.value]
@@ -1669,11 +1704,11 @@ def render_tab_logs(tabs):
           await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh", args=[str(path)])
 
         ui.button('VIEW', on_click=view_log, color=None).classes('custom-btn btn-default col-span-1')
-        ui.button('UPLOAD', on_click=upload_log, color=None).classes('custom-btn btn-green col-span-1')
+        log_upload_button = ui.button('UPLOAD', on_click=upload_log, color=None).classes('custom-btn btn-green col-span-1')
 
         def change_log():
-          nonlocal driving_log_content
-          driving_log_content = None
+          nonlocal driving_snapshot
+          driving_snapshot = None
 
         sel_log.on_value_change(change_log)
 

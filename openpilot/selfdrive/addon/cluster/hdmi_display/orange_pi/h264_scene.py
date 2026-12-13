@@ -359,11 +359,9 @@ class H264Scene:
     upload_enabled, action, state, reason = self._park_upload_status
     image = self.renderer.render_park({**hud, "park_weather": weather if any(v is not None for v in weather.values()) else None,
                                        "park_pairing_status": self.park_pairing_status,
-                                       "park_show_segment_upload": True, "park_log_upload_enabled": upload_enabled,
+                                       "park_log_upload_enabled": upload_enabled,
                                        "park_log_upload_state": state if action == "park_upload_logs" else None,
-                                       "park_log_upload_reason": reason if action == "park_upload_logs" else None,
-                                       "park_segment_upload_state": state if action == "upload_segments" else None,
-                                       "park_segment_upload_reason": reason if action == "upload_segments" else None})
+                                       "park_log_upload_reason": reason if action == "park_upload_logs" else None})
     if image is not self._park_image:
       self._park_image, self._park_overlay = image, None
     self.last_frame_timings = {"hud": time.monotonic() - started}

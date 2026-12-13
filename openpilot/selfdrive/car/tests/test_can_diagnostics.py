@@ -16,7 +16,7 @@ def car_state():
   return SimpleNamespace(canValid=True, canTimeout=False, steerFaultTemporary=False,
                          vEgo=10.0, aEgo=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringTorque=0.0,
                          brakePressed=False, gasPressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
-                         cruiseState=SimpleNamespace(enabled=False), gearShifter='drive')
+                         cruiseState=SimpleNamespace(enabled=False, available=True), buttonEvents=[], gearShifter='drive')
 
 
 def test_parser_snapshot_uses_parser_clock_and_caps_message_details():
@@ -179,3 +179,78 @@ def test_valid_can_temporary_steering_fault_preserves_only_recent_received_motio
   recovered = log.event.call_args.kwargs
   assert recovered['phase'] == 'recovered' and recovered['steer_fault_boot_ns'] == first['steer_fault_boot_ns']
   assert 'motion_before_fault' not in recovered
+
+
+def test_button_edges_and_steering_onset_survive_timeout_and_rate_limit(monkeypatch):
+  log, clock = Mock(), Mock()
+  monkeypatch.setattr(diag, 'cloudlog', log)
+  monkeypatch.setattr(diag, 'BOOTTIME_CLOCK', None)
+  monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
+  fault, cs = diag.CanFaultDiagnostics(), car_state()
+
+  def observe(ms, *, button=None, received=True):
+    clock.return_value = ms * 1_000_000
+    cs.buttonEvents = [] if button is None else [SimpleNamespace(type='decelCruise', pressed=button)]
+    fault.observe([((ms - 5) * 1_000_000, [])] if received else [], cs, None, 1, (), None, initialized=True)
+
+  observe(1000, button=True)  # Outside the history window.
+  observe(8000)
+  observe(8010, button=True)
+  cs.cruiseState.enabled = True
+  observe(8060, button=False)
+  cs.brakePressed, cs.cruiseState.enabled = True, False
+  observe(8090)
+  observe(8180, button=True, received=False)
+  first = log.event.call_args.kwargs
+  edges = first['control_edges']
+  assert [e['can_boot_ns'] for e in edges] == [8_005_000_000, 8_055_000_000, 8_085_000_000]
+  assert [(e['button'], e['pressed']) for e in edges if 'button' in e] == [('decelCruise', True), ('decelCruise', False)]
+  assert edges[1]['cruise_enabled'] and not edges[2]['cruise_enabled'] and edges[2]['brake']
+  assert first['steer_fault_boot_ns'] is None
+  cs.steerFaultTemporary = True
+  cs.steeringAngleDeg = 18
+  observe(8300)
+  cs.steeringAngleDeg = 0
+  cs.steerFaultTemporary = False
+  observe(8320, received=False)
+  cs.canValid = False
+  observe(8340, button=True)
+  cs.canValid = True
+  observe(8390)
+  observe(8650)
+  assert log.event.call_count == 2
+  recovery = log.event.call_args.kwargs
+  assert recovery['phase'] == 'recovered'
+  assert recovery['motion_at_steer_fault']['steering_deg'] == 18
+  assert recovery['steer_fault_boot_ns'] == 8_295_000_000
+  assert recovery['steer_clear_boot_ns'] == 8_385_000_000
+  assert [e['steer_fault_temporary'] for e in recovery['control_edges']] == [True, False]
+  observe(9000, received=False)
+  assert log.event.call_args.kwargs['steer_fault_boot_ns'] is None
+  assert 'steer_clear_boot_ns' not in log.event.call_args.kwargs
+
+
+@pytest.mark.parametrize("toi,aci", [(1, 0), (0, 2), (1, 1)])
+def test_mdps_snapshot_reads_only_observed_indications(toi, aci):
+  class Existing(dict):
+    def __getitem__(self, key):
+      raise AssertionError("Diagnostics must not register a message")
+
+  values = {"LKA_ToiFailStat": toi, "ADAS_AciFault_Lv2": aci, "unrelated": 27}
+  parser = SimpleNamespace(bus=1, vl=Existing(MDPS=values), ts_nanos={"MDPS": {"LKA_ToiFailStat": 99}})
+  assert diag._steering_fault_signals([SimpleNamespace(vl=Existing()), parser], 100) == {
+    "mdps_bus": 1, "mdps_boot_ns": 99, "mdps_lka_toi_fail": toi, "mdps_adas_aci_fault_lv2": aci,
+  }
+  assert diag._steering_fault_signals([parser], 98) == {}
+  parser.ts_nanos.clear()
+  assert diag._steering_fault_signals([parser], 100) == {}
+
+
+def test_control_edges_are_bounded_and_reset_on_clock_regression():
+  fault, cs = diag.CanFaultDiagnostics(), car_state()
+  for stamp in range(1, 100):
+    cs.brakePressed = not cs.brakePressed
+    fault.observe([(stamp, [])], cs, None, 0, (), None, initialized=True)
+  assert len(fault._controls) == diag.MAX_CONTROL_EDGES
+  fault.observe([(1, [])], cs, None, 0, (), None, initialized=True)
+  assert not fault._controls

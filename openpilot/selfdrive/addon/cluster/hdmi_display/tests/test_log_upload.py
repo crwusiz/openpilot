@@ -11,7 +11,8 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import CRASH
-from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions
+from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions, run_command
+from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
 
 ROOT = Path(__file__).resolve().parents[6]
@@ -31,10 +32,12 @@ def sandbox(tmp_path):
   scripts = root / "scripts"
   scripts.mkdir(parents=True)
   # Use only mocked FTP, so running this script cannot contact any server.
-  (scripts / "log_upload.sh").write_text((ROOT / "scripts" / "log_upload.sh").read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+  for script in ("log_upload.sh", "realdata_upload.sh"):
+    (scripts / script).write_text((ROOT / "scripts" / script).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
   (scripts / "ftp_upload_utils.sh").write_text('''FTP_HOST=mock
 FTP_DEFAULT_DIR=logs
 YELLOW='' NC=''
+check_network() { return 0; }
 log() { printf '%s: %s\\n' "$1" "$2"; }
 get_param() {
   case "$1" in
@@ -115,12 +118,17 @@ raise SystemExit(1 if failed else 0)
   return root
 
 
+def _upload_env(root):
+  parent = root.parent
+  return {"CLUSTER_PYTHON": Path(sys.executable).as_posix(),
+          "MOCK_UPLOAD_NAMES": _bash_path(parent / "upload-names.txt"), "MOCK_UPLOADED_DIR": _bash_path(parent / "uploaded"),
+          "MOCK_UPLOAD_OPTIONS": _bash_path(parent / "upload-options.txt"),
+          "MOCK_COLLECT_CALLS": (parent / "collector-call.txt").as_posix(), "TMPDIR": _bash_path(parent / "temporary files")}
+
+
 def _upload(root, filename="cluster_debug.log", *, driving_snapshot=None, **extra_env):
   parent = root.parent
-  env = {**os.environ, "CLUSTER_PYTHON": Path(sys.executable).as_posix(),
-         "MOCK_UPLOAD_NAMES": _bash_path(parent / "upload-names.txt"), "MOCK_UPLOADED_DIR": _bash_path(parent / "uploaded"),
-         "MOCK_UPLOAD_OPTIONS": _bash_path(parent / "upload-options.txt"),
-         "MOCK_COLLECT_CALLS": (parent / "collector-call.txt").as_posix(), "TMPDIR": _bash_path(parent / "temporary files"), **extra_env}
+  env = {**os.environ, **_upload_env(root), **extra_env}
   args = ["--driving", _bash_path(driving_snapshot)] if driving_snapshot is not None else []
   return subprocess.run([BASH, _bash_path(root / "scripts/log_upload.sh"), *args, _bash_path(parent / filename)],
                         cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", timeout=20, check=False)
@@ -179,18 +187,35 @@ def test_cluster_uploads_c4_driving_and_pi_with_identical_prefix_and_cleans_priv
   assert not _temporary_work_files(sandbox)
 
 
-def test_park_upload_action_sends_current_cluster_driving_tbt_and_pi_logs(sandbox):
+@pytest.mark.parametrize("dashboard", [False, True])
+def test_upload_sends_cluster_driving_tbt_and_pi_logs_then_current_segments(sandbox, monkeypatch, dashboard):
   primary = sandbox.parent / "cluster_debug.log"
   tbt = sandbox.parent / "navi_tbt_debug.log"
   tbt.write_bytes(b"2026-12-06 12:00:00.000 [INFO] [TBT] type=13 distance_m=3\n")
+  for key, value in _upload_env(sandbox).items():
+    monkeypatch.setenv(key, value)
+  route = "00000001--0123456789"
+  segment = sandbox / (route + "--0")
+  segment.mkdir()
+  for name in ("rlog.zst", "qlog.zst", "qcamera.ts", "rlog.lock"):
+    (segment / name).write_bytes(b"recording")
+  snapshot = "2026-12-06 12:00:00.000 [NAVI] [INFO] 주행\n"
 
   async def run_script(command, budget_s):
-    assert command == ["bash", str(sandbox / "scripts/log_upload.sh"), str(primary)]
-    result = await asyncio.to_thread(_upload, sandbox, primary.name)
-    return result.returncode, result.stdout + result.stderr
+    cmd = [BASH, *(_bash_path(arg) if Path(arg).is_absolute() else arg for arg in command[1:])]
+    if command[1].endswith("realdata_upload.sh"):
+      assert command[2:] == ["--logs-only", "--wait-closed", str(segment)]
+      (segment / "rlog.lock").unlink()
+    return await run_command(cmd, min(90.0, budget_s))
 
   async def press_button():
-    actions = ClusterActions(scripts=sandbox / "scripts", log_file=primary, park_check=lambda: True, runner=run_script)
+    def targets(**kwargs):
+      return current_route_log_targets(sandbox, **{"route": route, **kwargs})
+
+    actions = ClusterActions(scripts=sandbox / "scripts", log_file=primary, park_check=lambda: True, runner=run_script,
+                             segment_targets=targets)
+    if dashboard:
+      return await actions.upload_driving_log(snapshot, route)
     peer = "192.0.2.1"
     actions.submit(ACTION.park_upload, peer, "a" * 32, peer)
     await asyncio.gather(*actions.tasks)
@@ -198,14 +223,18 @@ def test_park_upload_action_sends_current_cluster_driving_tbt_and_pi_logs(sandbo
 
   assert asyncio.run(press_button())["state"] == "succeeded"
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
-  prefix = names[0].removesuffix(primary.name)
-  assert sorted(names) == sorted(prefix + name for name in (primary.name, "driving_debug.log", tbt.name, "cluster_pi_debug.log"))
+  prefix = names[0].removesuffix("driving_debug.log" if dashboard else primary.name)
+  assert sorted(names[:-2]) == sorted(prefix + name for name in (primary.name, "driving_debug.log", tbt.name, "cluster_pi_debug.log"))
+  assert [name.split("/")[-2:] for name in names[-2:]] == [[segment.name, "rlog.zst"], [segment.name, "qlog.zst"]]
   uploaded = sandbox.parent / "uploaded"
   assert (uploaded / primary.name).read_bytes() == primary.read_bytes()
   assert (uploaded / tbt.name).read_bytes() == tbt.read_bytes()
   timeline = (uploaded / "driving_debug.log").read_text(encoding="utf-8")
-  assert "navigation sample" in timeline
-  assert "[NAVI_TBT] [INFO] [TBT] type=13 distance_m=3" in timeline
+  if dashboard:
+    assert timeline == snapshot
+  else:
+    assert "navigation sample" in timeline
+    assert "[NAVI_TBT] [INFO] [TBT] type=13 distance_m=3" in timeline
   assert "Collection status: ok" in (uploaded / "cluster_pi_debug.log").read_text(encoding="utf-8")
 
 

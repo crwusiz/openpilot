@@ -16,7 +16,8 @@ BASELINE_WINDOW = "2026-12-11 15:59:31 to 16:00:27"
 BASELINE_REPORTS = 57
 BASELINE_FPS = 8.99
 BASELINE_GAP_MS = 2744.31
-STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"))
+STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
+          ("TCP state", "state_gap_max_ms"))
 REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
 
 
@@ -46,6 +47,8 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
   stage_reports, stage_pauses = Counter(), Counter()
   previous = {}
   pauses = long_pauses = 0
+  counted_stalls = counted_reports = 0
+  display_delay = None
   peak_display_age = None
   hidden = invalid = mode_reports = 0
   yuv_frames = rgb_frames = 0
@@ -83,6 +86,13 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
       longest_gap, longest_clock = gap, match[1]
     pauses += gap >= 500
     long_pauses += gap >= 1000
+    stalls = number(fields, "camera_stalls_500ms")
+    if stalls is not None and stalls.is_integer():
+      counted_stalls += int(stalls)
+      counted_reports += 1
+    delay = number(fields, "camera_decode_to_display_max_ms")
+    if delay is not None and (display_delay is None or delay > display_delay):
+      display_delay = delay
     current = {}
     for name, key in STAGES:
       value = number(fields, key)
@@ -125,6 +135,10 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
     f"Reports with a completed display gap >= 500 ms: {pauses}/{len(rates)} ({pauses/len(rates):.2%})",
     f"Reports with a completed display gap >= 1000 ms: {long_pauses}/{len(rates)} ({long_pauses/len(rates):.2%})",
   ]
+  if counted_reports:
+    rows.append(f"Completed camera stalls >= 500 ms: {counted_stalls} ({counted_reports}/{len(rates)} reports with counts)")
+  if display_delay is not None:
+    rows.append(f"Longest decode-to-display time on Pi: {display_delay:.2f} ms")
   for name, (value, clock) in stage_peaks.items():
     rows.append(f"Longest completed {name} gap: {value:.2f} ms at {clock}")
   if stage_reports:

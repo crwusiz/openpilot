@@ -9,7 +9,7 @@ except ImportError:
 
 
 __all__ = ["CALIBRATION", "IMAGE", "LAYOUT", "PARK_LAYOUT", "Colors", "FirstOrderFilter", "RGBAColor", "RGBColor", "colors_alpha",
-           "park_layout", "park_pairing_button_bounds", "park_segment_upload_button_bounds", "park_upload_button_bounds"]
+           "park_layout", "park_pairing_button_bounds", "park_upload_button_bounds"]
 
 
 CALIBRATION = SimpleNamespace(default_camera_height_m=1.22)
@@ -22,8 +22,6 @@ PARK_LAYOUT = SimpleNamespace(
   button_left=1434,
   button_right=1808,
   single_button_y=(321, 401),
-  paired_button_y=(313, 363),
-  segment_button_y=(373, 423),
 )
 
 
@@ -39,13 +37,9 @@ def _park_button_bounds(size, y_top, y_bottom, *, x_left=PARK_LAYOUT.button_left
           round(left + x_right * scale), round(top + y_bottom * scale))
 
 
-def park_upload_button_bounds(size, *, paired=False):
+def park_upload_button_bounds(size):
   """Inclusive edges in the unrotated logical frame."""
-  return _park_button_bounds(size, *(PARK_LAYOUT.paired_button_y if paired else PARK_LAYOUT.single_button_y))
-
-
-def park_segment_upload_button_bounds(size):
-  return _park_button_bounds(size, *PARK_LAYOUT.segment_button_y)
+  return _park_button_bounds(size, *PARK_LAYOUT.single_button_y)
 
 
 def park_pairing_button_bounds(size):

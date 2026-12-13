@@ -66,10 +66,9 @@ def test_action_requires_peer_and_a_complete_button_tap(controls):
 
 
 @pytest.mark.parametrize("height,rotate_180", [(480, False), (480, True), (720, False), (720, True)])
-@pytest.mark.parametrize(("action", "tap_y"), [
-  ("park_upload_logs", 318), ("park_upload_logs", 358), ("upload_segments", 378), ("upload_segments", 418),
-])
-def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls, height, rotate_180, action, tap_y):
+@pytest.mark.parametrize("tap_y", [324, 358, 378, 398])
+def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls, height, rotate_180, tap_y):
+  action = "park_upload_logs"
   state, pygame, _ = controls
   state.set_actions_available(True)
   state.set_size((1920, height))
@@ -79,6 +78,7 @@ def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls
   x, y = 1621 / 1920, (tap_y + (height - 480) / 2) / height
   point = (1 - x, 1 - y) if rotate_180 else (x, y)
   assert state.park_upload_status() == (True, None, "idle", None)
+  assert set(state._park_targets) == {action, "pair"}
 
   assert not _touch(state, pygame.FINGERDOWN, point)
   assert state.pending_action is None and not state.menu_visible
@@ -88,6 +88,8 @@ def test_park_button_only_dispatches_on_release_in_the_displayed_hitbox(controls
   assert state.pending_action == action and not state.menu_visible
   assert state.park_upload_status() == (False, action, "checking", None)
   assert state.take_action() == action
+  state.set_action_status({"action": action, "state": "running", "phase": "segment_logs"})
+  assert state.park_upload_status() == (False, action, "running", "segment_logs")
   assert not _touch(state, pygame.FINGERDOWN, point)
   assert not _touch(state, pygame.FINGERUP, point)
   assert state.take_action() is None
@@ -119,7 +121,7 @@ def test_park_button_discards_interrupted_gestures(controls, interrupt, tap_y):
   elif interrupt == "screen_off":
     state.turn_off()
   elif interrupt == "other_button":
-    point = point[0], (736 - tap_y) / 480
+    point = point[0], 418 / 480
   assert not _touch(state, pygame.FINGERUP, point)
   assert state.take_action() is None
 

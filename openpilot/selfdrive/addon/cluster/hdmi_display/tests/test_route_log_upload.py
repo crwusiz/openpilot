@@ -28,7 +28,7 @@ def segment(root, name, files=("rlog.zst", "qlog.zst")):
 def test_c4_selector_uses_only_the_current_route_and_tracks_active_segments(tmp_path, monkeypatch):
   second = segment(tmp_path, ROUTE + "--2", ("rlog.bz2", "qlog.bz2"))
   tenth = segment(tmp_path, ROUTE + "--10")
-  segment(tmp_path, ROUTE + "--11", ("rlog.zst", "qlog.zst", "rlog.lock"))
+  active = segment(tmp_path, ROUTE + "--11", ("rlog.zst", "qlog.zst", "rlog.lock"))
   segment(tmp_path, "00000104--b325846736--3")  # A newer directory is still irrelevant.
   partial = segment(tmp_path, ROUTE + "--15", ("rlog.zst", "qcamera.ts", "qlog.zst.partial"))
   empty = segment(tmp_path, ROUTE + "--16")
@@ -40,6 +40,7 @@ def test_c4_selector_uses_only_the_current_route_and_tracks_active_segments(tmp_
 
   assert current_route_log_targets(root=tmp_path) == ((second, tenth, partial), 1)
   get.assert_called_once_with("CurrentRoute")
+  assert current_route_log_targets(tmp_path, ROUTE, include_recording=True) == ((second, tenth, partial, empty, active), 1)
 
 
 @pytest.mark.parametrize("name", ["", "00000105", "../" + ROUTE, ROUTE + "--0", f"{ROUTE}/*"])
@@ -61,18 +62,53 @@ readonly FTP_DEFAULT_DIR="tmux_log"
 log() { printf '%s %s\n' "$1" "$2"; }
 check_network() { return 0; }
 get_param() { printf '%s\n' "$1"; }
+sleep() {
+  if [[ $TEST_CLOSE == finish ]]; then
+    printf 'CLOSED\n'
+    rm -- "$TEST_RECORDING/rlog.lock"
+  else
+    SECONDS=$((SECONDS + 91))
+  fi
+}
 ftp_upload_file() {
   printf 'UPLOAD %s\n' "$2"
   [[ ${1##*/} != "${TEST_FAIL_FILE:-}" ]]
 }
 """)
 
-  def run(*paths, logs_only=True, fail_file=""):
+  def run(*paths, logs_only=True, fail_file="", wait_closed=""):
     args = ["--logs-only"] if logs_only else []
+    if wait_closed:
+      args.append("--wait-closed")
     return subprocess.run([BASH, script.as_posix(), *args, *(path.as_posix() for path in paths)],
                           capture_output=True, text=True, timeout=15,
-                          env={**os.environ, "TEST_FAIL_FILE": fail_file})
+                          env={**os.environ, "TEST_FAIL_FILE": fail_file, "TEST_CLOSE": wait_closed,
+                               "TEST_RECORDING": paths[-1].as_posix()})
   return run
+
+
+def test_combined_upload_sends_closed_segments_then_waits_for_tail(tmp_path, upload_command):
+  complete = segment(tmp_path, ROUTE + "--0")
+  tail = segment(tmp_path, ROUTE + "--1", ("rlog.zst", "qlog.zst", "rlog.lock", "qcamera.ts"))
+  stalled = upload_command(complete, tail, wait_closed="timeout")
+  assert stalled.returncode == 2 and "uploaded=2 failed=0 skipped=1" in stalled.stdout
+  assert f"/{tail.name}/" not in stalled.stdout
+  closed = upload_command(complete, tail, wait_closed="finish")
+  assert closed.returncode == 0, closed.stderr
+  assert closed.stdout.index(f"/{complete.name}/qlog") < closed.stdout.index("CLOSED") < closed.stdout.index(f"/{tail.name}/rlog")
+  assert "uploaded=4 failed=0 skipped=0" in closed.stdout and "qcamera.ts" not in closed.stdout
+
+
+def test_combined_upload_reports_a_segment_with_no_usable_logs(tmp_path, upload_command):
+  complete = segment(tmp_path, ROUTE + "--0")
+  missing = segment(tmp_path, ROUTE + "--1", ("qcamera.ts", "rlog.zst.tmp", "qlog.zst"))
+  (missing / "qlog.zst").write_bytes(b"")
+  targets, recording = current_route_log_targets(tmp_path, ROUTE, include_recording=True)
+  assert targets == (complete, missing) and recording == 0
+  result = upload_command(*targets)
+  assert result.returncode == 2
+  assert "uploaded=2 failed=0 skipped=1" in result.stdout
+  assert f"/{missing.name}/" not in result.stdout
 
 
 def test_logs_only_upload_keeps_nas_layout_and_legacy_dashboard_mode(tmp_path, upload_command):
@@ -87,6 +123,23 @@ def test_logs_only_upload_keeps_nas_layout_and_legacy_dashboard_mode(tmp_path, u
   dashboard = upload_command(folder, logs_only=False)
   assert dashboard.returncode == 0, dashboard.stderr
   assert f"/{folder.name}/qcamera.ts" in dashboard.stdout
+  assert "ROUTE_LOG_UPLOAD_RESULT uploaded=3 failed=0 skipped=0" in dashboard.stdout
+  assert ".tmp" not in dashboard.stdout and "dcamera" not in dashboard.stdout
+
+
+def test_dashboard_upload_does_not_report_success_for_missing_or_failed_recordings(tmp_path, upload_command):
+  failed = segment(tmp_path, ROUTE + "--0", ("rlog.zst", "qlog.zst", "qcamera.ts"))
+  missing = segment(tmp_path, ROUTE + "--1", ("qlog.zst",))
+  locked = segment(tmp_path, ROUTE + "--2", ("rlog.zst", "qlog.zst", "rlog.lock"))
+  good = segment(tmp_path, ROUTE + "--3", ("rlog.bz2", "qlog.bz2"))
+  result = upload_command(failed, missing, locked, good, logs_only=False, fail_file="rlog.zst")
+  assert result.returncode == 2
+  assert "ROUTE_LOG_UPLOAD_RESULT uploaded=5 failed=2 skipped=1" in result.stdout
+  assert f"Completed segment {failed.name}" not in result.stdout and "Route upload complete" not in result.stdout
+  assert f"Completed segment {good.name}" in result.stdout
+  assert f"/{locked.name}/" not in result.stdout
+  result = upload_command(missing, locked, logs_only=False, fail_file="qlog.zst")
+  assert result.returncode == 1 and "Route upload complete" not in result.stdout
 
 
 def test_logs_only_reports_partial_or_total_failure_and_checks_pairs_again(tmp_path, upload_command):

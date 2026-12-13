@@ -47,10 +47,13 @@ _CAN_FIELDS = frozenset({
   'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
   'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
   'fault_start_boot_ns', 'steer_fault_temporary', 'steer_fault_boot_ns', 'motion_before_fault', 'motion_at_report',
+  'control_edges', 'motion_at_steer_fault', 'steer_clear_boot_ns',
 })
+_CONTROL_FIELDS = frozenset({'can_boot_ns', 'cruise_available', 'cruise_enabled', 'brake', 'steer_fault_temporary', 'button', 'pressed'})
 _MOTION_AT_REPORT_FIELDS = frozenset({
   'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
   'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
+  'mdps_bus', 'mdps_boot_ns', 'mdps_lka_toi_fail', 'mdps_adas_aci_fault_lv2',
 })
 _PANDA_EVENT = 'pandad.can_diagnostic'
 _SPI_LOCK_EVENT = 'pandad.spi_lock'
@@ -193,9 +196,12 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
         continue
       label, allowed_fields = _SWAGLOG_EVENTS[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
-      if isinstance(motion := fields.get('motion_at_report'), dict):
-        fields['motion_at_report'] = {name: value for key, value in motion.items()
-                                      if (name := key.split('$', 1)[0]) in _MOTION_AT_REPORT_FIELDS}
+      for field in ('motion_at_report', 'motion_at_steer_fault'):
+        if isinstance(motion := fields.get(field), dict):
+          fields[field] = {name: value for key, value in motion.items() if (name := key.split('$', 1)[0]) in _MOTION_AT_REPORT_FIELDS}
+      if isinstance(edges := fields.pop('control_edges', None), list):
+        fields['control_edges'] = [{name: value for key, value in edge.items() if (name := key.split('$', 1)[0]) in _CONTROL_FIELDS}
+                                   for edge in edges if isinstance(edge, dict)]
       message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
     elif isinstance(msg, str) and record.get('levelnum') == 40:
       filename = record.get('filename')

@@ -142,6 +142,30 @@ def test_health_logs_first_panda_tx_overflow_and_retains_throttled_deltas(cluste
   assert not _observe_panda(cluster_models, _panda_state(7174, 10610, 9498), 1.0)['diagnostic_events']
 
 
+def test_panda_pressure_preserves_pre_overflow_fifo_rates_on_publisher_clock(cluster_models):
+  def sample(step, overflow, tx):
+    cluster_models.models.sm.logMonoTime['pandaStates'] = 90_000_000_000 + step * 100_000_000
+    return _observe_panda(cluster_models, _panda_state(overflow, step * 300, tx), 0.96 if step == 30 else 0.12)['diagnostic_events']
+
+  for i in range(20):
+    assert not sample(i, 0, i * 300)
+  assert not sample(20, 0, 5920)
+  event, = sample(21, 9, 6140)
+  assert event['boot_ns'] == 92_100_000_000
+  assert event['tx_buffer_overflow_delta'] == 9
+  before = event['before_overflow']
+  assert len(before) == 14
+  assert before[-1]['boot_ns'] == 92_000_000_000 and before[-1]['interval_ms'] == 100
+  assert before[-1]['fwd_attempts'] == [300, 0, 0] and before[-1]['tx_fifo'] == [0, 0, 220]
+  assert before[-2]['tx_fifo'] == [0, 0, 300]
+  assert not sample(22, 10, 6360)
+  event, = sample(30, 40, 8000)
+  assert 'before_overflow' not in event
+  assert not sample(1, 50, 8100)  # Source clock reset.
+  event, = sample(2, 56, 8200)
+  assert 'before_overflow' not in event and event['tx_buffer_overflow_delta'] == 6
+
+
 @pytest.mark.parametrize('interrupted, valid', [
   (_panda_state(102, 210, 108), False),
   (None, True),

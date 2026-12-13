@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -749,6 +750,86 @@ class TestDashboardCameraJavascript(unittest.TestCase):
 
 
 class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
+  async def test_direct_upload_survives_tab_closing_during_preview_and_preserves_segments_on_read_error(self):
+    loop = asyncio.get_running_loop()
+    route = '00000001--0123456789'
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      for script in ('log_upload.sh', 'realdata_upload.sh'):
+        (root / script).touch()
+      segment = root / f'{route}--0'
+      async def check(read_error):
+        client = Client(ui.page(f'/test-direct-upload-{read_error}'))
+        callbacks = {}
+        on_click = ui.button.on_click
+        started, resume = asyncio.Event(), threading.Event()
+
+        def capture(button, callback):
+          callbacks[button.text] = callback
+          return on_click(button, callback)
+
+        def read(*_args):
+          loop.call_soon_threadsafe(started.set)
+          assert resume.wait(5)
+          if read_error:
+            raise OSError("summary unavailable")
+          return SimpleNamespace(text='주행', entry_count=1)
+
+        actions = dashboard.ClusterActions(root, runner=AsyncMock(return_value=(0, 'ok')), log_file=root / 'cluster_debug.log',
+                                           segment_targets=Mock(return_value=((segment,), 0)))
+        with patch.object(core, 'loop', loop), patch.object(ui.button, 'on_click', capture), patch.object(ui, 'notify'), \
+             patch.object(dashboard, 'params', Mock(get=Mock(return_value=route.encode()))), \
+             patch.object(dashboard, 'CLUSTER_ACTIONS', actions), patch.object(dashboard, 'read_driving_log', side_effect=read):
+          with client:
+            dashboard.render_tab_logs(ui.tabs())
+          upload = asyncio.create_task(callbacks['UPLOAD']())
+          try:
+            await asyncio.wait_for(started.wait(), 3)
+            actions.segment_targets.assert_called_once_with(route=route, include_recording=True)
+            client.delete()
+            upload.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+              await upload
+          finally:
+            resume.set()
+          await asyncio.gather(*actions.tasks)
+          commands = [call.args[0][2:] for call in actions.runner.await_args_list]
+          assert len(commands) == (1 if read_error else 2)
+          if not read_error:
+            assert commands[0][0] == '--driving'
+          assert commands[-1] == ['--logs-only', str(segment)]
+          assert actions.active is None
+
+      for failed in (False, True):
+        with self.subTest(read_error=failed):
+          await check(failed)
+
+  async def test_route_upload_waits_for_completion_and_reports_partial_failure(self):
+    client = Client(ui.page('/test-dashboard-route-upload'))
+    self.addCleanup(client.delete)
+    tabs = SimpleNamespace(value='LOGS', on_value_change=Mock())
+    route = dashboard.Route('drive', [Path('drive--0')])
+    callbacks = {}
+    on_click = ui.button.on_click
+
+    def capture(button, callback):
+      callbacks[button.text] = callback
+      return on_click(button, callback)
+
+    with client, patch.object(core, 'loop', asyncio.get_running_loop()), patch.object(dashboard, 'get_routes', return_value=[route]), \
+         patch.object(ui.button, 'on_click', capture), patch.object(ui, 'notify') as notify, \
+         patch.object(asyncio, 'create_subprocess_exec', new_callable=AsyncMock) as launch:
+      dashboard.render_tab_logs(tabs)
+      await tabs.on_value_change.call_args.args[0](tabs)
+      for code, expected in ((2, 'warning'), (1, 'negative'), (0, 'positive')):
+        notify.reset_mock()
+        wait = AsyncMock(return_value=code)
+        launch.return_value = SimpleNamespace(wait=wait)
+        await callbacks['ROUTE UPLOAD']()
+        wait.assert_awaited_once()
+        assert launch.call_args.args[-1] == 'drive--0'
+        assert [call.kwargs['type'] for call in notify.call_args_list] == ['info', expected]
+
   async def test_route_list_is_loaded_on_tab_entry_and_preserves_an_existing_selection(self):
     client = Client(ui.page('/test-dashboard-log-routes'))
     self.addCleanup(client.delete)
@@ -790,13 +871,26 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       return on_click(button, callback)
 
     def record_upload(_name, _script, args):
-      path = Path(args[1] if args[0] == '--driving' else args[0])
+      path = Path(args[0])
       uploaded.append((path, path.read_bytes().decode('utf-8')))
       return 0
+
+    def runner(command, _budget):
+      if command[2] == '--driving':
+        path = Path(command[3])
+        uploaded.append((path, path.read_bytes().decode('utf-8')))
+        return 0, 'ok'
+      return 2, 'partial'
 
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)
       can_missing = root / 'can_missing.log'
+      for script in ('log_upload.sh', 'realdata_upload.sh'):
+        (root / script).touch()
+      route = '00000001--0123456789'
+      target = root / f'{route}--0'
+      actions = dashboard.ClusterActions(root, runner=AsyncMock(side_effect=runner), log_file=root / 'cluster_debug.log',
+                                         segment_targets=Mock(return_value=((target,), 0)))
       can_missing.touch()
       navi = root / 'navi_debug.log'
       navi.write_text('2026-11-26 10:05:00.100 [INFO] road <limit> changed\n', encoding='utf-8')
@@ -810,7 +904,8 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       with client, patch.object(core, 'loop', asyncio.get_running_loop()), \
            patch.object(dashboard.LOGS, 'directory', root), patch.dict(dashboard.LOGS.files, {'CAN Missing': can_missing}), \
            patch.object(dashboard, 'get_routes', return_value=[]), patch.object(ui, 'run_javascript'), \
-           patch.object(ui.button, 'on_click', capture), \
+           patch.object(ui.button, 'on_click', capture), patch.object(ui, 'notify') as notify, \
+           patch.object(dashboard, 'CLUSTER_ACTIONS', actions), patch.object(dashboard, 'params', Mock(get=Mock(return_value=route))), \
            patch.object(dashboard, 'run_script_async', AsyncMock(side_effect=record_upload)) as run_script:
         dashboard.render_tab_logs(ui.tabs())
         selection = next(element for element in client.elements.values() if isinstance(element, ui.select) and 'CAN Missing' in element.options)
@@ -828,10 +923,14 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         with navi.open('a', encoding='utf-8') as log_file:
           log_file.write('2026-11-26 10:05:01.000 [INFO] subsequent update\n')
 
+        dashboard.params.get.return_value = '00000002--0123456789'
         await callbacks['UPLOAD']()
         (snapshot, text), = uploaded
-        run_script.assert_awaited_once_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh',
-                                            args=['--driving', str(snapshot), str(root / 'cluster_debug.log')])
+        actions.segment_targets.assert_called_once_with(route=route, include_recording=True)
+        first, second = actions.runner.await_args_list
+        assert first.args[0][2:] == ['--driving', str(snapshot), str(root / 'cluster_debug.log')]
+        assert second.args[0][2:] == ['--logs-only', str(target)]
+        assert notify.call_args.kwargs['type'] == 'warning' and '구간 로그 일부 누락' in notify.call_args.args[0]
         self.assertEqual(displayed, dashboard.html_lib.escape(text))
         self.assertEqual(snapshot.name, 'driving_debug.log')
         self.assertFalse(snapshot.parent.exists())
@@ -839,6 +938,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         selection.set_value('CAN Missing')
         await callbacks['UPLOAD']()
         run_script.assert_awaited_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh', args=[str(can_missing)])
+        assert actions.runner.await_count == 2
         self.assertEqual(uploaded[-1][0], can_missing)
 
         selection.set_value(dashboard.LOGS.driving_debug)

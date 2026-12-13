@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import signal
+from tempfile import TemporaryDirectory
 import time
 import uuid
 from types import SimpleNamespace
@@ -176,11 +177,23 @@ class ClusterActions:
     self.jobs[job["job_id"]] = job
     while len(self.jobs) > 8:
       self.jobs.popitem(last=False)
+    self._start(job)
+    return self._public(job)
+
+  def _start(self, job, snapshot=None):
     self.active = job["job_id"]
-    task = asyncio.create_task(self._run(job))
+    task = asyncio.create_task(self._run(job, snapshot))
     self.tasks.add(task)
     task.add_done_callback(self.tasks.discard)
-    return self._public(job)
+    return task
+
+  async def upload_driving_log(self, content, route):
+    """The always-running C4 service owns both stages, even if the browser leaves."""
+    if self.active is not None:
+      raise RuntimeError("Another maintenance job is running")
+    job = {"job_id": uuid.uuid4().hex, "action": "driving_upload", "state": "running"}
+    await asyncio.shield(self._start(job, (content, route)))
+    return job
 
   def _save_pull_stage(self, boot, owner, target, stage):
     temporary = self.pull_state.with_suffix(".tmp")
@@ -241,21 +254,105 @@ class ClusterActions:
     check.update(update_available=False, retry_pending=False, commit_state="current", current_commit=target)
     job.update(state="succeeded", message="C4 device reboot requested")
 
-  async def _run(self, job):
+  async def _upload_summary(self, job, snapshot):
+    script = self.scripts / "log_upload.sh"
+    job["phase"] = "driving_logs"
+    try:
+      if not script.is_file():
+        raise FileNotFoundError(script)
+      if snapshot is None:
+        code, output = await self.runner(["bash", str(script), str(self.log_file)], 240.0)
+      else:
+        # A direct dashboard upload has no preview yet. Read it inside the
+        # protected job and still run the segment stage on a read failure.
+        content = await snapshot[0]() if callable(snapshot[0]) else snapshot[0]
+        if content is None:
+          return "failed", "summary_failed"
+        with TemporaryDirectory(prefix="driving-log-") as directory:
+          path = Path(directory) / "driving_debug.log"
+          await asyncio.to_thread(path.write_text, content, encoding="utf-8", newline="\n")
+          code, output = await self.runner(["bash", str(script), "--driving", str(path), str(self.log_file)], 240.0)
+    except OSError:  # Includes a timed-out summary. Still try to preserve the original recordings.
+      LOG.exception("Driving log upload did not finish")
+      return "failed", "summary_failed"
+    if code:
+      LOG.warning("Driving log upload failed job=%s exit=%s", job["job_id"], code)
+      return "failed", "summary_failed"
+    if "CLUSTER_LOG_WARNING:" in output:
+      return "warning", "partial_upload"
+    if "CLUSTER_PI_LOG_WARNING:" in output:
+      return "warning", "pi_log_warning"
+    return "succeeded", None
+
+  async def _upload_logs(self, job, snapshot):
+    combined = job["action"] != ACTION.segment_upload  # Older receivers can still request just the closed segments.
+    # Pin the drive before the first network operation. Ignition changes can
+    # clear CurrentRoute or start another recording during a long transfer.
+    targets, recording = (), 0
+    reason = "no_closed_segments"
+    try:
+      options = {"include_recording": True} if combined else {}
+      if snapshot is not None:
+        options["route"] = snapshot[1] or ""
+      targets, recording = await asyncio.to_thread(self.segment_targets, **options)
+    except ValueError:
+      reason = "no_current_route"
+    except OSError:
+      LOG.exception("Unable to enumerate route logs")
+      reason = "upload_failed"
+
+    if combined:
+      job["summary_state"], summary_reason = await self._upload_summary(job, snapshot)
+    job["phase"] = "segment_logs"
+    code = 1
+    if targets:
+      script = self.scripts / "realdata_upload.sh"
+      args = ["--logs-only"]
+      if combined and recording:
+        args.append("--wait-closed")
+      try:
+        if not script.is_file():
+          raise FileNotFoundError(script)
+        code, _ = await self.runner(["bash", str(script), *args, *map(str, targets)], 3600.0)
+      except OSError:
+        LOG.exception("Segment log upload did not finish")
+      reason = "partial_upload" if code == 2 else "upload_failed" if code else None
+      if not combined and not code and recording:
+        reason = "open_segment_skipped"
+      LOG.info("[ROUTE_LOG_UPLOAD] job=%s targets=%d recording=%d exit=%d", job["job_id"], len(targets), recording, code)
+    job["segment_state"] = "failed" if code not in (0, 2) else "warning" if reason else "succeeded"
+    if not combined:
+      job["state"] = job["segment_state"]
+    elif job["summary_state"] == job["segment_state"] == "failed":
+      job["state"], reason = "failed", "upload_failed"
+    elif job["segment_state"] != "succeeded":
+      job["state"] = "warning"
+      if reason == "upload_failed":
+        reason = "segments_failed"
+    else:
+      job["state"], reason = job["summary_state"], summary_reason
+      if job["state"] == "failed":
+        job["state"] = "warning"
+    if reason:
+      job["reason"] = reason
+    job["message"] = {"succeeded": "Log upload complete", "warning": "Some logs need retry", "failed": "Log upload failed"}[job["state"]]
+
+  async def _run(self, job, snapshot=None):
     action = job["action"]
-    script = self.scripts / {"pi_update": "pi_update.sh", ACTION.park_upload: "log_upload.sh", ACTION.segment_upload: "realdata_upload.sh",
-                             "commit_check": "commit_compare.sh", "git_pull": "gitpull.sh"}[action]
-    args = []
-    budget = {"pi_update": 900.0, "commit_check": 20.0, ACTION.segment_upload: 3600.0}.get(action, 240.0)
-    if action == "pi_update":
-      args.append(job["owner"])
-    elif action == ACTION.park_upload:
-      args.append(str(self.log_file))
     LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=running", action, job["job_id"])
     try:
+      if action in ACTION.park_actions or action == "driving_upload":
+        if action in ACTION.park_actions and not await asyncio.to_thread(self.park_check):
+          job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
+          return
+        await self._upload_logs(job, snapshot)
+        return
       if action == "git_pull":
         await self._git_pull(job)
         return
+      script = self.scripts / {"pi_update": "pi_update.sh", "commit_check": "commit_compare.sh"}[action]
+      args = [job["owner"]] if action == "pi_update" else []
+      budget = 900.0 if action == "pi_update" else 20.0
       if action == "commit_check":
         try:
           digest = await asyncio.to_thread(self.package_reader)
@@ -266,42 +363,10 @@ class ClusterActions:
       if not script.is_file():
         job.update(state="failed", message="Required script is missing")
         return
-      if action in ACTION.park_actions and not await asyncio.to_thread(self.park_check):
-        job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
-        return
-      if action == ACTION.segment_upload:
-        try:
-          targets, open_segments = await asyncio.to_thread(self.segment_targets)
-        except ValueError:
-          job.update(state="failed", reason="no_current_route", message="Current drive route is unavailable")
-          return
-        if not targets:
-          job.update(state="failed", reason="no_closed_segments", message="No completed log segments for this drive yet")
-          return
-        args.extend(("--logs-only", *map(str, targets)))
       code, output = await self.runner(["bash", str(script), *args], budget)
-      if action == ACTION.segment_upload:
-        if code == 0 and open_segments:
-          job.update(state="warning", reason="open_segment_skipped", message="Completed logs uploaded; recording segment omitted")
-        elif code == 0:
-          job.update(state="succeeded", message="Current drive segment logs uploaded")
-        elif code == 2:
-          job.update(state="warning", reason="partial_upload", message="Some segment log files could not be uploaded")
-        else:
-          job.update(state="failed", reason="upload_failed", message="Segment log upload failed")
-        if code != 0:
-          LOG.warning("[CLUSTER_TOUCH_ACTION] action=%s job=%s exit=%s output_tail=%s", action, job["job_id"], code, output[-4096:])
-        return
       if code != 0:
         job.update(state="failed", message=f"Command failed (exit {code}); check C4 dashboard logs")
         LOG.warning("[CLUSTER_TOUCH_ACTION] action=%s job=%s exit=%s output_tail=%s", action, job["job_id"], code, output[-4096:])
-      elif action == ACTION.park_upload:
-        if "CLUSTER_LOG_WARNING:" in output:
-          job.update(state="warning", message="Cluster log uploaded; some diagnostic logs need collection/upload retry")
-        elif "CLUSTER_PI_LOG_WARNING:" in output:
-          job.update(state="warning", reason="pi_log_warning", message="C4 log uploaded; Pi log needs collection/upload retry")
-        else:
-          job.update(state="succeeded", message="Cluster log upload completed")
       elif action == "commit_check":
         comparison = self.commit_file.read_text(encoding="ascii").strip()
         match = re.fullmatch(r'"([a-f0-9]{7,40})" (==|!=) "([a-f0-9]{7,40})"', comparison)
@@ -312,7 +377,7 @@ class ClusterActions:
           # Fetch can discover a newer upstream after the commit check, then
           # fail after resetting HEAD. An unfinished pull must still be retryable.
           retry = (len(pending) == 4 and pending[1] == job["owner"] and pending[0] == self.boot_id()
-                   and (pending[3] == "pull" or pending[2] == match[3] and pending[3] in ("pi", "reboot")))
+                   and (pending[3] == "pull" or (pending[2] == match[3] and pending[3] in ("pi", "reboot"))))
           if retry and pending[3] == "reboot":
             # Recover a dashboard interruption between writing the log-reset
             # marker and persisting DoReboot, while ignoring an accepted reboot.

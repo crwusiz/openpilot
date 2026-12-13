@@ -1,3 +1,4 @@
+import asyncio
 from fractions import Fraction
 from types import SimpleNamespace
 
@@ -262,7 +263,8 @@ def test_no_retry_for_repaired_superseded_or_unrecoverable_packets(reason):
   assert recovery.nack_retries == 0
 
 
-def test_large_idr_with_reordered_marker_resumes_only_after_all_fragments_arrive():
+@pytest.mark.parametrize("later_marker", [False, True])
+def test_large_idr_with_reordered_marker_resumes_only_after_all_fragments_arrive(later_marker):
   clock = [0.0]
   jitter = adapter(clock)
   base = 65530
@@ -279,11 +281,14 @@ def test_large_idr_with_reordered_marker_resumes_only_after_all_fragments_arrive
   for seq in range(7, 104):
     jitter.add(packet(base + seq, ts, b"\x7c\x05\xb0", False))
   jitter.add(packet(base + 105, ts, b"\x7c\x45\xb0"))
+  if later_marker:
+    jitter.add(packet(base + 106, ts + 4500, b"\x61\xb0"))
   assert jitter.resyncs == 0
   jitter.add(packet(base + 104, ts, b"\x7c\x05\xb0", False))
   assert jitter.resyncs == 1
   # A late original of the lost pre-IDR frame belongs to the discarded range.
-  jitter.add(packet(base + 106, ts + 4500, b"\x61\xb0"))
+  if not later_marker:
+    jitter.add(packet(base + 106, ts + 4500, b"\x61\xb0"))
   origin = jitter.native._origin
   pli, frames = jitter.add(packet(base + 2, timebase + 2 * 4500, b"\x61\xb0"))
   assert not pli and not frames and jitter.native._origin == origin
@@ -347,3 +352,137 @@ def test_install_is_scoped_to_supported_unstarted_video_buffers(monkeypatch):
   original = JitterBuffer(128, is_video=True)
   untouched = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=original)
   assert install_h264_jitter_recovery(untouched) is None and untouched._RTCRtpReceiver__jitter_buffer is original
+
+
+def _rtc_receiver():
+  from aiortc import RTCRtpReceiver
+  from aiortc.rtcrtpparameters import RTCRtpCodecParameters
+  rtc = RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  recovery = install_h264_jitter_recovery(rtc)
+  if recovery is None:
+    pytest.skip("native adapter disabled for this aiortc version")
+  assert recovery.loop is asyncio.get_running_loop()
+  rtc._RTCRtpReceiver__codecs[0] = RTCRtpCodecParameters(mimeType="video/H264", clockRate=90000, payloadType=0)
+  # Inspect the real decoder queue synchronously, with no network or worker.
+  rtc._RTCRtpReceiver__decoder_thread = object()
+  return rtc, recovery, rtc._RTCRtpReceiver__decoder_queue
+
+
+def test_repaired_run_reaches_native_decoder_before_another_packet(encoded_video):
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    packets = [p for frame in encoded_video[:4] for p in frame]
+    missing = packets.pop(len(encoded_video[0]))
+    for item in [*packets, missing]:
+      await rtc._handle_rtp_packet(item, arrival_time_ms=100)
+    await asyncio.sleep(0)
+    assert queue.qsize() == 4
+    decoder = H264Decoder()
+    decoded = {}
+    while not queue.empty():
+      codec, frame = queue.get_nowait()
+      assert codec.mimeType == "video/H264"
+      picture, = decoder.decode(frame)
+      decoded[picture.pts // 4500] = picture.to_ndarray().tobytes()
+    assert decoded == replay(encoded_video[:4], False)[1]
+    assert recovery.drained_frames == (2 if recovery.frame_class else 0)
+    assert recovery._timer is None
+    recovery.close()
+
+  asyncio.run(run())
+
+
+def test_single_large_idr_can_bridge_a_loss_older_than_the_sender_cache_without_prefetch():
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    assert recovery.native.capacity >= 256
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    await rtc._handle_rtp_packet(packet(65530, 0, key), arrival_time_ms=0)
+    assert queue.get_nowait()[1].timestamp == 0
+    # Omit 65531, then deliver one IDR spanning more than the old 128 slots.
+    start = 65532
+    fragments = [key[:9], b"\x7c\x85\xb0", *([b"\x7c\x05\xb0"] * 130), b"\x7c\x45\xb0"]
+    for idx, data in enumerate(fragments):
+      assert queue.empty()
+      item = packet(start + idx, 9000, data, idx == len(fragments) - 1)
+      await rtc._handle_rtp_packet(item, arrival_time_ms=10)
+    assert recovery.resyncs == 1 and recovery._timer is None
+    assert queue.get_nowait()[1].timestamp == 9000
+    recovery.close()
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("finish", ["deadline", "repaired", "closed"])
+def test_complete_keyframe_behind_loss_has_a_real_deadline_during_radio_silence(finish):
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    base = 0xffffffff - 4500
+    await rtc._handle_rtp_packet(packet(65534, base, key), arrival_time_ms=0)
+    assert queue.get_nowait()[1].timestamp == 0
+    await rtc._handle_rtp_packet(packet(0, base + 9000, key), arrival_time_ms=50)
+    assert queue.empty() and recovery._timer is not None
+    if finish == "closed":
+      recovery.close()
+    elif finish == "repaired":
+      await rtc._handle_rtp_packet(packet(65535, base + 4500, b"\x61\x03"), arrival_time_ms=60)
+    await asyncio.sleep(0.19)
+    assert recovery._timer is None
+    assert recovery.deadline_releases == int(finish == "deadline")
+    timestamps = [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())]
+    assert timestamps == {"closed": [], "repaired": [4500, 9000], "deadline": [9000]}[finish]
+    recovery.close()
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_repairing_one_of_two_holes_does_not_cancel_a_later_keyframe(contiguous):
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    predicted = b"\x61\x03"
+    # Two missing pictures. Repair the first, then no more RTP for the whole grace period.
+    for n in ([0, 2, 4, 1] if contiguous else [0, 3, 4, 1]):
+      await rtc._handle_rtp_packet(packet(100 + n, n * 4500, key if n in (0, 4) else predicted), arrival_time_ms=10)
+    await asyncio.sleep(0.19)
+    actual = [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())]
+    assert actual == ([0, 4500, 9000, 18000] if contiguous else [0, 4500, 18000])
+    assert recovery.deadline_releases == 1
+    recovery.close()
+  asyncio.run(run())
+
+
+def test_new_loss_does_not_request_uncached_older_packets_again():
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  assert not nack.add(packet(65533, 0, b"\x61\xb0"))
+  assert nack.add(packet(65535, 0, b"\x61\xb0"))
+  for seq in range(96):
+    assert not nack.add(packet(seq, 4500, b"\x61\xb0"))
+  assert nack.add(packet(97, 9000, b"\x61\xb0"))
+  assert nack.missing == {96}
+  assert recovery.nack_retries == 0
+
+
+@pytest.mark.parametrize("change", ["none", "ssrc", "timestamp", "expired"])
+def test_late_duplicate_of_an_already_repaired_picture_does_not_restart_decoder(change):
+  clock = [0.0]
+  recovery = adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  recovery.add(packet(65533, 0, key))
+  for i in range(1, 122):
+    clock[0] = i * 0.01
+    recovery.add(packet(65533 + i, i * 900, b"\x61\x03"))
+  origin = recovery.native._origin
+  late = packet(65534, 900 if change != "timestamp" else 901, b"\x61\x03")
+  if change == "ssrc":
+    late.ssrc += 1
+  if change == "expired":
+    clock[0] += 4
+  pli, frames = recovery.add(late)
+  if change == "none":
+    assert not pli and not frames and recovery.native._origin == origin
+    assert recovery.late_discards == 1 and not recovery.waiting_for_idr
+  else:
+    assert pli and recovery.waiting_for_idr

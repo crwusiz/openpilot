@@ -1,6 +1,6 @@
 import math
 from collections import deque
-from itertools import islice
+from itertools import islice, pairwise
 import threading
 import time
 from types import SimpleNamespace
@@ -175,7 +175,8 @@ class ClusterModels:
     self._health_received_at = dict.fromkeys(DIAGNOSTICS.age_services)
     self._diagnostic_events = deque(maxlen=DIAGNOSTICS.event_capacity)
     self._manager_snapshot = None
-    self._panda_tx_latest = self._panda_tx_start = None
+    self._panda_tx_samples = deque(maxlen=16)
+    self._panda_tx_start = None
     self._panda_tx_reported_at = -math.inf
     self.conv = UnitConverter()
 
@@ -541,27 +542,37 @@ class ClusterModels:
     # transactions or change to driving/display decisions is needed.
     states = self.sm['pandaStates'] if self.sm.valid['pandaStates'] else ()
     if len(states) != 1 or not _enum_value(states[0].pandaType):
-      self._panda_tx_latest = self._panda_tx_start = None
+      self._panda_tx_samples.clear()
+      self._panda_tx_start = None
+      self._panda_tx_reported_at = -math.inf
       return
 
     panda = states[0]
     can_states = (panda.canState0, panda.canState1, panda.canState2)
+    interrupt_load = _finite_number(panda.interruptLoad)
     current = {
       'mono': now,
+      'boot_ns': int(self.sm.logMonoTime['pandaStates']),
+      'interrupt_load_pct': round(interrupt_load * 100, 1) if interrupt_load is not None else None,
       'identity': (_enum_value(panda.pandaType), _enum_value(panda.harnessStatus)),
       'uptime': int(panda.uptime),
       'overflow': int(panda.txBufferOverflow),
       'controllers': [{name: int(getattr(controller, field)) for name, field in DIAGNOSTICS.can_counter_fields}
                       for controller in can_states],
     }
-    previous, self._panda_tx_latest = self._panda_tx_latest, current
+    previous = self._panda_tx_samples[-1] if self._panda_tx_samples else None
     if (previous is None or previous['identity'] != current['identity'] or previous['uptime'] > current['uptime']
         or previous['overflow'] > current['overflow'] or previous['mono'] >= now
+        or (previous['boot_ns'] and previous['boot_ns'] >= current['boot_ns'])
         or any(value < before[name] for before, after in zip(previous['controllers'], current['controllers'], strict=True)
                for name, value in after.items())):
+      self._panda_tx_samples.clear()
+      self._panda_tx_samples.append(current)
       self._panda_tx_start = None
+      self._panda_tx_reported_at = -math.inf
       return
 
+    self._panda_tx_samples.append(current)
     if current['overflow'] > previous['overflow'] and self._panda_tx_start is None:
       self._panda_tx_start = previous
     start = self._panda_tx_start
@@ -575,13 +586,26 @@ class ClusterModels:
       controllers.append({'controller': index, 'bus_off': bool(can_states[index].busOff),
                           **{name: value - before[name] for name, value in after.items()}})
     panda_type, harness = current['identity']
-    interrupt_load = _finite_number(panda.interruptLoad)
-    self._diagnostic_events.append({
+    event = {
       'event': 'pandaTxPressure', 'mono': now, 'interval_ms': round((now - start['mono']) * 1000, 1),
       'panda_type': panda_type, 'harness': harness, 'tx_buffer_overflow': current['overflow'],
       'tx_buffer_overflow_delta': current['overflow'] - start['overflow'], 'controllers': controllers,
-      'interrupt_load_pct': round(interrupt_load * 100, 1) if interrupt_load is not None else None,
-    })
+      'interrupt_load_pct': current['interrupt_load_pct'], 'boot_ns': current['boot_ns'],
+    }
+    if now - self._panda_tx_reported_at >= 2 * DIAGNOSTICS.panda_tx_interval_s:
+      # The FIFO rate can change well before the first overflow. Keep only
+      # pre-overflow deltas, using the publisher clock shared with card.
+      history = []
+      for before, after in pairwise(self._panda_tx_samples):
+        if after['mono'] > start['mono'] or not before['boot_ns'] or start['boot_ns'] - before['boot_ns'] > 1_500_000_000:
+          continue
+        pairs = list(zip(before['controllers'], after['controllers'], strict=True))
+        history.append({'boot_ns': after['boot_ns'], 'interval_ms': round((after['boot_ns'] - before['boot_ns']) / 1e6, 1),
+                        'interrupt_load_pct': after['interrupt_load_pct'],
+                        **{key: [end[key] - begin[key] for begin, end in pairs] for key in ('rx', 'fwd_attempts', 'tx_fifo')}})
+      if history:
+        event['before_overflow'] = history
+    self._diagnostic_events.append(event)
     self._panda_tx_reported_at = now
     self._panda_tx_start = None
 

@@ -22,7 +22,7 @@ try:
   from openpilot.common.filter_simple import FirstOrderFilter
   from openpilot.common.swaglog import cloudlog
   from openpilot.selfdrive.addon.cluster.cluster_render_support import (
-    CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, colors_alpha, park_layout, park_pairing_button_bounds, park_segment_upload_button_bounds,
+    CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, colors_alpha, park_layout, park_pairing_button_bounds,
     park_upload_button_bounds,
   )
 except ImportError:
@@ -32,12 +32,12 @@ except ImportError:
   try:
     from .cluster_render_support import (
       CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
-      park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
+      park_pairing_button_bounds, park_upload_button_bounds,
     )
   except ImportError:
     from cluster_render_support import (
       CALIBRATION, LAYOUT, PARK_LAYOUT, Colors, FirstOrderFilter, colors_alpha, park_layout,
-      park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
+      park_pairing_button_bounds, park_upload_button_bounds,
     )
   cloudlog = logging.getLogger("cluster_renderer")
 
@@ -123,6 +123,10 @@ PARK = SimpleNamespace(
     "connection": "C4 연결 확인",
     "busy": "다른 작업 진행 중",
     "pi_log_warning": "Pi 로그 확인 필요",
+    "segments_failed": "구간 전송 실패 · 재시도",
+    "summary_failed": "주행 로그 재시도",
+    "driving_logs": "주행 로그 전송 중…",
+    "segment_logs": "구간 로그 전송 중…",
     "no_current_route": "전송할 주행 없음",
     "no_closed_segments": "완료된 주행구간 없음",
     "open_segment_skipped": "기록 중 구간 제외",
@@ -318,8 +322,6 @@ class ParkScreen:
     width, height = size
     self.scale, self.left, self.top = park_layout(size)
     self.upload_bounds = park_upload_button_bounds(size)
-    self.paired_upload_bounds = park_upload_button_bounds(size, paired=True)
-    self.segment_upload_bounds = park_segment_upload_button_bounds(size)
     self.pairing_bounds = park_pairing_button_bounds(size)
     self.fonts = {size: self._font(font_path, size) for size in (24, 26, PARK.trip_label_size, 30, 54, 124)}
     x = np.linspace(-1, 1, width, dtype=np.float32)[None, :]
@@ -353,11 +355,11 @@ class ParkScreen:
   def _text_width(self, draw, value, size):
     return draw.textlength(value, font=self.fonts[size]) / self.scale
 
-  def _draw_fixed_labels(self, draw, show_segments):
+  def _draw_fixed_labels(self, draw):
     border = (43, 63, 94)
-    draw.rounded_rectangle((self._point(1400, 48), self._point(1842, 440 if show_segments else 416)), radius=max(1, round(22 * self.scale)),
+    draw.rounded_rectangle((self._point(1400, 48), self._point(1842, 416)), radius=max(1, round(22 * self.scale)),
                            fill=(15, 26, 47), outline=border, width=max(1, round(2 * self.scale)))
-    for y in (136, 225, 302 if show_segments else 310):
+    for y in (136, 225, 310):
       draw.line((self._point(PARK_LAYOUT.button_left, y), self._point(PARK_LAYOUT.button_right, y)), fill=border, width=max(1, round(self.scale)))
     for name, label, y, color in (
       ("trip", "주행 정보", PARK.trip_title_y, PARK.text),
@@ -484,7 +486,7 @@ class ParkScreen:
 
   @staticmethod
   def _upload_label(state, reason, default):
-    if state in ("warning", "failed") and reason in PARK.upload_reason_labels:
+    if state in ("running", "warning", "failed") and reason in PARK.upload_reason_labels:
       return PARK.upload_reason_labels[reason]
     return PARK.upload_labels.get(state, default)
 
@@ -508,23 +510,17 @@ class ParkScreen:
     upload_enabled = data.get("park_log_upload_enabled") is True
     upload_state = data.get("park_log_upload_state")
     upload_reason = data.get("park_log_upload_reason")
-    show_segments = data.get("park_show_segment_upload") is True
-    segment_state = data.get("park_segment_upload_state")
-    segment_reason = data.get("park_segment_upload_reason")
     pairing_status = data.get("park_pairing_status")
     key = (clock, date, kind, description, current, high, low, dust, distance, duration,
-           upload_enabled, upload_state, upload_reason, show_segments, segment_state, segment_reason, pairing_status)
+           upload_enabled, upload_state, upload_reason, pairing_status)
     if key == self._last_key:
       return self._last_image
 
     image = self.base.copy()
     draw = ImageDraw.Draw(image)
-    self._draw_fixed_labels(draw, show_segments)
-    drive_label = self._upload_label(upload_state, upload_reason, "주행 로그 전송" if show_segments else "로그 전송")
-    self._draw_upload_button(draw, self.paired_upload_bounds if show_segments else self.upload_bounds, upload_enabled, drive_label)
-    if show_segments:
-      segment_label = self._upload_label(segment_state, segment_reason, "주행구간 로그 전송")
-      self._draw_upload_button(draw, self.segment_upload_bounds, upload_enabled, segment_label)
+    self._draw_fixed_labels(draw)
+    drive_label = self._upload_label(upload_state, upload_reason, "주행 로그 전송")
+    self._draw_upload_button(draw, self.upload_bounds, upload_enabled, drive_label)
     if pairing_status is not None:
       self._draw_pairing_button(draw, pairing_status)
     temperatures = f"최고 {high}  최저 {low}"

@@ -339,7 +339,7 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   scene.set_park_visible(True)
   assert scene.render(now=10.0).tobytes() == expected.tobytes()
   received_hud = parked_renderer.call_args.args[0]
-  assert received_hud["park_show_segment_upload"] and received_hud["park_segment_upload_state"] is None
+  assert "park_show_segment_upload" not in received_hud
   assert received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] == "succeeded"
   assert received_hud["trip_distance_km"] == 8.2 and received_hud["trip_duration_s"] == 310
   assert received_hud["park_utc_offset_s"] == 32400
@@ -348,15 +348,13 @@ def test_fresh_park_metadata_renders_opaque_screen_with_or_without_video(scene, 
   scene.set_park_upload_status(True, "park_upload_logs", "failed", "update_c4")
   scene.render(now=10.0)
   received_hud = parked_renderer.call_args.args[0]
-  assert received_hud["park_log_upload_reason"] == "update_c4" and received_hud["park_segment_upload_reason"] is None
+  assert received_hud["park_log_upload_reason"] == "update_c4"
 
-  scene.set_park_upload_status(False, "upload_segments", "warning", "open_segment_skipped")
+  scene.set_park_upload_status(False, "park_upload_logs", "running", "segment_logs")
   scene.render(now=10.0)
   received_hud = parked_renderer.call_args.args[0]
-  assert not received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] is None
-  assert received_hud["park_segment_upload_state"] == "warning"
-  assert received_hud["park_log_upload_reason"] is None
-  assert received_hud["park_segment_upload_reason"] == "open_segment_skipped"
+  assert not received_hud["park_log_upload_enabled"] and received_hud["park_log_upload_state"] == "running"
+  assert received_hud["park_log_upload_reason"] == "segment_logs"
 
   scene.set_video(np.zeros((720, 1280, 3), np.uint8))
   layers = scene.render_layers(now=10.05)

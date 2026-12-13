@@ -149,6 +149,32 @@ def test_hud_cache_does_not_round_path_inputs_or_ignore_unknown_fields(monkeypat
     scene.close()
 
 
+@pytest.mark.parametrize("height", [480, 720])
+def test_repaint_reuses_only_unchanged_tbt_rectangle_and_retains_previous_frames(height):
+  scene = H264Scene(ASSETS, height=height)
+  renderer = scene.renderer
+  try:
+    hud = {**_changing_hud(), "navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True,
+           "navdy_turn_type": 1002, "navdy_distance": 1265, "navdy_next_turn_type": 117, "navdy_next_distance": 2340}
+    first = _hud_overlay(renderer, hud)
+    saved = first.tobytes()
+    panel = renderer._tbt_cache_image
+    assert panel is not None
+    updated = {**hud, "navdy_distance": 1259, "v_ego": 21.5}
+    reused = _hud_overlay(renderer, updated)
+    assert reused is not first and renderer._tbt_cache_image is panel
+    renderer._hud_cache_key = renderer._tbt_cache_key = None
+    assert _hud_overlay(renderer, updated).tobytes() == reused.tobytes()
+    panel = renderer._tbt_cache_image
+    changed = _hud_overlay(renderer, {**updated, "navdy_turn_type": 1003})
+    assert renderer._tbt_cache_image is not panel and changed.tobytes() != reused.tobytes()
+    hidden = _hud_overlay(renderer, {**updated, "navdy_active": False})
+    assert hidden.tobytes() != changed.tobytes() and first.tobytes() == saved
+  finally:
+    scene.close()
+  assert renderer._tbt_cache_image is None
+
+
 def test_tbt_updates_reuse_only_visually_identical_huds():
   scene = H264Scene(ASSETS)
   renderer = scene.renderer

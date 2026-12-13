@@ -373,20 +373,21 @@ def test_lost_automatic_check_reply_retries_the_same_request_id():
   assert calls[0] == calls[1]
 
 
-@pytest.mark.parametrize("result", ["succeeded", "failed"])
-def test_long_git_pull_result_is_visible_before_automatic_check(result):
+@pytest.mark.parametrize("action", ["git_pull", "park_upload_logs"])
+@pytest.mark.parametrize("result", ["succeeded", "failed", "warning"])
+def test_long_operation_result_is_visible_before_automatic_check(action, result):
   now = [1.0]
-  pull = {"action": "git_pull", "request_id": "a" * 32, "state": "running"}
-  request = Mock(side_effect=lambda _host, payload: {**payload, "state": "running"} if payload else dict(pull))
+  job = {"action": action, "request_id": "a" * 32, "state": "running"}
+  request = Mock(side_effect=lambda _host, payload: {**payload, "state": "running"} if payload else dict(job))
   worker = _worker(request, clock=lambda: now[0])
   worker.check_interval = 60.0
   host = "192.168.0.82"
   assert worker.exchange(host)[1]["state"] == "running"
   now[0] += 80.0
-  pull["state"] = result
+  job["state"] = result
   assert worker.exchange(host)[1]["state"] == result
   now[0] += 59.0
-  assert worker.exchange(host)[1]["action"] == "git_pull"
+  assert worker.exchange(host)[1]["action"] == action
   now[0] += 1.0
   assert worker.exchange(host)[1]["action"] == "commit_check"
 

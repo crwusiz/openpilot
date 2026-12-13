@@ -30,6 +30,15 @@ def test_comparison_uses_new_camera_frames_per_report_even_if_feedback_arrives_t
   assert "80.0% YUV (8 YUV, 2 RGB, 2/3 reports with counts)" in result
 
 
+def test_measured_stall_counts_are_not_inferred_from_legacy_maxima_or_hidden_camera_reports():
+  extra = " | camera_stalls_500ms=2 | state_gap_max_ms=501 | camera_decode_to_display_max_ms=61.2"
+  output = compare([report("11:01:01", 12, 610, extra=extra), report("11:01:02", 13, 606),
+                    report("11:01:03", 0, 620, hidden=1, extra=extra)])
+  assert "Completed camera stalls >= 500 ms: 2 (1/2 reports with counts)" in output
+  assert "Longest decode-to-display time on Pi: 61.20 ms" in output and "TCP state 1/1" in output
+  assert "Completed camera stalls" not in compare([report("11:00:00", 5, 650)])
+
+
 def test_gap_is_unknown_until_presentation_resumes():
   result = compare([report("12:00:00", 0, 0)])
   assert "no completed interval" in result

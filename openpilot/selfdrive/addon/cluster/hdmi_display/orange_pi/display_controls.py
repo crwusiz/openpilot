@@ -6,10 +6,10 @@ from types import SimpleNamespace
 
 try:
   from openpilot.selfdrive.addon.cluster.cluster_render_support import (
-    park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds,
+    park_pairing_button_bounds, park_upload_button_bounds,
   )
 except ImportError:
-  from cluster_render_support import park_pairing_button_bounds, park_segment_upload_button_bounds, park_upload_button_bounds
+  from cluster_render_support import park_pairing_button_bounds, park_upload_button_bounds
 
 if __package__:
   from .navdy_confirmation import answer_pairing_prompt, read_pairing_window_status, request_pairing_window
@@ -217,9 +217,8 @@ class DisplayControls:
     targets = {}
     if frame_size is not None:
       width, height = frame_size
-      bounds = (park_upload_button_bounds(frame_size, paired=True), park_segment_upload_button_bounds(frame_size),
-                park_pairing_button_bounds(frame_size))
-      for action, (left, top, right, bottom) in zip((*DASHBOARD.park_upload_actions, "pair"), bounds, strict=True):
+      bounds = {"park_upload_logs": park_upload_button_bounds(frame_size), "pair": park_pairing_button_bounds(frame_size)}
+      for action, (left, top, right, bottom) in bounds.items():
         button_width, button_height = right - left, bottom - top
         if rotate_180:
           left, top = width - right, height - bottom
@@ -258,7 +257,9 @@ class DisplayControls:
 
   def park_upload_status(self):
     action = self.action_status.get("action")
-    return self.actions_available and not self.action_busy, action, self.action_status.get("state"), self.action_status.get("reason")
+    state = self.action_status.get("state")
+    detail = self.action_status.get("phase" if state == "running" else "reason")
+    return self.actions_available and not self.action_busy, action, state, detail
 
   def set_action_status(self, status):
     if status is None or status == self.action_status:

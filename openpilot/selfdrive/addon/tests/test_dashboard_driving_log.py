@@ -297,8 +297,14 @@ def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
     'parsers': [{'role': 'car', 'bus': 0, 'messages': [{'address': '0x123', 'timed_out': True}]}],
     'motion_before_fault': [{'before_ms': 150.0, 'speed_kph': 19.8, 'right_blinker': True, 'steering_rate_dps': 94.0}],
     'motion_at_report': {'can_boot_ns': 1_980_000, 'steering_rate_dps': 248.0, 'gear': 'reverse'},
+    'control_edges': [{'can_boot_ns': 1_780_000, 'button': 'decelCruise', 'pressed': True, 'cruise_available': True}],
+    'motion_at_steer_fault': {'can_boot_ns': 1_980_000, 'steering_rate_dps': 248.0, 'mdps_bus': 1, 'mdps_boot_ns': 1_970_000,
+                              'mdps_lka_toi_fail': 0, 'mdps_adas_aci_fault_lv2': 1},
+    'steer_clear_boot_ns': 2_500_000,
   }
   typed = swag_record(created, {'event': 'card.can_fault', 'unrelated': 'ignored CAN field', **fields,
+                                'control_edges': [{**fields['control_edges'][0], 'unrelated': 'ignored edge field'}, None],
+                                'motion_at_steer_fault': {**fields['motion_at_steer_fault'], 'other': 'ignored'},
                                 'motion_at_report': {**fields['motion_at_report'], 'unrelated': 'ignored motion field'}})
   untyped = json.dumps({'created': created + 1, 'msg': {'event': 'card.can_fault', 'phase': 'recovered'}})
   write_log(tmp_path, 'swaglog.0000000000', '\n'.join(
