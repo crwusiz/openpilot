@@ -368,6 +368,75 @@ def _rtc_receiver():
   return rtc, recovery, rtc._RTCRtpReceiver__decoder_queue
 
 
+def test_missing_fragment_is_requested_again_without_another_rtp_packet():
+  async def run():
+    rtc, recovery, _ = _rtc_receiver()
+    requests = []
+    retried = asyncio.Event()
+
+    async def request(ssrc, missing):
+      requests.append((ssrc, missing))
+      if len(requests) == 2:
+        retried.set()
+
+    rtc._send_rtcp_nack = request
+    try:
+      for seq in (65534, 1):
+        await rtc._handle_rtp_packet(packet(seq, 4500, b"\x61\xb0"), arrival_time_ms=100)
+      assert requests == [(0, [0, 65535])]
+      await rtc._handle_rtp_packet(packet(65535, 4500, b"\x61\xb0"), arrival_time_ms=101)
+      await asyncio.wait_for(retried.wait(), timeout=1)
+      assert requests == [(0, [0, 65535]), (0, [0])]
+      assert not recovery.nack.add(packet(2, 9000, b"\x61\xb0"))
+      assert recovery.nack._timer is None and recovery.nack_retries == 1
+    finally:
+      recovery.close()
+
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("reason", ["repair", "resync", "close", "disabled", "replaced", "expired", "packet_retry"])
+def test_timed_retry_rechecks_current_receiver_and_pending_range(reason):
+  async def run():
+    rtc, recovery, _ = _rtc_receiver()
+    requests = []
+
+    async def request(ssrc, missing):
+      requests.append((ssrc, missing))
+
+    rtc._send_rtcp_nack = request
+    recovery.clock = lambda: 0.0
+    nack = recovery.nack
+    assert not nack.add(packet(10, 0, b"\x61\xb0"))
+    assert nack.add(packet(12, 4500, b"\x61\xb0"))
+    timer = nack._timer
+    assert timer is not None
+    if reason == "close":
+      recovery.close()
+      assert timer.cancelled()
+    else:
+      # Let the deadline fire, then change the stream before the task runs.
+      timer.cancel()
+      nack._wake()
+      recovery.clock = lambda: 0.2 if reason == "expired" else 0.05
+      if reason == "repair":
+        assert not nack.add(packet(11, 0, b"\x61\xb0"))
+      elif reason == "resync":
+        recovery.native._origin = 12
+      elif reason == "disabled":
+        rtc._enabled = False
+      elif reason == "replaced":
+        rtc._RTCRtpReceiver__nack_generator = NackGenerator()
+      elif reason == "packet_retry":
+        assert nack.add(packet(13, 9000, b"\x61\xb0"))
+    await asyncio.sleep(0)
+    assert not requests
+    assert recovery.nack_retries == int(reason == "packet_retry")
+    recovery.close()
+
+  asyncio.run(run())
+
+
 def test_repaired_run_reaches_native_decoder_before_another_packet(encoded_video):
   async def run():
     rtc, recovery, queue = _rtc_receiver()

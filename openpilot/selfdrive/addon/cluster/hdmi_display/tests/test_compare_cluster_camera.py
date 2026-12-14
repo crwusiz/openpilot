@@ -39,6 +39,19 @@ def test_measured_stall_counts_are_not_inferred_from_legacy_maxima_or_hidden_cam
   assert "Completed camera stalls" not in compare([report("11:00:00", 5, 650)])
 
 
+def test_interval_rate_uses_elapsed_display_time_and_rejects_partial_or_invalid_counts():
+  def sample(count, ms, short, medium, **kwargs):
+    extra = f" | camera_intervals={count} | camera_interval_sum_ms={ms} | camera_gaps_100ms={short} | camera_gaps_250ms={medium}"
+    return report("11:01:01", 20, 300, extra=extra, **kwargs)
+
+  legacy = report("11:01:00", 20, 300)
+  output = compare([legacy, sample(1, 300, 1, 1), sample(0, 0, 0, 0), sample(9, 500, 1, 0), sample(20, 2000, 5, 4, parked=1),
+                    sample(2, 400, 3, 1), sample(2.5, 400, 1, 1), sample(5, 0, 1, 0), sample(5, 1000, 1, "nan")])
+  assert "Camera FPS over completed intervals: 12.50 (10 intervals, 3/8 reports with counts)" in output
+  assert "Camera intervals >= 100 ms: 2 (20.00%), >= 250 ms: 1 (10.00%)" in output
+  assert "Camera intervals" not in compare([legacy, sample(0, 0, 0, 0)])
+
+
 def test_gap_is_unknown_until_presentation_resumes():
   result = compare([report("12:00:00", 0, 0)])
   assert "no completed interval" in result

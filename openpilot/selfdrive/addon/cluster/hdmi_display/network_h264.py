@@ -9,6 +9,8 @@ import json
 import math
 import signal
 import socket
+import struct
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -71,6 +73,36 @@ def configure_state_transport(writer):
       sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, STATE.send_buffer_bytes)
     except OSError as error:
       flog(f"[CLUSTER_H264_STATE_WARN] Cannot bound TCP send buffer: {error}")
+    # Apply backpressure while old scene bytes are still waiting in Linux's
+    # send queue. Bytes already in flight need not wait for an ACK here.
+    lowat = getattr(socket, "TCP_NOTSENT_LOWAT", None)
+    if lowat is not None:
+      try:
+        sock.setsockopt(socket.IPPROTO_TCP, lowat, 1)
+      except OSError as error:
+        flog(f"[CLUSTER_H264_STATE_WARN] TCP_NOTSENT_LOWAT unavailable: {error}")
+      else:
+        flog("[CLUSTER_H264_STATE] tcp_notsent_lowat=1")
+
+
+def _state_tcp_fields(writer):
+  """Sample the Linux scene socket only on a slow write or periodic report."""
+  if sys.platform != "linux" or not hasattr(socket, "TCP_INFO"):
+    return ""
+  try:
+    info = writer.get_extra_info("socket").getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 148)
+    # Byte offsets in include/uapi/linux/tcp.h up to tcpi_notsent_bytes.
+    # Older kernels can return a shorter prefix of struct tcp_info.
+    if len(info) < 104:
+      return ""
+    unacked, ack_ms, rtt_us, retrans = (struct.unpack_from("=I", info, offset)[0] for offset in (24, 56, 68, 100))
+    fields = (f" | state_tcp_unacked={unacked} | state_tcp_last_ack_ms={ack_ms}"
+              + f" | state_tcp_rtt_ms={rtt_us / 1000:.2f} | state_tcp_retrans_total={retrans}")
+    if len(info) >= 148:
+      fields += f" | state_tcp_notsent_bytes={struct.unpack_from('=I', info, 144)[0]}"
+    return fields
+  except (AttributeError, OSError, TypeError, ValueError, struct.error):
+    return ""
 
 
 async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage):
@@ -99,9 +131,11 @@ async def drain_state(writer, *, on_backpressure=None, peer_progress=None):
     if not done:
       if on_backpressure is not None:
         on_backpressure(time.monotonic())
-      flog(f"[CLUSTER_H264_STATE_BACKPRESSURE] action=keep_video | queued_bytes={writer.transport.get_write_buffer_size()}")
+      flog(f"[CLUSTER_H264_STATE_BACKPRESSURE] action=keep_video | queued_bytes={writer.transport.get_write_buffer_size()}"
+           + _state_tcp_fields(writer))
       await wait_for_control_progress(pending, started, STATE.drain_timeout_s, STATE.drain_grace_s, peer_progress, "Scene TCP write")
-      flog(f"[CLUSTER_H264_STATE_RECOVERED] wait_ms={(time.monotonic() - started) * 1000:.1f} | next=latest_state")
+      flog(f"[CLUSTER_H264_STATE_RECOVERED] wait_ms={(time.monotonic() - started) * 1000:.1f} | next=latest_state"
+           + _state_tcp_fields(writer))
     else:
       pending.result()  # Propagate an actual socket failure immediately.
     return time.monotonic() - started
@@ -756,6 +790,7 @@ class H264NetworkServer:
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
+                  "camera_intervals", "camera_interval_sum_ms", "camera_gaps_100ms", "camera_gaps_250ms",
                   "camera_stalls_500ms", "camera_decode_to_display_max_ms", "state_gap_max_ms",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
@@ -775,7 +810,7 @@ class H264NetworkServer:
     started = time.monotonic()
     last_frames = last_video_bytes = 0
     state_frames = 0
-    state_cpu = state_wall = 0.0
+    state_cpu = state_wall = max_drain_s = 0.0
     invalid_total = invalid_streak = 0
     last_invalid_log = None
     invalid_reported = False
@@ -811,6 +846,7 @@ class H264NetworkServer:
       try:
         drain_s = await drain_state(writer, on_backpressure=self._request_bitrate_sample, peer_progress=self._state_peer_progress)
         self.last_state_drained_at = time.monotonic()
+        max_drain_s = max(max_drain_s, drain_s)
         if drain_s >= BITRATE.tcp_pressure_s:
           self._reduce_state_rate(self.last_state_drained_at, "recovered_slow_state_write")
       finally:
@@ -858,13 +894,14 @@ class H264NetworkServer:
              + f" | video_payload_kbps={(track.video_bytes - last_video_bytes) * 8 / (1000 * elapsed):.1f}"
              + f" | state_fps={state_frames / elapsed:.2f} | state_target_hz={hz} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
              + f" | state_avg={state_wall * 1000 / state_frames:.1f}ms | state_cpu_avg={state_cpu * 1000 / state_frames:.1f}ms"
+             + f" | state_drain_max_ms={max_drain_s * 1000:.2f}" + _state_tcp_fields(writer)
              + f" | video_source_age_ms={video_age} | resyncs={track.resyncs} | guard={int(self.degraded)}"
              + f" | state_encoding={compression or 'json'}" + source_details
              + f" | encoder_bitrate_setting={bitrate}" + self.bitrate.status_fields(now) + report_details
              + " | encoder=existing_livestream | camera_rgb=0 | cluster_render=0")
         started, last_frames, last_video_bytes = now, track.video_frames, track.video_bytes
         total_bytes = state_frames = 0
-        state_cpu = state_wall = 0.0
+        state_cpu = state_wall = max_drain_s = 0.0
       await asyncio.sleep(max(0.0, 1.0 / max(hz, 1) - (time.monotonic() - before)))
 
   async def _client(self, reader, writer):

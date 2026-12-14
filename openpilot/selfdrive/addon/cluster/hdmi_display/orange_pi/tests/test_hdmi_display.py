@@ -857,6 +857,23 @@ def test_failed_planar_upload_presents_same_picture_and_preserves_gpu_layers(ras
     display.close()
 
 
+def test_mapped_hud_is_presented_without_exporting_pil(raster_pygame, monkeypatch):
+  display = _layered_display(raster_pygame, monkeypatch)
+  layers = _layers()
+  layers.overlay.putpixel((0, 0), (0, 255, 0, 255))
+  layers.overlay_token = layers.overlay
+  layers.overlay_pixels = np.array(layers.overlay)
+  export = Mock(side_effect=AssertionError("unexpected PIL export"))
+  monkeypatch.setattr(layers.overlay, "tobytes", export)
+  try:
+    assert display.send_layers(layers)
+    export.assert_not_called()
+    assert display._overlay_cache[1].get_at((0, 0)) == (0, 255, 0, 255)
+    assert display.can_present_layers
+  finally:
+    display.close()
+
+
 def test_immutable_hud_skips_export_and_upload_with_current_camera_and_brightness(raster_pygame, monkeypatch):
   display = _layered_display(raster_pygame, monkeypatch)
   layers = _layers()

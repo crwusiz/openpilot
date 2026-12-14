@@ -564,7 +564,8 @@ class HdmiDisplay:
       if overlay_token is not None and self._overlay_cache is not None and self._overlay_cache[0] is overlay_token:
         overlay = self._overlay_cache[1]
       else:
-        overlay = self._pygame.image.frombuffer(layers.overlay.tobytes(), layers.overlay.size, "RGBA")
+        pixels = getattr(layers, "overlay_pixels", None)
+        overlay = self._pygame.image.frombuffer(pixels if pixels is not None else layers.overlay.tobytes(), layers.overlay.size, "RGBA")
         self._overlay_cache = (overlay_token, overlay) if overlay_token is not None else None
       camera = None
       path = None

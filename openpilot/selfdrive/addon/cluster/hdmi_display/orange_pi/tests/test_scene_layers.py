@@ -50,6 +50,31 @@ def _changing_hud():
           "distance_level": 3, "tpms": [34, 35, 36, 37]}
 
 
+@pytest.mark.parametrize("height", [480, 720])
+def test_mapped_overlay_matches_pil_including_stale_warning_and_retained_frames(height):
+  scene = H264Scene(asset_root=ASSETS, height=height)
+  try:
+    scene.update(_state(hud=_changing_hud()), received_at=10.0)
+    first = scene.render_layers(now=10.0)
+    assert first.overlay_pixels is not None
+    previous = first.overlay.tobytes()
+    assert first.overlay_pixels.tobytes() == previous
+    assert scene.render_layers(now=10.02).overlay_pixels is first.overlay_pixels
+    scene.set_video(np.zeros((72, 128, 3), dtype=np.uint8), received_at=10.55)
+    stale = scene.render_layers(now=10.55)
+    assert not scene.last_status["state_fresh"] and scene.last_status["camera_drawn"]
+    assert stale.overlay_pixels.tobytes() == stale.overlay.tobytes()
+    assert first.overlay_pixels.tobytes() == previous
+    assert not np.shares_memory(first.overlay_pixels, stale.overlay_pixels)
+    assert scene.renderer.overlay_buffer(first.overlay) is None
+    scene.renderer._shared_rgba = False
+    fallback = scene.render_layers(now=10.56)
+    assert fallback.overlay_pixels is None
+    assert fallback.overlay.tobytes() == stale.overlay.tobytes()
+  finally:
+    scene.close()
+
+
 def _hud_overlay(renderer, hud, *, valid=False):
   models = SimpleNamespace(get_render_data=lambda: (valid, hud, {}))
   return renderer.render_overlay(np.eye(3), models, True)[0]
@@ -297,6 +322,44 @@ def test_unchanged_hud_reuses_pixels_while_camera_and_path_keep_updating(monkeyp
   finally:
     scene.close()
   assert renderer._hud_cache_key is renderer._hud_cache_image is None
+
+
+def test_driving_overlay_ignores_park_counters_but_keeps_the_latest_trip_and_gps_status():
+  scene = H264Scene(ASSETS, clock=lambda: 10)
+  try:
+    hud = _changing_hud()
+    scene.update(_state(hud=hud))
+    first = scene.render_layers()
+    for seconds in range(1, 5):
+      hud.update(trip_duration_s=seconds, trip_distance_km=seconds * 0.02, gps_satellites=seconds)
+      scene.update(_state(hud=hud))
+      layers = scene.render_layers()
+      assert layers.overlay is first.overlay and layers.overlay_pixels is first.overlay_pixels
+      assert scene._snapshot["hud"]["trip_duration_s"] == seconds
+      assert scene._snapshot["hud"]["trip_distance_km"] == seconds * 0.02
+    hud["gps_satellites"] = 0
+    scene.update(_state(hud=hud))
+    assert scene.render_layers().overlay.tobytes() != first.overlay.tobytes()
+  finally:
+    scene.close()
+
+
+def test_driving_overlay_compares_selected_sign_text_and_rounded_set_speed():
+  scene = H264Scene(ASSETS, clock=lambda: 10)
+  try:
+    renderer = scene.renderer
+    hud = dict(_changing_hud(), nda_state=1, cam_limit_active=True, cam_limit_speed=80, cam_limit_speed_left_dist=1255,
+               stock_limit_speed_left_dist=210, is_cruise_set=True, set_speed=80.1, cruise_speed=83)
+    first = _hud_overlay(renderer, hud)
+    hud.update(stock_limit_speed_left_dist=201, cam_limit_speed_left_dist=1251, set_speed=80.4)
+    assert _hud_overlay(renderer, hud) is first
+    for change in ({"cam_limit_speed_left_dist": 1249}, {"set_speed": 80.9}, {"cam_limit_speed_left_dist": 0}):
+      hud.update(change)
+      new = _hud_overlay(renderer, hud)
+      assert new.tobytes() != first.tobytes()
+      first = new
+  finally:
+    scene.close()
 
 
 @pytest.mark.parametrize("updates", [

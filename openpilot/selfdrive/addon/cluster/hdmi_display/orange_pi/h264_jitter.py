@@ -7,7 +7,7 @@ from collections import deque
 
 REPAIR_GRACE_S = 0.15
 STALE_FRAME_S = 0.25  # One group of five pictures at 20 Hz.
-NACK_RETRY_S = 0.04
+NACK_RETRY_S = 0.025  # Retry halfway through the 20 Hz frame period.
 MAX_RETRY_PACKETS = 4
 REPAIR_HISTORY = 96  # C4 retains this many RTP packets.
 REASSEMBLY_PACKETS = 256  # Headroom for a burst of two GOPs, with zero prefetch.
@@ -80,11 +80,41 @@ class _NackRetry:
     self.missing = set()
     self.retried = set()
     self.pending = None
+    self._timer = self._task = None
+
+  def _clear_pending(self):
+    self.pending = None
+    if self._timer is not None:
+      self._timer.cancel()
+      self._timer = None
+
+  def close(self):
+    self._clear_pending()
+    if self._task is not None:
+      self._task.cancel()
+
+  def _wake(self):
+    self._timer = None
+    if self.pending is not None and self._task is None:
+      self._task = self.recovery.loop.create_task(self._retry(self.pending))
+
+  async def _retry(self, pending):
+    try:
+      receiver = self.recovery.receiver
+      if (receiver is None or self.pending is not pending or not getattr(receiver, "_enabled", True)
+          or receiver._RTCRtpReceiver__nack_generator is not self):
+        return
+      if self._select(self.recovery.clock(), pending[1], False):
+        await receiver._send_rtcp_nack(pending[1], sorted(self.missing))
+    except OSError:
+      pass
+    finally:
+      self._task = None
 
   def add(self, packet):
     missed = self.native.add(packet)
     if not self.native.missing:
-      self.pending = None
+      self._clear_pending()
       self.retried.clear()
       return False
     if not missed and self.pending is None:
@@ -93,24 +123,33 @@ class _NackRetry:
     now = self.recovery.clock()
     if not missed:
       started, ssrc = self.pending
-      if packet.ssrc != ssrc or now - started >= REPAIR_GRACE_S:
-        self.pending = None
+      if packet.ssrc != ssrc:
+        self._clear_pending()
         return False
       if now - started < NACK_RETRY_S:
         return False
+    return self._select(now, packet.ssrc, missed)
+
+  def _select(self, now, media_ssrc, missed):
+    if not missed and now - self.pending[0] >= REPAIR_GRACE_S:
+      self._clear_pending()
+      return False
 
     # A keyframe may have advanced the decoder beyond a missing range.
     # Do not ask for that old chain again on the next unrelated loss.
     origin = self.recovery.native._origin
     self.missing = {seq for seq in self.native.missing if (origin is None or ((seq - origin) & 0xffff) < 0x8000)
                     and ((self.native.max_seq - seq) & 0xffff) < REPAIR_HISTORY}
-    self.pending = None
+    self._clear_pending()
     if not self.missing:
       return False
     if missed:
       self.retried.intersection_update(self.missing)
       if len(self.missing) <= MAX_RETRY_PACKETS:
-        self.pending = now, packet.ssrc
+        self.pending = now, media_ssrc
+        # A quiet radio will not supply the next packet to drive the retry.
+        if self.recovery.loop is not None and callable(getattr(self.recovery.receiver, "_send_rtcp_nack", None)):
+          self._timer = self.recovery.loop.call_later(NACK_RETRY_S, self._wake)
     else:
       self.missing.difference_update(self.retried)
       if not self.missing:
@@ -124,7 +163,7 @@ class H264JitterRecovery:
   def __init__(self, native, clock=time.monotonic):
     self.native = native
     self.clock = clock
-    self.receiver = self.loop = self._timer = None
+    self.receiver = self.loop = self._timer = self.nack = None
     self.drained_frames = self.deadline_releases = 0
     self.missing_seq = None
     self.missing_since = 0.0
@@ -199,6 +238,8 @@ class H264JitterRecovery:
 
   def close(self):
     self._cancel_timer()
+    if self.nack is not None:
+      self.nack.close()
     self.receiver = self.loop = None
 
   def _arm_deadline(self, marker, now):
@@ -467,6 +508,6 @@ def install_h264_jitter_recovery(receiver):
       pass
   nack = getattr(receiver, "_RTCRtpReceiver__nack_generator", None)
   if type(nack) is NackGenerator and nack.max_seq is None and not nack.missing:
-    receiver._RTCRtpReceiver__nack_generator = _NackRetry(nack, adapter)
+    receiver._RTCRtpReceiver__nack_generator = adapter.nack = _NackRetry(nack, adapter)
   receiver._RTCRtpReceiver__jitter_buffer = adapter
   return adapter

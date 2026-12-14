@@ -5,6 +5,9 @@ import struct
 import zlib
 from types import SimpleNamespace
 
+MAX_VALUE_DEPTH = 7
+MAX_NUMBER = 1e30
+
 KIND = SimpleNamespace(
   hello=1,
   offer=2,
@@ -63,12 +66,12 @@ def park_state_deadline(state, received_at, timeout=SCENE.state_freshness_s, *, 
 
 
 def _check_value(value, depth=0):
-  if depth > 7:
+  if depth > MAX_VALUE_DEPTH:
     raise ValueError("Cluster state nesting exceeds limit")
   if value is None or isinstance(value, bool):
     return
   if isinstance(value, (int, float)):
-    if abs(value) > 1e30 or not math.isfinite(value):
+    if abs(value) > MAX_NUMBER or not math.isfinite(value):
       raise ValueError("Cluster state has invalid numeric data")
   elif isinstance(value, str):
     if len(value) > CONTROL.max_size:
@@ -77,6 +80,10 @@ def _check_value(value, depth=0):
     if len(value) > 128:
       raise ValueError("Cluster state array exceeds limit")
     for item in value:
+      # Model geometry consists mostly of flat float arrays. Check common
+      # coordinates inline with the same depth, finite and magnitude limits.
+      if depth < MAX_VALUE_DEPTH and type(item) is float and -MAX_NUMBER <= item <= MAX_NUMBER:
+        continue
       _check_value(item, depth + 1)
   elif isinstance(value, dict):
     if len(value) > 96:
@@ -143,7 +150,7 @@ class SceneDictionary:
     # Each packet remains an independently checksummed zlib stream. Refresh
     # periodically with no dictionary, including at connection/sequence reset.
     previous = self.previous if sequence % SCENE.dictionary_reset_interval else b""
-    encoder = zlib.compressobj(level=4, zdict=previous)
+    encoder = zlib.compressobj(level=5, zdict=previous)
     compressed = encoder.compress(data) + encoder.flush()
     self.remember(data)
     return compressed

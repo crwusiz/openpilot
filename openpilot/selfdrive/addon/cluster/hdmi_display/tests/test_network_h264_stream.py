@@ -448,7 +448,13 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
 
   def packet(sequence):
     return SimpleNamespace(sequence_number=sequence & 0xFFFF, timestamp=(sequence // 10) * 4500,
-                           _data=bytes([sequence & 255]))
+                           marker=sequence % 10 == 9, _data=bytes([sequence & 255]))
+
+  def released(result):
+    # Newer aiortc releases all frames completed by a packet in one batch.
+    if result is None:
+      return []
+    return [frame.data for frame in result] if isinstance(result, list) else [result.data]
 
   def receive(history):
     receiver = jitter.JitterBuffer(capacity=128, is_video=True)
@@ -461,8 +467,7 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
     for sequence in range(151, 171):
       reset, frame = receiver.add(packet(sequence))
       resets += reset
-      if frame is not None:
-        frames.append(frame.data)
+      frames.extend(released(frame))
     return late_reset, resets, frames
 
   original = receive(512)
@@ -477,7 +482,7 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
       receiver.add(packet(sequence))
   assert 150 - 144 < sender.RTP.nack_history_packets
   reset, frame = receiver.add(packet(144))
-  assert not reset and frame.data == bytes(range(140, 150))
+  assert not reset and released(frame) == [bytes(range(140, 150))]
 
 
 def rtcp_packet(packet_type, payload=b"", fmt=0, padding=0):

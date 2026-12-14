@@ -43,6 +43,58 @@ def config():
                          hdmi_profile="1920x480", is_metric=True, rotate_180=False, camera_contrast=1.08)
 
 
+@pytest.mark.parametrize("support", ["available", "absent", "rejected"])
+def test_state_transport_bounds_unsent_data_without_requiring_linux(monkeypatch, support):
+  sock, writer, logger = Mock(), Mock(), Mock()
+  writer.get_extra_info.return_value = sock
+  monkeypatch.setattr(network, "flog", logger)
+  if support == "absent":
+    monkeypatch.delattr(socket, "TCP_NOTSENT_LOWAT", raising=False)
+  else:
+    monkeypatch.setattr(socket, "TCP_NOTSENT_LOWAT", 25, raising=False)
+  if support == "rejected":
+    sock.setsockopt.side_effect = [None, OSError("not supported")]
+  network.configure_state_transport(writer)
+  writer.transport.set_write_buffer_limits.assert_called_once_with(high=0, low=0)
+  expected = [call(socket.SOL_SOCKET, socket.SO_SNDBUF, network.STATE.send_buffer_bytes)]
+  if support != "absent":
+    expected.append(call(socket.IPPROTO_TCP, 25, 1))
+    assert ("WARN" in logger.call_args.args[0]) == (support == "rejected")
+  assert sock.setsockopt.call_args_list == expected
+
+
+@pytest.mark.parametrize("size", [103, 104, 147, 148])
+def test_scene_tcp_info_uses_only_available_linux_fields(monkeypatch, size):
+  writer = Mock()
+  info = bytearray(148)
+  for offset, value in ((24, 5), (56, 913), (68, 12730), (100, 209), (144, 1267)):
+    info[offset:offset + 4] = value.to_bytes(4, sys.byteorder)
+  read = writer.get_extra_info.return_value.getsockopt
+  read.return_value = bytes(info[:size])
+  monkeypatch.setattr(network, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
+  fields = network._state_tcp_fields(writer)
+  read.assert_called_once_with(socket.IPPROTO_TCP, 11, 148)
+  if size < 104:
+    assert not fields
+    return
+  assert "state_tcp_unacked=5" in fields and "state_tcp_last_ack_ms=913" in fields
+  assert "state_tcp_rtt_ms=12.73" in fields and "state_tcp_retrans_total=209" in fields
+  assert ("state_tcp_notsent_bytes=1267" in fields) == (size >= 148)
+
+
+def test_scene_tcp_info_is_optional(monkeypatch):
+  writer = Mock()
+  monkeypatch.setattr(network, "sys", SimpleNamespace(platform="darwin"))
+  monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
+  assert network._state_tcp_fields(writer) == ""
+  writer.get_extra_info.assert_not_called()
+  network.sys.platform = "linux"
+  writer.get_extra_info.return_value.getsockopt.side_effect = OSError("closed")
+  assert network._state_tcp_fields(writer) == ""
+  assert network._state_tcp_fields(SimpleNamespace()) == ""
+
+
 def models():
   result = Mock()
   path = {"path_x": [1.0, 2.0], "path_y": [0.0, 0.0], "path_z": [0.0, 0.0],
@@ -852,7 +904,7 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
 
   async def drain(_writer, **_kwargs):
     clock[0] += 10.0
-    return 0.0
+    return 0.107 if len(writes) == 1 else 0.002
 
   monkeypatch.setattr(network, "drain_state", drain)
   server = network.H264NetworkServer(config(), models())
@@ -862,6 +914,7 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
   assert len(reports) == stream.get_cluster_rtcp_stats.call_count == 2
   assert track.take_source_status_fields.call_args_list == [call(10.0), call(20.0)]
   assert all("source_input_frames=0" in report for report in reports)
+  assert "state_drain_max_ms=107.00" in reports[0] and "state_drain_max_ms=2.00" in reports[1]
   assert all("state_target_hz=20" in report for report in reports)
   assert "encoder_bitrate_setting=unavailable" in reports[0]
   assert "encoder_bitrate_setting=5000000" in reports[1]
@@ -881,6 +934,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4,
                "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "camera_stalls_500ms": 2,
+               "camera_intervals": 17, "camera_interval_sum_ms": 1445.2, "camera_gaps_100ms": 4, "camera_gaps_250ms": 3,
                "camera_decode_to_display_max_ms": 53.4, "state_gap_max_ms": 505.4,
                "decoded_gap_max_ms": 151.25, "rgb_gap_max_ms": 148.5, "rgb_burst_frames": 3, "rgb_intervals": 20,
                "rgb_dispatch_wait_avg_ms": 2.25, "rgb_worker_avg_ms": 5.0, "rgb_resume_wait_avg_ms": 2.75,

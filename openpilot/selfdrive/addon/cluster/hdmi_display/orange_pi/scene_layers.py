@@ -16,10 +16,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 try:
-  from openpilot.selfdrive import model_render_support
+  from openpilot.selfdrive import hud_render_support, model_render_support
   from openpilot.selfdrive.addon.cluster.cluster_renderer import PATH_DRAW, SPEED, ClusterRenderer, ColorBlendWorkspace, TextGlyph
   from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors, colors_alpha
 except ImportError:
+  import hud_render_support
   import model_render_support
   from cluster_renderer import PATH_DRAW, SPEED, ClusterRenderer, ColorBlendWorkspace, TextGlyph
   from cluster_render_support import Colors, colors_alpha
@@ -73,6 +74,7 @@ class SceneLayers:
   # Other callers can keep supplying mutable PIL images without a token.
   overlay_token: object | None = None
   camera_contrast: float = 1.0
+  overlay_pixels: np.ndarray | None = None
 
   def to_image(self):
     """Same retained layers on a software-only or failed GPU backend."""
@@ -129,6 +131,8 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
+    self._overlay_storage = None
+    self._shared_rgba = self._can_share_rgba()
     self._tbt_cache_key = self._tbt_cache_image = None
     scale = self.panel_w / 152
     self._tbt_fonts = {size: self.font_value.font_variant(size=max(1, round(size * scale)))
@@ -169,6 +173,7 @@ class LayeredRenderer(ClusterRenderer):
     self._path_lead_font = None
     self._sync_path = None
     self._hud_cache_key = self._hud_cache_image = None
+    self._overlay_storage = None
     self._tbt_cache_key = self._tbt_cache_image = None
 
   def configure_path_pipeline(self, asynchronous, received_at, valid_until, clock=time.monotonic):
@@ -437,6 +442,11 @@ class LayeredRenderer(ClusterRenderer):
     # Bluetooth publishes raw metres and route bookkeeping. The Pi HUD only
     # compares the icons, formatted distances and times shown on screen.
     values = dict(hud)
+    # These counters advance at carState frequency. Only the separate Park
+    # renderer draws them, and it still receives the complete snapshot.
+    values.pop("trip_distance_km", None)
+    values.pop("trip_duration_s", None)
+    values["gps_satellites"] = hud.get("gps_satellites", 0) > 0
     for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance", "navdy_navi_type",
                  "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",
                  "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_remaining_seconds", "navdy_destination_distance"):
@@ -445,7 +455,48 @@ class LayeredRenderer(ClusterRenderer):
     values["accel"] = self._current_speed_color(hud)
     for name in ("steering_angle", "gps_bearing"):
       values[name] = self._icon_rotation_key(float(hud.get(name, 0.0) or 0.0))
-    return values, self._tbt_display_value(hud)
+    # Preserve the raw limit for cruise warning thresholds. Only the selected
+    # distance label and signs can change the pixels in the second column.
+    limit, remaining = self._active_speed_limit(hud)
+    label = hud_render_support.format_speed_limit_distance(remaining) if remaining > 0 else None
+    for name in ("stock_limit_speed_left_dist", "cam_limit_speed_left_dist", "section_left_dist"):
+      values.pop(name, None)
+    values["set_speed"] = self._value(hud.get("set_speed", hud.get("cruise_speed"))) if hud.get("is_cruise_set") else "--"
+    return values, self._tbt_display_value(hud), limit, label, self._sdi_icons(hud, limit)
+
+  @staticmethod
+  def _can_share_rgba():
+    # Pillow normally maps RGBA as copy-on-write. Probe once because a
+    # Pillow build that detaches on draw must use the normal export path.
+    try:
+      pixels = np.zeros((1, 1, 4), dtype=np.uint8)
+      image = Image.fromarray(pixels)
+      image.readonly = 0
+      ImageDraw.Draw(image).point((0, 0), fill=(1, 2, 3, 4))
+      return pixels.tobytes() == b"\x01\x02\x03\x04"
+    except (AttributeError, TypeError, ValueError):
+      return False
+
+  def _new_overlay(self, has_camera):
+    # Allocate a private, contiguous RGBA canvas for each changed HUD. SDL can
+    # read the same bytes after painting, even if it retains the previous HUD.
+    base = self._overlay_camera_base if has_camera else self._overlay_base
+    self._overlay_storage = None
+    if not self._shared_rgba:
+      return Image.fromarray(base).copy()
+    pixels = base.copy()
+    image = Image.fromarray(pixels)
+    if image.readonly:
+      # Only our fresh, writable array may opt out of copy-on-write.
+      image.readonly = 0
+      self._overlay_storage = image.im, pixels
+    return image
+
+  def overlay_buffer(self, image):
+    # Drawing operations that replace the PIL storage take the copy path.
+    if self._overlay_storage is not None and self._overlay_storage[0] is image.im:
+      return self._overlay_storage[1]
+    return None
 
   def render_overlay(self, transform, models, has_camera):
     started = time.monotonic()
@@ -464,9 +515,7 @@ class LayeredRenderer(ClusterRenderer):
     cacheable = not (hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"))
     hud_key = (bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas) if cacheable else None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
-    # PIL makes a writable copy on drawing into a shared NumPy view. Make
-    # just the one PIL copy and keep the two background arrays immutable.
-    image = self._hud_cache_image if hud_reused else Image.fromarray(self._overlay_camera_base if has_camera else self._overlay_base).copy()
+    image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera)
     copied_at = time.monotonic()
     path_pixels = None
     path_future = None

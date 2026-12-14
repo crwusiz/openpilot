@@ -107,6 +107,11 @@ def _arrival_metrics(stats):
           "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"])}
 
 
+def _camera_interval_metrics(stats):
+  return {"camera_intervals": int(stats["camera_intervals"]), "camera_interval_sum_ms": stats["camera_interval_sum"] * 1000,
+          "camera_gaps_100ms": int(stats["camera_gaps_100ms"]), "camera_gaps_250ms": int(stats["camera_gaps_250ms"])}
+
+
 def _rgb_worker_metrics(stats):
   count = stats["rgb_worker_count"]
   if not count:
@@ -323,7 +328,7 @@ class H264Receiver:
   @staticmethod
   def _empty_stats():
     keys = ["render_count", "render", "display", "queue_count", "queue", "convert_count", "convert", "gap", "camera_gap",
-            "camera_stalls", "decode_to_display", "state_gap",
+            "camera_intervals", "camera_interval_sum", "camera_gaps_100ms", "camera_gaps_250ms", "camera_stalls", "decode_to_display", "state_gap",
             "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait", "camera_yuv_frames", "camera_rgb_frames", "camera_view_hidden",
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
@@ -465,6 +470,12 @@ class H264Receiver:
           self._stats["decode_to_display"] = max(self._stats["decode_to_display"], displayed_at - video_received_at)
           if self._last_camera_display_at is not None:
             gap = displayed_at - self._last_camera_display_at
+            # Count completed intervals between new camera pictures, including
+            # gaps that span feedback windows. HUD refreshes do not end a gap.
+            self._stats["camera_intervals"] += 1
+            self._stats["camera_interval_sum"] += gap
+            self._stats["camera_gaps_100ms"] += gap >= 0.1
+            self._stats["camera_gaps_250ms"] += gap >= 0.25
             self._stats["camera_gap"] = max(self._stats["camera_gap"], gap)
             self._stats["camera_stalls"] += gap >= 0.5
           self._last_camera_display_at = displayed_at
@@ -864,6 +875,7 @@ class H264Receiver:
           **_rgb_worker_metrics(stats),
           **_loop_metrics(stats),
           **_arrival_metrics(stats),
+          **_camera_interval_metrics(stats),
           **udp,
         }
       if self._jitter_recovery is not None:
@@ -890,6 +902,7 @@ class H264Receiver:
           stages += " | path_async_frames=" + str(int(logged_stats["path_async_frames"]))
           stages += "".join(f" | {name}={int(logged_stats[name])}" for name in DIAGNOSTICS.path_counters)
         stages += f" | camera_display_gap_max={logged_stats['camera_gap'] * 1000:.1f}ms"
+        stages += "".join(f" | {key}={value:.2f}" for key, value in _camera_interval_metrics(logged_stats).items())
         stages += (f" | camera_stalls_500ms={int(logged_stats['camera_stalls'])}"
                    + f" | camera_decode_to_display_max_ms={logged_stats['decode_to_display'] * 1000:.2f}"
                    + f" | state_gap_max_ms={logged_stats['state_gap'] * 1000:.2f}")

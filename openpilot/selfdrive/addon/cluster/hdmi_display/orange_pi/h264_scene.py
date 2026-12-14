@@ -352,7 +352,7 @@ class H264Scene:
     if layered:
       return SceneLayers(image, pixels, (self.renderer.camera_x, self.renderer.camera_y,
                                         self.renderer.camera_w, self.renderer.camera_h), uv, self.config.rotate_180, path_pixels,
-                         overlay_token=image, camera_contrast=self._contrast)
+                         overlay_token=image, camera_contrast=self._contrast, overlay_pixels=self.renderer.overlay_buffer(image))
     return image.transpose(Image.Transpose.ROTATE_180) if self.config.rotate_180 else image
 
   def _render_park(self, hud, video_fresh, layered):

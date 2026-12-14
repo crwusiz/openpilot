@@ -48,6 +48,8 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
   previous = {}
   pauses = long_pauses = 0
   counted_stalls = counted_reports = 0
+  intervals = gaps_100 = gaps_250 = interval_reports = 0
+  interval_ms = 0.0
   display_delay = None
   peak_display_age = None
   hidden = invalid = mode_reports = 0
@@ -90,6 +92,16 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
     if stalls is not None and stalls.is_integer():
       counted_stalls += int(stalls)
       counted_reports += 1
+    count, total_ms = number(fields, "camera_intervals"), number(fields, "camera_interval_sum_ms")
+    short, medium = number(fields, "camera_gaps_100ms"), number(fields, "camera_gaps_250ms")
+    if (count is not None and short is not None and medium is not None and total_ms is not None
+        and count.is_integer() and short.is_integer() and medium.is_integer() and medium <= short <= count
+        and (total_ms > 0) == (count > 0)):
+      intervals += int(count)
+      interval_ms += total_ms
+      gaps_100 += int(short)
+      gaps_250 += int(medium)
+      interval_reports += 1
     delay = number(fields, "camera_decode_to_display_max_ms")
     if delay is not None and (display_delay is None or delay > display_delay):
       display_delay = delay
@@ -135,6 +147,10 @@ def compare(lines: Iterable[str], window: tuple[str, str] | None = None) -> str:
     f"Reports with a completed display gap >= 500 ms: {pauses}/{len(rates)} ({pauses/len(rates):.2%})",
     f"Reports with a completed display gap >= 1000 ms: {long_pauses}/{len(rates)} ({long_pauses/len(rates):.2%})",
   ]
+  if intervals:
+    rows.append(f"Camera FPS over completed intervals: {1000 * intervals / interval_ms:.2f} "
+                + f"({intervals} intervals, {interval_reports}/{len(rates)} reports with counts)")
+    rows.append(f"Camera intervals >= 100 ms: {gaps_100} ({gaps_100/intervals:.2%}), >= 250 ms: {gaps_250} ({gaps_250/intervals:.2%})")
   if counted_reports:
     rows.append(f"Completed camera stalls >= 500 ms: {counted_stalls} ({counted_reports}/{len(rates)} reports with counts)")
   if display_delay is not None:

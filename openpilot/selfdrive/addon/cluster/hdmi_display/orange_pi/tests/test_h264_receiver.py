@@ -636,6 +636,27 @@ def test_hidden_view_window_includes_open_close_and_no_frame_intervals(monkeypat
   assert reports[6]["camera_display_gap_max_ms"] == 0
   assert reports[9]["camera_display_gap_max_ms"] == 3000
   assert [r["camera_stalls_500ms"] for r in reports] == [0] * 9 + [1]
+  assert [r["camera_intervals"] for r in reports] == [0] * 9 + [1]
+  assert reports[-1]["camera_interval_sum_ms"] == pytest.approx(3000)
+
+
+def test_feedback_counts_short_gaps_between_visible_camera_pictures_only(monkeypatch, caplog):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick == 1:
+      for t in (now - 0.5, now - 0.45, now - 0.25):
+        receiver.record_display(t, t, t, t)
+      receiver.record_display(now - 0.2, now - 0.2, now - 0.2)
+      receiver.record_display(now - 0.1, now - 0.1, now - 0.1, now - 0.1, presented=False)
+      receiver.record_display(now, now, now, now)
+
+  with caplog.at_level(logging.INFO):
+    first, *rest = run_feedback_ticks(monkeypatch, receiver, 10, update)
+  assert first["camera_intervals"] == 3 and first["camera_interval_sum_ms"] == pytest.approx(500)
+  assert (first["camera_gaps_100ms"], first["camera_gaps_250ms"], first["camera_stalls_500ms"]) == (2, 1, 0)
+  assert all(r["camera_intervals"] == r["camera_interval_sum_ms"] == r["camera_gaps_100ms"] == r["camera_gaps_250ms"] == 0 for r in rest)
+  assert "camera_intervals=3.00 | camera_interval_sum_ms=500.00 | camera_gaps_100ms=2.00 | camera_gaps_250ms=1.00" in caplog.text
 
 
 def test_feedback_counts_completed_stalls_and_separates_state_gaps_from_local_display_delay(monkeypatch, caplog):

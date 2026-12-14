@@ -33,6 +33,20 @@ def realistic_scene():
   return state
 
 
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf, 1.01e30, -1.01e30])
+def test_inline_coordinate_checks_keep_numeric_and_nesting_limits(bad):
+  state = realistic_scene()
+  state["path"]["path_x"][-1] = bad
+  with pytest.raises(ValueError, match="numeric data"):
+    wire.pack_scene(state, compression=wire.SCENE.dictionary_encoding, dictionary=wire.SceneDictionary())
+
+
+def test_float_arrays_at_the_depth_and_magnitude_limits():
+  wire._check_value([0.0, -1e30, 1e30], depth=6)
+  with pytest.raises(ValueError, match="nesting"):
+    wire._check_value([0.0], depth=7)
+
+
 def test_scene_wire_is_bounded_json_with_explicit_codec_magic():
   state = scene()
   packet = wire.pack_control(wire.KIND.state, state, 2**32 + 3)
