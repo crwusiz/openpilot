@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import ipaddress
 import logging
 import os
+import select
 import signal
 import socket
 import stat
@@ -14,9 +15,9 @@ from time import monotonic, process_time
 from types import SimpleNamespace
 
 if __package__:
-  from .navdy_protocol import COMMAND, WIRE, encode_frame, encode_header, read_frame
+  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, read_frame
 else:
-  from navdy_protocol import COMMAND, WIRE, encode_frame, encode_header, read_frame
+  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, read_frame
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
@@ -27,12 +28,11 @@ BLUEZ_PROFILE = SimpleNamespace(
 )
 
 RELAY = SimpleNamespace(
-  forwarded=frozenset((COMMAND.active, COMMAND.guidance, COMMAND.route, COMMAND.progress)),
-  live_updates=frozenset((COMMAND.guidance, COMMAND.progress)),
+  forwarded=LIVE.controls | LIVE.commands,
+  offer_timeout_s=0.75,
   heartbeat_s=2.0,
   retry_s=2.0,
   io_timeout_s=3.0,
-  live_update_age_s=1.0,
   max_pending_frames=32,
   max_pending_bytes=2 * WIRE.max_frame_size,
   send_chunk_bytes=65_536,
@@ -45,6 +45,7 @@ class RelayStats:
   started_at: float
   cpu_start: float
   relay_rx_bytes: int = 0
+  guidance_saved_bytes: int = 0
   ignored_rx_bytes: int = 0
   image_rx_bytes: int = 0
   queue_peak: int = 0
@@ -70,6 +71,80 @@ def endpoint_from_file(path, port):
       return str(ipaddress.IPv4Address(stream.read(24).decode("ascii").strip())), port
   except (OSError, ValueError):
     return None
+
+
+class _RelayLink:
+  """One TCP session and its optional live datagram channel."""
+
+  def __init__(self, conn):
+    self.tcp = conn
+    self.endpoint = conn.getpeername()
+    self.started = monotonic()
+    self.control = self.sequence = 0
+    self.offer = b""
+    self.key = None
+    self.udp = None
+    self.last_error_at = float("-inf")
+
+  def close(self):
+    if self.udp is not None:
+      self.udp.close()
+      self.udp = None
+
+  def _check_offer(self):
+    # An older C4 never writes back. Wait only during the first fraction
+    # of a second after hello, then check for a late offer without blocking.
+    while len(self.offer) < LIVE.offer.size:
+      wait = max(0., self.started + RELAY.offer_timeout_s - monotonic())
+      if not select.select([self.tcp], [], [], wait)[0]:
+        return
+      chunk = self.tcp.recv(LIVE.offer.size - len(self.offer))
+      if not chunk:
+        raise ConnectionError("C4 closed the guidance session")
+      self.offer += chunk
+    magic, key = LIVE.offer.unpack(self.offer)
+    if magic != LIVE.magic:
+      raise ConnectionError("unknown guidance protocol")
+    self.key = key
+    try:
+      self.udp = socket.socket(self.tcp.family, socket.SOCK_DGRAM)
+      self.udp.bind((self.tcp.getsockname()[0], 0))
+      self.udp.setblocking(False)
+    except OSError as exc:
+      self.close()
+      LOG.warning("[NAVDY LINK] UDP unavailable, keeping TCP guidance: %s", exc)
+      return
+    LOG.info("[NAVDY LINK] live=udp port=%d control=tcp", self.endpoint[1])
+
+  def send(self, command, payload, received_at, stats):
+    if command in LIVE.controls:
+      send_frame(self.tcp, command, payload)
+      self.control += 1
+      return
+
+    if self.key is None:
+      self._check_offer()
+    if monotonic() - received_at >= LIVE.max_age_s:
+      return
+    if self.udp is None:
+      small = compact_guidance(payload) if command == COMMAND.guidance else payload
+      stats.guidance_saved_bytes += len(payload) - len(small)
+      send_frame(self.tcp, command, small)
+      return
+
+    self.sequence += 1
+    try:
+      elapsed_ms = round((received_at - self.started) * 1000)
+      packet = encode_live(self.key, self.control, self.sequence, elapsed_ms, command, payload)
+      self.udp.sendto(packet, self.endpoint)
+      if command == COMMAND.guidance:
+        stats.guidance_saved_bytes += max(0, len(payload) - len(packet))
+    except (ValueError, OSError) as exc:
+      # Never retry an old fix, enqueue it on TCP, or tear down the route.
+      now = monotonic()
+      if now - self.last_error_at >= RELAY.stats_interval_s:
+        LOG.warning("[NAVDY LINK] dropped live update type=0x%04x reason=%s", command, type(exc).__name__)
+        self.last_error_at = now
 
 
 class NavdySession:
@@ -118,8 +193,8 @@ class NavdySession:
           elif command == COMMAND.guidance and (last_guidance_log is None or now - last_guidance_log >= 10):
             LOG.info("Navdy guidance frame bytes=%d", len(payload))
             last_guidance_log = now
-          self.queue_frame(command, payload, now)
           self.stats.relay_rx_bytes += len(payload)
+          self.queue_frame(command, payload, now)
           self.report_traffic(now)
     except (OSError, ValueError, EOFError) as exc:
       if not self.stopped:
@@ -142,9 +217,10 @@ class NavdySession:
     if elapsed <= 0 or (not final and elapsed < RELAY.stats_interval_s) or not (stats.relay_rx_bytes or stats.ignored_rx_bytes):
       return
     cpu_now = process_time()
-    LOG.info("[NAVDY BRIDGE PERF] window_s=%.2f relay_rx_bytes=%d ignored_rx_bytes=%d image_rx_bytes=%d coalesced=%d queue_peak=%d cpu_pct=%.2f",
+    LOG.info("[NAVDY BRIDGE PERF] window_s=%.2f relay_rx_bytes=%d ignored_rx_bytes=%d image_rx_bytes=%d coalesced=%d queue_peak=%d cpu_pct=%.2f"
+             + " guidance_saved_bytes=%d",
              elapsed, stats.relay_rx_bytes, stats.ignored_rx_bytes, stats.image_rx_bytes,
-             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed)
+             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed, stats.guidance_saved_bytes)
     self.stats = RelayStats(now, cpu_now)
 
   def queue_frame(self, command, payload, now):
@@ -152,22 +228,26 @@ class NavdySession:
       if command == COMMAND.active:
         if payload not in (b"\x00", b"\x01"):
           return
+        if self.active != payload:
+          self.initial_guidance = None
         self.active = payload
         if payload == b"\x00":
           self.route = self.initial_guidance = None
           self.pending.clear()
           self.pending_bytes = 0
       elif command == COMMAND.route:
+        if self.route != payload:
+          self.initial_guidance = None
         self.route = payload
       elif command == COMMAND.guidance and not self.ever_forwarded:
         self.initial_guidance = (command, payload, now)
       if self.forwarding and not self.reset_forwarding:
-        # Guidance and progress are current samples. If TCP is behind,
+        # Guidance and progress are current samples. If forwarding is behind,
         # retain only the latest of each inside the same route/active epoch.
-        if command in RELAY.live_updates:
+        if command in LIVE.commands:
           for i in range(len(self.pending) - 1, -1, -1):
             previous, data, _ = self.pending[i]
-            if previous not in RELAY.live_updates:
+            if previous not in LIVE.commands:
               break
             if previous == command:
               del self.pending[i]
@@ -192,6 +272,8 @@ class NavdySession:
         continue
       try:
         with socket.create_connection(endpoint, timeout=RELAY.io_timeout_s) as conn:
+          # A delayed start or route control would also delay matching UDP guidance.
+          conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
           LOG.info("Connected to comma %s:%d", *endpoint)
           last_failure_log = None
           self.send_frames(conn, endpoint)
@@ -220,13 +302,19 @@ class NavdySession:
       self.ever_forwarded = self.forwarding = True
       self.tcp_socket = conn
 
-    conn.sendall(encode_frame(COMMAND.heartbeat, b""))
-    for command, payload in snapshot:
-      if payload is not None:
-        send_frame(conn, command, payload)
-    if guidance is not None and monotonic() - guidance[2] < RELAY.live_update_age_s:
-      send_frame(conn, guidance[0], guidance[1])
+    link = _RelayLink(conn)
+    try:
+      conn.sendall(encode_frame(COMMAND.heartbeat, b""))
+      for command, payload in snapshot:
+        if payload is not None:
+          link.send(command, payload, link.started, self.stats)
+      if guidance is not None:
+        link.send(*guidance, self.stats)
+      self._send_pending(link, endpoint)
+    finally:
+      link.close()
 
+  def _send_pending(self, link, endpoint):
     send_heartbeat_at = monotonic() + RELAY.heartbeat_s
     while True:
       with self.changed:
@@ -243,12 +331,10 @@ class NavdySession:
       if monotonic() >= send_heartbeat_at:
         if self.get_endpoint() != endpoint:
           return
-        conn.sendall(encode_frame(COMMAND.heartbeat, b""))
+        link.tcp.sendall(encode_frame(COMMAND.heartbeat, b""))
         send_heartbeat_at = monotonic() + RELAY.heartbeat_s
       if frame is not None:
-        command, payload, received_at = frame
-        if command not in RELAY.live_updates or monotonic() - received_at < RELAY.live_update_age_s:
-          send_frame(conn, command, payload)
+        link.send(*frame, self.stats)
 
 
 def run_bluez(endpoint, *, pair_on_first_boot=False):
@@ -387,12 +473,12 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
 
 
 def main():
-  parser = argparse.ArgumentParser(description="Forward Navdy guidance from Bluetooth to comma over TCP.")
+  parser = argparse.ArgumentParser(description="Relay Navdy controls and routes over TCP and live guidance over UDP.")
   target = parser.add_mutually_exclusive_group(required=True)
   target.add_argument("--comma-host", help="comma hostname or IPv4 address")
   target.add_argument("--comma-host-file", help="file containing the IPv4 peer found by the C4 cluster receiver")
   parser.add_argument("--pair-on-first-boot", action="store_true", help="set up the Navdy adapter and a limited first-time pairing window")
-  parser.add_argument("--port", default=WIRE.port, type=int, help="comma TCP port (default: %(default)s)")
+  parser.add_argument("--port", default=WIRE.port, type=int, help="comma TCP and UDP port (default: %(default)s)")
   args = parser.parse_args()
   if not 1 <= args.port <= 65535:
     parser.error("--port must be between 1 and 65535")

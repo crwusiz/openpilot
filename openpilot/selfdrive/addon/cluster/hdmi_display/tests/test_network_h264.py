@@ -752,6 +752,36 @@ def stalled_camera_report(**changes):
           "decode_age_ms": 364, "latest_rtp_age_ms": 0.28, "decoder_errors": 3, "screen_off": False, **changes}
 
 
+@pytest.mark.parametrize("mode", ["visible", "guard", "recovery", "hidden", "no_pressure"])
+@asyncio_test
+async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
+  settings = config()
+  writes = []
+  settings.params = SimpleNamespace(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: writes.append(value))
+  server = network.H264NetworkServer(settings, models())
+  server.degraded = mode == "guard"
+  now = 10
+  if mode != "no_pressure":
+    server.bitrate.sample(now, None, 1300, drain_age_s=0.35)
+
+  async def read(_reader):
+    nonlocal now
+    now += 1
+    if now > 13:
+      raise EOFError
+    payload = visible_camera_report(camera_stalls_500ms=1, camera_display_gap_max_ms=751, decoded_gap_max_ms=733,
+                                    state_gap_max_ms=555, rtp_gap_max_ms=550, loop_lag_max_ms=5, park_page_visible=0,
+                                    camera_view_hidden=int(mode == "hidden"), keyframe_request=mode == "recovery")
+    return wire.KIND.feedback, now, payload
+
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(server, "_read_feedback", read)
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace())
+  server.bitrate.sample(13.1, None, 0, degraded=server.degraded)
+  assert writes == ([1_125_000] if mode == "visible" else [])
+
+
 async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
   settings = config()
   writes = []
@@ -932,7 +962,8 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   monkeypatch.setattr(network, "flog", messages.append)
   telemetry = {"loop_lag_max_ms": 153.25, "loop_wall_ms": 1005, "loop_cpu_ms": 82.75, "loop_samples": 8,
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
-               "jitter_late_discards": 7, "jitter_broken_references": 4,
+               "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
+               "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
                "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "camera_stalls_500ms": 2,
                "camera_intervals": 17, "camera_interval_sum_ms": 1445.2, "camera_gaps_100ms": 4, "camera_gaps_250ms": 3,
                "camera_decode_to_display_max_ms": 53.4, "state_gap_max_ms": 505.4,
@@ -958,13 +989,15 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
 async def test_receiver_visibility_logs_only_explicit_zero_or_one(monkeypatch, key):
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
-  reports = [{"display_fps": 19}] + [{key: value} for value in (0, 1, True, 2, 0.5)]
+  reports = [{"display_fps": 19, "pi_wifi_signal_dbm": -42}] + [{key: value, "pi_wifi_signal_dbm": value} for value in (0, 1, True, 2, 0.5)]
   packets = [(wire.KIND.feedback, 0, report) for report in reports]
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[*packets, EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, SimpleNamespace())
   assert len(messages) == len(reports)
+  assert "pi_wifi_signal_dbm=-42" in messages[0]
+  assert all("pi_wifi_signal_dbm=" not in line for line in messages[1:])
   assert f"{key}=0 |" in messages[1] and f"{key}=1 |" in messages[2]
   assert all(f"{key}=" not in message for message in [messages[0], *messages[3:]])
 

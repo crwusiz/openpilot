@@ -39,6 +39,35 @@ def crash_logs(tmp_path, monkeypatch):
     cluster_logging.close_crash_log()
 
 
+def test_camera_telemetry_survives_debug_reset_in_drive_logger(crash_logs):
+  records = []
+  cluster_logging.initialize_log(camera_logger=records.append)
+  cluster_logging.flog("[CLUSTER_H264_CONNECTED] codec=h264")
+  cluster_logging.flog("[CLUSTER_H264_PI_PERF] camera_display_fps=18.5 | camera_stalls_500ms=1")
+  cluster_logging.flog("[CLUSTER_H264_BITRATE] action=adapt | to_bps=750000")
+  cluster_logging.flog("[CLUSTER_H264_PI_PERF] recovery_reason=video_stale")
+  cluster_logging.flog("[CLUSTER_H264_ERROR] connection failed")
+  cluster_logging.flog("[CLUSTER_H264_ERROR] codec=h264 | phase=connect | private peer detail")
+  cluster_logging.flog("[CLUSTER_H264_ERROR] codec=h264 | phase=scene_state | private peer detail")
+  cluster_logging.flog("[CLUSTER_H264_DISCONNECTED] codec=h264 | phase=video_transport")
+  cluster_logging.close_log()
+  cluster_logging.initialize_log()
+  cluster_logging.flog("[CLUSTER_H264_CONNECTED] new session")
+  assert len(records) == 5
+  assert "camera_display_fps=18.5" in records[1]
+  assert records[3].endswith("[CLUSTER_H264_ERROR] codec=h264 | phase=scene_state")
+  assert records[4].endswith("[CLUSTER_H264_DISCONNECTED] codec=h264 | phase=video_transport")
+  assert "camera_display_fps" not in (crash_logs / "cluster_debug.log").read_text()
+
+
+def test_unavailable_drive_logger_does_not_break_debug_file(crash_logs):
+  def failed(_line):
+    raise OSError
+  cluster_logging.initialize_log(camera_logger=failed)
+  cluster_logging.flog("[CLUSTER_H264_PI_PERF] camera_display_fps=19.9")
+  assert "camera_display_fps=19.9" in (crash_logs / "cluster_debug.log").read_text()
+
+
 def test_debug_log_preserves_utf8_and_escapes_undecodable_input(crash_logs):
   cluster_logging.initialize_log()
   for entry in ("첫 기록", "다시 열기"):

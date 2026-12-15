@@ -1,4 +1,5 @@
 from io import BytesIO
+import json
 import socket
 import struct
 from unittest.mock import Mock
@@ -6,7 +7,116 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navi_tbt_bridge as bridge
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND, WIRE, encode_frame, read_frame
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
+  COMMAND, LIVE, WIRE, compact_guidance, decode_guidance, decode_live, encode_frame, encode_live, read_frame, unpack_live_guidance,
+)
+
+
+@pytest.mark.parametrize("source", [0, 1])
+@pytest.mark.parametrize("instruction", ["우측 지하차도 진입", "고가도로진입", "도로명"])
+def test_relay_preserves_guidance_fields_and_disambiguation(source, instruction):
+  guide = {"naviType": source, "eRgStatus": "1", "nGoPosDist": 8000, "nGoPosTime": 655,
+           "stGuidePoint": {"nTBTTurnType": 117, "nTBTDist": 500, "szTBTMainText": instruction,
+                            "szCrossName": "도로명", "szRoadName": "도로명", "unused": "x" * 8000},
+           "stGuidePointNext": {"nTBTTurnType": 12, "nTBTDist": 900, "szTBTMainText": "비보호 좌회전"}}
+  full = json.dumps({"rgData": guide}).encode()
+  small = compact_guidance(full)
+  assert len(small) < 512 and b"unused" not in small
+  assert decode_guidance(full) == decode_guidance(small)
+  assert compact_guidance(small) is small
+  assert read_frame(BytesIO(encode_frame(COMMAND.guidance, small))) == (COMMAND.guidance, small)
+  key = b"g" * 16
+  packet = encode_live(key, 100, 23, -30, COMMAND.guidance, full)
+  assert len(packet) == 77 and b"unused" not in packet
+  *header, body = decode_live(key, packet)
+  assert header == [100, 23, -30, COMMAND.guidance]
+  assert unpack_live_guidance(body) == decode_guidance(full)
+
+
+def test_live_packet_only_contains_validated_guidance_or_progress():
+  key = b"k" * 16
+  fields = {"eRgStatus": 1, "nGoPosDist": 8000, "nGoPosTime": None,
+            "stGuidePoint": {"nTBTTurnType": 12, "nTBTDist": 0, "szTBTMainText": "좌회전"},
+            "stGuidePointNext": {"nTBTTurnType": 118, "nTBTDist": 55, "szTBTMainText": "지하차도 진입"}}
+  for source in (None, 0, 1, -1, 2**31 - 1):
+    fields["naviType"] = source
+    raw = json.dumps({"rgData": fields, "unused": "x" * 100000}).encode()
+    packet = encode_live(key, 1, 2, 33, COMMAND.guidance, raw)
+    assert len(packet) == 77
+    assert unpack_live_guidance(decode_live(key, packet)[-1]) == decode_guidance(raw)
+  assert decode_live(b"z" * 16, packet) is None
+  assert decode_live(key, packet[:-1]) is None
+  assert decode_live(key, b"") is None
+  assert decode_live(key, encode_live(key, 1, 0, 10, COMMAND.progress, b"progress")) is None
+  assert decode_live(key, encode_live(key, 1, 1, 10, COMMAND.progress, b"progress"))[-1] == b"progress"
+  clear = encode_live(key, 1, 2, 99, COMMAND.guidance, b'{"rgData":{"eRgStatus":0}}')
+  assert unpack_live_guidance(decode_live(key, clear)[-1]) is None
+  for body in (b"short", bytes(LIVE.guidance.size)):
+    with pytest.raises(ValueError):
+      unpack_live_guidance(body)
+  for cmd in (COMMAND.active, COMMAND.route, COMMAND.heartbeat):
+    with pytest.raises(ValueError, match="TCP"):
+      encode_live(key, 1, 3, 100, cmd, b"")
+  with pytest.raises(ValueError, match="too large"):
+    encode_live(key, 1, 4, 110, COMMAND.progress, bytes(LIVE.max_packet_size))
+
+
+def test_late_split_offer_switches_to_udp_and_dropped_samples_never_return_on_tcp(monkeypatch):
+  key = b"a" * 16
+  offer = LIVE.offer.pack(LIVE.magic, key)
+  tcp, udp = Mock(), Mock()
+  tcp.family = socket.AF_INET
+  tcp.getsockname.return_value = ("192.0.2.30", 52300)
+  tcp.getpeername.return_value = ("192.0.2.42", WIRE.port)
+  tcp.recv.side_effect = [offer[:3], offer[3:]]
+  ready = iter([True, False, True])
+  monkeypatch.setattr(bridge.select, "select", lambda *_: ([tcp] if next(ready) else [], [], []))
+  monkeypatch.setattr(bridge.socket, "socket", lambda *_: udp)
+  monkeypatch.setattr(bridge, "monotonic", lambda: 10.)
+  stats = bridge.RelayStats(10., 0.)
+  link = bridge._RelayLink(tcp)
+  link.send(COMMAND.active, b"\x01", 10., stats)
+  link.send(COMMAND.progress, b"one", 10., stats)
+  tcp.sendall.assert_called_with(encode_frame(COMMAND.progress, b"one"))
+  link.send(COMMAND.progress, b"two", 10., stats)
+  udp.bind.assert_called_once_with(("192.0.2.30", 0))
+  udp.setblocking.assert_called_once_with(False)
+  payload, endpoint = udp.sendto.call_args.args
+  assert endpoint == ("192.0.2.42", WIRE.port)
+  assert decode_live(key, payload) == (1, 1, 0, COMMAND.progress, b"two")
+  udp.sendto.side_effect = BlockingIOError
+  link.send(COMMAND.progress, b"three", 10., stats)
+  link.send(COMMAND.guidance, b"invalid", 10., stats)
+  link.send(COMMAND.progress, b"expired", 8., stats)
+  assert udp.sendto.call_count == 2 and tcp.sendall.call_count == 2
+  link.send(COMMAND.active, b"\x00", 10., stats)
+  tcp.sendall.assert_called_with(encode_frame(COMMAND.active, b"\x00"))
+  link.close()
+  udp.close.assert_called_once()
+
+
+def test_local_udp_setup_failure_preserves_the_tcp_session(monkeypatch):
+  tcp, udp = Mock(), Mock()
+  tcp.getsockname.return_value = ("192.0.2.30", 52300)
+  tcp.recv.return_value = LIVE.offer.pack(LIVE.magic, b"k" * 16)
+  udp.bind.side_effect = OSError("address unavailable")
+  monkeypatch.setattr(bridge.select, "select", lambda *_: ([tcp], [], []))
+  monkeypatch.setattr(bridge.socket, "socket", lambda *_: udp)
+  link = bridge._RelayLink(tcp)
+  stats = bridge.RelayStats(link.started, 0.)
+  for command, message in ((COMMAND.progress, b"first"), (COMMAND.progress, b"next"), (COMMAND.active, b"\x00")):
+    link.send(command, message, link.started, stats)
+    tcp.sendall.assert_called_with(encode_frame(command, message))
+  udp.close.assert_called_once()
+  tcp.recv.assert_called_once()
+  udp.sendto.assert_not_called()
+
+
+@pytest.mark.parametrize("payload", [b"short", b"x" * 4096, b"[" * 1800, b"\xff" * 1300,
+                                     b'{"rgData": {"eRgStatus": 0}}' + b" " * 1200, b"x" * 66000],
+                         ids=["short", "invalid", "nested", "utf8", "inactive", "oversized"])
+def test_relay_leaves_small_invalid_inactive_or_oversized_guidance_untouched(payload):
+  assert compact_guidance(payload) is payload
 
 
 def test_ignored_bluetooth_images_are_drained_in_chunks_before_guidance(monkeypatch):
@@ -62,8 +172,8 @@ def test_bridge_reports_windowed_cpu_and_image_bytes_even_with_only_ignored_traf
     session.record_discard(0x0B, 25)
     session.report_traffic(32., final=True)
   assert [msg for msg in caplog.messages if "[NAVDY BRIDGE PERF]" in msg] == [
-    "[NAVDY BRIDGE PERF] window_s=30.00 relay_rx_bytes=0 ignored_rx_bytes=140 image_rx_bytes=100 coalesced=0 queue_peak=0 cpu_pct=1.00",
-    "[NAVDY BRIDGE PERF] window_s=2.00 relay_rx_bytes=0 ignored_rx_bytes=25 image_rx_bytes=25 coalesced=0 queue_peak=0 cpu_pct=5.00",
+    "[NAVDY BRIDGE PERF] window_s=30.00 relay_rx_bytes=0 ignored_rx_bytes=140 image_rx_bytes=100 coalesced=0 queue_peak=0 cpu_pct=1.00 guidance_saved_bytes=0",
+    "[NAVDY BRIDGE PERF] window_s=2.00 relay_rx_bytes=0 ignored_rx_bytes=25 image_rx_bytes=25 coalesced=0 queue_peak=0 cpu_pct=5.00 guidance_saved_bytes=0",
   ]
 
 
@@ -158,8 +268,14 @@ def test_bridge_reconnect_replays_route_but_waits_for_fresh_guidance(monkeypatch
         assert next_data(stream) == active
         assert next_data(stream) == (COMMAND.route, route)
         assert read_frame(stream) == heartbeat
-        phone.sendall(encode_frame(*guidance))
-        assert next_data(stream) == guidance
+        full = json.dumps({"rgData": {"eRgStatus": 1, "nGoPosDist": 5263, "naviType": 1, "unused": "x" * 8192,
+                                      "stGuidePoint": {"nTBTTurnType": 117, "nTBTDist": 163, "szTBTMainText": "지하차도 진입"}}}).encode()
+        phone.sendall(encode_frame(COMMAND.guidance, full))
+        command, small = next_data(stream)
+        assert command == COMMAND.guidance and len(small) < 256
+        assert decode_guidance(small) == decode_guidance(full)
+        assert decode_guidance(small).guide_hint == 73
+        assert session.stats.guidance_saved_bytes == len(full) - len(small)
         phone.sendall(encode_frame(*inactive))
         assert next_data(stream) == inactive
 

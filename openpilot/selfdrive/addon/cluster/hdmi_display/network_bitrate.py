@@ -11,6 +11,10 @@ BITRATE = SimpleNamespace(
   param="LivestreamEncoderBitrate",
   minimum_bps=1_500_000,
   stalled_minimum_bps=1_000_000,
+  congested_minimum_bps=600_000,
+  delivery_window_s=12.0,
+  delivery_spacing_s=0.75,
+  pressure_history_s=5.0,
   floor_stall_window_s=15.0,
   default_bps=5_000_000,
   max_bps=100_000_000,
@@ -77,6 +81,9 @@ class ClusterBitrateController:
     self.decoder_error_total = 0
     self.decoder_error_times = deque(maxlen=2)
     self.decode_stall_times = deque(maxlen=2)
+    self.delivery_stalls = deque(maxlen=3)
+    self.slow_intervals = deque(maxlen=2)
+    self.state_pressure_at = self.delivery_freeze = None
     self.floor_stall_at = None
     self.last_packets_lost = self.loss_increased_at = None
     self.probe_at = None
@@ -104,6 +111,74 @@ class ClusterBitrateController:
   def clear_decode_stalls(self):
     self.decode_stall_times.clear()
     self.floor_stall_at = None
+    self._clear_delivery_evidence()
+
+  def _clear_delivery_evidence(self):
+    self.delivery_stalls.clear()
+    self.slow_intervals.clear()
+    self.state_pressure_at = self.delivery_freeze = None
+
+  def note_state_pressure(self, now):
+    self.state_pressure_at = now
+
+  def note_delivery_report(self, now, payload):
+    """Only independent reports from a visible camera can confirm a freeze."""
+    if self.disabled or self.ceiling < BITRATE.minimum_bps:
+      return
+
+    def within(key, low, high):
+      value = payload.get(key)
+      return type(value) in (int, float) and low <= value <= high
+
+    if (payload.get("screen_off") is not False or not within("hidden_camera_fps", 0, 0)
+        or not within("park_page_visible", 0, 0) or not within("camera_view_hidden", 0, 0)):
+      self._clear_delivery_evidence()
+      return
+    if (within("camera_intervals", 10, 120) and within("camera_gaps_100ms", 2, payload["camera_intervals"])
+        and (not self.slow_intervals or now - self.slow_intervals[-1] >= BITRATE.delivery_spacing_s)):
+      self.slow_intervals.append(now)
+    # A stalled connection can be torn down before the next picture closes
+    # the gap. Require the same outage to be advancing on both clocks. A
+    # batch of delayed TCP feedback or a second copy cannot establish this.
+    previous, self.delivery_freeze = self.delivery_freeze, None
+    if (within("camera_display_fps", 0, 8) and within("decoded_fps", 0, 8)
+        and within("video_age_ms", 500, 8000) and within("camera_display_age_ms", 500, 8000)
+        and within("loop_lag_max_ms", 0, 100)):
+      age = min(payload["video_age_ms"], payload["camera_display_age_ms"])
+      advancing = (previous is not None and BITRATE.delivery_spacing_s <= now - previous.at <= BITRATE.decoder_loss_overlap_s
+                   and age - previous.age_ms >= 750 and age >= 1500 and payload["camera_display_fps"] == payload["decoded_fps"] == 0)
+      shared = (within("state_age_ms", 450, 60_000) or within("state_gap_max_ms", 450, 60_000))
+      self.delivery_freeze = SimpleNamespace(at=now, age_ms=age, advancing=advancing, shared=shared)
+      self.healthy_since = None
+      if payload["camera_display_fps"] == 0:
+        return
+    # An old client, a local display hitch or an IDR request alone is
+    # insufficient. Feedback can arrive in a batch after a TCP pause.
+    if (within("camera_display_fps", 0.01, 100) and within("camera_stalls_500ms", 1, 120)
+        and within("camera_display_gap_max_ms", 500, 60_000) and within("decoded_gap_max_ms", 450, 60_000)
+        and within("rtp_gap_max_ms", 250, 60_000) and within("state_gap_max_ms", 450, 60_000)
+        and within("loop_lag_max_ms", 0, 100)
+        and (not self.delivery_stalls or now - self.delivery_stalls[-1] >= BITRATE.delivery_spacing_s)):
+      self.delivery_stalls.append(now)
+      self.healthy_since = None
+
+  def _delivery_pressure(self, now, severe_loss):
+    # Require independent evidence at the sender even when the slow write
+    # finished just before the Pi reported the completed display interval.
+    slow_write = self.state_pressure_at is not None and 0 <= now - self.state_pressure_at <= BITRATE.pressure_history_s
+    freeze = self.delivery_freeze
+    if freeze is not None and 0 <= now - freeze.at <= 1.0:
+      if freeze.advancing and (severe_loss or (freeze.shared and slow_write)):
+        return "prolonged_delivery_stall"
+      # Under sustained RTP loss the state socket can stay healthy. Two
+      # distinct bad RRs plus a fresh, slow receiver justify an earlier cut.
+      if severe_loss and self.loss_samples >= 2:
+        return "delivery_rtcp_loss"
+    if (slow_write and len(self.delivery_stalls) == self.delivery_stalls.maxlen
+        and 0 <= now - self.delivery_stalls[0] <= BITRATE.delivery_window_s
+        and 0 <= now - self.delivery_stalls[-1] <= BITRATE.decoder_loss_overlap_s):
+      return "repeated_delivery_stall"
+    return None
 
   def _clear_decoder_evidence(self):
     # Keep the peer counter high-water mark. A delayed duplicate from the
@@ -162,7 +237,7 @@ class ClusterBitrateController:
 
   def sample(self, now, report, queued_bytes, *, drain_age_s=None, send_pressure_age_s=None,
              receiver_stalled=False, receiver_stall_observed=False, degraded=False) -> bool:
-    """Report whether two distinct visible decode stalls coincide with RTP loss."""
+    """Report repeated visible receiver stalls corroborated by the sender."""
     if self.disabled:
       return False
     try:
@@ -228,18 +303,26 @@ class ClusterBitrateController:
             self.loss_samples = self.loss_samples + 1 if loss >= 0.05 else 0
 
       errors = self.decoder_error_times
+      if queued_state_pressure and not degraded:
+        self.note_state_pressure(now)
+      severe_loss = fresh and (loss >= 0.1 or self.loss_samples >= 2)
+      delivery_pressure = None if degraded else self._delivery_pressure(now, severe_loss)
       recent_error = bool(errors) and 0 <= now - errors[-1] <= BITRATE.decoder_loss_overlap_s
       stalled_with_loss = self._paired_with_packet_loss(now, self.decode_stall_times)
-      reason = ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
+      reason = delivery_pressure or ("tcp_backpressure" if tcp_pressure else "video_tcp_backpressure" if video_tcp_pressure
                 else "receiver_tcp_backpressure" if receiver_tcp_pressure
-                else "rtcp_loss" if fresh and (loss >= 0.1 or self.loss_samples >= 2)
+                else "rtcp_loss" if severe_loss
                 else "decoder_rtcp_loss" if self._paired_with_packet_loss(now, errors)
                 else "decode_stall_rtcp_loss" if stalled_with_loss else None)
       if reason is not None:
         self.healthy_since = None
         floor = min(BITRATE.minimum_bps, self.ceiling)
-        if (not degraded and self.ceiling >= BITRATE.minimum_bps and self.current <= floor
-            and (receiver_tcp_pressure or stalled_with_loss)):
+        if delivery_pressure:
+          # Observe another full set of reports at each lower rate. Keep
+          # the existing 20 Hz source and reduce only the encoded payload.
+          floor = BITRATE.congested_minimum_bps if self.current <= BITRATE.stalled_minimum_bps else BITRATE.stalled_minimum_bps
+        elif (not degraded and self.ceiling >= BITRATE.minimum_bps and self.current <= floor
+              and (receiver_tcp_pressure or stalled_with_loss)):
           # The Pi still loses pictures at the usual floor. One short stall
           # or repeated polls of the same feedback do not justify a cut.
           observation = now if receiver_tcp_pressure else self.decode_stall_times[-1]
@@ -251,9 +334,17 @@ class ClusterBitrateController:
         self.recovery_blocked = reason
         if self.last_change is None or now - self.last_change >= BITRATE.down_interval_s:
           target = max(floor, self.current * 3 // 4)
+          if (delivery_pressure and severe_loss and self.loss_samples >= 2 and loss >= 0.20
+              and self.current <= BITRATE.minimum_bps):
+            # With sustained heavy loss and a visible freeze, stepping down
+            # one rung every two seconds can exceed the 8 s peer timeout.
+            # Skip rungs that already exceed the indicated delivery rate.
+            delivered = self.current * (1 - loss)
+            rates = (BITRATE.stalled_minimum_bps, 750_000)
+            target = min(target, next((rate for rate in rates if rate <= delivered), BITRATE.congested_minimum_bps))
           if target < self.current:
             self._publish(target, now, reason)
-        return stalled_with_loss
+        return stalled_with_loss or delivery_pressure is not None
 
       # An observed stall interrupts a healthy streak even if it recovered
       # before this sample. Reductions still require current corroboration.
@@ -278,7 +369,16 @@ class ClusterBitrateController:
             self.recovery_wait_s = BITRATE.recovery_s
             self.probe_at = None
           if self.probe_at is None and healthy_for >= self.recovery_wait_s and self.current < self.ceiling:
-            self._publish(min(self.ceiling, self.current + 500_000), now, "link_recovered")
+            # Good RTCP alone can mean the link is just keeping up. Delay
+            # the next quality probe if the camera still misses 50 ms slots.
+            if (self.current <= BITRATE.stalled_minimum_bps and len(self.slow_intervals) == 2
+                and now - self.slow_intervals[0] < BITRATE.recovery_s and healthy_for < BITRATE.max_recovery_s):
+              self.recovery_blocked = "camera_intervals"
+              return False
+            target = self.current + 500_000
+            if self.current < BITRATE.stalled_minimum_bps:
+              target = min(self.current + 250_000, BITRATE.stalled_minimum_bps)
+            self._publish(min(self.ceiling, target), now, "link_recovered")
       elif queued_bytes > 0:
         # Do not raise while a write is pending, but a brief normal write must
         # not erase all earlier healthy reports and permanently pin quality.

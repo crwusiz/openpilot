@@ -643,16 +643,15 @@ class H264NetworkServer:
           continue
         get_send_pressure = getattr(stream, "get_send_pressure_age", None)
         send_pressure_age = get_send_pressure(now) if callable(get_send_pressure) else None
-        stalled_with_loss = self.bitrate.sample(now, report, queued_bytes, drain_age_s=drain_age, send_pressure_age_s=send_pressure_age,
-                                                receiver_stalled=receiver_stalled, receiver_stall_observed=self.receiver_stall_pending,
-                                                degraded=self.degraded)
-        # Stall feedback can arrive after the scene socket drains. At the
-        # encoder floor, two distinct visible stalls with rising RTP loss
-        # still justify releasing bandwidth used by the TCP scene snapshots.
-        scene_pressure = ("receiver_tcp_at_bitrate_floor" if shared_pressure else
-                          "decode_stall_rtcp_at_bitrate_floor" if stalled_with_loss else None)
-        if (scene_pressure and not self.degraded and not self.screen_off and not self.bitrate.disabled
+        visible_pressure = self.bitrate.sample(now, report, queued_bytes, drain_age_s=drain_age, send_pressure_age_s=send_pressure_age,
+                                               receiver_stalled=receiver_stalled, receiver_stall_observed=self.receiver_stall_pending,
+                                               degraded=self.degraded)
+        # Stall feedback can arrive after the scene socket drains.
+        if ((shared_pressure or visible_pressure) and not self.degraded and not self.screen_off and not self.bitrate.disabled
             and self.bitrate.current <= min(BITRATE.minimum_bps, self.bitrate.ceiling)):
+          scene_pressure = "receiver_tcp_at_bitrate_floor" if shared_pressure else "decode_stall_rtcp_at_bitrate_floor"
+          if self.bitrate.recovery_blocked in ("repeated_delivery_stall", "prolonged_delivery_stall", "delivery_rtcp_loss"):
+            scene_pressure = self.bitrate.recovery_blocked
           self._reduce_state_rate(now, scene_pressure)
         self.receiver_stall_pending = False
     except Exception as error:
@@ -727,6 +726,8 @@ class H264NetworkServer:
         connected = displaying and not payload["state_stale"]
         publish_cluster_connection("network", connected)
       recovery_requested = payload.get("keyframe_request") is True
+      if not recovery_requested and not self.degraded and "camera_display_fps" in payload:
+        self.bitrate.note_delivery_report(time.monotonic(), payload)
       recovery_reason = payload.get("recovery_reason")
       fresh_stall = False
       wait_for_rtp = False
@@ -784,12 +785,14 @@ class H264NetworkServer:
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "park_page_visible", "camera_view_hidden", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
-                  "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries",
+                  "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
                   "jitter_drained_frames", "jitter_deadline_releases",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
+                  "hud_prepare_jobs", "hud_prepared", "hud_reused",
+                  "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz", "pi_wifi_signal_dbm",
                   "camera_intervals", "camera_interval_sum_ms", "camera_gaps_100ms", "camera_gaps_250ms",
                   "camera_stalls_500ms", "camera_decode_to_display_max_ms", "state_gap_max_ms",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
@@ -798,6 +801,9 @@ class H264NetworkServer:
         value = payload.get(key)
         if key in ("park_page_visible", "camera_view_hidden"):
           if type(value) is int and value in (0, 1):
+            fields.append(f"{key}={value}")
+        elif key == "pi_wifi_signal_dbm":
+          if type(value) is int and -150 <= value < 0:
             fields.append(f"{key}={value}")
         elif type(value) in (float, int) and 0 <= value <= 1e9:
           fields.append(f"{key}={value:.2f}")
@@ -847,6 +853,8 @@ class H264NetworkServer:
         drain_s = await drain_state(writer, on_backpressure=self._request_bitrate_sample, peer_progress=self._state_peer_progress)
         self.last_state_drained_at = time.monotonic()
         max_drain_s = max(max_drain_s, drain_s)
+        if drain_s >= BITRATE.video_tcp_pressure_s and not self.degraded and not self.screen_off:
+          self.bitrate.note_state_pressure(self.last_state_drained_at)
         if drain_s >= BITRATE.tcp_pressure_s:
           self._reduce_state_rate(self.last_state_drained_at, "recovered_slow_state_write")
       finally:

@@ -153,6 +153,9 @@ class PiStatus:
                   SENSOR.gpu_permission_retry_s)
     return value
 
+  def gpu_usage(self):
+    return _gpu_usage(self.sysfs, self._privileged_gpu_status)
+
   def sample(self):
     now = self.clock()
     if self.sampled_at is not None and now - self.sampled_at > SENSOR.cpu_sample_gap_s:
@@ -174,7 +177,7 @@ class PiStatus:
         temperatures.append(temperature / 1000)
 
     pwm, rpm = _pwm_fan_status(self.sysfs)
-    return {"cpu": cpu, "temperature": max(temperatures, default=None), "gpu": _gpu_usage(self.sysfs, self._privileged_gpu_status),
+    return {"cpu": cpu, "temperature": max(temperatures, default=None), "gpu": self.gpu_usage(),
             "gpu_temperature": max(gpu_temperatures, default=None), "fan_pwm": pwm, "fan_rpm": rpm}
 
 

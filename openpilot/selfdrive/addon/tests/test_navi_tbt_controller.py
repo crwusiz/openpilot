@@ -4,13 +4,17 @@ import json
 import socket
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND, WIRE, decode_guidance, decode_route, encode_frame, read_frame
+from openpilot.selfdrive.addon import navi_tbt_controller
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
+  COMMAND, LIVE, WIRE, decode_guidance, decode_route, encode_frame, encode_live, read_frame,
+)
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navi_tbt_bridge import NavdySession
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance
-from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtController
+from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtController, serve_controller
 
 
 def guidance_payload(*, turn_type=13, distance=3, remaining=400):
@@ -418,3 +422,172 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
   assert "[NAVDY ROUTE] points=2" in caplog.text
   assert "[TBT] type=13 distance_m=3" in caplog.text
   assert "[NAVDY LINK] disconnected" in caplog.text
+
+
+def test_guidance_events_do_not_replace_or_refresh_regular_status():
+  samples = []
+  receiver = NaviTbtController(samples.append)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 0)
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.heartbeat, b"", 1.1)
+  assert not samples
+  receiver.receive(COMMAND.guidance, guidance_payload(), 1.25)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 1.5)
+  assert [s["guidanceSeq"] for s in samples] == [1, 2]
+  assert [s["guidanceMonoTime"] for s in samples] == [1_250_000_000, 1_500_000_000]
+  assert receiver.status(2)["guidanceAge"] == 0.5
+  assert receiver.status(2)["guidanceSeq"] == 2
+  assert not receiver.status(1.5 + STATUS.guidance_timeout_s)["guidanceValid"]
+  receiver.receive(COMMAND.guidance, guidance_payload(), 7)
+  receiver.receive(COMMAND.active, b"\x00", 7.1)
+  assert samples[-2]["guidanceSeq"] == 3
+  assert not samples[-1]["active"] and not samples[-1]["guidanceValid"]
+
+
+def test_udp_waits_for_matching_tcp_control_and_rejects_old_or_unrelated_guidance(monkeypatch):
+  now = 100.
+  monkeypatch.setattr(navi_tbt_controller, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1_800_000_001))
+  updates = []
+  receiver = NaviTbtController(updates.append)
+  addr = ("192.0.2.10", 54321)
+  key = b"x" * 16
+
+  def packet(control, seq, distance=50, *, elapsed=0):
+    return encode_live(key, control, seq, elapsed, COMMAND.guidance, guidance_payload(distance=distance))
+
+  first = packet(2, 1, 51)
+  receiver.datagram_received(first, addr)
+  assert receiver.live_sequence == 0
+  receiver.connected, receiver.peer_ip, receiver.hello_at, receiver.live_key = True, addr[0], now, key
+  receiver.datagram_received(first, ("192.0.2.11", addr[1]))
+  receiver.datagram_received(first[:-1] + bytes([first[-1] ^ 1]), addr)
+  receiver.datagram_received(packet(2, 2, elapsed=-1000), addr)
+  assert receiver.live_sequence == 0
+  receiver.datagram_received(first, addr)
+  receiver.datagram_received(packet(2, 3), addr)
+  receiver.datagram_received(packet(2, 2, 52), addr)
+  receiver.receive(COMMAND.active, b"\x01", now)
+  assert not updates
+  now += 0.25
+  route = WIRE.route_point.pack(37.5, 127.0)
+  receiver.receive(COMMAND.route, route, now)
+  assert len(updates) == 1 and updates[0]["distance"] == 50
+  assert updates[0]["guidanceAge"] == 0.25 and updates[0]["guidanceMonoTime"] == 100_000_000_000
+  receiver.datagram_received(packet(2, 3), addr)
+  receiver.receive(COMMAND.guidance, guidance_payload(distance=999), now)
+  assert len(updates) == 1
+  # Repeated controls are still part of the TCP ordering, even for an unchanged route.
+  receiver.receive(COMMAND.route, route, now)
+  receiver.datagram_received(packet(2, 4), addr)
+  receiver.datagram_received(encode_live(key, 3, 7, 250, COMMAND.progress, b"progress"), addr)
+  assert len(updates) == 1 and receiver.live_sequence == 3
+  receiver.datagram_received(packet(3, 6, 48), addr)
+  assert len(updates) == 2 and updates[-1]["distance"] == 48 and updates[-1]["routeEpoch"] == 2
+  receiver.datagram_received(packet(3, 8, -1), addr)
+  assert not updates[-1]["guidanceValid"] and updates[-1]["active"]
+  receiver.datagram_received(packet(4, 9, 42), addr)
+  now += 1
+  receiver.receive(COMMAND.route, WIRE.route_point.pack(37.51, 127.01), now)
+  assert len(updates) == 3 and receiver.pending_live is None
+  receiver.receive(COMMAND.active, b"\x00", now)
+  receiver.datagram_received(packet(4, 10, elapsed=1250), addr)
+  receiver.datagram_received(packet(5, 11, elapsed=1250), addr)
+  assert len(updates) == 4 and not updates[-1]["active"]
+  receiver.receive(COMMAND.active, b"\x01", now)
+  receiver.datagram_received(packet(6, 12, 25, elapsed=1250), addr)
+  assert len(updates) == 5 and updates[-1]["distance"] == 25
+  receiver.reset_session()
+  receiver.connected, receiver.peer_ip, receiver.hello_at, receiver.live_key = True, addr[0], now, b"y" * 16
+  receiver.receive(COMMAND.active, b"\x01", now)
+  receiver.datagram_received(packet(1, 13, 100), addr)
+  assert receiver.live_sequence == 0 and not receiver.status(now)["guidanceValid"]
+
+
+@pytest.mark.parametrize("udp_available", [True, False])
+def test_tcp_guidance_works_with_older_pi_or_unavailable_udp_port(udp_available, monkeypatch):
+  async def unavailable(*args, **kwargs):
+    raise OSError("port unavailable")
+
+  async def exercise():
+    if not udp_available:
+      monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", unavailable)
+    events = asyncio.Queue()
+    receiver = NaviTbtController(events.put_nowait)
+    async with serve_controller(receiver, "127.0.0.1", 0) as port:
+      assert receiver.udp_ready == udp_available
+      previous_key = None
+      for distance in (33, 21):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        # The original relay writes all frames without waiting for a response.
+        writer.write(encode_frame(COMMAND.heartbeat, b"") + encode_frame(COMMAND.active, b"\x01")
+                     + encode_frame(COMMAND.guidance, guidance_payload(distance=distance)))
+        await writer.drain()
+        event = await asyncio.wait_for(events.get(), 1)
+        assert event["guidanceSeq"] == 1 and event["distance"] == distance and not receiver.live_sequence
+        if udp_available:
+          magic, key = LIVE.offer.unpack(await asyncio.wait_for(reader.readexactly(LIVE.offer.size), 1))
+          assert magic == LIVE.magic and receiver.live_key == key and key != previous_key
+          previous_key = key
+        else:
+          assert receiver.live_key is None
+        writer.close()
+        await writer.wait_closed()
+        assert not (await asyncio.wait_for(events.get(), 1))["connected"]
+
+  asyncio.run(exercise())
+
+
+def test_split_transport_with_independent_2hz_publications(monkeypatch):
+  async def exercise():
+    assert STATUS.publish_interval_s == 0.5 and WIRE.port == 3848
+    events = asyncio.Queue()
+    receiver = NaviTbtController(events.put_nowait)
+    tcp_commands = []
+    receive = receiver.receive
+
+    def record_tcp(command, payload, now):
+      tcp_commands.append(command)
+      receive(command, payload, now)
+
+    monkeypatch.setattr(receiver, "receive", record_tcp)
+    async with serve_controller(receiver, "127.0.0.1", 0) as port:
+      assert receiver.udp_ready
+      relay, phone = socket.socketpair()
+      session = NavdySession(relay, ("127.0.0.1", port))
+      session.worker.start()
+      # More than one TCP send and far larger than a live datagram.
+      route = WIRE.route_point.pack(37.5, 127.0) * 9000
+      try:
+        with phone:
+          phone.sendall(encode_frame(COMMAND.active, b"\x01") + encode_frame(COMMAND.route, route)
+                        + encode_frame(COMMAND.guidance, guidance_payload(distance=400)))
+          first = await asyncio.wait_for(events.get(), 2)
+          assert first["distance"] == 400 and first["guidanceSeq"] == 1 and first["routePoints"] == 9000
+          assert receiver.route == route
+          assert tcp_commands == [COMMAND.active, COMMAND.route] and receiver.live_sequence == 1
+          timer = asyncio.create_task(receiver.publish_periodically())
+          try:
+            tick = await asyncio.wait_for(events.get(), 1)
+            assert tick["guidanceMonoTime"] == first["guidanceMonoTime"]
+            # This sample must arrive before the next regular publication.
+            phone.sendall(encode_frame(COMMAND.progress, b"progress") + encode_frame(COMMAND.guidance, guidance_payload(distance=375)))
+            event = await asyncio.wait_for(events.get(), 0.4)
+            assert event["distance"] == 375 and event["guidanceSeq"] == 2 and event["guidanceAge"] == 0
+            assert receiver.live_sequence == 3
+            second_tick = await asyncio.wait_for(events.get(), 1)
+            assert second_tick["guidanceMonoTime"] == event["guidanceMonoTime"]
+            assert second_tick["guidanceSeq"] == 2 and second_tick["guidanceAge"] > 0
+          finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+          phone.sendall(encode_frame(COMMAND.active, b"\x00"))
+          stopped = await asyncio.wait_for(events.get(), 1)
+          assert stopped["connected"] and not stopped["active"] and not stopped["guidanceValid"]
+          assert stopped["routePoints"] == 0 and tcp_commands == [COMMAND.active, COMMAND.route, COMMAND.active]
+        closed = await asyncio.wait_for(events.get(), 2)
+        assert not closed["connected"] and not closed["guidanceValid"] and receiver.live_key is None
+      finally:
+        session.stop()
+        await asyncio.to_thread(session.worker.join, 2)
+
+  asyncio.run(exercise())

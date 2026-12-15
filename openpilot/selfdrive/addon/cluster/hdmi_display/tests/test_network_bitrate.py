@@ -35,6 +35,167 @@ def report(sequence, fraction=0, ssrc=1, *, lost=0):
   return SimpleNamespace(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction, packets_lost=lost)
 
 
+def delivery_report(**changes):
+  return {"screen_off": False, "hidden_camera_fps": 0, "park_page_visible": 0, "camera_view_hidden": 0,
+          "camera_display_fps": 9.2, "camera_stalls_500ms": 1, "camera_display_gap_max_ms": 628,
+          "decoded_gap_max_ms": 592, "rtp_gap_max_ms": 435, "state_gap_max_ms": 591, "loop_lag_max_ms": 4, **changes}
+
+
+def freeze_report(age, **changes):
+  return delivery_report(**{"camera_display_fps": 0, "decoded_fps": 0, "camera_stalls_500ms": 0,
+                            "camera_display_gap_max_ms": 0, "decoded_gap_max_ms": 0, "video_age_ms": age + 20,
+                            "camera_display_age_ms": age, "state_age_ms": 710, **changes})
+
+
+@pytest.mark.parametrize("rtcp", [False, True])
+def test_ongoing_blackout_uses_advancing_visible_ages_and_independent_pressure(rtcp):
+  controller = budget.ClusterBitrateController(Params())
+  controller._publish(1_000_000, -5, "start")
+  controller.sample(0, report(1), 0)
+  for second in (1, 2, 3, 4):
+    controller.note_delivery_report(second, freeze_report(second * 1000, state_age_ms=0 if rtcp else 710, state_gap_max_ms=50))
+    if not rtcp:
+      controller.note_state_pressure(second)
+    changed = controller.sample(second, report(second + 1, 48 if rtcp else 0), 0)
+    assert changed == (second in (2, 4))
+    if changed:
+      assert controller.recovery_blocked == "prolonged_delivery_stall"
+  assert controller.params.writes == [1_000_000, 750_000, 600_000]
+
+
+@pytest.mark.parametrize("case", [
+  "duplicate", "batch", "stale", "stale_rr", "decoder_ok", "display_ok", "no_video_age", "no_tcp", "no_pi_tcp",
+  "stale_sender", "reconnect", "hidden", "parked", "loop_blocked", "recovered", "guard", "clock_reset",
+])
+def test_blackout_cannot_use_missing_or_unrelated_evidence(case):
+  controller = budget.ClusterBitrateController(Params())
+  controller._publish(1_000_000, -5, "start")
+  controller.sample(0, report(1), 0)
+  controller.note_delivery_report(1, freeze_report(2400 if case == "duplicate" else 1400))
+  if case not in ("no_tcp", "stale_rr"):
+    controller.note_state_pressure(-4 if case == "stale_sender" else 1)
+  if case == "reconnect":
+    controller.reset_connection()
+  if case == "stale_rr":
+    controller.sample(1, report(2, 48), 0)
+  if case == "recovered":
+    controller.note_delivery_report(1.5, delivery_report())
+  changes = {"decoder_ok": {"decoded_fps": 15}, "display_ok": {"camera_display_fps": 1},
+             "no_video_age": {"video_age_ms": None}, "no_pi_tcp": {"state_gap_max_ms": 50, "state_age_ms": 35},
+             "hidden": {"camera_view_hidden": 1}, "parked": {"park_page_visible": 1},
+             "loop_blocked": {"loop_lag_max_ms": 350}, "clock_reset": {"camera_display_age_ms": 1100}}
+  controller.note_delivery_report(1.2 if case == "batch" else 2, freeze_report(2400, **changes.get(case, {})))
+  assert not controller.sample(3.1 if case == "stale" else 2, report(2, 48 if case == "stale_rr" else 0), 0, degraded=case == "guard")
+  assert controller.current == 1_000_000
+
+
+def test_loss_only_video_collapse_needs_two_bad_receiver_reports_and_a_recent_visible_slowdown():
+  controller = budget.ClusterBitrateController(Params())
+  controller._publish(1_000_000, -5, "start")
+  controller.sample(0, report(1), 0)
+  feedback = freeze_report(700, decoded_fps=4, camera_display_fps=4, state_age_ms=20, state_gap_max_ms=60)
+  controller.note_delivery_report(1, feedback)
+  assert not controller.sample(1, report(2, 48), 0)
+  assert not controller.sample(1.5, report(2, 48), 0)
+  assert not controller.sample(2.1, report(3, 48), 0)
+  controller.note_delivery_report(2.2, feedback)
+  assert controller.sample(2.5, report(4, 48), 0)
+  assert controller.current == 750_000 and controller.recovery_blocked == "delivery_rtcp_loss"
+  assert not controller.sample(5, report(5, 48), 0)
+  assert controller.current == 750_000
+
+
+@pytest.mark.parametrize(("fraction", "expected"), [(48, 1_125_000), (64, 1_000_000), (110, 750_000), (140, 600_000)])
+def test_heavy_loss_can_skip_unsustainable_rates_only_with_fresh_visible_pressure(fraction, expected):
+  controller = budget.ClusterBitrateController(Params(1_500_000))
+  controller.sample(0, report(1, fraction), 0)
+  controller.note_delivery_report(1, freeze_report(1200))
+  assert controller.sample(1, report(2, fraction), 0)
+  assert controller.params.writes == [expected]
+  # A delayed repeat cannot take another step on old feedback.
+  assert not controller.sample(3, report(2, fraction), 0)
+  assert controller.params.writes == [expected]
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_quality_probe_waits_for_camera_headroom_but_not_indefinitely(recovered):
+  controller = budget.ClusterBitrateController(Params(1_500_000))
+  controller._publish(750_000, -1, "start")
+  for second in range(121):
+    controller.note_delivery_report(second, delivery_report(camera_intervals=20, camera_gaps_100ms=0 if recovered and second > 20 else 3,
+                                                           camera_stalls_500ms=0, camera_display_gap_max_ms=120))
+    controller.sample(second, report(second), 0)
+    if second == 20:
+      assert controller.recovery_blocked == "camera_intervals"
+    if controller.current != 750_000:
+      break
+  assert second == (39 if recovered else 120)
+  assert controller.current == 1_000_000
+
+
+def test_delivery_pressure_needs_three_new_observations_per_cut_then_probes_up():
+  params = Params(budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  for i, target in enumerate((1_125_000, 1_000_000, 750_000, 600_000, 600_000)):
+    start = 4 * i
+    controller.sample(start, report(start), 0)
+    controller.note_state_pressure(start + 0.5)
+    for second in (start + 1, start + 2):
+      controller.note_delivery_report(second, delivery_report())
+      assert not controller.sample(second, report(second), 0)
+    controller.note_delivery_report(start + 3, delivery_report())
+    assert controller.sample(start + 3, report(start + 3), 0)
+    assert controller.current == target
+    assert controller.recovery_blocked == "repeated_delivery_stall"
+  assert params.writes == [1_125_000, 1_000_000, 750_000, 600_000]
+  for second in range(20, 106):
+    controller.sample(second, report(second), 0)
+  assert params.writes[4:] == [850_000, 1_000_000, 1_500_000]
+  controller.close()
+  assert params.value == budget.BITRATE.minimum_bps
+
+
+@pytest.mark.parametrize("change", [
+  {"camera_view_hidden": 1}, {"hidden_camera_fps": 1}, {"park_page_visible": 1}, {"screen_off": True},
+  {"camera_display_fps": 0}, {"camera_stalls_500ms": True}, {"camera_display_gap_max_ms": 499},
+  {"decoded_gap_max_ms": 449}, {"rtp_gap_max_ms": 249}, {"state_gap_max_ms": float("nan")},
+  {"loop_lag_max_ms": 101}, {"state_gap_max_ms": "600"}, {"loop_lag_max_ms": None},
+])
+def test_display_only_stalls_or_invalid_feedback_cannot_reduce_video(change):
+  controller = budget.ClusterBitrateController(Params())
+  controller.note_state_pressure(1)
+  for second in (1, 2, 3):
+    controller.note_delivery_report(second, delivery_report(**change))
+  assert not controller.sample(3, None, 0)
+  assert controller.params.writes == []
+
+
+@pytest.mark.parametrize("interruption", [
+  "no_pressure", "old_pressure", "reconnect", "new_ssrc", "guard", "park", "burst", "old_report", "old_window", "user_cap", "external",
+])
+def test_delivery_stalls_are_scoped_to_visible_fresh_media_and_owner(interruption):
+  params = Params(1_200_000 if interruption == "user_cap" else budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(1), 0)
+  if interruption != "no_pressure":
+    controller.note_state_pressure(-4 if interruption == "old_pressure" else 1)
+  controller.note_delivery_report(-10 if interruption == "old_window" else 1, delivery_report())
+  controller.note_delivery_report(1.3 if interruption == "burst" else 2, delivery_report())
+  if interruption == "reconnect":
+    controller.reset_connection()
+  elif interruption == "new_ssrc":
+    controller.sample(2, report(1, ssrc=2), 0)
+  elif interruption == "guard":
+    controller.sample(2, None, 0, degraded=True)
+  elif interruption == "park":
+    controller.note_delivery_report(2.1, delivery_report(park_page_visible=1))
+  elif interruption == "external":
+    params.value = 1_100_000
+  controller.note_delivery_report(3, delivery_report())
+  assert not controller.sample(5.1 if interruption == "old_report" else 3, None, 0)
+  assert params.writes == []
+
+
 def test_five_second_tcp_stall_reduces_hardware_budget_before_reconnect_deadline():
   params = Params()
   controller = budget.ClusterBitrateController(params)

@@ -45,6 +45,18 @@ def test_legacy_only_codes_do_not_supply_an_unrelated_naver_symbol():
 
 
 @pytest.mark.parametrize(("turn", "image"), [
+  (103, "highway_entrance_straight"), (106, "highway_exit_straight"),
+  (113, "urban_expressway_entrance_straight"), (116, "urban_expressway_exit_straight"),
+])
+def test_straight_ramps_in_current_and_next_guidance(turn, image):
+  for source in (0, 1):
+    current, following, distance = cluster_guidance(source, turn, 150, turn, 400)
+    assert distance == (250 if source else 400)
+    for icon in (current, following):
+      assert tbt_symbol(icon, naver=source == 1) == f"nav_tbt/direction_{image}.png"
+
+
+@pytest.mark.parametrize(("turn", "image"), [
   (11, "turn_straight"), (14, "turn_uturn"), (16, "turn_8_oclock"), (17, "turn_11_oclock"),
   (18, "turn_1_oclock"), (19, "turn_4_oclock"), (43, "merge_right"), (44, "merge_left"),
   (51, "turn_straight"), (52, "keep_left"), (53, "keep_right"),

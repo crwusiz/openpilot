@@ -36,6 +36,7 @@ CRASH = SimpleNamespace(
 
 _log_lock = threading.Lock()
 _log_handle = None
+_camera_logger = None
 _crash_lock = threading.Lock()
 _crash_handle = None
 _fault_handler_enabled = False
@@ -205,9 +206,10 @@ def _close_log_unlocked():
     _log_handle = None
 
 
-def initialize_log():
-  global _log_handle
+def initialize_log(camera_logger=None):
+  global _log_handle, _camera_logger
   with _log_lock:
+    _camera_logger = camera_logger
     try:
       _close_log_unlocked()
       _log_handle = open(DEBUG.path, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
@@ -222,6 +224,21 @@ def flog(msg):
   tag = msg.partition("]")[0] + "]"
   if tag in DEBUG.console_tags or (tag.startswith("[CLUSTER") and tag.endswith(DEBUG.console_suffixes)):
     console_log(line)
+  # A restart opens a fresh debug file. Also preserve per-second camera
+  # telemetry in the drive's logMessage stream without copying scene data.
+  camera_logger = _camera_logger
+  if camera_logger is not None:
+    try:
+      if tag in ("[CLUSTER_H264_CONNECTED]", "[CLUSTER_H264_BITRATE]") or (tag == "[CLUSTER_H264_PI_PERF]" and "camera_display_fps=" in msg):
+        camera_logger(line)
+      elif tag in ("[CLUSTER_H264_DISCONNECTED]", "[CLUSTER_H264_ERROR]"):
+        # Only the active worker name is needed. Drop handshake failures
+        # and any exception text that can include peer-provided details.
+        fields = line.split(" | ", 2)
+        if len(fields) >= 2 and fields[1] in ("phase=scene_state", "phase=network_budget", "phase=receiver_feedback", "phase=video_transport"):
+          camera_logger(" | ".join(fields[:2]))
+    except Exception:
+      pass  # Optional diagnostics must not interrupt presentation.
   with _log_lock:
     try:
       if _log_handle is None:
@@ -232,5 +249,7 @@ def flog(msg):
 
 
 def close_log():
+  global _camera_logger
   with _log_lock:
+    _camera_logger = None
     _close_log_unlocked()

@@ -210,6 +210,14 @@ class H264Scene:
       snapshot, state_at = self._snapshot, self._state_received_at
     return state_at is not None and state_at <= now <= park_state_deadline(snapshot, state_at, self.state_timeout)
 
+  def prepare_hud(self, now):
+    with self._lock:
+      snapshot, state_at = self._snapshot, self._state_received_at
+    if (self._gpu_camera and snapshot is not None and snapshot.get("source_size") is not None
+        and self._fresh_car_state(snapshot, state_at, now) and not snapshot["hud"].get("parked")
+        and (snapshot.get("is_metric") is not False) == self.config.is_metric):
+      self.renderer.prepare_hud(snapshot["hud"])
+
   def _camera_panel(self, rgb, source_size, generation):
     key = generation, source_size, self._contrast
     if key != self._panel_key:

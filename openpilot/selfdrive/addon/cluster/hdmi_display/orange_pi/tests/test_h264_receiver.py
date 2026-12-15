@@ -1696,7 +1696,8 @@ def test_resource_results_are_polled_after_feedback_and_old_reads_are_not_logged
     return SimpleNamespace(start=lambda: None)
 
   worker = ResourceSampleWorker(clock=lambda: clock[0], thread_factory=create_thread)
-  monkeypatch.setattr(receiver._resources, "sample", lambda: {"cpu_pct": 20.0})
+  monkeypatch.setattr(receiver._resources, "sample", lambda: {"cpu_pct": 20.0, "system_cpu_pct": 12.5, "gpu_pct": 7,
+                                                            "wifi_freq_mhz": 5180, "wifi_signal_dbm": -42, "extra": 7})
   formatter = h264_receiver.format_receiver_resources
 
   def format_sample(snapshot):
@@ -1727,8 +1728,14 @@ def test_resource_results_are_polled_after_feedback_and_old_reads_are_not_logged
   if completed_tick == 11:
     assert len(messages) == 1 and "sample_age_ms=1000.0 | cpu_pct=20.0" in messages[0]
     assert events.index(("sample", 11)) == events.index(("send", 11)) + 1
+    assert [p["pi_resource_age_ms"] for p in feedbacks if "pi_resource_age_ms" in p] == [2000.0]
+    assert {k: v for k, v in feedbacks[11].items() if k.startswith("pi_")} == {
+      "pi_cpu_pct": 20.0, "pi_system_cpu_pct": 12.5, "pi_gpu_pct": 7, "pi_resource_age_ms": 2000,
+      "pi_wifi_freq_mhz": 5180, "pi_wifi_signal_dbm": -42,
+    }
   else:
     assert not messages and all(kind == "send" for kind, _now in events)
+    assert not any("pi_resource_age_ms" in p for p in feedbacks)
 
 
 @pytest.mark.parametrize("operation", ["take", "request", "format"])
@@ -1944,6 +1951,50 @@ def test_gpu_catchup_keeps_at_most_two_recent_rgb_frames_without_waiting(monkeyp
   assert receiver.take_updates(timeout=0) == ((4, 10.07), None)
   assert receiver.last_video_at == 10.07 and receiver.dropped_frames == 1
   assert receiver._stats["rgb_catchup_dequeued"] == 1
+
+
+@pytest.mark.parametrize("cost,delay,expected", [
+  (0.013, 0.0, [2, 3, 4]), (0.022, 0.0, [3, 4]), (0.010, 0.012, [3, 4]), (0.010, 0.042, [4]),
+])
+def test_yuv_bursts_use_only_slots_that_fit_before_the_next_source_picture(monkeypatch, cost, delay, expected):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver.record_display(9.9, 9.901, 9.9 + cost)
+  for frame in range(5):
+    now[0] += 0.001
+    receiver._publish_video(frame)
+  now[0] += delay
+  result = []
+  while (video := receiver.take_updates(timeout=0)[0]) is not None:
+    result.append(video[0])
+    assert video[1] == pytest.approx(10.001 + video[0] * 0.001)
+    now[0] += max(cost, 1 / 60)
+  assert result == expected
+  assert receiver.dropped_frames == 5 - len(expected)
+  assert receiver._stats["rgb_catchup_dequeued"] == len(expected) - 1
+
+
+def test_exit_yuv_burst_on_hidden_camera_or_new_nonburst_picture(monkeypatch):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  for frame in range(3):
+    now[0] += 0.001
+    receiver._publish_video(frame)
+  receiver.set_camera_view_hidden(True)
+  assert receiver.take_updates(timeout=0)[0][0] == 2
+  assert receiver.dropped_frames == 2
+  receiver.set_camera_view_hidden(False)
+  for frame in range(3):
+    now[0] += 0.001
+    receiver._publish_video(frame)
+  now[0] += 0.05
+  receiver._publish_video(3)
+  assert receiver.take_updates(timeout=0)[0][0] == 3
+  assert receiver.dropped_frames == 5 and receiver.take_updates(timeout=0) == (None, None)
 
 
 @pytest.mark.parametrize("age,expected", [(0.035, "first"), (0.041, "second")])
@@ -2751,15 +2802,19 @@ def test_gpu_displays_decoded_bursts_without_the_extra_source_timer(monkeypatch)
   assert accelerated == list(range(99))
 
 
-@pytest.mark.parametrize("camera_stalls", [False, True])
-@pytest.mark.parametrize("gpu", [False, True])
-def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeypatch, camera_stalls, gpu):
+@pytest.mark.parametrize("camera_stalls,gpu,resumes", [
+  (False, False, False), (False, True, False), (True, False, False), (True, True, False), (True, True, True),
+])
+def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeypatch, camera_stalls, gpu, resumes):
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_scene
 
   clock, rendered, scenes, receivers = [1.0], [], [], []
+  prepared = []
   events = [(1.0, "state", 0), (1.0, "video", 0)]
   if camera_stalls:
-    events.extend((1.047 + index * 0.05, "state", index + 1) for index in range(10))
+    events.extend((1.047 + index * 0.05, "state", index + 1) for index in range(4 if resumes else 10))
+    if resumes:
+      events.extend([(1.202, "video", 1), (1.207, "video", 2)])
   else:
     for index in range(20):
       # Metadata is ready just before the next render slot, while the camera
@@ -2781,9 +2836,12 @@ def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeyp
     def set_video(self, video, received_at, **_kwargs):
       self.video = video
 
+    def prepare_hud(self, now):
+      prepared.append((now, self.state[0]))
+
     def render(self):
       rendered.append((clock[0], self.video, self.state))
-      clock[0] += 0.025
+      clock[0] += 0.002 if resumes else 0.025
       return "composed RGB"
 
     render_layers = render
@@ -2825,6 +2883,9 @@ def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeyp
       self.done = self.index == len(events) and clock[0] >= events[-1][0] + 0.12
       return rgb, state
 
+    def record_pending_replacement(self):
+      pytest.fail("A HUD-only redraw consumed a free camera slot")
+
     def record_display(self, *_args, **_kwargs):
       pass
 
@@ -2832,17 +2893,26 @@ def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeyp
       self.closed = True
 
   def present(_image):
-    clock[0] += 0.014
+    clock[0] += 0.002 if resumes else 0.014
     return True
 
   monkeypatch.setattr(h264_scene, "H264Scene", Scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
   display = SimpleNamespace(pump_events=lambda: True, screen_off=False, send_rgb=present, send_layers=present,
-                            can_present_layers=gpu, compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
+                            can_present_layers=gpu, can_present_yuv=gpu, compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
                             last_frame_presented=True)
-  assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == (1 if camera_stalls else 21)
+  expected = 3 if resumes else 1 if camera_stalls else 21
+  assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == expected
   assert receivers[0].closed
-  if camera_stalls:
+  assert bool(prepared) is gpu
+  if gpu:
+    assert [index for _, index in prepared] == list(range(1, 5 if camera_stalls else 21))
+  if resumes:
+    # The first picture arrives during the HUD-only draw. It can use the
+    # free camera slot, but the next picture must respect the 60 Hz limit.
+    assert [frame for _at, frame, _state in rendered] == [0, 0, 1, 2]
+    assert [at for at, *_ in rendered] == pytest.approx([1, 1.2, 1.204, 1.204 + 1 / 60])
+  elif camera_stalls:
     # GPU presentation gives short Wi-Fi gaps 200ms before metadata-only
     # redraws; then HUD remains at 10Hz and expiry still clears the camera.
     assert len(rendered) >= (4 if gpu else 6)

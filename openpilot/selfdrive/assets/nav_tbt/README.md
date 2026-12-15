@@ -76,7 +76,9 @@
 
 네이버 안내에서 일반 좌회전과 비보호 좌회전은 모두 `12`로 수신될 수 있다. 현재와 다음 안내의 `szTBTMainText`에 비보호 지시가 명시된 경우에만 해당 칸에 비보호 표식을 붙인다. 문구가 누락되면 일반 좌회전을 표시한다. 네이버의 10 km 이상 거리는 화면에서만 km 단위로 반올림한다. 남은 시간은 수신한 `remainingSeconds`를 분 단위로 반올림하고 1~59초는 1분으로 표시한다.
 
-주행 사진과 대조할 때는 rlog의 `naviTbt`에서 `naviType`, `turnType`, `nextTurnType`, `distance`, `nextDistance`를 확인한다. 두 거리는 송신기가 보낸 값으로 기록한다. 안내 문구 원문을 저장하지 않고 `unprotectedLeft`, `nextUnprotectedLeft`에 각 칸의 비보호 지시 인식 여부만 기록한다. 같은 시각의 단속·보호구역 코드는 `naviData.camType`에서 확인할 수 있다. 두 메시지는 qlog에도 초당 한 번씩 기록한다.
+주행 사진과 대조할 때는 rlog의 `naviTbt`에서 `naviType`, `turnType`, `nextTurnType`, `distance`, `nextDistance`를 확인한다. 두 거리는 송신기가 보낸 값으로 기록한다. 안내 문구 원문을 저장하지 않고 `unprotectedLeft`, `nextUnprotectedLeft`에 각 칸의 비보호 지시 인식 여부만 기록한다. 같은 시각의 단속·보호구역 코드는 `naviData.camType`에서 확인할 수 있다.
+
+`naviTbt`는 초당 두 번 상태를 발행하고 새 안내를 받으면 즉시 추가 발행한다. qlog는 두 건 중 한 건을 기록하므로 지연을 측정할 때는 rlog를 사용한다. `guidanceValid`가 참이고 `guidanceMonoTime`이 0보다 큰 기록 중 `sessionId`와 `guidanceSeq` 조합별 첫 발행만 고른다. `(logMonoTime - guidanceMonoTime) / 1_000_000`은 콤마가 안내를 수신한 후 발행하기까지의 시간(ms)이다. 휴대폰에서 콤마까지의 전송 시간과 화면 표시 시간은 포함하지 않는다.
 
 네이버 코드 `12`의 경우 `navi_tbt_debug.log`의 `unprotected_left`와 `next_unprotected_left`에서 문구 수신 여부도 구분한다. `None`은 유효한 문구 없음, `False`는 문구가 있으나 비보호 지시 미인식, `True`는 비보호 지시 인식을 뜻한다.
 

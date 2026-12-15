@@ -1,6 +1,6 @@
 """Cluster TBT image paths relative to selfdrive/assets and the received codes that use each image."""
 
-# Build 504 groups Naver 6.13.2.2 TurnPointType values by nTBTTurnType.
+# Builds 504 and 505 group the same 96 Naver guides by nTBTTurnType.
 # The first guide supplies the default symbol, except for the mixed left fork.
 NAVER_GUIDES_BY_TURN = {
   6: (70,), 7: (61,),
@@ -92,10 +92,10 @@ TBT_CODES_BY_IMAGE = {
   "nav_tbt/direction_tunnel_entrance.png": (121, 1044),  # Both highway and ordinary road tunnel entrances.
   "nav_tbt/direction_ferry_board.png": (1048,),
   "nav_tbt/direction_ferry_exit.png": (1049,),
-  "nav_tbt/direction_highway_entrance_straight.png": (1050,),
-  "nav_tbt/direction_highway_exit_straight.png": (1051,),
-  "nav_tbt/direction_urban_expressway_entrance_straight.png": (1052,),
-  "nav_tbt/direction_urban_expressway_exit_straight.png": (1053,),
+  "nav_tbt/direction_highway_entrance_straight.png": (103, 1050),
+  "nav_tbt/direction_highway_exit_straight.png": (106, 1051),
+  "nav_tbt/direction_urban_expressway_entrance_straight.png": (113, 1052),
+  "nav_tbt/direction_urban_expressway_exit_straight.png": (116, 1053),
   "nav_tbt/direction_fork_entrance_straight.png": (1054,),
   "nav_tbt/direction_overpass_entrance_straight.png": (1055,),
   "nav_tbt/direction_underpass_entrance_straight.png": (119, 1056),  # Underpass entrance

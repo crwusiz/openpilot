@@ -2,8 +2,10 @@
 from itertools import islice
 import math
 from pathlib import Path
+import re
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -214,12 +216,31 @@ def cpu_percent(current, previous):
   return 100 * (total - idle) / total
 
 
+def _wifi_link(interface):
+  # Read the current association only. Never scan or forward network names.
+  if not isinstance(interface, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}", interface):
+    return {}
+  try:
+    result = subprocess.run(["iw", "dev", interface, "link"], capture_output=True, timeout=0.4, check=True)
+  except (OSError, subprocess.SubprocessError):
+    return {}
+  fields = {}
+  for line in result.stdout[:4096].splitlines():
+    if match := re.fullmatch(rb"freq:\s*(\d{4,5})(?:\.0+)?(?: MHz)?", line.strip()):
+      fields["wifi_freq_mhz"] = int(match[1])
+    elif match := re.fullmatch(rb"signal:\s*(-\d{1,3}) dBm", line.strip()):
+      fields["wifi_signal_dbm"] = int(match[1])
+  return fields
+
+
 class ReceiverResourceSampler:
   """CPU percent includes native threads; 100% represents one fully used core."""
-  def __init__(self, proc=Path("/proc"), sysfs=Path("/sys"), clock=time.monotonic, cpu_clock=time.process_time, modules=None):
+  def __init__(self, proc=Path("/proc"), sysfs=Path("/sys"), clock=time.monotonic, cpu_clock=time.process_time, modules=None, *, gpu_reader=None):
     self.proc, self.sysfs = Path(proc), Path(sysfs)
     self.clock, self.cpu_clock = clock, cpu_clock
     self.modules = sys.modules if modules is None else modules
+    self.gpu_reader = gpu_reader
+    self.network_interface = None
     self.previous = None
     self.previous_cpu_times = {}
 
@@ -298,6 +319,8 @@ class ReceiverResourceSampler:
       "opencv_threads": opencv_threads,
       "system_cpu_pct": cpu_usage.get("cpu"),
       "cpu_cores_pct": core_usage or None,
+      **({"gpu_pct": self.gpu_reader()} if self.gpu_reader is not None else {}),
+      **(_wifi_link(self.network_interface) if sys.platform == "linux" else {}),
     }
 
 
@@ -311,4 +334,7 @@ def format_receiver_resources(snapshot):
     else:
       formatted = "n/a" if value is None else f"{value:.1f}" if isinstance(value, float) else str(value)
     fields.append(f"{key}={formatted}")
+  for key in ("gpu_pct", "wifi_freq_mhz", "wifi_signal_dbm"):
+    if snapshot.get(key) is not None:
+      fields.append(f"{key}={snapshot[key]}")
   return " | ".join(fields)

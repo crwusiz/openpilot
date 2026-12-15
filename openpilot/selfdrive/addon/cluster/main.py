@@ -7,7 +7,7 @@ from openpilot.selfdrive.addon.cluster.cluster_policy import enforce_cluster_tra
 
 
 def cluster_main():
-  initialize_log()
+  initialize_log(camera_logger=cloudlog.info)
   try:
     cloudlog.info("Initializing Cluster Config...")
     config = ClusterConfig()

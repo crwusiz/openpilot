@@ -1,11 +1,107 @@
+import json
+
 import pytest
 
-from scripts.compare_cluster_camera import compare
+from scripts.compare_cluster_camera import camera_lines, compare
 
 
 def report(clock, fps, gap, *, parked=0, off=0, hidden=0, extra=""):
   return (f"[{clock}] [CLUSTER_H264_PI_PERF] codec=h264 | display_fps=30.00 | camera_display_fps={fps} | "
           + f"camera_display_gap_max_ms={gap} | park_page_visible={parked} | hidden_camera_fps={hidden} | screen_off={off}{extra}")
+
+
+def test_debug_and_segmented_rlog_reports_match_in_numeric_segment_order(tmp_path):
+  zstandard = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  entries = [report("08:59:59", 19, 56, extra=" | hud_prepare_jobs=10 | hud_prepared=8 | hud_reused=3"),
+             report("09:00:00", 18, 511, extra=" | hud_prepare_jobs=9 | hud_prepared=5 | hud_reused=4")]
+  for segment, line in zip((2, 10), entries, strict=True):
+    folder = tmp_path / f"route--{segment}"
+    folder.mkdir()
+    raw = log.Event.new_message(logMessage=json.dumps({"msg": "unrelated"})).to_bytes()
+    raw += log.Event.new_message(logMessage=json.dumps({"msg": line})).to_bytes()
+    (folder / "rlog.zst").write_bytes(zstandard.ZstdCompressor().compress(raw))
+  debug = tmp_path / "cluster_debug.log"
+  debug.write_text("\n".join(entries), encoding="utf-8")
+  assert list(camera_lines(tmp_path)) == [entries[0], None, entries[1]]
+  assert compare(camera_lines(debug)) == compare(camera_lines(tmp_path))
+  assert "HUD jobs started: 19, prepared frames used: 13, cached frames reused: 7" in compare(camera_lines(tmp_path))
+  segment = tmp_path / "route--10/rlog.zst"
+  segment.write_bytes(zstandard.ZstdCompressor().compress(raw + raw[:12]))
+  with pytest.warns(UserWarning, match="Incomplete camera data"):
+    assert list(camera_lines(segment)) == [entries[1]]
+
+
+def test_drive_filter_matches_preceding_valid_gear_across_contiguous_segments_only(tmp_path):
+  zstandard = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  def save(name, *records):
+    folder = tmp_path / name
+    folder.mkdir()
+    data = b"".join(record.to_bytes() for record in records)
+    (folder / "rlog.zst").write_bytes(zstandard.ZstdCompressor().compress(data))
+
+  def gear(ms, value, valid=True):
+    return log.Event.new_message(logMonoTime=ms * 1_000_000, valid=valid, carState={"gearShifter": value})
+
+  def camera(ms, value):
+    return log.Event.new_message(logMonoTime=ms * 1_000_000, logMessage=json.dumps({"msg": value}))
+
+  first = report("13:20:00", 20, 50, extra=" | decoded_gap_max_ms=600")
+  second = report("13:20:01", 14, 620, extra=" | decoded_gap_max_ms=71")
+  ignored = report("13:20:02", 0, 9999)
+  save("a--0", camera(100, first), camera(80, ignored), gear(90, "drive"), gear(110, "park"), camera(120, ignored),
+       gear(130, "drive", valid=False), camera(140, ignored), gear(150, "drive"))
+  save("a--1", camera(401, ignored), camera(400, second))
+  save("a--2", gear(1000, "drive"))
+  save("a--4", camera(1010, ignored), gear(1020, "drive"))
+  save("b--5", camera(1030, ignored))
+  lines = list(camera_lines(tmp_path, drive_only=True))
+  assert [line for line in lines if line] == [first, second]
+  assert "decode 0/1" in compare(lines)
+  with pytest.raises(ValueError, match="carState"):
+    list(camera_lines(tmp_path / "cluster_debug.log", drive_only=True))
+
+
+def test_optional_resource_samples_exclude_stale_hidden_and_invalid_readings():
+  sample = " | pi_system_cpu_pct=15 | pi_cpu_pct=115 | pi_gpu_pct=8 | pi_wifi_freq_mhz=2457 | pi_wifi_signal_dbm=-43"
+  values = compare([
+    report("11:00:00", 19, 61, extra=sample + " | pi_resource_age_ms=1900"),
+    report("11:00:01", 20, 57, extra=sample + " | pi_resource_age_ms=5001"),
+    report("11:00:02", 0, 0, off=1, extra=sample + " | pi_resource_age_ms=500"),
+    report("11:00:03", 16, 110, extra=" | pi_resource_age_ms=30 | pi_gpu_pct=999 | pi_wifi_signal_dbm=10"),
+  ])
+  assert "Pi system CPU: median 15.0%, max 15.0% (n=1)" in values
+  assert "Pi receiver CPU (100% per core): median 115.0%" in values
+  assert "Pi GPU: median 8.0%, max 8.0% (n=1)" in values
+  assert "Pi Wi-Fi frequency (MHz): 2457" in values
+  assert "minimum -43.0 dBm (n=1)" in values
+
+
+def test_transport_outages_are_counted_separately_from_presentation_gaps():
+  ended = "[CLUSTER_H264_DISCONNECTED] codec=h264 | phase=video_transport"
+  start = "[CLUSTER_H264_CONNECTED] codec=h264"
+  lines = [
+    "[23:59:44] " + ended,
+    "[23:59:58] " + start,
+    report("23:59:58", 20, 54),
+    "[23:59:59] [CLUSTER_H264_ERROR] codec=h264 | phase=scene_state | TimeoutError",
+    "[23:59:59] " + ended,  # Another worker completed during the same teardown.
+    "[00:00:01] [CLUSTER_H264_ERROR] codec=h264 | phase=connect | TimeoutError",
+    "[00:00:05] " + start,
+    report("00:00:06", 18, 74),
+    "[00:00:07] " + ended,
+    None,  # Another route or a missing gear observation.
+    "[00:00:11] " + start,
+  ]
+  output = compare(lines, ("23:59:55", "00:00:12"))
+  assert "Transport session ends: 2 (scene_state 1, video_transport 1)" in output
+  assert "1 observed, total 6 s, max 6 s" in output
+  assert "2744.31 ms -> 74.00 ms" in output
 
 
 def test_comparison_uses_new_camera_frames_per_report_even_if_feedback_arrives_together():

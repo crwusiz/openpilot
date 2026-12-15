@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON as R, STATUS, TITLE
 
 SERVICES = ("naviTbt", "carState", "carControl", "modelV2", "radarState")
-# Diagnostic time/distance windows only. naviTbt publishes at 2 Hz and can repeat an old fix.
+# Diagnostic time/distance windows only. The 2 Hz status can repeat a fix already published on receipt.
 PUBLISH_TIMEOUT_NS = 1_500_000_000
 GUIDANCE_TIMEOUT_S = 5.
 CAR_TIMEOUT_NS = 100_000_000

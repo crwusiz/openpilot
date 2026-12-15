@@ -100,6 +100,69 @@ class SceneLayers:
     return image.transpose(Image.Transpose.ROTATE_180) if self.rotate_180 else image
 
 
+class _HudPrefetch:
+  """One speculative CPU painting. Only the display thread can publish it."""
+
+  def __init__(self, renderer):
+    # Layout, original icons and the base canvases are read-only. PIL font
+    # faces, mutable raster caches and the target pixels must remain private.
+    painter = self.painter = copy(renderer)
+    painter.config = copy(renderer.config)
+    for name, font in vars(renderer).items():
+      if name.startswith("font_"):
+        setattr(painter, name, font.font_variant())
+    painter._tbt_fonts = {size: font.font_variant() for size, font in renderer._tbt_fonts.items()}
+    painter._text_cache, painter._icon_cache, painter._rotated_icon_cache = OrderedDict(), OrderedDict(), OrderedDict()
+    painter._text_cache_bytes = 0
+    self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cluster-hud")
+    self.future = self.key = None
+    self.submitted = 0
+
+  def _paint(self, hud, key):
+    painter = self.painter
+    painter.config.is_metric = key[1]
+    painter.config.speed_unit = "km/h" if key[1] else "mph"
+    painter._long_indicator_alphas = key[3]
+    image = painter._new_overlay(True)
+    painter._draw_hud(image, hud, True)
+    storage, painter._overlay_storage = painter._overlay_storage, None
+    return image, storage
+
+  def submit(self, hud, key):
+    if self.future is not None:
+      if self.key == key or not self.future.done():
+        return
+      self.take(None)  # Retire an obsolete result before reusing the worker.
+    if self.executor is None:
+      return
+    snapshot, self.key = deepcopy((hud, key))
+    try:
+      self.future = self.executor.submit(self._paint, snapshot, self.key)
+      self.submitted += 1
+    except RuntimeError as error:
+      self._disable(error)
+
+  def take(self, key):
+    if self.future is None or not self.future.done():
+      return None
+    future, self.future = self.future, None
+    try:
+      result = future.result()
+      return result if key == self.key else None
+    except Exception as error:
+      self._disable(error)
+      return None
+
+  def _disable(self, error):
+    logging.getLogger("cluster_receiver").warning("[CLUSTER_HUD] prefetch_failed | fallback=owner | error=%s", error)
+    self.close()
+
+  def close(self):
+    if self.executor is not None:
+      self.executor.shutdown(wait=True, cancel_futures=True)
+    self.executor = self.future = self.painter = self.key = None
+
+
 class LayeredRenderer(ClusterRenderer):
   """Keep the common layout/projection; rasterize paths without camera pixels."""
 
@@ -143,10 +206,16 @@ class LayeredRenderer(ClusterRenderer):
     except (AttributeError, OSError):
       cores = os.cpu_count() or 1
     self._parallel_path = cores >= 4 and os.environ.get("CLUSTER_PARALLEL_PATH", "1") != "0"
+    self._hud_prefetch = None
+    if self._parallel_path and os.environ.get("CLUSTER_HUD_PREFETCH", "1") != "0":
+      try:
+        self._hud_prefetch = _HudPrefetch(self)
+      except (AttributeError, OSError, RuntimeError):
+        logging.getLogger("cluster_receiver").exception("[CLUSTER_HUD] prefetch_unavailable | fallback=owner")
     logging.getLogger("cluster_receiver").info(
-      "[CLUSTER_SCENE_WORKERS] camera_workers=1 | path_workers=%d | hud=owner | gpu=owner | queue=bounded | "
+      "[CLUSTER_SCENE_WORKERS] camera_workers=1 | path_workers=%d | hud_prefetch=%d | gpu=owner | queue=bounded | "
       + "text_cache=isolated | lane_projection=batched",
-      int(self._parallel_path))
+      int(self._parallel_path), int(self._hud_prefetch is not None))
 
   def _prepare_hud(self):
     # The first waiting frame used to allocate both large RGBA backgrounds,
@@ -162,6 +231,9 @@ class LayeredRenderer(ClusterRenderer):
     self._draw_hud(Image.fromarray(self._overlay_base).copy(), {"_state_stale": True}, False)
 
   def close(self):
+    if self._hud_prefetch is not None:
+      self._hud_prefetch.close()
+      self._hud_prefetch = None
     self._stop_path_pipeline()
     executor, self._path_executor = self._path_executor, None
     if executor is not None:
@@ -203,6 +275,7 @@ class LayeredRenderer(ClusterRenderer):
     # configuration, transform and lead/stop filters belong to one CPU worker.
     painter = copy(self)
     painter.config = copy(self.config)
+    painter._hud_prefetch = None
     painter._path_worker = painter._path_painter = painter._path_executor = None
     painter._path_frame = None
     painter._color_blender = ColorBlendWorkspace(self.camera_w)
@@ -498,6 +571,19 @@ class LayeredRenderer(ClusterRenderer):
       return self._overlay_storage[1]
     return None
 
+  def _hud_key(self, hud, has_camera):
+    if hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"):
+      return None
+    return bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas
+
+  def prepare_hud(self, hud):
+    # Do not advance animations here. If the next real presentation changes
+    # an indicator, units, warning or navigation, its key will reject the work.
+    if self._hud_prefetch is not None and self._parallel_path:
+      key = self._hud_key(hud, True)
+      if key is not None and key != self._hud_cache_key:
+        self._hud_prefetch.submit(hud, key)
+
   def render_overlay(self, transform, models, has_camera):
     started = time.monotonic()
     self._park_active = False
@@ -512,10 +598,18 @@ class LayeredRenderer(ClusterRenderer):
     # while its current values are unchanged, including across path updates.
     # Blinkers animate on the renderer's clock; stale-data text is drawn by the
     # scene after this call. The longitudinal indicator uses its current pixels.
-    cacheable = not (hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"))
-    hud_key = (bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas) if cacheable else None
+    hud_key = self._hud_key(hud, has_camera)
+    cacheable = hud_key is not None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
-    image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera)
+    prepared, jobs = None, 0
+    if self._hud_prefetch is not None:
+      jobs, self._hud_prefetch.submitted = self._hud_prefetch.submitted, 0
+      prepared = self._hud_prefetch.take(hud_key if not hud_reused else None)
+    if prepared is not None:
+      image, self._overlay_storage = prepared
+      self._blink_started_at = None
+    else:
+      image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera)
     copied_at = time.monotonic()
     path_pixels = None
     path_future = None
@@ -571,7 +665,8 @@ class LayeredRenderer(ClusterRenderer):
     hud_cpu_started = thread_time()
     try:
       if not hud_reused:
-        self._draw_hud(image, hud, has_camera)
+        if prepared is None:
+          self._draw_hud(image, hud, has_camera)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None
     finally:
@@ -608,7 +703,7 @@ class LayeredRenderer(ClusterRenderer):
         self._sync_path = request, (path_pixels, {"path": path_elapsed, "path_cpu": path_cpu, "path_labels": lead_elapsed})
     self.last_frame_timings = {"camera_copy": copied_at - snapshot_at, "snapshot": snapshot_at - started,
                                "path": path_elapsed, "path_cpu": path_cpu, "hud": hud_elapsed, "hud_cpu": hud_cpu,
-                               "hud_reused": int(hud_reused),
+                               "hud_reused": int(hud_reused), "hud_prepared": int(prepared is not None), "hud_prepare_jobs": jobs,
                                "path_wait": path_wait, "path_labels": lead_elapsed, "path_age": path_age,
                                "path_async": int(asynchronous), "path_visible": int(path_pixels is not None),
                                "path_ready": int(path_reason in ("ready", "retained")),

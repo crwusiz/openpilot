@@ -9,6 +9,7 @@ REPAIR_GRACE_S = 0.15
 STALE_FRAME_S = 0.25  # One group of five pictures at 20 Hz.
 NACK_RETRY_S = 0.025  # Retry halfway through the 20 Hz frame period.
 MAX_RETRY_PACKETS = 4
+MAX_OUTSTANDING_REPAIRS = 8
 REPAIR_HISTORY = 96  # C4 retains this many RTP packets.
 REASSEMBLY_PACKETS = 256  # Headroom for a burst of two GOPs, with zero prefetch.
 DISCARD_TTL_S = 3.0  # Cover delayed originals across multiple keyframe recoveries.
@@ -112,6 +113,7 @@ class _NackRetry:
       self._task = None
 
   def add(self, packet):
+    previous_max = self.native.max_seq
     missed = self.native.add(packet)
     if not self.native.missing:
       self._clear_pending()
@@ -128,9 +130,9 @@ class _NackRetry:
         return False
       if now - started < NACK_RETRY_S:
         return False
-    return self._select(now, packet.ssrc, missed)
+    return self._select(now, packet.ssrc, missed, previous_max)
 
-  def _select(self, now, media_ssrc, missed):
+  def _select(self, now, media_ssrc, missed, previous_max=None):
     if not missed and now - self.pending[0] >= REPAIR_GRACE_S:
       self._clear_pending()
       return False
@@ -145,7 +147,18 @@ class _NackRetry:
       return False
     if missed:
       self.retried.intersection_update(self.missing)
-      if len(self.missing) <= MAX_RETRY_PACKETS:
+      # The native generator reports *all* outstanding packets on each
+      # new gap. Replaying the old list on a saturated link can crowd out
+      # the next IDR. Request only the new range, with a bounded backlog.
+      outstanding = len(self.missing)
+      if outstanding > MAX_OUTSTANDING_REPAIRS:
+        self.missing.clear()
+      elif previous_max is not None:
+        self.missing = {seq for seq in self.missing if 0 < ((seq - previous_max) & 0xffff) < 0x8000}
+      self.recovery.nack_suppressed += outstanding - len(self.missing)
+      if not self.missing:
+        return False
+      if outstanding <= MAX_RETRY_PACKETS:
         self.pending = now, media_ssrc
         # A quiet radio will not supply the next packet to drive the retry.
         if self.recovery.loop is not None and callable(getattr(self.recovery.receiver, "_send_rtcp_nack", None)):
@@ -175,7 +188,7 @@ class H264JitterRecovery:
     self.initial_fragments = deque(maxlen=native.capacity)
     self.late_discards = self.broken_references = 0
     self.resyncs = 0
-    self.marker_frames = self.nack_retries = 0
+    self.marker_frames = self.nack_retries = self.nack_suppressed = 0
     self.last_packet_at = self.last_picture_at = None
     self.packet_gap = self.picture_gap = 0.0
     self.frame_class = None
@@ -188,6 +201,7 @@ class H264JitterRecovery:
   def take_metrics(self):
     fields = {"rtp_gap_max_ms": self.packet_gap * 1000, "jitter_output_gap_max_ms": self.picture_gap * 1000,
               "jitter_marker_frames": self.marker_frames, "jitter_nack_retries": self.nack_retries,
+              "jitter_nack_suppressed": self.nack_suppressed,
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases}
     self.packet_gap = self.picture_gap = 0.0

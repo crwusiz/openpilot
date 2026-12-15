@@ -1,3 +1,4 @@
+import hmac
 import json
 import struct
 from collections.abc import Callable, Collection
@@ -22,6 +23,20 @@ COMMAND = SimpleNamespace(
   route=0x14,
   progress=0x18,
   heartbeat=0xFFFF,
+)
+
+# The C4 offers a fresh key on the TCP connection after the relay's hello.
+# Only the Pi-to-C4 live packets use this format. The phone framing is unchanged.
+LIVE = SimpleNamespace(
+  magic=b"TBT1",
+  offer=struct.Struct("!4s16s"),
+  header=struct.Struct("!4sIQqH"),  # version, TCP control count, sequence, ms from hello, command
+  guidance=struct.Struct("!7i?bbHH"),
+  tag_size=16,
+  max_packet_size=1200,
+  max_age_s=1.0,
+  controls=frozenset((COMMAND.active, COMMAND.route)),
+  commands=frozenset((COMMAND.guidance, COMMAND.progress)),
 )
 
 
@@ -161,7 +176,7 @@ def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool 
   return None, choices.get(instruction, 0)
 
 
-def decode_guidance(payload: bytes) -> Guidance | None:
+def _guidance_fields(payload: bytes) -> dict:
   try:
     data = json.loads(payload.decode("utf-8"))
   except (ValueError, RecursionError) as e:
@@ -169,7 +184,10 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   guidance = data.get("rgData") if isinstance(data, dict) else None
   if not isinstance(guidance, dict):
     raise ValueError("missing Navdy rgData")
+  return guidance
 
+
+def _guidance_values(guidance: dict) -> Guidance | None:
   status = _navdy_int(guidance.get("eRgStatus"))
   remaining = _navdy_int(guidance.get("nGoPosDist"))
   point, following = guidance.get("stGuidePoint"), guidance.get("stGuidePointNext")
@@ -183,6 +201,82 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   next_unprotected, next_hint = _naver_instruction(source, following, next_turn)
   return Guidance(*current, next_turn, next_distance, remaining, seconds if seconds is not None and seconds > 0 else None,
                   source, unprotected, next_unprotected, hint, next_hint)
+
+
+def decode_guidance(payload: bytes) -> Guidance | None:
+  return _guidance_values(_guidance_fields(payload))
+
+
+def _pack_guidance(guide: Guidance | None) -> bytes:
+  if guide is None:
+    return b""  # The phone explicitly reported that no step is available.
+  return LIVE.guidance.pack(guide.turn_type, guide.distance, guide.next_turn_type, guide.next_distance,
+                            guide.destination_distance, guide.remaining_seconds or -1, guide.navi_type or 0, guide.navi_type is not None,
+                            -1 if guide.unprotected_left is None else guide.unprotected_left,
+                            -1 if guide.next_unprotected_left is None else guide.next_unprotected_left,
+                            guide.guide_hint, guide.next_guide_hint)
+
+
+def unpack_live_guidance(data: bytes) -> Guidance | None:
+  if not data:
+    return None
+  if len(data) != LIVE.guidance.size:
+    raise ValueError("invalid live guidance size")
+  turn, dist, following, next_dist, total, seconds, source, has_source, left, next_left, hint, next_hint = LIVE.guidance.unpack(data)
+  if (turn <= 0 or dist < 0 or total <= 0 or (seconds != -1 and seconds <= 0)
+      or not ((following == 0 and next_dist == -1) or (following > 0 and next_dist >= 0))
+      or left not in (-1, 0, 1) or next_left not in (-1, 0, 1)):
+    raise ValueError("invalid live guidance fields")
+  return Guidance(turn, dist, following, next_dist, total, seconds if seconds > 0 else None, source if has_source else None,
+                  None if left == -1 else bool(left), None if next_left == -1 else bool(next_left), hint, next_hint)
+
+
+def encode_live(key: bytes, control: int, sequence: int, elapsed_ms: int, command: int, payload: bytes) -> bytes:
+  if command not in LIVE.commands:
+    raise ValueError("control frames require TCP")
+  # Resolve instruction hints before discarding text and unused phone fields.
+  body = _pack_guidance(decode_guidance(payload)) if command == COMMAND.guidance else payload
+  if LIVE.header.size + len(body) + LIVE.tag_size > LIVE.max_packet_size:
+    raise ValueError("live packet too large")
+  data = LIVE.header.pack(LIVE.magic, control, sequence, elapsed_ms, command) + body
+  return data + hmac.digest(key, data, "sha256")[:LIVE.tag_size]
+
+
+def decode_live(key: bytes, packet: bytes) -> tuple[int, int, int, int, bytes] | None:
+  if not LIVE.header.size + LIVE.tag_size <= len(packet) <= LIVE.max_packet_size:
+    return None
+  data, tag = packet[:-LIVE.tag_size], packet[-LIVE.tag_size:]
+  if not hmac.compare_digest(tag, hmac.digest(key, data, "sha256")[:LIVE.tag_size]):
+    return None
+  magic, control, sequence, elapsed_ms, command = LIVE.header.unpack_from(data)
+  if magic != LIVE.magic or command not in LIVE.commands or sequence == 0:
+    return None
+  return control, sequence, elapsed_ms, command, data[LIVE.header.size:]
+
+
+def compact_guidance(payload: bytes) -> bytes:
+  """Reduce Pi-to-C4 traffic while retaining the existing guidance wire format."""
+  if not 1024 <= len(payload) <= 64 * 1024:
+    return payload
+  try:
+    data = _guidance_fields(payload)
+    original = _guidance_values(data)
+    if original is None:
+      return payload
+    compact = {key: data[key] for key in ("naviType", "eRgStatus", "nGoPosDist", "nGoPosTime") if key in data}
+    for key in ("stGuidePoint", "stGuidePointNext"):
+      point = data.get(key)
+      if isinstance(point, dict):
+        compact[key] = {name: point[name] for name in ("nTBTTurnType", "nTBTDist", "szTBTMainText", "szCrossName", "szRoadName")
+                        if name in point}
+    small = json.dumps({"rgData": compact}, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    # Preserve every value read by the controller, including future fields
+    # and the distinction between road names and explicit turn instructions.
+    if len(small) < len(payload) and decode_guidance(small) == original:
+      return small
+  except (ValueError, RecursionError, OverflowError):
+    pass
+  return payload
 
 
 def decode_active(payload: bytes) -> bool:

@@ -233,12 +233,40 @@ def test_small_loss_requests_one_retry_per_packet_including_sequence_wrap():
   assert not nack.add(packet(1, 4500, b"\x61\xb0"))
   clock[0] = 0.05
   assert nack.add(packet(2, 9000, b"\x61\xb0")) and nack.missing == {65535}
-  assert nack.add(packet(4, 9000, b"\x61\xb0"))
+  assert nack.add(packet(4, 9000, b"\x61\xb0")) and nack.missing == {3}
   clock[0] = 0.1
   assert nack.add(packet(5, 13500, b"\x61\xb0")) and nack.missing == {3}
   clock[0] = 0.15
   assert not nack.add(packet(6, 18000, b"\x61\xb0"))
   assert recovery.take_metrics()["jitter_nack_retries"] == 2
+
+
+def test_new_loss_never_reissues_the_previous_range_even_across_wrap():
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  assert not nack.add(packet(65530, 0, b"\x61\xb0"))
+  assert nack.add(packet(65533, 4500, b"\x61\xb0")) and nack.missing == {65531, 65532}
+  assert nack.add(packet(1, 4500, b"\x61\xb0")) and nack.missing == {65534, 65535, 0}
+  assert recovery.take_metrics()["jitter_nack_suppressed"] == 2
+  assert nack.pending is None
+  # A repair arriving out of order is not a new loss.
+  assert not nack.add(packet(65532, 4500, b"\x61\xb0"))
+  assert nack.add(packet(3, 9000, b"\x61\xb0")) and nack.missing == {2}
+
+
+def test_overloaded_repair_window_yields_to_fresh_pictures_then_recovers():
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  assert not nack.add(packet(0, 0, b"\x61\xb0"))
+  assert nack.add(packet(9, 4500, b"\x61\xb0")) and nack.missing == set(range(1, 9))
+  assert not nack.add(packet(11, 9000, b"\x61\xb0"))
+  assert not nack.missing and nack.pending is None
+  assert recovery.take_metrics()["jitter_nack_suppressed"] == 9
+  recovery.native._origin = 11
+  assert nack.add(packet(13, 13500, b"\x61\xb0")) and nack.missing == {12}
+  clock[0] = 0.04
+  assert nack.add(packet(14, 13500, b"\x61\xb0")) and nack.missing == {12}
+  assert not nack.add(packet(15, 13500, b"\x61\xb0"))
 
 
 @pytest.mark.parametrize("reason", ("repaired", "expired", "ssrc", "large", "resynced", "uncached"))

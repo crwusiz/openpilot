@@ -4,7 +4,7 @@ import asyncio
 import logging
 import secrets
 import time
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_protocol
@@ -38,23 +38,32 @@ def _next_counter(value: int) -> int:
   return ((value + 1) & 0xffffffff) or 1
 
 
-class NaviTbtController:
+class NaviTbtController(asyncio.DatagramProtocol):
   connected: bool
   active: bool
   route: bytes
   guidance: navdy_protocol.Guidance | None
   guidance_at: float | None
+  pending_live: tuple[int, float, float, navdy_protocol.Guidance | None] | None
   arrival_time: int
   guidance_log_at: float
   error_log_at: float
 
-  def __init__(self):
+  def __init__(self, publish=None):
+    self.publish = publish
     self.writer = None
+    self.udp_ready = False
     self.seen_connection = False
     self.reset_session()
 
   def reset_session(self):
     self.connected = False
+    self.peer_ip = None
+    self.live_key = None
+    self.hello_at = 0.0
+    self.control_count = 0
+    self.live_sequence = 0
+    self.pending_live = None
     self.session_id = 0
     self.route_epoch = 0
     self.guidance_seq = 0
@@ -74,15 +83,24 @@ class NaviTbtController:
     self.guidance_mono_time = 0
 
   def receive(self, command: int, payload: bytes, now: float):
+    # Count every TCP control, including repeats that leave routeEpoch unchanged.
+    control = command in navdy_protocol.LIVE.controls
+    if control:
+      self.control_count += 1
     try:
       self._receive(command, payload, now)
     except ValueError:
+      if control:
+        self.pending_live = None
       self._advance_route_epoch()
       raise
+    if control:
+      self._apply_pending(now)
 
   def _receive(self, command: int, payload: bytes, now: float):
     if command == navdy_protocol.COMMAND.active:
       active = navdy_protocol.decode_active(payload)
+      stopped = self.active and not active
       if self.active != active or (not active and self.route):
         self._advance_route_epoch()
       if self.active != active:
@@ -93,35 +111,13 @@ class NaviTbtController:
         if self.route:
           self.route = b""
           log.info("[NAVDY ROUTE] points=0")
+        if stopped:
+          self._publish(now)
     elif command == navdy_protocol.COMMAND.guidance:
-      guidance = navdy_protocol.decode_guidance(payload)
-      if guidance is None:
-        self._advance_route_epoch()
-        if self.guidance is not None:
-          log.info("[TBT] guidance unavailable")
-        self.guidance = None
-      elif self.active:
-        previous = self.guidance
-        # A gap can cross the timeout and recover before the next status tick.
-        expired = self.guidance_at is not None and now - self.guidance_at >= STATUS.guidance_timeout_s
-        if self.guidance_mono_time and previous is not None and (expired or previous.navi_type != guidance.navi_type):
-          self._advance_route_epoch()
-        self.guidance_seq = _next_counter(self.guidance_seq)
-        self.guidance_mono_time = int(now * 1e9)
-        if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
-            or guidance.next_turn_type != previous.next_turn_type or guidance.unprotected_left != previous.unprotected_left
-            or guidance.guide_hint != previous.guide_hint or guidance.next_guide_hint != previous.next_guide_hint
-            or guidance.next_unprotected_left != previous.next_unprotected_left or now - self.guidance_log_at >= DEBUG.interval_s):
-          log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s navi_type=%s "
-                   + "guide_hint=%d next_guide_hint=%d unprotected_left=%s next_unprotected_left=%s",
-                   guidance.turn_type, guidance.distance, guidance.next_turn_type, guidance.next_distance,
-                   guidance.destination_distance, guidance.remaining_seconds, guidance.navi_type,
-                   guidance.guide_hint, guidance.next_guide_hint, guidance.unprotected_left, guidance.next_unprotected_left)
-          self.guidance_log_at = now
-        self.guidance = guidance
-        self.guidance_at = now
-        # Anchor the ETA to the receipt time, even when the same frame is published repeatedly.
-        self.arrival_time = int(time.time()) + guidance.remaining_seconds if guidance.remaining_seconds is not None else 0  # noqa: TID251
+      # A legacy relay sends guidance over TCP. A delayed fallback frame must
+      # never overwrite a newer sample after the switch to datagrams.
+      if not self.live_sequence:
+        self._apply_guidance(navdy_protocol.decode_guidance(payload), now, now)
     elif command == navdy_protocol.COMMAND.route:
       if not payload or payload != self.route:
         route = navdy_protocol.decode_route(payload)
@@ -130,6 +126,78 @@ class NaviTbtController:
         if route != self.route:
           self.route = route
           log.info("[NAVDY ROUTE] points=%d", len(route) // navdy_protocol.WIRE.route_point.size)
+
+  def datagram_received(self, data: bytes, addr):
+    if self.live_key is None or addr[0] != self.peer_ip:
+      return
+    packet = navdy_protocol.decode_live(self.live_key, data)
+    if packet is None:
+      return
+    control, sequence, elapsed_ms, command, body = packet
+    if command != navdy_protocol.COMMAND.guidance or sequence <= self.live_sequence or control < self.control_count:
+      return
+    now = time.monotonic()
+    # Use relative times from the TCP handshake. The two clocks need no shared epoch.
+    sent_at = self.hello_at + elapsed_ms / 1000
+    if now - sent_at >= navdy_protocol.LIVE.max_age_s:
+      return
+    try:
+      guidance = navdy_protocol.unpack_live_guidance(body)
+    except ValueError:
+      return
+    if not self.live_sequence:
+      log.info("[NAVDY LINK] live=udp control=tcp")
+    self.live_sequence = sequence
+    # UDP can overtake a TCP route. Keep only the latest sample until its
+    # corresponding control has arrived, retaining the original receipt time.
+    self.pending_live = (control, min(sent_at, now), now, guidance)
+    self._apply_pending(now)
+
+  def _apply_pending(self, now: float):
+    if self.pending_live is None:
+      return
+    control, sent_at, received_at, guidance = self.pending_live
+    fresh = now - sent_at < navdy_protocol.LIVE.max_age_s
+    if control > self.control_count and fresh:
+      return
+    self.pending_live = None
+    if self.active and control == self.control_count and fresh:
+      self._apply_guidance(guidance, received_at, now)
+
+  def _apply_guidance(self, guidance: navdy_protocol.Guidance | None, received_at: float, now: float):
+    previous = self.guidance
+    if guidance is None:
+      self._advance_route_epoch()
+      if previous is not None:
+        log.info("[TBT] guidance unavailable")
+        self.guidance = None
+        self._publish(now)
+    elif self.active:
+      # A gap can cross the timeout and recover before the next status tick.
+      expired = self.guidance_at is not None and received_at - self.guidance_at >= STATUS.guidance_timeout_s
+      if self.guidance_mono_time and previous is not None and (expired or previous.navi_type != guidance.navi_type):
+        self._advance_route_epoch()
+      self.guidance_seq = _next_counter(self.guidance_seq)
+      self.guidance_mono_time = int(received_at * 1e9)
+      if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
+          or guidance.next_turn_type != previous.next_turn_type or guidance.unprotected_left != previous.unprotected_left
+          or guidance.guide_hint != previous.guide_hint or guidance.next_guide_hint != previous.next_guide_hint
+          or guidance.next_unprotected_left != previous.next_unprotected_left or now - self.guidance_log_at >= DEBUG.interval_s):
+        log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s navi_type=%s "
+                 + "guide_hint=%d next_guide_hint=%d unprotected_left=%s next_unprotected_left=%s",
+                 guidance.turn_type, guidance.distance, guidance.next_turn_type, guidance.next_distance,
+                 guidance.destination_distance, guidance.remaining_seconds, guidance.navi_type,
+                 guidance.guide_hint, guidance.next_guide_hint, guidance.unprotected_left, guidance.next_unprotected_left)
+        self.guidance_log_at = now
+      self.guidance = guidance
+      self.guidance_at = received_at
+      # Anchor the ETA to the receipt time, even when the same frame is published repeatedly.
+      self.arrival_time = int(time.time() - (now - received_at)) + guidance.remaining_seconds if guidance.remaining_seconds is not None else 0  # noqa: TID251
+      self._publish(now)
+
+  def _publish(self, now: float):
+    if self.publish is not None:
+      self.publish(self.status(now))
 
   def status(self, now: float) -> dict:
     age = STATUS.unknown_guidance_age_s if self.guidance_at is None else max(now - self.guidance_at, 0.0)
@@ -174,9 +242,15 @@ class NaviTbtController:
       hello = await asyncio.wait_for(reader.readexactly(navdy_protocol.WIRE.header.size), TCP.frame_timeout_s)
       if hello != navdy_protocol.WIRE.header.pack(navdy_protocol.COMMAND.heartbeat, 0):
         return
+      self.hello_at = time.monotonic()
+      self.peer_ip = peer
       self.session_id = secrets.randbits(64) or 1
       self.connected = self.seen_connection = True
       log.info("[NAVDY LINK] connected peer=%s", peer)
+      if self.udp_ready:
+        self.live_key = secrets.token_bytes(16)
+        writer.write(navdy_protocol.LIVE.offer.pack(navdy_protocol.LIVE.magic, self.live_key))
+        await writer.drain()
       while True:
         async with asyncio.timeout(TCP.frame_timeout_s):
           header = await reader.readexactly(navdy_protocol.WIRE.header.size)
@@ -196,28 +270,56 @@ class NaviTbtController:
         reason = "timeout" if isinstance(e, TimeoutError) else type(e).__name__
         log.info("[NAVDY LINK] disconnected peer=%s reason=%s", peer, reason)
     finally:
+      was_connected = self.connected
       self.reset_session()
       self.writer = None
       writer.close()
+      if was_connected:
+        self._publish(time.monotonic())
       with suppress(OSError):
         await writer.wait_closed()
 
-
-async def run_controller(publish, host: str, port: int):
-  receiver = NaviTbtController()
-  server = await asyncio.start_server(receiver.handle_client, host, port, backlog=TCP.backlog)
-  log.info("[NAVDY LINK] listening host=%s port=%d", host, port)
-  async with server:
+  async def publish_periodically(self):
     while True:
-      if receiver.seen_connection:
-        publish(receiver.status(time.monotonic()))
+      if self.seen_connection:
+        self._publish(time.monotonic())
       await asyncio.sleep(STATUS.publish_interval_s)
 
 
+@asynccontextmanager
+async def serve_controller(receiver: NaviTbtController, host: str, port: int):
+  server = await asyncio.start_server(receiver.handle_client, host, port, backlog=TCP.backlog, start_serving=False)
+  async with server:
+    listener = server.sockets[0]
+    address = listener.getsockname()[:2]
+    udp = None
+    try:
+      udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: receiver, local_addr=address, family=listener.family)
+      receiver.udp_ready = True
+    except OSError as exc:
+      log.warning("[NAVDY LINK] UDP unavailable, keeping TCP guidance: %s", exc)
+    try:
+      await server.start_serving()
+      log.info("[NAVDY LINK] listening host=%s port=%d udp=%d", *address, receiver.udp_ready)
+      yield address[1]
+    finally:
+      receiver.udp_ready = False
+      if udp is not None:
+        udp.close()
+      if receiver.writer is not None:
+        receiver.writer.close()
+
+
+async def run_controller(publish, host: str, port: int):
+  receiver = NaviTbtController(publish)
+  async with serve_controller(receiver, host, port):
+    await receiver.publish_periodically()
+
+
 def main():
-  parser = argparse.ArgumentParser(description="Receive Navdy diagnostics and route from the Orange Pi")
+  parser = argparse.ArgumentParser(description="Receive live guidance over UDP and route controls over TCP from the Orange Pi")
   parser.add_argument("--listen", default=TCP.listen_host)
-  parser.add_argument("--port", type=int, default=navdy_protocol.WIRE.port)
+  parser.add_argument("--port", type=int, default=navdy_protocol.WIRE.port, help="Shared TCP and UDP port")
   parser.add_argument("--log-file", default=DEBUG.log_path)
   args = parser.parse_args()
   logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")

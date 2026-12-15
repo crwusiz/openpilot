@@ -6,6 +6,7 @@ import weakref
 
 import pytest
 
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_resources
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import (
   SAMPLE,
   UDP,
@@ -177,6 +178,39 @@ def _write(path, value):
 def _sampler(tmp_path, clock=None, cpu_clock=None, modules=None):
   return ReceiverResourceSampler(tmp_path / "proc", tmp_path / "sys", clock=clock or (lambda: 0),
                                  cpu_clock=cpu_clock or (lambda: 0), modules={} if modules is None else modules)
+
+
+def test_resource_sample_includes_optional_gpu_and_associated_link_only(monkeypatch, tmp_path):
+  calls = []
+
+  def link(command, **options):
+    calls.append(command)
+    assert options["timeout"] < 1
+    return SimpleNamespace(stdout=b"Connected to 11:22:33:44:55:66\n\tSSID: private\n\tfreq: 2457.0\n\tsignal: -41 dBm\n")
+
+  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources.subprocess, "run", link)
+  sampler = ReceiverResourceSampler(tmp_path / "proc", tmp_path / "sys", modules={}, gpu_reader=lambda: 12.75)
+  sampler.network_interface = "wlan1"
+  values = sampler.sample()
+  assert calls == [["iw", "dev", "wlan1", "link"]]
+  assert values["gpu_pct"] == 12.75 and values["wifi_freq_mhz"] == 2457 and values["wifi_signal_dbm"] == -41
+  assert "private" not in str(values) and "11:22" not in format_receiver_resources(values)
+  sampler.network_interface = "--help"
+  assert "wifi_freq_mhz" not in sampler.sample() and len(calls) == 1
+
+
+def test_missing_wifi_tool_does_not_discard_cpu_sample(monkeypatch, tmp_path):
+  def unavailable(*args, **kwargs):
+    raise FileNotFoundError
+
+  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources.subprocess, "run", unavailable)
+  sampler = _sampler(tmp_path)
+  sampler.network_interface = "wlan0"
+  _write(sampler.proc / "self/status", "Threads:\t7\n")
+  sample = sampler.sample()
+  assert "wifi_freq_mhz" not in sample and sample["threads"] == 7
 
 
 def test_process_cpu_counts_all_native_threads_and_does_not_clamp_to_one_core(tmp_path):

@@ -80,6 +80,106 @@ def _hud_overlay(renderer, hud, *, valid=False):
   return renderer.render_overlay(np.eye(3), models, True)[0]
 
 
+@pytest.fixture
+def prefetch_scene(monkeypatch):
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import scene_layers
+  monkeypatch.setattr(scene_layers.os, "sched_getaffinity", lambda _pid: set(range(4)), raising=False)
+  monkeypatch.setenv("CLUSTER_PARALLEL_PATH", "1")
+  monkeypatch.setenv("CLUSTER_HUD_PREFETCH", "1")
+  scene = H264Scene(ASSETS)
+  scene.set_gpu_camera(True)
+  try:
+    yield scene
+  finally:
+    scene.close()
+
+
+def test_early_hud_matches_owner_including_navigation_and_storage(prefetch_scene):
+  scene = prefetch_scene
+  renderer = scene.renderer
+  worker = renderer._hud_prefetch
+  hud = dict(_changing_hud(), navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
+             navdy_turn_type=117, navdy_distance=901, navdy_navi_type=1, navdy_destination_distance=20100)
+  previous = _hud_overlay(renderer, _changing_hud())
+  retained = previous.tobytes()
+  scene.update(_state(hud=hud), received_at=1)
+  scene.prepare_hud(1.01)
+  worker.future.result(timeout=5)
+  assert worker.painter.font_value is not renderer.font_value
+  assert worker.painter._tbt_fonts[18] is not renderer._tbt_fonts[18]
+  for name in ("config", "_text_cache", "_icon_cache", "_rotated_icon_cache"):
+    assert getattr(worker.painter, name) is not getattr(renderer, name)
+  scene.prepare_hud(1.02)
+  renderer._blink_started_at = 123
+  ready = _hud_overlay(renderer, hud)
+  assert renderer.last_frame_timings["hud_prepared"] == renderer.last_frame_timings["hud_prepare_jobs"] == 1
+  assert renderer._blink_started_at is None
+  assert renderer.overlay_buffer(ready).tobytes() == ready.tobytes()
+  assert _hud_overlay(renderer, hud) is ready and renderer.last_frame_timings["hud_reused"] == 1
+  renderer._hud_cache_key = None
+  assert _hud_overlay(renderer, hud).tobytes() == ready.tobytes()
+  assert previous.tobytes() == retained
+  scene.close()
+  assert worker.executor is worker.future is worker.painter is None
+
+
+@pytest.mark.parametrize("changes", [
+  {"v_ego": 0}, {"left_blinker": True}, {"_state_stale": True}, {"brake_pressed": True},
+  {"right_blindspot": True}, {"navdy_turn_type": 104}, {"navdy_distance": 488},
+])
+def test_early_hud_discarded_on_newer_pixels(prefetch_scene, changes):
+  renderer = prefetch_scene.renderer
+  hud = dict(_changing_hud(), navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
+             navdy_turn_type=117, navdy_distance=901, navdy_navi_type=1)
+  _hud_overlay(renderer, _changing_hud())
+  renderer.prepare_hud(hud)
+  renderer._hud_prefetch.future.result(timeout=5)
+  hud.update(changes)
+  _hud_overlay(renderer, hud)
+  assert renderer.last_frame_timings["hud_prepared"] == 0
+  assert renderer._hud_prefetch.future is None
+
+
+def test_early_hud_skips_invalid_states_and_clock_animation(prefetch_scene):
+  scene = prefetch_scene
+  worker = scene.renderer._hud_prefetch
+  for change in ({"source_size": None}, {"is_metric": False}, {"hud": {"parked": True}}, {"hud": {"right_blinker": True}}):
+    scene.update(_state(**change), received_at=1)
+    scene.prepare_hud(1.01)
+  scene.update(_state(), received_at=1)
+  scene.prepare_hud(1.7)
+  scene.set_gpu_camera(False)
+  scene.prepare_hud(1.01)
+  assert worker.submitted == 0
+
+
+def test_busy_or_failed_hud_worker_never_holds_current_picture(prefetch_scene, monkeypatch):
+  renderer = prefetch_scene.renderer
+  worker = renderer._hud_prefetch
+  started, release = threading.Event(), threading.Event()
+
+  def blocked(*_args):
+    started.set()
+    assert release.wait(timeout=5)
+    raise RuntimeError("painter failed")
+
+  monkeypatch.setattr(worker.painter, "_draw_hud", blocked)
+  renderer.prepare_hud(_changing_hud())
+  assert started.wait(timeout=5)
+  try:
+    for i in range(5):
+      renderer.prepare_hud(dict(_changing_hud(), v_ego=i))
+    assert worker.submitted == 1
+    _hud_overlay(renderer, _changing_hud())
+    assert not worker.future.done() and renderer.last_frame_timings["hud_prepared"] == 0
+  finally:
+    release.set()
+  assert isinstance(worker.future.exception(timeout=5), RuntimeError)
+  _hud_overlay(renderer, dict(_changing_hud(), v_ego=0))
+  assert worker.executor is None
+  assert renderer.last_frame_timings["hud_prepared"] == 0
+
+
 @pytest.mark.parametrize("metric", [False, True])
 @pytest.mark.parametrize("angles", [(14.1, 14.4, 42.1, 42.4), (0.0, 0.2, 359.9, -0.2)])
 def test_subpixel_hud_inputs_reuse_identical_pixels_without_mutating_source_values(metric, angles):
