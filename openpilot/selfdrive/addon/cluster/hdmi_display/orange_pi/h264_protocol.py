@@ -1,12 +1,30 @@
 """Bounded signaling and scene state; H.264 video itself travels over WebRTC."""
 import json
 import math
+import secrets
 import struct
 import zlib
 from types import SimpleNamespace
 
 MAX_VALUE_DEPTH = 7
 MAX_NUMBER = 1e30
+
+# Pi asks on the Wi-Fi broadcast address. The C4 replies only to the sender.
+# Each search has its own token so replies from a previous attempt are ignored.
+DISCOVERY_QUERY = b"OPCH-D1?"
+DISCOVERY_REPLY = b"OPCH-D1!"
+DISCOVERY_TOKEN_BYTES = 12
+
+
+def discovery_query() -> bytes:
+  return DISCOVERY_QUERY + secrets.token_bytes(DISCOVERY_TOKEN_BYTES)
+
+
+def discovery_reply(query: bytes) -> bytes | None:
+  if len(query) != len(DISCOVERY_QUERY) + DISCOVERY_TOKEN_BYTES or not query.startswith(DISCOVERY_QUERY):
+    return None
+  return DISCOVERY_REPLY + query[len(DISCOVERY_QUERY):]
+
 
 KIND = SimpleNamespace(
   hello=1,

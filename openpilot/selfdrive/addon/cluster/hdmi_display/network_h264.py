@@ -26,7 +26,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
   CONTROL, KIND, SCENE, SceneDictionary,
-  decode_payload, pack_control, pack_scene, unpack_control_header, validate_scene,
+  decode_payload, discovery_reply, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
 STATE = SimpleNamespace(
@@ -539,10 +539,11 @@ def create_camera_stream(offer_sdp):
   return stream, track
 
 
-class H264NetworkServer:
+class H264NetworkServer(asyncio.DatagramProtocol):
   def __init__(self, config, models, stream_factory=create_camera_stream):
     self.config, self.models, self.stream_factory = config, models, stream_factory
     self.server = None
+    self.discovery = None
     self.clients = set()
     self.active = None
     self.health = {}
@@ -563,12 +564,30 @@ class H264NetworkServer:
     publish_cluster_connection("network", False)
     self.server = await asyncio.start_server(self._client, self.config.network_bind_host, self.config.network_port,
                                              limit=128 * 1024)
-    flog(f"[CLUSTER_NETWORK_LISTEN] codec=h264 | transport=webrtc | signaling={self.config.network_bind_host}:{self.config.network_port}")
+    listener = next((sock for sock in self.server.sockets if sock.family == socket.AF_INET), None)
+    if listener is not None:
+      address = listener.getsockname()
+      try:
+        self.discovery, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: self, local_addr=address, family=socket.AF_INET)
+      except OSError as exc:
+        flog(f"[CLUSTER_NETWORK_DISCOVERY] UDP unavailable on port {address[1]}, keeping TCP listener: {exc}")
+    endpoint = f"{self.config.network_bind_host}:{self.config.network_port}"
+    flog(f"[CLUSTER_NETWORK_LISTEN] codec=h264 | transport=webrtc | signaling={endpoint} | discovery_udp={int(self.discovery is not None)}")
+
+  def datagram_received(self, data, addr):
+    if self.discovery is None or self.active is not None:
+      return
+    reply = discovery_reply(data)
+    if reply is not None:
+      self.discovery.sendto(reply, addr)
 
   async def close(self):
     record_shutdown_stage("network_close_begin")
     server, self.server = self.server, None
     try:
+      if self.discovery is not None:
+        self.discovery.close()
+        self.discovery = None
       if server is not None:
         server.close()
       tasks = list(self.clients)
@@ -1022,9 +1041,9 @@ async def serve_h264(config, models):
   server = H264NetworkServer(config, models)
   guard, metrics = ClusterHealthGuard(), ClusterRuntimeMetrics()
   next_tbt_check = 0.0
-  await server.start()
-  flog(f"[CLUSTER_MODE] codec=h264 | transport=webrtc | compose=pi | target_camera_fps=20 | metadata_tcp={config.network_port}")
   try:
+    await server.start()
+    flog(f"[CLUSTER_MODE] codec=h264 | transport=webrtc | compose=pi | target_camera_fps=20 | metadata_tcp={config.network_port}")
     while True:
       if not enforce_cluster_transport(config.params, config.display_transport):
         break

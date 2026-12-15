@@ -134,6 +134,76 @@ def factory():
 
 
 @asyncio_test
+async def test_udp_discovery_replies_to_requester_only_while_tcp_is_idle(monkeypatch):
+  publish = Mock()
+  monkeypatch.setattr(network, "publish_status", publish)
+  server = network.H264NetworkServer(config(), models())
+  await server.start()
+  endpoint = server.server.sockets[0].getsockname()
+  udp = server.discovery
+  try:
+    assert udp.get_extra_info("sockname") == endpoint
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as pi:
+      pi.settimeout(1.0)
+      query = wire.discovery_query()
+      for packet in (b"?", query[:-1], query + b"extra", wire.discovery_reply(query), query):
+        pi.sendto(packet, endpoint)
+      assert await asyncio.to_thread(pi.recvfrom, 256) == (wire.discovery_reply(query), endpoint)
+      publish.assert_not_called()
+      reader, writer = await asyncio.open_connection(*endpoint)
+      try:
+        assert (await network.read_control(reader))[0] == wire.KIND.hello
+        pi.settimeout(0.1)
+        pi.sendto(wire.discovery_query(), endpoint)
+        with pytest.raises(TimeoutError):
+          await asyncio.to_thread(pi.recvfrom, 256)
+      finally:
+        writer.close()
+        await writer.wait_closed()
+      # A disconnected Pi may return with a new address on the next search.
+      await asyncio.wait_for(asyncio.gather(*server.clients), timeout=2.0)
+      pi.settimeout(1.0)
+      query = wire.discovery_query()
+      pi.sendto(query, endpoint)
+      assert await asyncio.to_thread(pi.recvfrom, 256) == (wire.discovery_reply(query), endpoint)
+  finally:
+    await server.close()
+  assert server.discovery is None and udp.is_closing()
+
+
+@asyncio_test
+async def test_cancelling_udp_startup_closes_the_tcp_listener(monkeypatch):
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_policy",
+                      SimpleNamespace(enforce_cluster_transport=lambda *_args: True))
+  monkeypatch.setattr(network, "publish_status", Mock())
+  settings, source = config(), models()
+  server = network.H264NetworkServer(settings, source)
+  monkeypatch.setattr(network, "H264NetworkServer", lambda *_: server)
+  monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", AsyncMock(side_effect=asyncio.CancelledError))
+  with pytest.raises(asyncio.CancelledError):
+    await network.serve_h264(settings, source)
+  assert server.server is None and server.discovery is None
+
+
+@asyncio_test
+async def test_unavailable_udp_discovery_keeps_tcp_signaling(monkeypatch):
+  monkeypatch.setattr(network, "publish_status", Mock())
+  monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", AsyncMock(side_effect=OSError("port in use")))
+  server = network.H264NetworkServer(config(), models())
+  await server.start()
+  try:
+    assert server.discovery is None
+    reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
+    try:
+      assert (await network.read_control(reader))[0] == wire.KIND.hello
+    finally:
+      writer.close()
+      await writer.wait_closed()
+  finally:
+    await server.close()
+
+
+@asyncio_test
 async def test_hud_readiness_requires_a_presented_fresh_scene(monkeypatch, display_readiness):
   reports = [
     {"display_fps": 0.0, "state_stale": False},

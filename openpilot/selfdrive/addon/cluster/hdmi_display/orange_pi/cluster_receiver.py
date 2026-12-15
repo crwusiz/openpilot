@@ -22,12 +22,12 @@ from types import SimpleNamespace
 
 try:
   from .control_socket import POLL, ReceiveStats, recv_exact
-  from .h264_protocol import CONTROL, KIND, decode_payload, unpack_control_header
+  from .h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from .h264_receiver import receive_h264_session, validate_hello
   from .receiver_build import source_fingerprint
 except ImportError:
   from control_socket import POLL, ReceiveStats, recv_exact
-  from h264_protocol import CONTROL, KIND, decode_payload, unpack_control_header
+  from h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from h264_receiver import receive_h264_session, validate_hello
   from receiver_build import source_fingerprint
 
@@ -40,6 +40,9 @@ NETWORK = SimpleNamespace(
   frame_timeout_s=2.0,
 )
 DISCOVERY = SimpleNamespace(
+  broadcast_attempts=2,
+  broadcast_interval_s=0.15,
+  cancel_poll_s=0.01,
   scan_timeout_s=0.12,
   scan_workers=32,
   failure_log_interval_s=30.0,
@@ -129,11 +132,36 @@ def get_interface_network(interface: str) -> tuple[ipaddress.IPv4Address, ipaddr
   address = addresses[0]
   local_ip = ipaddress.ip_address(address["local"])
   network = ipaddress.ip_network(f"{local_ip}/{address['prefixlen']}", strict=False)
-  if network.num_addresses - 2 > DISCOVERY.max_hosts:
-    limited = ipaddress.ip_network(f"{local_ip}/24", strict=False)
-    LOG.warning("Wi-Fi subnet %s is too large; limiting discovery to %s", network, limited)
-    network = limited
   return local_ip, network
+
+
+def _interface_ipv4(sock, name: bytes, command: int) -> bytes:
+  import fcntl
+  # Linux ifreq has a 16-byte name followed by sockaddr_in with IPv4 at offset 20.
+  if not 0 < len(name) < 16 or b"\0" in name:
+    raise ValueError("Invalid interface name")
+  return fcntl.ioctl(sock, command, name.ljust(40, b"\x00"))[20:24]
+
+
+def _wifi_interface(interface: str) -> ipaddress.IPv4Interface:
+  # Use one fresh DHCP snapshot for both the cached IP check and the broadcast.
+  if sys.platform == "linux":
+    try:
+      name = os.fsencode(interface)
+      with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        local = ipaddress.IPv4Address(_interface_ipv4(sock, name, 0x8915))  # SIOCGIFADDR
+        mask = socket.inet_ntoa(_interface_ipv4(sock, name, 0x891B))  # SIOCGIFNETMASK
+      return ipaddress.IPv4Interface((local, mask))
+    except (OSError, ValueError, ImportError):
+      pass
+  local, network = get_interface_network(interface)
+  return ipaddress.IPv4Interface((local, network.prefixlen))
+
+
+def _is_wifi_peer(address: str, wifi: ipaddress.IPv4Interface) -> bool:
+  peer, network = ipaddress.IPv4Address(address), wifi.network
+  return (not wifi.ip.is_unspecified and network.prefixlen > 0 and peer in network and
+          peer not in (wifi.ip, network.network_address, network.broadcast_address) and not peer.is_multicast)
 
 
 def wifi_unavailable_reason(interface: str) -> str | None:
@@ -152,14 +180,10 @@ def wifi_unavailable_reason(interface: str) -> str | None:
     return "carrier_down"
 
   try:
-    import fcntl
-  except ImportError:
-    return None
-  try:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-      # Linux SIOCGIFADDR is a local address lookup. The first 16 bytes
-      # are ifr_name and the IPv4 sockaddr_in address starts at byte 20.
-      address = fcntl.ioctl(sock, 0x8915, name.ljust(40, b"\x00"))[20:24]
+      address = _interface_ipv4(sock, name, 0x8915)
+  except (ImportError, ValueError):
+    return None
   except OSError as error:
     return "ipv4_unavailable" if error.errno == errno.EADDRNOTAVAIL else None
   return "ipv4_unavailable" if address == b"\x00" * 4 else None
@@ -179,14 +203,14 @@ def _connect_cancellable(sock, endpoint, timeout, stop):
       remaining = deadline - time.monotonic()
       if remaining <= 0:
         raise TimeoutError("TCP connection timed out")
-      if selector.select(min(remaining, POLL.interval_s)):
+      if selector.select(min(remaining, DISCOVERY.cancel_poll_s)):
         error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
         if error:
           raise OSError(error, os.strerror(error))
         return
 
 
-def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False, record_error=None) -> socket.socket | None:
+def _probe(address: str, port: int, timeout: float, stop, *, cancellable=True, record_error=None) -> socket.socket | None:
   if stop.is_set():
     return None
   sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -210,61 +234,123 @@ def _probe(address: str, port: int, timeout: float, stop, *, cancellable=False, 
     return None
 
 
-def connect_known_c4(address: str, port: int, poll_events=None):
-  """Give a known peer a bounded retry before scanning the entire subnet."""
-  deadline = time.monotonic() + DISCOVERY.known_host_budget_s
+def _close_unused_probes(futures, winner):
+  # A probe can connect while another wins, its deadline expires or SDL requests shutdown.
+  for future in futures:
+    if not future.cancelled() and future.exception() is None:
+      sock = future.result()
+      if sock is not None and sock is not winner:
+        sock.close()
+
+
+def _broadcast_peer(wifi, port, stop):
+  query = discovery_query()
+  expected = discovery_reply(query)
+  with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    if wifi.ip.is_unspecified or not 0 < wifi.network.prefixlen < 31 or stop.is_set():
+      return None
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.bind((str(wifi.ip), 0))
+    sock.setblocking(False)
+    for _ in range(DISCOVERY.broadcast_attempts):
+      if stop.is_set():
+        return None
+      sock.sendto(query, (str(wifi.network.broadcast_address), port))
+      until = time.monotonic() + DISCOVERY.broadcast_interval_s
+      while not stop.is_set():
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+          break
+        try:
+          data, (address, source_port) = sock.recvfrom(len(query) + 1)
+        except BlockingIOError:
+          # A cached TCP success wakes this wait immediately, even on a hotspot
+          # that silently filters broadcast traffic.
+          stop.wait(min(DISCOVERY.cancel_poll_s, remaining))
+          continue
+        if source_port != port or data != expected:
+          continue
+        if _is_wifi_peer(address, wifi):
+          return address
+  return None
+
+
+def _connect_broadcast_c4(wifi, port, cached, deadline, stop):
+  try:
+    address = _broadcast_peer(wifi, port, stop)
+  except OSError as error:
+    LOG.debug("UDP discovery unavailable on %s: %s", wifi.network, error)
+    return None
+  # The C4 accepts a single session. Never compete with our own cached connection.
+  if address is None or address == cached or stop.is_set():
+    return None
+  timeout = min(DISCOVERY.known_host_timeout_s, deadline - time.monotonic())
+  if timeout > 0:
+    return _probe(address, port, timeout, stop)
+  return None
+
+
+def connect_known_c4(address: str | None, port: int, poll_events=None, *, wifi: ipaddress.IPv4Interface | None = None):
+  """Race cached TCP and UDP discovery on automatic connections. An explicit host stays direct-only."""
+  started = time.monotonic()
+  deadline = started + DISCOVERY.known_host_budget_s
   stop = threading.Event()
   futures = []
   winner = None
   completed = False
   try:
-    with ThreadPoolExecutor(max_workers=1) as executor:
+    with ThreadPoolExecutor(max_workers=2) as executor:
       try:
-        for attempt in range(DISCOVERY.known_host_attempts):
+        broadcast = direct = None
+        if wifi is not None:
+          broadcast = executor.submit(_connect_broadcast_c4, wifi, port, address, deadline, stop)
+          futures.append(broadcast)
+        attempts = 0
+        retry_at = started if address is not None else None
+        pending = set(futures)
+        while pending or retry_at is not None:
           if poll_events is not None:
             poll_events()
-          remaining = deadline - time.monotonic()
-          if remaining <= 0:
+          now = time.monotonic()
+          if now >= deadline:
             break
-          timeout = min(DISCOVERY.known_host_timeout_s, remaining)
-          LOG.info("[CLUSTER_RX_CONNECT] Known C4 %s:%d, attempt=%d/%d, timeout=%.2fs",
-                   address, port, attempt + 1, DISCOVERY.known_host_attempts, timeout)
-          future = executor.submit(_probe, address, port, timeout, stop)
-          futures.append(future)
-          while not future.done():
-            if poll_events is not None:
-              poll_events()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-              break
-            wait([future], timeout=min(remaining, POLL.interval_s))
-          if not future.done():
-            break
-          candidate = future.result()
+          delay = min(deadline - now, POLL.interval_s)
+          if retry_at is not None and now >= retry_at:
+            attempts += 1
+            timeout = min(DISCOVERY.known_host_timeout_s, deadline - now)
+            LOG.info("[CLUSTER_RX_CONNECT] Known C4 %s:%d, attempt=%d/%d, timeout=%.2fs",
+                     address, port, attempts, DISCOVERY.known_host_attempts, timeout)
+            direct = executor.submit(_probe, address, port, timeout, stop)
+            futures.append(direct)
+            pending.add(direct)
+            retry_at = None
+          if retry_at is not None:
+            delay = min(delay, retry_at - now)
+          if not pending:
+            time.sleep(delay)
+            continue
+          done, pending = wait(pending, timeout=delay, return_when=FIRST_COMPLETED)
           if time.monotonic() > deadline:
             break
-          if candidate is not None:
-            winner = candidate
+          for future in (direct, broadcast):
+            if future not in done:
+              continue
+            winner = future.result()
+            if winner is not None:
+              stop.set()
+              if future is broadcast:
+                LOG.info("[CLUSTER_RX_DISCOVERY] method=udp | peer=%s:%d | elapsed_ms=%.0f",
+                         winner.getpeername()[0], port, (time.monotonic() - started) * 1000)
+              break
+            if future is direct and attempts < DISCOVERY.known_host_attempts:
+              retry_at = time.monotonic() + DISCOVERY.known_host_retry_s
+          if winner is not None:
             break
-          if attempt + 1 < DISCOVERY.known_host_attempts:
-            retry_at = min(deadline, time.monotonic() + DISCOVERY.known_host_retry_s)
-            while True:
-              if poll_events is not None:
-                poll_events()
-              remaining = retry_at - time.monotonic()
-              if remaining <= 0:
-                break
-              time.sleep(min(remaining, POLL.interval_s))
       finally:
         stop.set()
     completed = True
   finally:
-    # A probe may connect while SDL requests shutdown or its budget expires.
-    for future in futures:
-      if not future.cancelled() and future.exception() is None:
-        sock = future.result()
-        if sock is not None and (not completed or sock is not winner):
-          sock.close()
+    _close_unused_probes(futures, winner if completed else None)
   return winner
 
 
@@ -296,6 +382,11 @@ class DiscoveryFailures:
 def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_events=None, *, preferred_address=None,
                 failures=None):
   local_ip, network = get_interface_network(interface)
+  # Only bound the TCP search. Broadcast must use the actual Wi-Fi prefix.
+  if network.num_addresses - 2 > DISCOVERY.max_hosts:
+    limited = ipaddress.ip_network(f"{local_ip}/24", strict=False)
+    LOG.warning("Wi-Fi subnet %s is too large; limiting discovery to %s", network, limited)
+    network = limited
   candidates = [str(address) for address in network.hosts() if address != local_ip]
   LOG.debug("Scanning %s on TCP port %d via %s", network, port, interface)
   started = time.monotonic()
@@ -315,7 +406,7 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
         preferred = executor.submit(_probe, preferred_address, port, max(timeout, DISCOVERY.known_host_timeout_s), stop, cancellable=True,
                                     record_error=errors.put)
         futures.append(preferred)
-      futures.extend(executor.submit(_probe, address, port, timeout, stop, record_error=errors.put) for address in candidates)
+      futures.extend(executor.submit(_probe, address, port, timeout, stop, cancellable=False, record_error=errors.put) for address in candidates)
       pending = set(futures)
       try:
         while pending:
@@ -334,16 +425,11 @@ def discover_c4(interface: str, port: int, timeout: float, workers: int, poll_ev
         stop.set()
     completed = True
   finally:
-    # Workers may finish connecting while another worker wins or SDL requests
-    # shutdown. Close every unused socket after the executor has stopped.
-    for future in futures:
-      if not future.cancelled() and future.exception() is None:
-        sock = future.result()
-        if sock is not None and (not completed or sock is not winner):
-          sock.close()
+    _close_unused_probes(futures, winner if completed else None)
 
   if winner is not None:
-    LOG.info("Connected to C4 at %s:%d", winner.getpeername()[0], port)
+    LOG.info("[CLUSTER_RX_DISCOVERY] method=tcp_scan | peer=%s:%d | elapsed_ms=%.0f",
+             winner.getpeername()[0], port, (time.monotonic() - started) * 1000)
   else:
     ended = time.monotonic()
     (failures or DiscoveryFailures()).report(ended, ended - started, len(futures), errors)
@@ -437,7 +523,7 @@ def parse_args(argv=None):
   parser = argparse.ArgumentParser(description="Receive C4 cluster frames and show them on an Orange Pi HDMI display")
   parser.add_argument("--interface", default=NETWORK.interface, help="Wi-Fi interface connected to the phone hotspot")
   parser.add_argument("--host", type=ipaddress.IPv4Address, help="Connect directly to this C4 IPv4 address instead of scanning")
-  parser.add_argument("--port", type=int, default=NETWORK.port, help="C4 TCP port to discover")
+  parser.add_argument("--port", type=int, default=NETWORK.port, help="C4 TCP and UDP discovery port")
   parser.add_argument("--scan-timeout", type=_positive_float, default=DISCOVERY.scan_timeout_s, help="Per-address TCP timeout in seconds")
   parser.add_argument("--scan-workers", type=_positive_int, default=DISCOVERY.scan_workers, help="Parallel subnet scan workers")
   parser.add_argument("--reconnect-delay", type=_positive_float, default=NETWORK.reconnect_delay_s)
@@ -523,14 +609,16 @@ def main():
           sock = connect_known_c4(str(args.host), args.port, lambda: _poll_display(display))
         else:
           wait_for_wifi_ready(display, args.interface)
-          if last_c4_address is not None:
-            sock = connect_known_c4(last_c4_address, args.port, lambda: _poll_display(display))
-            if sock is not None:
-              LOG.info("[CLUSTER_RX_RECONNECT] Connected to last C4 at %s:%d", last_c4_address, args.port)
-            elif wait_for_wifi_ready(display, args.interface):
-              # The cached probes overlapped a Wi-Fi outage. Try the cached
-              # peer on the recovered link before scanning the subnet.
-              continue
+          wifi = _wifi_interface(args.interface)
+          if last_c4_address is not None and not _is_wifi_peer(last_c4_address, wifi):
+            LOG.info("[CLUSTER_RX_SUBNET] Ignoring previous C4 %s on Wi-Fi %s", last_c4_address, wifi)
+            last_c4_address = None
+          sock = connect_known_c4(last_c4_address, args.port, lambda: _poll_display(display), wifi=wifi)
+          if sock is not None and sock.getpeername()[0] == last_c4_address:
+            LOG.info("[CLUSTER_RX_RECONNECT] Connected to last C4 at %s:%d", last_c4_address, args.port)
+          elif sock is None and last_c4_address is not None and wait_for_wifi_ready(display, args.interface):
+            # Wi-Fi returned during the attempt. Retry both methods on the new link.
+            continue
           if sock is None:
             sock = discover_c4(args.interface, args.port, args.scan_timeout, args.scan_workers, lambda: _poll_display(display),
                                preferred_address=last_c4_address, failures=discovery_failures)

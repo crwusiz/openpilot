@@ -13,8 +13,10 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import control_socket, cluster_receiver, hdmi_display
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import ReceiveStats, ReceiveTimeout, recv_exact as pi_recv_exact
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import KIND, pack_control
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import KIND, discovery_query, discovery_reply, pack_control
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_display import HdmiDisplay
+
+WIFI = ipaddress.IPv4Interface("192.168.77.118/24")
 
 
 class FakeDisplay:
@@ -533,6 +535,105 @@ def test_cancellable_probe_connects_and_returns_a_bounded_socket():
       assert sock.gettimeout() == cluster_receiver.NETWORK.frame_timeout_s
 
 
+def test_udp_broadcast_uses_wifi_prefix_and_accepts_only_current_local_replies(monkeypatch):
+  def ioctl(_sock, command, argument):
+    assert argument == b"wlan0".ljust(40, b"\0")
+    field = {0x8915: "192.168.77.118", 0x891B: "255.255.252.0"}[command]
+    return argument[:20] + socket.inet_aton(field) + argument[24:]
+
+  monkeypatch.setattr(cluster_receiver, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=ioctl))
+  monkeypatch.setattr(cluster_receiver, "_run_ip_json", lambda *_: pytest.fail("Broadcast lookup spawned ip"))
+  wifi = cluster_receiver._wifi_interface("wlan0")
+  assert wifi == ipaddress.IPv4Interface("192.168.77.118/22")
+  query = discovery_query()
+  reply = discovery_reply(query)
+  monkeypatch.setattr(cluster_receiver, "discovery_query", lambda: query)
+  sock = Mock()
+  sock.__enter__ = Mock(return_value=sock)
+  sock.__exit__ = Mock()
+  monkeypatch.setattr(cluster_receiver.socket, "socket", Mock(return_value=sock))
+  target = ("192.168.76.40", 9200)
+  sock.recvfrom.side_effect = [
+    (query, target), (reply[:-1], target), (reply + b"x", target), (discovery_reply(discovery_query()), target),
+    (reply, (target[0], 9201)), (reply, ("192.168.80.40", 9200)), (reply, ("192.168.77.118", 9200)),
+    (reply, ("192.168.76.0", 9200)), (reply, ("192.168.79.255", 9200)), (reply, target),
+  ]
+  assert cluster_receiver._broadcast_peer(wifi, 9200, threading.Event()) == target[0]
+  sock.bind.assert_called_once_with(("192.168.77.118", 0))
+  sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+  sock.sendto.assert_called_once_with(query, ("192.168.79.255", 9200))
+  assert sock.recvfrom.call_count == 10
+  sock.__exit__.assert_called_once()
+
+
+def test_udp_retries_are_bounded_and_stop_cancels_more_requests(monkeypatch):
+  now, sent = [0.], []
+  stop = threading.Event()
+  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  sock = Mock()
+  sock.__enter__ = Mock(return_value=sock)
+  sock.__exit__ = Mock()
+  sock.sendto.side_effect = lambda *args: sent.append(now[0])
+
+  monkeypatch.setattr(stop, "wait", lambda delay: now.__setitem__(0, now[0] + delay))
+  sock.recvfrom.side_effect = BlockingIOError
+  monkeypatch.setattr(cluster_receiver.socket, "socket", Mock(return_value=sock))
+  assert cluster_receiver._broadcast_peer(WIFI, 9200, stop) is None
+  assert sent == pytest.approx([0., 0.15]) and now[0] == pytest.approx(0.3)
+  monkeypatch.setattr(stop, "wait", lambda _delay: stop.set())
+  assert cluster_receiver._broadcast_peer(WIFI, 9200, stop) is None
+  assert len(sent) == 3 and sock.__exit__.call_count == 2
+
+
+@pytest.mark.parametrize("via_udp", [True, False])
+def test_cached_and_udp_connections_race_and_close_the_loser(monkeypatch, via_udp):
+  cached, changed = "192.168.77.40", "192.168.77.41"
+  started, connecting = threading.Event(), threading.Event()
+  sockets = {peer: Mock(getpeername=Mock(return_value=(peer, 9200))) for peer in (cached, changed)}
+  fastest = changed if via_udp else cached
+
+  def broadcast(wifi, port, stop):
+    assert (wifi, port) == (WIFI, 9200)
+    assert started.wait(1)
+    return changed
+
+  def probe(address, port, timeout, stop):
+    if address == cached:
+      started.set()
+      assert connecting.wait(1)
+    else:
+      connecting.set()
+    if address != fastest:
+      assert stop.wait(1)
+    return sockets[address]
+
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", broadcast)
+  monkeypatch.setattr(cluster_receiver, "_probe", probe)
+  assert cluster_receiver.connect_known_c4(cached, 9200, wifi=WIFI) is sockets[fastest]
+  sockets[fastest].close.assert_not_called()
+  sockets[cached if via_udp else changed].close.assert_called_once()
+
+
+def test_cached_peer_also_answering_udp_opens_only_one_tcp_connection(monkeypatch):
+  cached = "192.168.77.40"
+  reply = threading.Event()
+
+  def broadcast(*_args):
+    reply.set()
+    return cached
+
+  def probe(*_args):
+    assert reply.wait(1)
+    return sock
+
+  sock, connect = Mock(), Mock(side_effect=probe)
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", broadcast)
+  monkeypatch.setattr(cluster_receiver, "_probe", connect)
+  assert cluster_receiver.connect_known_c4(cached, 9200, wifi=WIFI) is sock
+  connect.assert_called_once()
+
+
 def test_known_c4_allows_handshake_longer_than_subnet_scan_timeout(monkeypatch):
   sock = SimpleNamespace(close=lambda: pytest.fail("successful socket must stay open"))
   attempts, polls = [], []
@@ -680,6 +781,96 @@ def test_main_shows_waiting_at_startup_and_disconnect_before_retry(monkeypatch, 
   assert display_options["renderer_mode"] == "surface"
 
 
+@pytest.mark.parametrize("reply,reachable", [("192.168.77.41", True), ("192.168.77.41", False), (None, False)])
+def test_main_only_skips_tcp_scan_when_udp_peer_connects(monkeypatch, caplog, reply, reachable):
+  args = cluster_receiver.parse_args(["--interface", "wlan1", "--port", "9300"])
+  display = Mock(_pygame=None)
+  monkeypatch.setattr(hdmi_display, "HdmiDisplay", Mock(return_value=display))
+  monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
+  monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_: None)
+  monkeypatch.setattr(cluster_receiver, "wifi_unavailable_reason", lambda _: None)
+  snapshot = Mock(return_value=WIFI)
+  monkeypatch.setattr(cluster_receiver, "_wifi_interface", snapshot)
+  peer = reply if reachable else "192.168.77.42"
+  sock = Mock(getpeername=Mock(return_value=(peer, args.port)))
+  broadcast = Mock(return_value=reply)
+  probe = Mock(return_value=sock if reachable else None)
+  scan = Mock(return_value=sock)
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", broadcast)
+  monkeypatch.setattr(cluster_receiver, "_probe", probe)
+  monkeypatch.setattr(cluster_receiver, "discover_c4", scan)
+
+  def receive(connected, *_args, **_kwargs):
+    assert connected is sock
+    display.set_c4_peer.assert_called_once_with(peer)
+    broadcast.assert_called_once()
+    snapshot.assert_called_once_with("wlan1")
+    wifi, port, stop = broadcast.call_args.args
+    assert (wifi, port) == (WIFI, 9300) and stop.is_set()
+    raise KeyboardInterrupt
+
+  monkeypatch.setattr(cluster_receiver, "receive_frames", receive)
+  with caplog.at_level("INFO"):
+    cluster_receiver.main()
+  assert probe.call_count == int(reply is not None)
+  if reply:
+    assert probe.call_args.args[:2] == (reply, 9300)
+  assert scan.call_count == int(not reachable)
+  assert ("method=udp" in caplog.text) == reachable
+  sock.close.assert_called_once()
+
+
+@pytest.mark.parametrize("new_ip,new_peer,udp_reply", [
+  ("172.20.10.2/28", "172.20.10.9", True),
+  ("172.20.10.2/30", "172.20.10.1", False),
+  ("192.168.77.40/24", "192.168.77.41", True),  # The Pi received the old C4 address.
+])
+def test_hotspot_change_drops_stale_peer_and_remembers_replacement(monkeypatch, caplog, new_ip, new_peer, udp_reply):
+  args = cluster_receiver.parse_args([])
+  monkeypatch.setattr(hdmi_display, "HdmiDisplay", Mock(return_value=Mock(_pygame=None)))
+  monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
+  monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_: None)
+  monkeypatch.setattr(cluster_receiver, "wifi_unavailable_reason", lambda _: None)
+  monkeypatch.setattr(cluster_receiver, "wait_for_reconnect", lambda *_: None)
+  previous = "192.168.77.40"
+  current = ipaddress.IPv4Interface(new_ip)
+  networks = Mock(side_effect=[WIFI, current, current])
+  monkeypatch.setattr(cluster_receiver, "_wifi_interface", networks)
+  scan_network = Mock(return_value=(current.ip, current.network))
+  monkeypatch.setattr(cluster_receiver, "get_interface_network", scan_network)
+  attempts, sessions, broadcasts = [], [], []
+
+  def broadcast(wifi, _port, stop):
+    broadcasts.append(wifi)
+    if not sessions:
+      return previous
+    if len(sessions) == 1:
+      return new_peer if udp_reply else None
+    assert stop.wait(1)  # The next reconnect should use the new cached address.
+    return None
+
+  def probe(address, port, *_args, **_kwargs):
+    attempts.append(address)
+    return Mock(getpeername=Mock(return_value=(address, port)))
+
+  def receive(sock, *_args, **_kwargs):
+    sessions.append(sock.getpeername()[0])
+    if len(sessions) == 3:
+      raise KeyboardInterrupt
+    raise ConnectionError("hotspot reconnect")
+
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", broadcast)
+  monkeypatch.setattr(cluster_receiver, "_probe", probe)
+  monkeypatch.setattr(cluster_receiver, "receive_frames", receive)
+  with caplog.at_level("INFO"):
+    cluster_receiver.main()
+  assert broadcasts == [WIFI, current, current]
+  assert attempts == sessions == [previous, new_peer, new_peer]
+  assert scan_network.call_count == int(not udp_reply)
+  assert "[CLUSTER_RX_SUBNET]" in caplog.text and "[CLUSTER_RX_RECONNECT]" in caplog.text
+  assert ("method=tcp_scan" in caplog.text) == (not udp_reply)
+
+
 @pytest.mark.parametrize("wifi_available", [False, True])
 def test_main_keeps_waiting_when_wifi_or_c4_is_unavailable(monkeypatch, wifi_available):
   events = []
@@ -692,8 +883,13 @@ def test_main_keeps_waiting_when_wifi_or_c4_is_unavailable(monkeypatch, wifi_ava
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
 
+  broadcast = Mock(side_effect=OSError("UDP unavailable"))
+  monkeypatch.setattr(cluster_receiver, "_wifi_interface", lambda _: WIFI)
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", broadcast)
+
   def discover(*_args, preferred_address, failures):
     assert preferred_address is None
+    broadcast.assert_called_once()
     events.append("discover")
     if not wifi_available:
       raise RuntimeError("No IPv4 address assigned to wlan0")
@@ -720,6 +916,7 @@ def test_main_explicit_host_does_not_scan_after_known_peer_retries_fail(monkeypa
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
   monkeypatch.setattr(cluster_receiver, "discover_c4", lambda *_args: pytest.fail("explicit host must never scan"))
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", lambda *_args: pytest.fail("explicit host must never broadcast"))
   monkeypatch.setattr(cluster_receiver, "wait_for_wifi_ready", lambda *_args: pytest.fail("explicit host uses its own route"))
   monkeypatch.setattr(cluster_receiver, "connect_known_c4", lambda address, port, _poll: events.append((address, port)))
 
@@ -772,6 +969,8 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
       events.append(("disconnect", self.address))
 
   discoveries = iter(["192.168.77.40", "192.168.77.41"])
+  monkeypatch.setattr(cluster_receiver, "_wifi_interface", lambda _: WIFI)
+  monkeypatch.setattr(cluster_receiver, "_broadcast_peer", lambda *_: None)
 
   def discover(*_args, preferred_address, failures):
     address = next(discoveries)
