@@ -120,6 +120,41 @@ def test_older_bridge_uses_the_existing_color_conversion_and_reports_rebuild(nat
   assert convert.call_count == 1
 
 
+def test_synchronous_completion_avoids_a_second_hardware_wait(native):
+  def submit(_handle, _data, _size, timestamp, callback, _opaque):
+    _packet(callback, timestamp)
+    return 0
+
+  native.functions["encode_nv12_packed"].side_effect = submit
+  result = native.encoder.encode(np.zeros((8, 16, 3), dtype=np.uint8), 99.9)
+  assert result.timestamp_us == 100_000_000
+  native.functions["drain"].assert_not_called()
+
+
+@pytest.mark.parametrize("delay_ms", [3, 12])
+def test_previous_frame_cannot_restart_the_full_drain_budget(native, delay_ms):
+  image = np.zeros((8, 16, 3), dtype=np.uint8)
+  assert native.encoder.encode(image, 99.98) is None
+  native.now[0] += 0.050
+  waits = []
+
+  def drain(_handle, timeout_ms, callback, _opaque):
+    waits.append(timeout_ms)
+    native.now[0] += delay_ms / 1000
+    _packet(callback, next(iter(native.encoder._pending)))
+    return 0
+
+  native.functions["drain"].side_effect = drain
+  result = native.encoder.encode(image, 100.04)
+  assert waits[0] == 10
+  if delay_ms == 3:
+    assert len(waits) == 2 and 6 <= waits[1] <= 7
+    assert result.created_at == 100.04 and not native.encoder._pending
+  else:
+    assert len(waits) == 1 and result.created_at == 99.98
+    assert len(native.encoder._pending) == 1
+
+
 def test_drain_can_finish_current_frame_without_waiting_for_next_input(native):
   submitted = []
   native.functions["encode_nv12_packed"].side_effect = lambda _h, _d, _s, timestamp, _c, _o: submitted.append(timestamp) or 0

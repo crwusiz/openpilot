@@ -593,6 +593,8 @@ bool ClusterH264Encoder::dequeue_buffer(uint32_t buffer_type, DequeueResult *res
 
 size_t ClusterH264Encoder::process_ready_events(int timeout_ms, bool stop_after_first_event, const ClusterH264PacketCallback &on_packet) {
   size_t packet_count = 0;
+  using Clock = std::chrono::steady_clock;
+  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
   struct pollfd pfd = {
     .fd = fd_,
     .events = POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM | POLLERR,
@@ -631,20 +633,20 @@ size_t ClusterH264Encoder::process_ready_events(int timeout_ms, bool stop_after_
           const bool keyframe = (result.flags & V4L2_BUF_FLAG_KEYFRAME) != 0;
           if (codec_config) {
             codec_config_.assign(data, data + result.bytesused);
-            ++packet_count;
             queue_capture_buffer(result.index);
             continue;
           }
 
           ClusterH264PacketView packet;
-          std::vector<uint8_t> joined_keyframe;
           const bool needs_codec_config = !codec_config_.empty() && (keyframe || !sent_video_packet_);
           if (needs_codec_config) {
-            joined_keyframe.reserve(codec_config_.size() + result.bytesused);
-            joined_keyframe.insert(joined_keyframe.end(), codec_config_.begin(), codec_config_.end());
-            joined_keyframe.insert(joined_keyframe.end(), data, data + result.bytesused);
-            packet.data = joined_keyframe.data();
-            packet.size = joined_keyframe.size();
+            // USB uses independent pictures. Retain storage across synchronous callbacks.
+            joined_keyframe_.clear();
+            joined_keyframe_.reserve(codec_config_.size() + result.bytesused);
+            joined_keyframe_.insert(joined_keyframe_.end(), codec_config_.begin(), codec_config_.end());
+            joined_keyframe_.insert(joined_keyframe_.end(), data, data + result.bytesused);
+            packet.data = joined_keyframe_.data();
+            packet.size = joined_keyframe_.size();
           } else {
             packet.data = data;
             packet.size = result.bytesused;
@@ -679,7 +681,15 @@ size_t ClusterH264Encoder::process_ready_events(int timeout_ms, bool stop_after_
     if (stop_after_first_event || !made_progress) {
       return packet_count;
     }
-    timeout_ms = 0;
+    // Returning an input buffer or delivering SPS/PPS can wake poll before
+    // the picture is ready. Spend only the time left in this drain call.
+    if (timeout_ms > 0 && on_packet && packet_count == 0) {
+      const auto remaining = deadline - Clock::now();
+      if (remaining <= Clock::duration::zero()) return 0;
+      timeout_ms = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count());
+    } else {
+      timeout_ms = 0;
+    }
   }
 }
 

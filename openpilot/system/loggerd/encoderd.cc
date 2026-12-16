@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <chrono>
 #ifdef __COMMA_HARDWARE__
 #include <exception>
@@ -31,6 +33,12 @@ struct EncoderdState {
   bool camera_synced[VISION_STREAM_WIDE_ROAD + 1] = {};
 };
 
+struct LivestreamTimers {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point next_bitrate_poll = Clock::time_point::min();
+  Clock::time_point next_keyframe_request = Clock::time_point::min();
+};
+
 // Handle initial encoder syncing by waiting for all encoders to reach the same frame id
 bool sync_encoders(EncoderdState *s, VisionStreamType cam_type, uint32_t frame_id) {
   if (s->camera_synced[cam_type]) return true;
@@ -56,36 +64,47 @@ void encoder_set_bitrate(std::unique_ptr<Encoder> &e) {
   static Params params;
   std::string val = params.get("LivestreamEncoderBitrate");
   if (val.empty()) return;
-  int bitrate = std::stoi(val);
+  int bitrate = 0;
+  const auto end = val.data() + val.size();
+  const auto [ptr, ec] = std::from_chars(val.data(), end, bitrate);
+  if (ec != std::errc{} || ptr != end || bitrate <= 0) return;
   e->set_bitrate(bitrate);
 }
 
-void encoder_request_keyframe(std::unique_ptr<Encoder> &e, std::chrono::steady_clock::time_point now,
-                              std::chrono::steady_clock::time_point &next_request) {
+void update_livestream(std::unique_ptr<Encoder> &e, LivestreamTimers &timers) {
   static Params params;
-  if (!params.getBool("LivestreamRequestKeyframe")) {
-    next_request = std::chrono::steady_clock::time_point::min();
-    return;
+  const auto now = LivestreamTimers::Clock::now();
+  const bool requested = params.getBool("LivestreamRequestKeyframe");
+  const bool new_request = requested && timers.next_keyframe_request == LivestreamTimers::Clock::time_point::min();
+  // Read the rate at most once per controller tick, and again on the first
+  // request after an acknowledgement so a joining viewer gets the new rate.
+  if (new_request || now >= timers.next_bitrate_poll) {
+    encoder_set_bitrate(e);
+    timers.next_bitrate_poll = now + std::chrono::milliseconds(200);
   }
-  if (now < next_request) return;
-  // A shared request can stay set while a WebRTC client waits for or misses
-  // its acknowledgement. Keep forcing at most once per GOP until it clears.
-  e->request_keyframe();
-  next_request = now + std::chrono::milliseconds(1000 * LIVESTREAM_GOP_SIZE / MAIN_FPS);
+  if (!requested) {
+    timers.next_keyframe_request = LivestreamTimers::Clock::time_point::min();
+  } else if (now >= timers.next_keyframe_request) {
+    // A shared request may remain set while the peer waits for an IDR.
+    e->request_keyframe();
+    timers.next_keyframe_request = now + std::chrono::milliseconds(1000 * LIVESTREAM_GOP_SIZE / MAIN_FPS);
+  }
 }
 
 void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
   util::set_thread_name(cam_info.thread_name);
 
   std::vector<std::unique_ptr<Encoder>> encoders;
-  std::vector<std::chrono::steady_clock::time_point> next_keyframe_requests(
-      cam_info.encoder_infos.size(), std::chrono::steady_clock::time_point::min());
+  std::vector<LivestreamTimers> timers(cam_info.encoder_infos.size());
 
   VisionIpcClient vipc_client = VisionIpcClient("camerad", cam_info.stream_type, false);
 
   std::unique_ptr<JpegEncoder> jpeg_encoder;
 
   const bool live = std::all_of(cam_info.encoder_infos.begin(), cam_info.encoder_infos.end(), [](auto &e) { return e.is_live; });
+  // Keep the cluster camera hot. Auxiliary livestreams need a publisher so
+  // readers can attach, but they can leave the codec idle until first use.
+  bool waiting_for_viewer = live && cam_info.stream_type != VISION_STREAM_NARROW_ROAD;
 
   int cur_seg = 0;
   while (!do_exit) {
@@ -102,7 +121,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
 
       for (const auto &encoder_info : cam_info.encoder_infos) {
         auto &e = encoders.emplace_back(new Encoder(encoder_info, buf_info.width, buf_info.height));
-        e->encoder_open();
+        if (!waiting_for_viewer) e->encoder_open();
       }
 
       // Only one thumbnail can be generated per camera stream
@@ -129,6 +148,15 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       }
       lagging = false;
 
+      if (waiting_for_viewer) {
+        // Before the first publish, subscribed() indicates a reader. After
+        // that it measures reader progress, so never gate frames on it again.
+        if (std::none_of(encoders.begin(), encoders.end(), [](auto &e) { return e->subscribed(); })) continue;
+        for (auto &e : encoders) e->encoder_open();
+        waiting_for_viewer = false;
+        LOGD("first viewer for %s", cam_info.thread_name);
+      }
+
       // creating our publishers kicked out any subscriber that was already connected (loggerd), and they lose
       // everything we send until they reconnect, like the first keyframe. so wait for them, but not forever
       if (!live && !subscribed) {
@@ -154,8 +182,7 @@ void encoder_thread(EncoderdState *s, const LogCameraInfo &cam_info) {
       // encode a frame
       for (int i = 0; i < encoders.size(); ++i) {
         if (cam_info.encoder_infos[i].is_live) {
-          encoder_set_bitrate(encoders[i]);
-          encoder_request_keyframe(encoders[i], std::chrono::steady_clock::now(), next_keyframe_requests[i]);
+          update_livestream(encoders[i], timers[i]);
         }
 
         int out_id = encoders[i]->encode_frame(buf, &extra);

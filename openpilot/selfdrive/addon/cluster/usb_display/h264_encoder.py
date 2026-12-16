@@ -229,10 +229,19 @@ class HardwareH264Encoder:
     self._pending[timestamp] = (created_at, started, conversion)
     self._check(self._fn("encode_nv12_packed")(self.handle, packed.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
                                                packed.nbytes, timestamp, self._callback, None), "submit")
-    # A short poll can complete this frame without blocking the render or USB
-    # workers. A later call may return it instead; pending PTS remains bounded.
-    self._check(self._fn("drain")(self.handle, ENCODER.drain_timeout_ms, self._callback, None), "drain")
-    return self._take_output() or previous
+    # Submission also polls for output. Only spend the remaining drain budget
+    # if this timestamp is still pending, even when earlier frames finish first.
+    newest = self._take_output() or previous
+    remaining_ms = ENCODER.drain_timeout_ms
+    deadline = self.clock() + remaining_ms / 1000
+    while timestamp in self._pending and remaining_ms > 0:
+      self._check(self._fn("drain")(self.handle, remaining_ms, self._callback, None), "drain")
+      completed = self._take_output()
+      if completed is None:
+        break
+      newest = completed
+      remaining_ms = int((deadline - self.clock()) * 1000)
+    return newest
 
   def _take_output(self):
     if self._callback_error is not None:

@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 PACKAGE = SimpleNamespace(
   build_files=(
-    "control_socket.py", "cluster_receiver.py", "display_controls.py", "navdy_confirmation.py",
+    "control_socket.py", "cluster_receiver.py", "display_controls.py", "navdy_confirmation.py", "receiver_dependencies.py",
     "hdmi_display.py", "hdmi_profiles.py", "receiver_build.py", "receiver_resources.py", "texture_presenter.py", "touch_status.py",
-    "h264_protocol.py", "h264_jitter.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "path_worker.py",
+    "h264_protocol.py", "h264_jitter.py", "rtp_arrival.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "path_worker.py",
     "tbt_icons.py", "atc_labels.py",
     "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
   ),

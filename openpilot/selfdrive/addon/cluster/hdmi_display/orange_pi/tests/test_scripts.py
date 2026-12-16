@@ -479,8 +479,8 @@ def update_sandbox(script_sandbox):
   # updater, and recovery must keep working after that release is restored.
   shutil.copyfile(updater, incoming / "scripts" / "update.sh")
   for name in ("control_socket.py", "hdmi_profiles.py", "display_controls.py", "texture_presenter.py", "touch_status.py",
-               "receiver_build.py", "receiver_resources.py",
-               "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py",
+               "receiver_build.py", "receiver_dependencies.py", "receiver_resources.py",
+               "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "rtp_arrival.py", "h264_scene.py",
                "scene_layers.py", "camera_frame.py", "tbt_icons.py", "atc_labels.py", "path_worker.py",
                "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                "navi_tbt_bridge.py", "navdy_pairing.py", "navdy_protocol.py", "navdy_confirmation.py"):
@@ -562,7 +562,7 @@ if [[ ${MOCK_MISSING_READY:-} == 1 && $count == 1 ]]; then
 else printf 'Cluster receiver ready\\nOrange Pi HDMI display ready\\n'; fi''',
     "preflight-python": '''cat > /dev/null
 if [[ ${MOCK_NAVDY_DEPS_ERROR:-} == 1 && "$*" == *dbus.service* ]]; then exit 1; fi
-if [[ ${MOCK_PREFLIGHT_ERROR:-} == 1 ]]; then printf 'Python preflight failed\\n' >&2; exit 1; fi''',
+if [[ ${MOCK_PREFLIGHT_ERROR:-} == 1 && ${1:-} == - ]]; then printf 'Python preflight failed\\n' >&2; exit 1; fi''',
     "bluetoothctl": "exit 0",
     "rfkill": "exit 0",
     "apt-get": "printf 'optional apt %s\\n' \"$*\" >> \"$SYSTEMCTL_CALL_LOG\"; exit 1",
@@ -873,7 +873,8 @@ def test_invalid_update_does_not_stop_running_receiver(update_sandbox, failure):
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py", "display_controls.py", "texture_presenter.py", "receiver_build.py", "receiver_resources.py",
-  "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "path_worker.py",
+  "requirements.txt", "receiver_dependencies.py",
+  "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "rtp_arrival.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "path_worker.py",
   "tbt_icons.py", "atc_labels.py",
   "model_render_support.py", "hud_render_support.py", "color_support.py",
   "scripts/fan_setup.sh", "scripts/udp_buffer_setup.sh", "navdy_confirmation.py",
@@ -968,7 +969,7 @@ def test_update_repairs_root_only_asset_ancestors_for_the_service_account(update
   for directory in directories:
     directory.mkdir(exist_ok=True)
     directory.chmod(0o700)
-  result = _update(update_sandbox, extra_env={"MOCK_DIRECTORY_LOG": "directory-modes.log"})
+  result = _update(update_sandbox, extra_env={"MOCK_DIRECTORY_LOG": "directory-modes.log"}, timeout=180 if os.name == "nt" else 30)
   assert result.returncode == 0, result.stdout + result.stderr
   repaired = (sandbox[1].parent / "directory-modes.log").read_text().splitlines()
   # Check the actual installer boundary on Windows too, where chmod cannot
@@ -1022,6 +1023,27 @@ def test_incompatible_system_python_preserves_running_receiver(update_sandbox):
   assert not log.exists() or "stop cluster-hdmi.service" not in log.read_text()
 
 
+@pytest.mark.parametrize("drift", [0, 1])
+def test_identical_receiver_checks_installed_versions_before_skipping(update_sandbox, drift):
+  sandbox, environment, target, incoming = update_sandbox
+  root = sandbox[1].parent
+  state = root / environment["TEST_UPDATE_STATE_DIR"]
+  state.mkdir(exist_ok=True)
+  (state / "version").write_text("installed\n", encoding="ascii")
+  (incoming / "scripts/prepare_h264.sh").write_text(
+    'if [[ ${1:-} == --check ]]; then echo probe >> deps.log; exit "$DRIFT"; fi\necho repair >> deps.log\nexit 1\n',
+    encoding="ascii", newline="\n",
+  )
+  _write_checksums(incoming)
+  shutil.copytree(incoming, target, dirs_exist_ok=True)
+  result = _update(update_sandbox, extra_env={"DRIFT": str(drift)})
+  assert (root / "deps.log").read_text().splitlines() == (["probe", "repair"] if drift else ["probe"])
+  assert ("CLUSTER_PI_UNCHANGED" in result.stdout) == (not drift)
+  assert (result.returncode == 0) == (not drift)
+  log = root / "systemctl.log"
+  assert not log.exists() or "stop cluster-hdmi.service" not in log.read_text()
+
+
 def test_missing_h264_dependencies_preserve_running_receiver_without_stop(update_sandbox):
   sandbox, _environment, target, incoming = update_sandbox
   (incoming / "scripts/prepare_h264.sh").write_text(
@@ -1061,21 +1083,27 @@ def test_fan_boot_preparation_keeps_current_receiver_running(update_sandbox):
 
 @pytest.mark.parametrize("has_h264", [True, False])
 def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox, has_h264):
-  for module in ("aiortc", "av", "cv2", "PIL", "pygame"):
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_dependencies as deps
+  for module in deps.MODULES.values():
     pytest.importorskip(module)
-  _, bin_dir = script_sandbox
+  scripts, bin_dir = script_sandbox
+  for name in ("receiver_dependencies.py", "h264_jitter.py"):
+    shutil.copyfile(SCRIPTS.parent / name, scripts.parent / name)
+  versions = deps.versions()
+  (scripts.parent / "requirements.txt").write_text("".join(f"{k}=={v}\n" for k, v in versions.items()), encoding="ascii")
   apt = bin_dir / "apt-get"
   apt.write_text("#!/bin/bash\necho called >> deps.log\nexit 1\n", encoding="utf-8", newline="\n")
   apt.chmod(0o755)
   if not has_h264:
     # This installation imports normally but cannot negotiate H.264.
-    (bin_dir.parent / "aiortc.py").write_text(
-      "from types import SimpleNamespace\nRTCRtpSender = SimpleNamespace(getCapabilities=lambda _: SimpleNamespace(codecs=[]))\n",
+    (scripts.parent / "aiortc.py").write_text(
+      f"__version__ = {versions['aiortc']!r}\n"
+      + "from types import SimpleNamespace\nRTCRtpSender = SimpleNamespace(getCapabilities=lambda _: SimpleNamespace(codecs=[]))\n",
       encoding="ascii",
     )
-  result = _run_script(script_sandbox, "prepare_h264.sh", extra_env={"CLUSTER_OS_PYTHON": Path(sys.executable).as_posix()})
+  result = _run_script(script_sandbox, "prepare_h264.sh", "--check", extra_env={"CLUSTER_OS_PYTHON": Path(sys.executable).as_posix()})
   assert (result.returncode == 0) == has_h264, result.stderr
-  assert (bin_dir.parent / "deps.log").exists() == (not has_h264)
+  assert not (bin_dir.parent / "deps.log").exists()
   if not has_h264:
     assert "aiortc does not advertise H.264" in result.stderr
 
@@ -1093,7 +1121,7 @@ def test_required_dependency_installer_fails_without_mutating_service(script_san
   assert result.returncode != 0
   assert "Required H.264 dependencies are unavailable" in result.stderr
   calls = (bin_dir.parent / "deps.log").read_text()
-  assert "python3-aiortc python3-av python3-numpy python3-pil python3-opencv python3-pygame" in calls
+  assert "python3-pip python3-pygame" in calls
   assert not (bin_dir.parent / "systemctl.log").exists()
 
 

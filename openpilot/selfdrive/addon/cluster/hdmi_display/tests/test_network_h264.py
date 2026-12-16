@@ -134,6 +134,41 @@ def factory():
 
 
 @asyncio_test
+async def test_only_connected_peer_can_check_udp_during_rtp_gap(monkeypatch):
+  monkeypatch.setattr(network, "publish_status", Mock())
+  stream, track = factory()
+  server = network.H264NetworkServer(config(), models(), lambda _sdp: (stream, track))
+  await server.start()
+  endpoint = server.server.sockets[0].getsockname()
+  reader, writer = await asyncio.open_connection(*endpoint)
+  try:
+    await network.read_control(reader)
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer", "rtp_gap_probe": True})
+    kind, _, response = await network.read_control(reader)
+    assert kind == wire.KIND.answer
+    key = bytes.fromhex(response["rtp_gap_probe"])
+    assert len(key) == wire.GAP_PROBE.token_bytes
+    body = key + bytes(wire.GAP_PROBE.serial_bytes)
+    packet = wire.GAP_PROBE.query + body
+    server.datagram_received(packet, ("192.0.2.12", 9200))
+    assert server._last_probe is None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as pi:
+      pi.settimeout(1)
+      for bad in (packet[:-1], packet + b"?", wire.discovery_query(), wire.GAP_PROBE.query + bytes(len(body))):
+        pi.sendto(bad, endpoint)
+      pi.sendto(packet, endpoint)
+      pi.sendto(packet, endpoint)
+      assert await asyncio.to_thread(pi.recvfrom, 256) == (wire.GAP_PROBE.reply + body, endpoint)
+      pi.settimeout(0.1)
+      with pytest.raises(TimeoutError):
+        await asyncio.to_thread(pi.recvfrom, 256)
+  finally:
+    writer.close()
+    await server.close()
+  assert server._probe_token is server._last_probe is None
+
+
+@asyncio_test
 async def test_udp_discovery_replies_to_requester_only_while_tcp_is_idle(monkeypatch):
   publish = Mock()
   monkeypatch.setattr(network, "publish_status", publish)
@@ -652,6 +687,41 @@ def test_invalid_fallback_source_age_remains_explicitly_unknown(age):
   assert wire.validate_scene(fallback)
 
 
+@asyncio_test
+async def test_slow_state_compression_keeps_video_loop_responsive_and_writes_on_owner(monkeypatch):
+  loop = asyncio.get_running_loop()
+  owner = threading.get_ident()
+  busy = asyncio.Event()
+  release = threading.Event()
+  rendered = []
+  real_pack = network.pack_scene
+
+  def pack(*args, **kwargs):
+    assert threading.get_ident() != owner
+    loop.call_soon_threadsafe(busy.set)
+    assert release.wait(timeout=2)
+    return real_pack(*args, **kwargs)
+
+  def write(packet):
+    assert threading.get_ident() == owner
+    rendered.append(packet)
+    raise ConnectionError("done")
+
+  monkeypatch.setattr(network, "pack_scene", pack)
+  server = network.H264NetworkServer(config(), models())
+  stream, track = factory()
+  task = asyncio.create_task(server._states(SimpleNamespace(write=write), track, stream))
+  try:
+    await asyncio.wait_for(busy.wait(), 1.0)
+    await asyncio.sleep(0)
+    assert not task.done() and not rendered
+  finally:
+    release.set()
+  with pytest.raises(ConnectionError, match="done"):
+    await task
+  assert len(rendered) == 1
+
+
 @pytest.mark.parametrize("alternating", [False, True])
 @asyncio_test
 async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures_still_propagate(monkeypatch, alternating):
@@ -1031,6 +1101,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   telemetry = {"loop_lag_max_ms": 153.25, "loop_wall_ms": 1005, "loop_cpu_ms": 82.75, "loop_samples": 8,
+               "rtp_contiguous_gap_max_ms": 116.25, "yuv_recovery_dequeued": 1,
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
                "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
@@ -1042,12 +1113,17 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rgb_catchup_dequeued": 1, "pending_replaced_frames": 2, "camera_yuv_frames": 17, "camera_rgb_frames": 0, "camera_display_age_ms": 2100,
                "udp_sockets": 1, "udp_drops_total": 103, "udp_drops_delta": 3,
                "udp_rmem_bytes": 201216, "udp_rcvbuf_bytes": 2097152}
-  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, telemetry), EOFError()]))
+  payload = dict(telemetry, gap_start_pts=0, gap_end_pts=4500, rtp_submit_gap_ms=12345)
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   track = SimpleNamespace(request_recovery=Mock())
+  stream = SimpleNamespace(gap_submission_times=Mock(return_value=(49.58, 1.23)))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, track)
+    await server._feedback(None, track, stream)
+  stream.gap_submission_times.assert_called_once_with(0, 4500)
   assert len(messages) == 1
+  assert "rtp_submit_gap_ms=49.58 | rtp_submit_call_max_ms=1.23" in messages[0]
+  assert "gap_start_pts" not in messages[0] and "12345" not in messages[0]
   for key, value in telemetry.items():
     assert f"{key}={value:.2f}" in messages[0]
   track.request_recovery.assert_not_called()
@@ -1820,6 +1896,7 @@ def camera_backend(monkeypatch):
       return Packet(self._build_frame_data(msg))
 
     def request_keyframe(self):
+      self._seen_keyframe = False
       requests.append(threading.get_ident())
 
     def stop(self):

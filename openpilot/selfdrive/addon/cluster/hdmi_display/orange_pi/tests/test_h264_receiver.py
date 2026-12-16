@@ -259,7 +259,9 @@ def fake_aiortc(monkeypatch):
   module.RTCConfiguration = lambda **kwargs: SimpleNamespace(**kwargs)
   module.RTCSessionDescription = lambda **kwargs: SimpleNamespace(**kwargs)
   module.RTCRtpSender = SimpleNamespace(getCapabilities=lambda _kind: SimpleNamespace(codecs=[
-    SimpleNamespace(mimeType="video/VP8"), SimpleNamespace(mimeType="video/H264"),
+    SimpleNamespace(mimeType="video/VP8"),
+    SimpleNamespace(mimeType="video/H264", parameters={"profile-level-id": "42001f", "packetization-mode": "1"}),
+    SimpleNamespace(mimeType="video/H264", parameters={"profile-level-id": "42e01f", "packetization-mode": "1"}),
   ]))
 
   class Track:
@@ -351,6 +353,7 @@ def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_fra
     assert feedback["decoder_backend"] == "aiortc_pyav_software"
     assert feedback["screen_off"] is False
     assert [codec.mimeType for codec in fake_aiortc[0].codecs] == ["video/H264"]
+    assert fake_aiortc[0].codecs[0].parameters["profile-level-id"] == "42e01f"
     fake_aiortc[0].get_sync_sources.assert_not_called()
   finally:
     receiver.close()
@@ -1495,6 +1498,7 @@ def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
   assert h264_receiver._arrival_metrics(receiver._stats) == {
     "decoded_gap_max_ms": None, "rgb_gap_max_ms": None, "rgb_burst_frames": 0, "rgb_intervals": 0, "rgb_catchup_dequeued": 0,
+    "yuv_recovery_dequeued": 0,
   }
   receiver.publish_state({"state_seq": 7}, received_at=-1.0)
   receiver.screen_off = True  # Telemetry observes reception independently of presentation.
@@ -1503,7 +1507,8 @@ def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_
     receiver.publish_rgb("pixels", received_at=published_at - 0.1, convert_elapsed=0.1)
   metrics = h264_receiver._arrival_metrics(receiver._stats)
   assert metrics.pop("decoded_gap_max_ms") is None
-  assert metrics == pytest.approx({"rgb_gap_max_ms": 451, "rgb_burst_frames": 2, "rgb_intervals": 4, "rgb_catchup_dequeued": 0})
+  assert metrics == pytest.approx({"rgb_gap_max_ms": 451, "rgb_burst_frames": 2, "rgb_intervals": 4,
+                                  "rgb_catchup_dequeued": 0, "yuv_recovery_dequeued": 0})
   assert receiver.received_frames == 5 and receiver.dropped_frames == 4
   assert receiver.last_video_at == pytest.approx(0.4) and receiver.last_state_at == -1.0
   assert receiver.take_updates(timeout=0) == (("pixels", 0.4), ({"state_seq": 7}, -1.0))
@@ -1974,6 +1979,120 @@ def test_yuv_bursts_use_only_slots_that_fit_before_the_next_source_picture(monke
   assert result == expected
   assert receiver.dropped_frames == 5 - len(expected)
   assert receiver._stats["rgb_catchup_dequeued"] == len(expected) - 1
+
+
+def test_visible_yuv_short_interval_is_smoothed_without_delaying_state_or_recovery(monkeypatch):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+
+  def take():
+    return receiver.take_updates(timeout=0, catchup_at=now[0] - 0.001)
+
+  receiver._publish_video("first")
+  assert take() == (("first", 10.0), None)
+  now[0] = 10.032
+  receiver._publish_video("early")
+  receiver.publish_state({"state_seq": 3}, received_at=now[0])
+  assert take() == (None, ({"state_seq": 3}, now[0]))
+  assert receiver._yuv_due_at == pytest.approx(10.044)
+  now[0] = 10.045
+  assert take() == (("early", 10.032), None)
+  now[0] = 10.108
+  receiver._publish_video("late")
+  assert take() == (("late", 10.108), None)
+  now[0] = 10.61
+  receiver._publish_video("recovered")
+  assert take() == (("recovered", 10.61), None)
+  now[0] += 0.008
+  receiver._publish_video("burst")
+  assert take() == (("burst", now[0]), None)
+  assert receiver.dropped_frames == 0
+
+
+@pytest.mark.parametrize("cost,delay,expected", [
+  (1 / 60, 0, [1, 2, 3, 4, 5, 6]),
+  (0.020, 0, [2, 3, 4, 5, 6]), (0.027, 0, [3, 4, 5, 6]), (0.020, 0.060, [5, 6]),
+  (0.020, 0.074, [6]), (0.020, 0.100, [6]),
+])
+def test_yuv_recovery_limits_backlog_and_reserves_a_slot_for_the_latest_picture(monkeypatch, cost, delay, expected):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver.record_display(9.9, 9.901, 9.9 + cost)
+  receiver._publish_video(0)
+  for frame in range(1, 7):
+    now[0] = 10.2 + frame * 0.001
+    receiver._publish_video(frame)
+  now[0] += delay
+  result = []
+  while (video := receiver.take_updates(timeout=0)[0]) is not None:
+    result.append(video[0])
+    assert video[1] == pytest.approx(10.2 + video[0] * 0.001)
+    now[0] += cost
+  assert result == expected
+  assert receiver.dropped_frames == 7 - len(result)
+  assert receiver._stats["yuv_recovery_dequeued"] == len(result) - 1
+
+
+@pytest.mark.parametrize("reset", ["empty", "park", "hidden", "screen_off", "expired", "rgb"])
+def test_yuv_recovery_is_temporary_and_only_for_visible_direct_video(monkeypatch, reset):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video(0)
+  receiver.take_updates(timeout=0)
+  now[0] += 0.15
+  receiver._publish_video(1)
+  now[0] += 0.05
+  receiver._publish_video(2)
+  assert receiver.take_updates(timeout=0)[0][0] == 1
+  assert receiver._stats["yuv_recovery_dequeued"] == 1
+  if reset == "empty":
+    assert receiver.take_updates(timeout=0)[0][0] == 2
+  elif reset == "park":
+    receiver.set_park_page_visible(True)
+    receiver.set_park_page_visible(False)
+  elif reset == "hidden":
+    receiver.set_camera_view_hidden(True)
+    receiver.set_camera_view_hidden(False)
+  elif reset == "screen_off":
+    receiver.screen_off = True
+  elif reset == "expired":
+    for i in range(3):
+      now[0] += 0.05
+      receiver._publish_video(3 + i)
+  now[0] += 0.05
+  (receiver.publish_rgb if reset == "rgb" else receiver._publish_video)("fresh")
+  receiver.screen_off = False
+  assert receiver.take_updates(timeout=0)[0][0] == "fresh"
+  assert receiver._stats["yuv_recovery_dequeued"] == 1
+
+
+@pytest.mark.parametrize("toggle", ["set_camera_view_hidden", "set_park_page_visible", "screen_off"])
+def test_quick_reopen_displays_only_latest_yuv_picture(monkeypatch, toggle):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video(0)
+  receiver.take_updates(timeout=0)
+  for frame in range(1, 6):
+    now[0] = 10.2 + frame * 0.001
+    receiver._publish_video(frame)
+  assert len(receiver._burst_frames) == 4
+  if toggle == "screen_off":
+    receiver.screen_off = True
+  else:
+    getattr(receiver, toggle)(True)
+    getattr(receiver, toggle)(False)
+  assert receiver.take_updates(timeout=0)[0][0] == 5
+  assert receiver._catchup_age(now[0]) == h264_receiver.PRESENTATION.yuv_catchup_age_s
+  assert receiver.dropped_frames == 4
+  assert receiver.take_updates(timeout=0) == (None, None)
 
 
 def test_exit_yuv_burst_on_hidden_camera_or_new_nonburst_picture(monkeypatch):

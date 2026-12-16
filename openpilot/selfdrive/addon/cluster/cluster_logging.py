@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from contextlib import suppress
 import faulthandler
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import threading
 import time
 import traceback
 from types import SimpleNamespace
+from typing import BinaryIO, TextIO
 
 
 LOG_TIME = SimpleNamespace(record="%Y-%m-%d %H:%M:%S", clock="%H:%M:%S")
@@ -34,12 +37,14 @@ CRASH = SimpleNamespace(
   }),
 )
 
+CameraLogger = Callable[[str], None]
+
 _log_lock = threading.Lock()
-_log_handle = None
-_camera_logger = None
+_log_handle: TextIO | None = None
+_camera_logger: CameraLogger | None = None
 _crash_lock = threading.Lock()
-_crash_handle = None
-_fault_handler_enabled = False
+_crash_handle: BinaryIO | None = None
+_fault_handler_enabled: bool = False
 
 
 def console_log(message):
@@ -55,7 +60,7 @@ def console_log(message):
       pass
 
 
-def _bounded_text(text, limit):
+def _bounded_text(text: str, limit: int) -> str:
   if limit <= 0:
     return ""
   encoded = text.encode("utf-8", errors="replace")
@@ -74,12 +79,11 @@ def _close_crash_log_unlocked():
   if _fault_handler_enabled:
     faulthandler.disable()
     _fault_handler_enabled = False
-  if _crash_handle is not None:
-    try:
-      _crash_handle.close()
-    except OSError:
-      pass
-    _crash_handle = None
+  handle = _crash_handle
+  _crash_handle = None
+  if handle is not None:
+    with suppress(OSError):
+      handle.close()
 
 
 def _write_crash_record(record):
@@ -92,14 +96,16 @@ def _write_crash_record(record):
       if path.exists() and path.stat().st_size + len(payload) > CRASH.max_file_bytes:
         _close_crash_log_unlocked()
         path.replace(path.with_name(path.name + ".1"))
-      if _crash_handle is None:
-        _crash_handle = path.open("ab", buffering=0)
+      handle = _crash_handle
+      if handle is None:
+        handle = path.open("ab", buffering=0)
+        _crash_handle = handle
         try:
-          faulthandler.enable(file=_crash_handle, all_threads=True)
+          faulthandler.enable(file=handle, all_threads=True)
           _fault_handler_enabled = True
         except (OSError, RuntimeError):
           pass
-      _crash_handle.write(payload)
+      handle.write(payload)
     except OSError:
       _close_crash_log_unlocked()
 
@@ -134,7 +140,7 @@ def record_crash(error, stage):
        + f" | crash_log={CRASH.path}")
 
 
-def _failure_for_pid(pid):
+def _failure_for_pid(pid: int) -> str:
   history = ""
   for filename in (CRASH.path + ".1", CRASH.path):
     try:
@@ -152,7 +158,7 @@ def _failure_for_pid(pid):
   return _bounded_text(session[failure:].rstrip(), CRASH.max_console_bytes) if failure >= 0 else ""
 
 
-def record_process_exit(pid, exit_code, expected_stop=False):
+def record_process_exit(pid: int, exit_code: int, expected_stop: bool = False) -> None:
   """Parent-side reporting also covers abort/segfault/SIGKILL without Python."""
   if exit_code < 0:
     try:
@@ -198,52 +204,56 @@ def close_crash_log():
 
 def _close_log_unlocked():
   global _log_handle
-  if _log_handle is not None:
-    try:
-      _log_handle.close()
-    except OSError:
-      pass
-    _log_handle = None
+  handle = _log_handle
+  _log_handle = None
+  if handle is not None:
+    with suppress(OSError):
+      handle.close()
 
 
-def initialize_log(camera_logger=None):
+def initialize_log(camera_logger: CameraLogger | None = None) -> None:
   global _log_handle, _camera_logger
   with _log_lock:
     _camera_logger = camera_logger
     try:
       _close_log_unlocked()
-      _log_handle = open(DEBUG.path, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
-      _log_handle.write(f"=== Cluster Session Started at {time.strftime(LOG_TIME.record)} ===\n")
+      handle = open(DEBUG.path, "w", buffering=1, encoding="utf-8", errors="backslashreplace")
+      _log_handle = handle
+      handle.write(f"=== Cluster Session Started at {time.strftime(LOG_TIME.record)} ===\n")
     except OSError:
       _close_log_unlocked()
 
 
-def flog(msg):
+def flog(msg: str) -> None:
   global _log_handle
   line = f"[{time.strftime(LOG_TIME.clock)}] {msg}"
   tag = msg.partition("]")[0] + "]"
   if tag in DEBUG.console_tags or (tag.startswith("[CLUSTER") and tag.endswith(DEBUG.console_suffixes)):
     console_log(line)
-  # A restart opens a fresh debug file. Also preserve per-second camera
-  # telemetry in the drive's logMessage stream without copying scene data.
+  # A restart opens a fresh debug file. Preserve the 10 s C4 and 1 s Pi
+  # reports in the same logMessage stream without copying scene data.
   camera_logger = _camera_logger
   if camera_logger is not None:
-    try:
-      if tag in ("[CLUSTER_H264_CONNECTED]", "[CLUSTER_H264_BITRATE]") or (tag == "[CLUSTER_H264_PI_PERF]" and "camera_display_fps=" in msg):
-        camera_logger(line)
-      elif tag in ("[CLUSTER_H264_DISCONNECTED]", "[CLUSTER_H264_ERROR]"):
-        # Only the active worker name is needed. Drop handshake failures
-        # and any exception text that can include peer-provided details.
-        fields = line.split(" | ", 2)
-        if len(fields) >= 2 and fields[1] in ("phase=scene_state", "phase=network_budget", "phase=receiver_feedback", "phase=video_transport"):
-          camera_logger(" | ".join(fields[:2]))
-    except Exception:
-      pass  # Optional diagnostics must not interrupt presentation.
+    camera_line = None
+    if (tag in ("[CLUSTER_H264_CONNECTED]", "[CLUSTER_H264_BITRATE]", "[CLUSTER_H264_PERF]", "[CLUSTER_H264_SEND_PERF]", "[CLUSTER_H264_WIFI]")
+        or (tag == "[CLUSTER_H264_PI_PERF]" and "camera_display_fps=" in msg)):
+      camera_line = line
+    elif tag in ("[CLUSTER_H264_DISCONNECTED]", "[CLUSTER_H264_ERROR]"):
+      # Keep only the active worker name and omit peer-provided exception text.
+      fields = line.split(" | ", 2)
+      if len(fields) >= 2 and fields[1] in ("phase=scene_state", "phase=network_budget", "phase=receiver_feedback", "phase=video_transport"):
+        camera_line = " | ".join(fields[:2])
+    if camera_line is not None:
+      # An optional drive logger must not interrupt presentation or local logging.
+      with suppress(Exception):
+        camera_logger(camera_line)
   with _log_lock:
     try:
-      if _log_handle is None:
-        _log_handle = open(DEBUG.path, "a", buffering=1, encoding="utf-8", errors="backslashreplace")
-      _log_handle.write(line + "\n")
+      handle = _log_handle
+      if handle is None:
+        handle = open(DEBUG.path, "a", buffering=1, encoding="utf-8", errors="backslashreplace")
+        _log_handle = handle
+      handle.write(line + "\n")
     except OSError:
       _close_log_unlocked()
 

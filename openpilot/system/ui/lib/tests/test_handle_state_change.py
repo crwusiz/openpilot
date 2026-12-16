@@ -9,6 +9,7 @@ from jeepney.low_level import MessageType
 
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import Mocker, OpenpilotTestCase
+from openpilot.system.ui.lib import wifi_manager
 from openpilot.system.ui.lib.networkmanager import NMDeviceState, NMDeviceStateReason
 from openpilot.system.ui.lib.wifi_manager import WifiManager, WifiState, ConnectStatus
 
@@ -51,6 +52,29 @@ def fire_wpa_connect(wm: WifiManager) -> None:
 # ---------------------------------------------------------------------------
 # Basic transitions
 # ---------------------------------------------------------------------------
+
+class TestPassiveStatus(OpenpilotTestCase):
+  def test_existing_connection_and_picker_visibility(self, mocker):
+    for name in ("open_dbus_connection_threading", "open_dbus_connection_blocking", "DBusRouter", "atexit", "threading", "time"):
+      mocker.patch.object(wifi_manager, name)
+    mocker.patch.object(wifi_manager, "Params", None)
+    for name in ("_wait_for_wifi_device", "_init_connections", "_init_wifi_state", "_get_tethering_password", "_update_networks", "_request_scan"):
+      mocker.patch.object(WifiManager, name)
+    wm = WifiManager(active=False)
+    self.addCleanup(wm.stop)
+    # Run only the initialization worker. Nothing should query nearby APs.
+    wifi_manager.threading.Thread.call_args.kwargs["target"]()
+    assert wm._requests.get_nowait() == wm._update_active_connection_info
+    wifi_manager.time.monotonic.return_value = 20
+    wifi_manager.time.sleep.side_effect = lambda _: setattr(wm, "_exit", True)
+    for visible, expected in ((None, 0), (True, 1), (False, 1)):
+      wm._exit = False
+      if visible is not None:
+        wm.set_active(visible)
+      wm._network_scanner()
+      assert wm._request_scan.call_count == expected
+      wifi_manager.time.monotonic.return_value += 10
+
 
 class TestDisconnected(OpenpilotTestCase):
   def test_generic_disconnect_clears_state(self, mocker):

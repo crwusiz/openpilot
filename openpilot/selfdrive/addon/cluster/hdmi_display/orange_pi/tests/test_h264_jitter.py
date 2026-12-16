@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import H264JitterRecovery, install_h264_jitter_recovery
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import H264JitterRecovery, h264_offer_codecs, install_h264_jitter_recovery
 
 aiortc = pytest.importorskip("aiortc")
 from aiortc.codecs.h264 import H264Decoder, H264Encoder, h264_depayload
@@ -13,6 +13,24 @@ from aiortc.jitterbuffer import JitterBuffer
 from aiortc.rtcrtpreceiver import NackGenerator
 from aiortc.rtp import RtpPacket
 import av
+
+
+def test_offer_uses_one_payload_type_matching_c4_constrained_baseline():
+  async def offer():
+    pc = aiortc.RTCPeerConnection(aiortc.RTCConfiguration(iceServers=[]))
+    try:
+      transceiver = pc.addTransceiver("video", direction="recvonly")
+      transceiver.setCodecPreferences(h264_offer_codecs(aiortc.RTCRtpSender.getCapabilities("video").codecs))
+      return (await pc.createOffer()).sdp.splitlines()
+    finally:
+      await pc.close()
+
+  lines = asyncio.run(offer())
+  [payload] = next(line for line in lines if line.startswith("m=video ")).split()[3:]
+  assert f"a=rtpmap:{payload} H264/90000" in lines
+  fmt = next(line for line in lines if line.startswith(f"a=fmtp:{payload} ")).lower()
+  assert "profile-level-id=42e01f" in fmt and "packetization-mode=1" in fmt
+  assert f"a=rtcp-fb:{payload} nack" in lines
 
 
 def packet(seq, timestamp, payload, marker=True):
@@ -165,10 +183,33 @@ def test_complete_marker_releases_last_picture_and_measures_packet_and_picture_g
   assert stats["rtp_gap_max_ms"] == pytest.approx(60)
   assert stats["jitter_output_gap_max_ms"] == pytest.approx(80)
   assert stats["jitter_marker_frames"] == (0 if isinstance(frames, list) else 2)
-  assert jitter.take_metrics() == {**stats, "rtp_gap_max_ms": 0, "jitter_output_gap_max_ms": 0}
+  assert stats["rtp_contiguous_gap_max_ms"] == pytest.approx(60)
+  assert jitter.take_metrics() == {**stats, "rtp_gap_max_ms": 0, "jitter_output_gap_max_ms": 0, "rtp_contiguous_gap_max_ms": 0}
   clock[0] = 0.48
   assert jitter.add(packet(3, 9000, b"\x61\xb0"))[1]
   assert jitter.take_metrics()["rtp_gap_max_ms"] == pytest.approx(400)
+
+
+def test_arrival_pause_across_feedback_and_rtp_wrap_excludes_missing_packets_and_capture_gaps():
+  clock = [0.]
+  jitter = adapter(clock)
+  jitter.add(packet(65535, 2**32 - 4500, b"\x61\xb0"))
+  jitter.take_metrics()
+  clock[0] = 0.62
+  jitter.add(packet(0, 0, b"\x61\xb0"))
+  clock[0] += 0.75
+  jitter.add(packet(2, 4500, b"\x61\xb0"))
+  clock[0] += 0.88
+  jitter.add(packet(3, 94500, b"\x61\xb0"))
+  stats = jitter.take_metrics()
+  assert stats["rtp_gap_max_ms"] == pytest.approx(880)
+  assert stats["rtp_contiguous_gap_max_ms"] == pytest.approx(620)
+  assert (stats["gap_start_pts"], stats["gap_end_pts"]) == (2**32 - 4500, 0)
+  assert "gap_start_pts" not in jitter.take_metrics()
+  clock[0] += 0.5
+  jitter.add(packet(4, 94500, b"\x61\xb0"))
+  fields = jitter.take_metrics()
+  assert fields["gap_start_pts"] == fields["gap_end_pts"] == 94500
 
 
 def test_complete_idr_after_a_stall_does_not_wait_another_repair_interval(encoded_video):

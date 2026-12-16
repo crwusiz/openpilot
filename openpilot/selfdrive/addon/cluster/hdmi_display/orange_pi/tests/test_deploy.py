@@ -25,10 +25,10 @@ def deploy_sandbox(tmp_path):
   for name, content in {"cluster_receiver.py": "# receiver\n", "hdmi_display.py": "# display\n",
                         "hdmi_profiles.py": "# HDMI profiles\n",
                         "display_controls.py": "# controls\n", "texture_presenter.py": "# presenter\n", "touch_status.py": "# touch status\n",
-                         "receiver_build.py": "# receiver build\n",
+                        "receiver_build.py": "# receiver build\n", "receiver_dependencies.py": "# receiver dependencies\n",
                         "receiver_resources.py": "# receiver resources\n", "control_socket.py": "# control socket\n",
                         "h264_receiver.py": "# H264 receiver\n", "h264_protocol.py": "# H264 protocol\n",
-                        "h264_jitter.py": "# H264 jitter\n", "h264_scene.py": "# H264 scene\n",
+                        "h264_jitter.py": "# H264 jitter\n", "rtp_arrival.py": "# RTP times\n", "h264_scene.py": "# H264 scene\n",
                         "scene_layers.py": "# GPU scene layers\n", "camera_frame.py": "# camera planes\n",
                         "tbt_icons.py": "# guidance icons\n", "atc_labels.py": "# ATC labels\n", "path_worker.py": "# latest completed path\n",
                         "cluster_renderer.py": "# shared renderer\n", "cluster_render_support.py": "# shared support\n",
@@ -81,7 +81,8 @@ case "$command" in
   *'cat /opt/cluster-receiver/receiver-version'*)
     [[ ${MOCK_VERSION_QUERY_ERROR:-} != 1 ]] || exit 13
     command=$(printf '%s\n' "$command" | sed -e 's|/opt/cluster-receiver/receiver-version|mock-pi/version|g' \
-      -e 's|/run/cluster-receiver-reboot-pending|mock-pi/reboot-pending|g' -e 's|/var/lib/cluster-receiver/updates|mock-pi/updates|g')
+      -e 's|/opt/cluster-receiver/|mock-pi/|g' -e 's|/run/cluster-receiver-reboot-pending|mock-pi/reboot-pending|g' \
+      -e 's|/var/lib/cluster-receiver/updates|mock-pi/updates|g')
     exec bash -c "$command";;
   'mktemp '*)
     [[ ${MOCK_CONNECT_ERROR:-} != 1 ]] || exit 255
@@ -194,8 +195,8 @@ def test_c4_update_packages_receiver_only_with_checksums_and_cleans_staging(depl
     assert not data.startswith(b"\xef\xbb\xbf")
   assert files == {"README.md", "requirements.txt", "cluster-hdmi.service", "cluster-navdy.service", "cluster_receiver.py", "hdmi_display.py",
                    "display_controls.py", "texture_presenter.py", "touch_status.py",  "receiver_build.py", "receiver_resources.py",
-                   "control_socket.py", "hdmi_profiles.py",
-                   "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "h264_scene.py",
+                   "control_socket.py", "hdmi_profiles.py", "receiver_dependencies.py",
+                   "h264_receiver.py", "h264_protocol.py", "h264_jitter.py", "rtp_arrival.py", "h264_scene.py",
                    "scene_layers.py", "camera_frame.py", "tbt_icons.py", "atc_labels.py", "path_worker.py",
                    "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py",
                    "receiver_assets.txt", "navi_tbt_bridge.py", "navdy_protocol.py", "navdy_pairing.py", "navdy_confirmation.py",
@@ -584,8 +585,8 @@ def test_incomplete_boot_setup_payload_is_rejected_before_ssh(deploy_sandbox, he
 
 @pytest.mark.parametrize("helper", [
   "control_socket.py",  "display_controls.py", "texture_presenter.py",  "receiver_build.py", "receiver_resources.py", "path_worker.py",
-  "tbt_icons.py", "atc_labels.py",
-  "model_render_support.py", "hud_render_support.py", "color_support.py", "camera_frame.py", "h264_jitter.py",
+  "tbt_icons.py", "atc_labels.py", "receiver_dependencies.py",
+  "model_render_support.py", "hud_render_support.py", "color_support.py", "camera_frame.py", "h264_jitter.py", "rtp_arrival.py",
 ])
 def test_incomplete_runtime_payload_is_rejected_before_ssh(deploy_sandbox, helper):
   (deploy_sandbox / helper).unlink()
@@ -674,6 +675,7 @@ def test_unchanged_pi_update_does_not_reboot(deploy_sandbox):
 
 @pytest.mark.parametrize("version, pending, error, expected_steps, success", [
   ("current", False, None, ["query"], True),
+  ("current", False, "MOCK_WRONG_DEPS", ["query", "stage", "apply", "reboot"], True),
   ("recovering", False, None, ["query", "stage", "apply", "reboot"], True),
   ("older", False, None, ["query", "stage", "apply", "reboot"], True),
   ("missing", False, None, ["query", "stage", "apply", "reboot"], True),
@@ -688,6 +690,9 @@ def test_sync_before_c4_reboot(deploy_sandbox, version, pending, error, expected
   expected_digest = package_digest(deploy_sandbox)
   remote = deploy_sandbox.parents[1] / "mock-pi"
   (remote / "updates").mkdir(parents=True)
+  (remote / "scripts").mkdir()
+  (remote / "receiver_dependencies.py").touch()
+  (remote / "scripts/prepare_h264.sh").write_text('[[ "$*" == --check && ${MOCK_WRONG_DEPS:-} != 1 ]]\n', encoding="ascii", newline="\n")
   if version != "missing":
     digest = '0' * 64 if version == "older" else expected_digest
     (remote / "version").write_text(f"20261211120000 {digest}\n", encoding="ascii", newline="\n")

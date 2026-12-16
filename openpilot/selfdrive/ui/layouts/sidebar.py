@@ -16,7 +16,7 @@ from pathlib import Path
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.ui_state import ChestnutState
 from openpilot.selfdrive.ui import Colors, colors_alpha
-from openpilot.system.ui.widgets.network import WifiManagerUI, WifiManager
+from openpilot.system.ui.lib.wifi_manager import WifiManager
 
 
 SIDEBAR_WIDTH = 300
@@ -62,8 +62,7 @@ class Sidebar(Widget):
     self._net_type = NETWORK_TYPES[NetworkType.none]
     self._net_strength = 0
 
-    self.wifi_manager = WifiManager()
-    self.wifi_manager_ui = WifiManagerUI(self.wifi_manager)
+    self.wifi_manager = WifiManager(active=False)
 
     self._temp_status = MetricData(tr_noop("TEMP"), tr_noop("GOOD"), rl.WHITE)
     self._panda_status = MetricData(tr_noop("VEHICLE"), tr_noop("ONLINE"), rl.WHITE)
@@ -305,10 +304,8 @@ class Sidebar(Widget):
       self._initial_commit_check_done = True
       self._start_commit_check()
 
-    self.wifi_manager_ui._update_state()
-
   def _update_network_status(self, device_state):
-    ip_address = self.wifi_manager_ui.ip_address
+    ip_address = self.wifi_manager.ipv4_address
 
     self._net_type = NETWORK_TYPES.get(device_state.networkType.raw, tr_noop("Unknown"))
     strength = device_state.networkStrength

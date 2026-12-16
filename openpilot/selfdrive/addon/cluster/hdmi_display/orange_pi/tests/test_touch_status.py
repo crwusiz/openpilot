@@ -331,6 +331,14 @@ def test_pi_update_is_available_only_when_package_versions_are_known_and_differe
   assert result["pi_version"] == "20261024123000"
 
 
+def test_pi_update_available_for_dependency_repair_with_matching_files(monkeypatch):
+  monkeypatch.setattr(touch_status, "repair_needed", lambda: True)
+  worker = _worker(Mock(return_value={"state": "idle", "c4_pi_sha256": "a" * 64}))
+  worker.versions.sample.return_value = {"pi_version": "20261024123000", "pi_package_sha256": "a" * 64}
+  result = worker.exchange("192.168.0.82")[1]
+  assert result["pi_update_available"] and result["pi_version_state"] == "available"
+
+
 def test_commit_check_is_automatic_periodic_and_waits_for_other_jobs():
   now = [0.0]
   jobs = []

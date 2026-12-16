@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui import Colors, colors_alpha
 from openpilot.system.ui.lib.text_measure import measure_text_cached
-from openpilot.system.ui.widgets.network import WifiManagerUI, WifiManager
+from openpilot.system.ui.lib.wifi_manager import WifiManager
 
 HEAD_BUTTON_FONT_SIZE = 40
 HOME_PADDING = 8
@@ -159,8 +159,7 @@ class MiciHomeLayout(Widget):
 
     self._last_refresh = 0
     self._ip_address = "Offline"
-    self.wifi_manager = WifiManager()
-    self.wifi_manager_ui = WifiManagerUI(self.wifi_manager)
+    self.wifi_manager = WifiManager(active=False)
 
     self._settings_icon = IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9)
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))
@@ -236,12 +235,11 @@ class MiciHomeLayout(Widget):
     return False
 
   def _update_state(self):
-    self.wifi_manager_ui._update_state()
     self._process_commit_results()
 
     if rl.get_time() - self._last_refresh > 5.0:
       self._version_text = self._get_version_text()
-      ip = self.wifi_manager_ui.ip_address
+      ip = self.wifi_manager.ipv4_address
       self._ip_address = ip if ip else "Offline"
       self._last_refresh = rl.get_time()
 

@@ -2,12 +2,49 @@ import json
 
 import pytest
 
-from scripts.compare_cluster_camera import camera_lines, compare
+from scripts.compare_cluster_camera import camera_lines, compare, rtp_gap_stage
 
 
 def report(clock, fps, gap, *, parked=0, off=0, hidden=0, extra=""):
   return (f"[{clock}] [CLUSTER_H264_PI_PERF] codec=h264 | display_fps=30.00 | camera_display_fps={fps} | "
           + f"camera_display_gap_max_ms={gap} | park_page_visible={parked} | hidden_camera_fps={hidden} | screen_off={off}{extra}")
+
+
+@pytest.mark.parametrize("seq,kernel,read,dispatch,write,expected", [
+  (1, 600, 2, 1, 50, "C4 handoff to Pi kernel"),
+  (1, 600, 2, 1, 595, "at or before C4 handoff"),
+  (1, 600, 2, 1, 270, "mixed"),
+  (1, 12, 590, 1, None, "Pi socket read"),
+  (1, 12, 1, 590, 50, "Pi dispatch"),
+  (2, 600, 2, 1, 50, "non-consecutive"),
+  (65535, 600, 2, 1, 50, "non-consecutive"),
+  (1, 600, 2, 1, "nan", "unmatched"),
+  (1, 600, 2, 90, 50, "unmatched"),
+  (1, None, 2, 1, 50, "unmatched"),
+])
+def test_rtp_gap_matches_only_the_same_packet_pair(seq, kernel, read, dispatch, write, expected):
+  values = {"seq_step": seq, "max_ms": 600, "kernel_ms": kernel, "socket_wait_ms": read,
+            "dispatch_ms": dispatch, "prev_wait_ms": 3, "write_ms": write}
+  assert rtp_gap_stage({f"rtp_gap_{key}": str(value) for key, value in values.items() if value is not None}) == expected
+
+
+def test_rtp_gap_summary_handles_mixed_receiver_versions():
+  peak = (" | rtp_gap_max_ms=600 | udp_rtp_timed=100 | udp_rtp_seen=101 | rtp_gap_seq_step=1 | rtp_gap_kernel_ms=600"
+          + " | rtp_gap_socket_wait_ms=3 | rtp_gap_dispatch_ms=0 | rtp_gap_prev_wait_ms=3 | rtp_gap_write_ms=47"
+          + " | rtp_gap_tcp_updates=2 | c4_wifi_ps=disabled | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=1 | rtp_gap_probe_min_ms=27")
+  lines = [report("08:10:00", 12, 611, extra=peak),
+           report("08:10:01", 20, 59, extra=" | rtp_gap_max_ms=54 | c4_wifi_ps=disabled"),
+           report("08:10:02", 15, 625, extra=" | rtp_gap_max_ms=500"),
+           report("08:10:03", 19, 500, extra=peak, parked=1)]
+  result = compare(lines, drive_reference=True)
+  assert "RTP gap >= 500 ms: 2/3 reports" in result
+  assert "RTP gap reports 20.31% -> 66.67%" in result
+  assert "disabled 1/2 (50.00%)" in result
+  assert "100/101 RTP packets" in result
+  assert "C4 handoff to Pi kernel 1, unmatched 1" in result
+  assert "TCP state updates during measured RTP gaps: 1/1" in result
+  assert "UDP round trip completed during RTP gap: 1/1 reports, within 100 ms: 1/1" in result
+  assert "RTP gap stages" not in compare(lines[2:])
 
 
 def test_debug_and_segmented_rlog_reports_match_in_numeric_segment_order(tmp_path):
@@ -56,12 +93,14 @@ def test_drive_filter_matches_preceding_valid_gear_across_contiguous_segments_on
   ignored = report("13:20:02", 0, 9999)
   save("a--0", camera(100, first), camera(80, ignored), gear(90, "drive"), gear(110, "park"), camera(120, ignored),
        gear(130, "drive", valid=False), camera(140, ignored), gear(150, "drive"))
-  save("a--1", camera(401, ignored), camera(400, second))
+  sender = "[13:20:00] [CLUSTER_H264_PERF] video_fps=19.99 | source_seq_gaps=0"
+  save("a--1", camera(401, ignored), camera(400, second), camera(390, sender), camera(410, sender))
   save("a--2", gear(1000, "drive"))
   save("a--4", camera(1010, ignored), gear(1020, "drive"))
   save("b--5", camera(1030, ignored))
   lines = list(camera_lines(tmp_path, drive_only=True))
-  assert [line for line in lines if line] == [first, second]
+  assert [line for line in lines if line] == [first, sender, second]
+  assert "C4 encoder input to cluster FPS: mean 19.99" in compare(lines)
   assert "decode 0/1" in compare(lines)
   with pytest.raises(ValueError, match="carState"):
     list(camera_lines(tmp_path / "cluster_debug.log", drive_only=True))
@@ -148,11 +187,37 @@ def test_interval_rate_uses_elapsed_display_time_and_rejects_partial_or_invalid_
   assert "Camera intervals" not in compare([legacy, sample(0, 0, 0, 0)])
 
 
+def test_drive_reference_normalizes_by_camera_time_and_requires_complete_counts():
+  counts = " | camera_intervals=30 | camera_interval_sum_ms=2000 | camera_gaps_100ms=1 | camera_gaps_250ms=1"
+  sample = report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=1")
+  output = compare([sample, report("11:02:01", 0, 1000, hidden=1)], drive_reference=True)
+  assert "2026-12-16 D-only -> selected D-only: camera FPS 16.37 -> 15.00" in output
+  assert "longest gap 1436.01 -> 550.00 ms, stalls >= 500 ms per minute 15.04 -> 30.00" in output
+  assert "D-only" not in compare([sample])
+  assert "D-only" not in compare([sample, report("11:02:02", 20, 60, extra=counts)], drive_reference=True)
+  assert "D-only" not in compare([report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=2")], drive_reference=True)
+
+
 def test_gap_is_unknown_until_presentation_resumes():
   result = compare([report("12:00:00", 0, 0)])
   assert "no completed interval" in result
   assert "Presented camera frames by path: unavailable" in result
   assert "Longest completed RTP gap" not in result
+
+
+def test_consecutive_rtp_pauses_only_compare_matched_submissions_and_visible_recovery():
+  fields = " | rtp_contiguous_gap_max_ms=640 | rtp_submit_gap_ms=49 | rtp_submit_call_max_ms=1 | yuv_recovery_dequeued=3"
+  result = compare([
+    report("17:00:00", 17, 670, extra=fields),
+    report("17:00:01", 18, 690, extra=fields.replace("=49", "=501")),
+    report("17:00:02", 17, 699, extra=fields.replace("max_ms=1", "max_ms=160")),
+    report("17:00:03", 19, 480, extra=" | rtp_contiguous_gap_max_ms=460"),
+    report("17:00:04", 16, 700, extra=fields, hidden=1),
+    report("17:00:05", 20, 120),
+  ])
+  assert "YUV frames dequeued during burst recovery: 9 (3/5 reports with counts)" in result
+  assert "matched C4 submission gap and calls <= 75 ms: 1/3" in result
+  assert "Longest completed consecutive RTP gap: 640.00 ms" in result
 
 
 def test_stage_peaks_are_independent_and_stall_fraction_counts_only_visible_reports():
@@ -187,6 +252,25 @@ def test_stage_gaps_do_not_cross_hidden_invalid_or_reconnected_reports(boundary)
   ])
   assert ">= 1000 ms: 1/5 (20.00%)" in result
   assert "decode 1/2, RTP 1/1" in result
+
+
+def test_sender_and_visible_decoder_reports_have_independent_sampling_windows():
+  result = compare([
+    "[09:59:59] [CLUSTER_H264_PERF] video_fps=0 | source_seq_gaps=100",
+    "[10:00:00] [CLUSTER_H264_PERF] video_fps=20.0 | source_seq_gaps=0",
+    "[10:00:00] [CLUSTER_H264_SEND_PERF] submitted_fps=20.0 | pacing=1 | max_batch_packets=4 | frame_send_span_max_ms=16 | late_slots=2",
+    report("10:00:01", 20, 50, extra=" | decoded_fps=19.99"),
+    report("10:00:02", 0, 0, off=1, extra=" | decoded_fps=0"),
+    "[10:00:10] [CLUSTER_H264_SEND_PERF] submitted_fps=19.8 | pacing=0",
+    "[10:00:10] [CLUSTER_H264_PERF] video_fps=nan | source_seq_gaps=1",
+  ], ("10:00:00", "10:00:10"))
+  assert "C4 encoder input to cluster FPS: mean 20.00" in result
+  assert "C4 input sequence gaps: 1 (2 reports)" in result
+  assert "C4 submitted FPS: mean 19.90" in result
+  assert "C4 RTP pacing enabled: 1/2" in result
+  assert "Peak batch: 4 packets, longest frame send span: 16.00 ms, late slots: 2" in result
+  assert "Pi decoded (visible) FPS: mean 19.99" in result
+  assert "1 eligible reports, 1 hidden, 0 incomplete" in result
 
 
 def test_sender_stats_or_an_empty_selected_window_cannot_stand_in_for_camera_presentation():

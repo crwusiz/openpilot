@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import math
+import secrets
 import signal
 import socket
 import struct
@@ -22,10 +23,11 @@ from openpilot.selfdrive.addon.cluster.cluster_logging import flog, record_shutd
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRATE, ClusterBitrateController
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
+from openpilot.selfdrive.addon.cluster.hdmi_display.network_wifi import StreamWifiPower
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  CONTROL, KIND, SCENE, SceneDictionary,
+  CONTROL, GAP_PROBE, KIND, SCENE, SceneDictionary,
   decode_payload, discovery_reply, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
@@ -321,6 +323,7 @@ def create_camera_stream(offer_sdp):
     def __init__(self):
       self.video_frames = self.video_bytes = self.resyncs = 0
       self.video_frame_id = self.video_timestamp_eof = None
+      self.encoder_queue_age_s = 0.0
       self.last_video_at = None
       self.last_submitted_idr_at = None
       self._source_last_input_at = None
@@ -483,7 +486,6 @@ def create_camera_stream(offer_sdp):
 
     async def recv(self):
       while True:
-        base_ack_pending = not self._seen_keyframe
         previous_eof = self.video_timestamp_eof
         packet = await super().recv()
         now = time.monotonic()
@@ -492,6 +494,9 @@ def create_camera_stream(offer_sdp):
         captured_ns = self.video_timestamp_eof
         received_ns = camera_clock_ns() if captured_ns else 0
         stale = captured_ns and received_ns - captured_ns > 250_000_000
+        published_ns = self._current_publish_ns
+        self.encoder_queue_age_s = ((received_ns - published_ns) / 1e9
+                                    if type(published_ns) is int and 0 < published_ns <= received_ns else 0.0)
         self._record_source_publish_timing(received_ns, previous_eof, gap)
         window = self._source_window
         window["source_input_frames"] += 1
@@ -520,10 +525,8 @@ def create_camera_stream(offer_sdp):
         self._packet_eof_ns = captured_ns if 0 < captured_ns <= received_ns else None
         self._packet_request_ns = self._keyframe_requested_ns if self._current_keyframe else None
         if self._packet_request_ns is not None:
-          # The base track acknowledges the initial IDR. Only clear a later
-          # flag that we raised. Native submission is checked by the sender.
-          if not base_ack_pending:
-            self.params.put("LivestreamRequestKeyframe", False, block=False)
+          # The base track acknowledges each IDR request exactly once.
+          # Native submission is checked separately by the sender.
           self._keyframe_requested_ns = None
         self.video_frames += 1
         self.video_bytes += len(bytes(packet))
@@ -544,11 +547,14 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     self.config, self.models, self.stream_factory = config, models, stream_factory
     self.server = None
     self.discovery = None
+    self._probe_token = None
+    self._last_probe = None
     self.clients = set()
     self.active = None
     self.health = {}
     self.degraded = False
     self.screen_off = False
+    self.wifi_power = None
     self.peer_ip = None
     self.status_updated = 0.0
     self.bitrate = ClusterBitrateController(getattr(config, "params", None))
@@ -575,7 +581,20 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     flog(f"[CLUSTER_NETWORK_LISTEN] codec=h264 | transport=webrtc | signaling={endpoint} | discovery_udp={int(self.discovery is not None)}")
 
   def datagram_received(self, data, addr):
-    if self.discovery is None or self.active is not None:
+    if self.discovery is None:
+      return
+    if self.active is not None:
+      # Broadcast discovery stays silent while connected. Echo only an
+      # exact, session-bound unicast probe from the connected Pi.
+      size = len(GAP_PROBE.query)
+      if (self._probe_token is not None and addr[0] == self.peer_ip
+          and len(data) == size + GAP_PROBE.token_bytes + GAP_PROBE.serial_bytes and data.startswith(GAP_PROBE.query)
+          and secrets.compare_digest(data[size:-GAP_PROBE.serial_bytes], self._probe_token)):
+        now = time.monotonic()
+        if self._last_probe is None or now - self._last_probe >= GAP_PROBE.min_interval_s:
+          self._last_probe = now
+          with contextlib.suppress(OSError):
+            self.discovery.sendto(GAP_PROBE.reply + data[size:], addr)
       return
     reply = discovery_reply(data)
     if reply is not None:
@@ -711,7 +730,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       await asyncio.gather(packet, return_exceptions=True)
       raise
 
-  async def _feedback(self, reader, track):
+  async def _feedback(self, reader, track, stream=None):
     last_keyframe_request = None
     visible_decode_at = None
     while True:
@@ -727,6 +746,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         self.receiver_stall_at = None
       hidden_fps = payload.get("hidden_camera_fps")
       camera_fps = payload.get("camera_display_fps")
+      if self.wifi_power is not None and (self.screen_off or "camera_display_fps" in payload):
+        self.wifi_power.update(not self.screen_off and hidden_fps == 0 and not payload.get("camera_view_hidden")
+                               and not payload.get("park_page_visible"))
       if self.screen_off or self.degraded or (type(hidden_fps) in (int, float) and hidden_fps > 0):
         visible_decode_at = None
         self.bitrate.clear_decode_stalls()
@@ -779,6 +801,17 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       # Only bounded scalar telemetry is accepted; no vehicle messages/params
       # are published from a receiver's input.
       fields = []
+      if stream is not None and "gap_start_pts" in payload and "gap_end_pts" in payload:
+        pair = stream.gap_submission_times(payload["gap_start_pts"], payload["gap_end_pts"])
+        if pair is not None:
+          fields.extend((f"rtp_submit_gap_ms={pair[0]:.2f}", f"rtp_submit_call_max_ms={pair[1]:.2f}"))
+      match_writes = getattr(stream, "gap_packet_write_ms", None)
+      if self.wifi_power is not None:
+        fields.append(f"c4_wifi_ps={self.wifi_power.status}")
+      if "gap_packets" in payload and callable(match_writes):
+        elapsed = match_writes(payload["gap_packets"])
+        if elapsed is not None:
+          fields.append(f"rtp_gap_write_ms={elapsed:.2f}")
       if recovery_requested and recovery_reason in ("video_stale", "video_startup", "decoder_error"):
         fields.append(f"recovery_reason={recovery_reason}")
         if wait_for_rtp:
@@ -807,7 +840,11 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                   "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
                   "jitter_drained_frames", "jitter_deadline_releases",
-                  "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
+                  "rtp_contiguous_gap_max_ms",
+                  "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",
+                  "rtp_gap_tcp_updates", "rtp_gap_tcp_max_ms", "udp_read_batch_max", "udp_rtp_timed", "udp_rtp_seen",
+                  "rtp_gap_probe_sent", "rtp_gap_probe_acks", "rtp_gap_probe_min_ms",
+                  "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued", "yuv_recovery_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
                   "hud_prepare_jobs", "hud_prepared", "hud_reused",
@@ -829,6 +866,21 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       flog("[CLUSTER_H264_PI_PERF] codec=h264 | transport=webrtc | " + " | ".join(fields)
            + f" | screen_off={int(self.screen_off)}")
 
+  def _encode_state(self, frame_id, timestamp_eof, sequence, compression, dictionary):
+    """Build one HUD snapshot without holding up the WebRTC send loop."""
+    cpu_before = time.thread_time()
+    scene = scene_snapshot(self.config, self.models, self.health, self.degraded)
+    scene.update(video_frame_id=frame_id, video_timestamp_eof=timestamp_eof, state_seq=sequence)
+    rejected = None
+    try:
+      packet = pack_scene(scene, sequence, compression=compression, dictionary=dictionary)
+    except ValueError as error:
+      # Keep usable HUD fields from this snapshot even if geometry is invalid.
+      fallback, dropped = invalid_scene_fallback(scene)
+      packet = pack_scene(fallback, sequence, compression=compression, dictionary=dictionary)
+      rejected = str(error)[:160], dropped
+    return packet, time.thread_time() - cpu_before, rejected
+
   async def _states(self, writer, track, stream, compression=None):
     dictionary = SceneDictionary() if compression == SCENE.dictionary_encoding else None
     sequence, total_bytes = 0, 0
@@ -840,22 +892,19 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     last_invalid_log = None
     invalid_reported = False
     while True:
-      before, cpu_before = time.monotonic(), time.thread_time()
-      scene = scene_snapshot(self.config, self.models, self.health, self.degraded)
-      scene.update(video_frame_id=track.video_frame_id, video_timestamp_eof=track.video_timestamp_eof, state_seq=sequence)
-      try:
-        packet = pack_scene(scene, sequence, compression=compression, dictionary=dictionary)
-      except ValueError as error:
-        # A transient NaN/invalid model sample is unrelated to the healthy
-        # H.264 reference chain. Publish invalid geometry immediately while
-        # retaining only usable fields from this exact current HUD snapshot.
-        fallback, dropped = invalid_scene_fallback(scene)
-        packet = pack_scene(fallback, sequence, compression=compression, dictionary=dictionary)
+      before = time.monotonic()
+      # Only one snapshot in flight per connection. The compression dictionary
+      # stays ordered and a blocked TCP drain cannot queue more snapshots.
+      packet, cpu, rejected = await asyncio.to_thread(self._encode_state, track.video_frame_id, track.video_timestamp_eof,
+                                                      sequence, compression, dictionary)
+      state_cpu += cpu
+      if rejected is not None:
+        error, dropped = rejected
         invalid_total += 1
         invalid_streak += 1
         if last_invalid_log is None or before - last_invalid_log >= STATE.invalid_log_interval_s:
           fields = json.dumps(dropped[:8], ensure_ascii=True, separators=(",", ":"))
-          flog(f"[CLUSTER_H264_STATE_INVALID] action=omit_path_keep_video | rejected={str(error)[:160]}"
+          flog(f"[CLUSTER_H264_STATE_INVALID] action=omit_path_keep_video | rejected={error}"
                + f" | dropped={fields} | dropped_fields={len(dropped)} | total={invalid_total}")
           last_invalid_log = before
           invalid_reported = True
@@ -865,7 +914,6 @@ class H264NetworkServer(asyncio.DatagramProtocol):
             flog(f"[CLUSTER_H264_STATE_VALID] invalid_samples={invalid_streak} | total={invalid_total} | action=resume_current_scene")
             invalid_reported = False
           invalid_streak = 0
-      state_cpu += time.thread_time() - cpu_before
       writer.write(packet)
       self.state_drain_started = time.monotonic()
       try:
@@ -972,16 +1020,21 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       answer = await asyncio.wait_for(stream.start(), 15)
       phase = "answer"
       response = {"sdp": answer.sdp, "type": answer.type}
+      if offer.get("rtp_gap_probe") is True and self.discovery is not None:
+        self._probe_token = secrets.token_bytes(GAP_PROBE.token_bytes)
+        response["rtp_gap_probe"] = self._probe_token.hex()
       if compression is not None:
         response["state_compression"] = compression
       await write_control(writer, KIND.answer, response, budget_s=2)
       phase = "connect"
       await asyncio.wait_for(stream.wait_for_connection(), 15)
+      self.wifi_power = StreamWifiPower.for_connection(writer)
+      self.bitrate.start_stream(time.monotonic())
       flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only")
       flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes={CONTROL.max_size}")
       workers = [asyncio.create_task(self._states(writer, track, stream, compression=compression), name="scene_state"),
                  asyncio.create_task(self._network_budget(writer, stream), name="network_budget"),
-                 asyncio.create_task(self._feedback(reader, track), name="receiver_feedback"),
+                 asyncio.create_task(self._feedback(reader, track, stream), name="receiver_feedback"),
                  asyncio.create_task(stream.wait_for_disconnection(), name="video_transport")]
       done, _pending = await asyncio.wait(workers, return_when=asyncio.FIRST_COMPLETED)
       for completed in done:
@@ -998,7 +1051,12 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       for worker in workers:
         worker.cancel()
       if owns:
+        self._probe_token = self._last_probe = None
         publish_cluster_connection("network", False)
+        if self.wifi_power is not None:
+          power, self.wifi_power = self.wifi_power, None
+          with contextlib.suppress(Exception, asyncio.CancelledError):
+            await power.close()
       if workers:
         await asyncio.gather(*workers, return_exceptions=True)
       try:

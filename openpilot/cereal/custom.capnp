@@ -66,6 +66,7 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   routeEpoch @18 :UInt32;  # Changes on navigation boundaries, including invalidation.
   guidanceSeq @19 :UInt32;  # Valid active guidance frames received in this session.
   guidanceMonoTime @20 :UInt64;  # Receiver monotonic ns. Zero until fresh guidance in this epoch.
+  clusterServiceAreaDistance @21 :Int32 = -1;  # Deprecated. Reserved for reading older route estimates.
 }
 
 struct CustomReserved2 @0xf35cc4560bbf6ec2 {

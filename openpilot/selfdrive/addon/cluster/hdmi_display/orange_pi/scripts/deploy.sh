@@ -227,7 +227,10 @@ if (( sync_before_c4_reboot )); then
     version=; pending=
     state=/var/lib/cluster-receiver/updates
     if [ -x "$state" ] && [ ! -s "$state/recovery-needed" ] && [ -f /opt/cluster-receiver/receiver-version ]; then
-      version=$(cat /opt/cluster-receiver/receiver-version)
+      if [ -f /opt/cluster-receiver/receiver_dependencies.py ] &&
+         timeout --kill-after=2s 30s bash /opt/cluster-receiver/scripts/prepare_h264.sh --check >&2; then
+        version=$(cat /opt/cluster-receiver/receiver-version)
+      fi
     fi
     if [ -f /run/cluster-receiver-reboot-pending ]; then pending=$(cat /run/cluster-receiver-reboot-pending); fi
     printf "version=%s\npending=%s\n" "$version" "$pending"')

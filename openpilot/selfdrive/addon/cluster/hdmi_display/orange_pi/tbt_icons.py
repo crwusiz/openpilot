@@ -1,6 +1,6 @@
 """Cluster TBT image paths relative to selfdrive/assets and the received codes that use each image."""
 
-# Builds 504 and 505 group the same 96 Naver guides by nTBTTurnType.
+# Builds 504 through 506 group the same 96 Naver guides by nTBTTurnType.
 # The first guide supplies the default symbol, except for the mixed left fork.
 NAVER_GUIDES_BY_TURN = {
   6: (70,), 7: (61,),

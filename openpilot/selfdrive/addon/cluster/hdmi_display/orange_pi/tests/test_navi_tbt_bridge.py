@@ -33,6 +33,76 @@ def test_relay_preserves_guidance_fields_and_disambiguation(source, instruction)
   assert unpack_live_guidance(body) == decode_guidance(full)
 
 
+@pytest.mark.parametrize(("current", "following", "hints"), [
+  ((151, 9166, "공주휴게소"), (117, 53134, ""), (85, 0)),
+  ((117, 53134, "휴게소 방면"), (73, 53363, ""), (0, 0)),
+  ((117, 220, ""), (151, 26010, "가상 졸음쉼터"), (0, 86)),
+  ((151, 33200, ""), None, (0, 0)),
+])
+def test_phone_facility_steps_survive_both_relays(current, following, hints):
+  def point(step):
+    turn, distance, name = step
+    return {"nTBTTurnType": turn, "nTBTDist": distance, "szTBTMainText": name, "szCrossName": "", "szRoadName": ""}
+
+  rg = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": 67729, "nGoPosTime": 2665, "nShowHighway": 1, "roadcate": 0,
+        "stGuidePoint": point(current), "nTBTListCount": 1 if following is None else 2, "unused": "X" * 1400}
+  if following is not None:
+    rg["stGuidePointNext"] = point(following)
+  full = json.dumps({"rgData": rg, "tbtListInfos": None, "oilType": 0}, ensure_ascii=False).encode()
+  small = compact_guidance(full)
+  assert len(small) < len(full)
+  key = b"k" * 16
+  packet = encode_live(key, 1, 1, 0, COMMAND.guidance, full)
+  *_, body = decode_live(key, packet)
+  guide = unpack_live_guidance(body)
+  assert guide == decode_guidance(small) == decode_guidance(full)
+  assert (guide.turn_type, guide.distance) == current[:2]
+  assert (guide.next_turn_type, guide.next_distance) == (following[:2] if following else (0, -1))
+  assert (guide.guide_hint, guide.next_guide_hint) == hints
+
+
+def test_phone_guidance_log_tracks_step_changes_without_names(caplog):
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  rg = {"naviType": 1, "eRgStatus": 1, "nShowHighway": 1, "roadcate": 0, "nTBTListCount": 2,
+        "stGuidePoint": {"nTBTTurnType": "117", "nTBTDist": 53134, "szTBTMainText": "비공개"},
+        "stGuidePointNext": {"nTBTTurnType": 73, "nTBTDist": 53363}}
+
+  def sample(now):
+    session.log_guidance(json.dumps({"rgData": rg}, ensure_ascii=False).encode(), now)
+
+  with caplog.at_level("INFO", logger="navi_tbt_bridge"):
+    sample(0)
+    rg["stGuidePoint"]["nTBTDist"] = 53100
+    sample(1)
+    sample(bridge.RELAY.stats_interval_s)
+    rg["stGuidePointNext"] = rg["stGuidePoint"]
+    rg["stGuidePoint"] = {"nTBTTurnType": 151, "nTBTDist": 9132, "szTBTMainText": "비공개휴게소"}
+    sample(bridge.RELAY.stats_interval_s + 1)
+    rg.update(nShowHighway=0, nTBTListCount=1, stGuidePointNext=None)
+    sample(bridge.RELAY.stats_interval_s + 2)
+  assert len(caplog.messages) == 4
+  assert caplog.messages[0].startswith("[NAVDY BT] navi_type=1 status=1 highway=1 roadcate=0 count=2 "
+                                       + "type=117 distance_m=53134 next_type=73 next_m=53363 bytes=")
+  assert "distance_m=53100" in caplog.messages[1]
+  assert "type=151 distance_m=9132 next_type=117 next_m=53100" in caplog.messages[2]
+  assert "highway=0 roadcate=0 count=1" in caplog.messages[3] and "next_type=None" in caplog.messages[3]
+  assert "비공개" not in caplog.text
+
+
+def test_phone_guidance_log_handles_invalid_frames_and_resets_on_new_routes(caplog):
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  data = b'{"rgData":{"stGuidePoint":{"nTBTTurnType":151,"nTBTDist":"secret"}}}'
+  with caplog.at_level("INFO", logger="navi_tbt_bridge"):
+    session.log_guidance(b"secret", 1)
+    session.log_guidance(b"X" * 65537, 2)
+    session.log_guidance(data, 3)
+    session.queue_frame(COMMAND.route, WIRE.route_point.pack(37., 127.), 4)
+    session.log_guidance(data, 5)
+  assert caplog.messages[0] == "[NAVDY BT] unavailable bytes=6"
+  assert len(caplog.messages) == 3 and caplog.messages[1] == caplog.messages[2]
+  assert "type=151 distance_m=None" in caplog.messages[1] and "secret" not in caplog.text
+
+
 def test_live_packet_only_contains_validated_guidance_or_progress():
   key = b"k" * 16
   fields = {"eRgStatus": 1, "nGoPosDist": 8000, "nGoPosTime": None,

@@ -156,9 +156,9 @@ class WifiState:
 
 
 class WifiManager:
-  def __init__(self):
+  def __init__(self, *, active: bool = True):
     self._networks: list[Network] = []  # an unsorted list of available Networks. a Network can be comprised of multiple APs
-    self._active = True  # used to not run when not in settings
+    self._active = active  # Only the visible network picker needs nearby access points.
     self._exit = False
 
     # DBus connections
@@ -224,6 +224,9 @@ class WifiManager:
         self._add_tethering_connection()
 
       self._init_wifi_state()
+      if not self._active:
+        # The connection may predate the UI. Read its address without a radio scan.
+        self._requests.put(self._update_active_connection_info)
 
       self._tethering_password = self._get_tethering_password()
       cloudlog.debug("WifiManager initialized")
@@ -391,11 +394,13 @@ class WifiManager:
           conn_path = new_conn_q.popleft().body[0]
           self._new_connection(conn_path)
 
-        # PropertiesChanged on wifi device (LastScan = scan complete)
+        # Passive status indicators still need the IP after a change of network.
         while len(props_q):
           iface, changed, _ = props_q.popleft().body
           if iface == NM_WIRELESS_IFACE and 'LastScan' in changed:
             self._update_networks()
+          elif iface == NM_DEVICE_IFACE and 'Ip4Config' in changed and not self._active:
+            self._requests.put(self._update_active_connection_info)
 
         # Device state changes
         while len(state_q):

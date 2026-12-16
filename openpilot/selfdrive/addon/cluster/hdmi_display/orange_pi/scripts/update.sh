@@ -295,7 +295,8 @@ if [[ $1 == apply ]]; then
   # Rollback manifests may belong to releases predating these helpers. Require
   # the current receiver dependencies only for a newly uploaded package.
   for name in control_socket.py hdmi_profiles.py display_controls.py texture_presenter.py touch_status.py receiver_build.py receiver_resources.py \
-    h264_receiver.py h264_protocol.py h264_jitter.py h264_scene.py scene_layers.py camera_frame.py path_worker.py tbt_icons.py atc_labels.py \
+    requirements.txt receiver_dependencies.py h264_receiver.py h264_protocol.py h264_jitter.py rtp_arrival.py \
+    h264_scene.py scene_layers.py camera_frame.py path_worker.py tbt_icons.py atc_labels.py \
     cluster_renderer.py cluster_render_support.py model_render_support.py hud_render_support.py color_support.py receiver_assets.txt \
     assets/fonts/NotoSansKR-Bold.ttf scripts/prepare_h264.sh scripts/package_sources.sh \
     scripts/update.sh scripts/ensure_wifi.sh scripts/wifi_boot_setup.sh scripts/wifi_power_save.sh scripts/fan_setup.sh scripts/udp_buffer_setup.sh \
@@ -328,7 +329,7 @@ if [[ $1 == apply ]]; then
   for name in cluster_protocol.py frame_stream.py tcp_diagnostics.py; do
     if [[ -e "$TARGET/$name" ]]; then unchanged=0; fi
   done
-  if [[ $unchanged == 1 && ${#REMOVE[@]} == 0 && -s "$STATE/version" ]]; then
+  if [[ $unchanged == 1 && ${#REMOVE[@]} == 0 && -s "$STATE/version" ]] && bash "$source_dir/scripts/prepare_h264.sh" --check; then
     if (( record_reboot )); then
       # Publish a missing legacy version stamp after verifying every installed file.
       digest=$(manifest_digest "$source_dir")
@@ -363,6 +364,9 @@ directory = Path(sys.argv[1])
 for path in directory.glob("*.py"):
     compile(path.read_bytes(), str(path), "exec")
 sys.path.insert(0, str(directory))
+if (directory / "receiver_dependencies.py").is_file():
+    import receiver_dependencies
+    receiver_dependencies.activate()
 import pygame
 import hdmi_display
 import cluster_receiver

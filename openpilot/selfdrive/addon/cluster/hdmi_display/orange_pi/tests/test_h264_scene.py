@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageChops
 
+from openpilot.selfdrive.addon.cluster import cluster_renderer
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
@@ -22,6 +23,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import T
 
 ASSETS = Path(__file__).resolve().parents[5] / "assets"
 CLUSTER = Path(__file__).resolve().parents[3]
+TRIP_ICONS = {"trip_distance", "trip_duration", "trip_arrival"}
 
 
 def snapshot(source_size=(1344, 760), **overrides):
@@ -46,7 +48,7 @@ def test_required_assets_keep_original_font_sizes_and_all_hud_icons(scene):
   assert scene.renderer.font_unit.size == 20
   for name in ("speed", "current_speed", "value", "unit", "current_unit", "small", "label", "warning"):
     assert Path(getattr(scene.renderer, f"font_{name}").path).name == "NotoSansKR-Bold.ttf"
-  assert set(scene.renderer.icons) == set(scene.renderer.icon_paths)
+  assert set(scene.renderer.icons) == set(scene.renderer.icon_paths) | TRIP_ICONS
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   assets = manifest.read_text().splitlines()
   assert len(set(assets)) == len(assets)
@@ -223,7 +225,7 @@ def test_incomplete_assets_reject_h264_instead_of_showing_tiny_fonts_or_missing_
   shutil.copyfile(ASSETS / relative, path)
   repaired = H264Scene(assets)
   assert repaired.renderer.font_current_speed.size == 92
-  assert set(repaired.renderer.icons) == set(repaired.renderer.icon_paths)
+  assert set(repaired.renderer.icons) == set(repaired.renderer.icon_paths) | TRIP_ICONS
 
 
 def test_raw_sensor_crop_matches_existing_even_nv12_geometry():
@@ -282,6 +284,43 @@ def test_scene_retains_the_same_c4_hud_layout_and_pixel_result(scene):
   assert image.mode == "RGB" and image.size == (1920, 480)
   assert "steer_green" in scene.renderer.icons
   np.testing.assert_array_equal(np.asarray(image), np.asarray(expected))
+
+
+@pytest.mark.parametrize("height", [480, 720])
+def test_cached_side_columns_match_fresh_paint_across_hud_changes(height):
+  scene = H264Scene(ASSETS, height=height)
+  renderer = scene.renderer
+  data = dict(snapshot()["hud"], tpms=[33, 34, 35, 36], is_cruise_set=True, cruise_speed=100.0)
+
+  def paint():
+    overlay = renderer._new_overlay(True)
+    renderer._draw_hud(overlay, data, True)
+    return np.asarray(overlay)
+
+  try:
+    paint()
+    assert len(renderer._panel_cache) == 4
+    original = renderer._panel_cache.copy()
+    data.update(v_ego=30.0)
+    paint()
+    assert all(renderer._panel_cache[x] is panel for x, panel in original.items())
+    if renderer._hud_prefetch is not None:
+      assert renderer._hud_prefetch.painter._panel_cache is not renderer._panel_cache
+    for changes in ({"set_speed": 90.0}, {"steering_angle": 45}, {"steering_pressed": True}, {"brake_pressed": True},
+                    {"enabled": False}, {"autohold_state": 2}, {"wifi_strength": 4}, {"gps_satellites": 10}, {"gps_bearing": 128},
+                    {"traffic_state": 1}, {"stock_limit_speed": 80, "stock_limit_speed_left_dist": 800}, {"stock_limit_speed_left_dist": 650},
+                    {"school_zone": True}, {"speed_bump": True}, {"gas_pressed": True, "autohold_state": 0, "brake_pressed": False}):
+      data.update(changes)
+      cached = paint()
+      renderer._panel_cache.clear()
+      np.testing.assert_array_equal(cached, paint())
+    data["tpms"][0] = 16
+    renderer._long_indicator_alphas = (255, 0, 0, 0)
+    cached = paint()
+    renderer._panel_cache.clear()
+    np.testing.assert_array_equal(cached, paint())
+  finally:
+    scene.close()
 
 
 def _speed_values(scene, monkeypatch):
@@ -450,15 +489,15 @@ def test_navdy_maneuver_and_distance_fit_in_first_camera_column(height, turn, di
     fresh = scene.render_layers().overlay
     left, top, right, bottom = ImageChops.difference(baseline.convert("RGB"), fresh.convert("RGB")).getbbox()
     panel_left = renderer.camera_x
-    panel_right = panel_left + renderer.panel_w
+    panel_right = panel_left + round(1.5 * renderer.panel_w)
     assert (left, top, right, bottom) == (panel_left, renderer.content_y, panel_right, renderer.content_y + renderer.content_h)
     for row_y in renderer.row_centers:
       assert 0 < fresh.getpixel((panel_right - 3, int(row_y)))[3] < 255
     (x, y, _, font), = [call.args[1:5] for call in centered.call_args_list if call.args[3] == label]
     half_width = font.getlength(label) / 2
-    assert panel_left < x - half_width < x + half_width < panel_right
+    assert panel_left + 0.4 * (panel_right - panel_left) < x - half_width < x + half_width < panel_right
     assert renderer.content_y < y < renderer.content_y + renderer.row_h
-    drawn = [call.args[1] for call in draw_icon.call_args_list if call.args[1] not in ICONS.paths]
+    drawn = [call.args[1] for call in draw_icon.call_args_list if call.args[1].startswith(("nav_tbt/", "navigation/"))]
     assert drawn == ([] if icon is None else [icon])
     for field in ("navdy_guidance_valid", "navdy_connected", "navdy_active"):
       scene.update({**state, "hud": {**state["hud"], field: False}})
@@ -526,7 +565,9 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
     next_x, next_y, next_size = drawn["nav_tbt/direction_underpass_entrance_straight.png"]
     last_cell = renderer.content_y + 2 * renderer.row_h
     assert current_x == next_x and current_size > next_size
-    assert renderer.camera_x <= current_x - current_size / 2 < current_x + current_size / 2 <= renderer.camera_x + renderer.panel_w
+    width = round(renderer.panel_w * 1.5)
+    assert current_x == renderer.camera_x + width * 0.2
+    assert renderer.camera_x <= current_x - current_size / 2 < current_x + current_size / 2 <= renderer.camera_x + width * 0.4
     middle_start = renderer.content_y + renderer.row_h
     middle_split = middle_start + renderer.row_h / 2
     assert renderer.content_y < current_y < middle_start < next_y - next_size / 2 < next_y + next_size / 2 < middle_split
@@ -535,21 +576,25 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
       assert renderer.right_aux_x <= x - size / 2 < x + size / 2 <= renderer.right_aux_x + renderer.panel_w
       assert y == row_y
     labels = {call.args[3]: call.args[1:3] for call in centered.call_args_list}
-    assert labels["750 m"][1] == current_y and labels["227 m"][1] == next_y
-    assert labels["750 m"][0] > current_x and labels["227 m"][0] > next_x
-    assert labels["현재 안내"][1] < current_y and current_y < labels["다음 안내"][1] < next_y
-    panel_center = renderer.camera_x + renderer.panel_w / 2
+    assert labels["현재 안내"][1] < current_y < labels["750 m"][1]
+    assert labels["다음 안내"][1] < next_y < labels["227 m"][1]
+    text_center = renderer.camera_x + width * 0.7
     cell_middle = last_cell + renderer.row_h / 2
     fonts = {call.args[3]: call.args[4] for call in centered.call_args_list}
-    assert labels["다음 안내"][1] + fonts["다음 안내"].getbbox("다음 안내", anchor="mm")[3] < next_y - next_size / 2
-    for title, value, top, bottom in (
-      ("남은 거리", "96.0 km", middle_split, last_cell),
-      ("남은 시간", "1시간 7분", last_cell, cell_middle),
-      ("도착 시간", "07:13", cell_middle, renderer.content_y + renderer.content_h),  # The C4's UTC+9 crosses local midnight.
+    for title, value, name, top, bottom in (
+      ("현재 안내", "750 m", "nav_tbt/direction_turn_slight_right.png", renderer.content_y, middle_start),
+      ("다음 안내", "227 m", "nav_tbt/direction_underpass_entrance_straight.png", middle_start, middle_split),
+      ("남은 거리", "96.0 km", "trip_distance", middle_split, last_cell),
+      ("남은 시간", "1시간 7분", "trip_duration", last_cell, cell_middle),
+      ("도착 시간", "07:13", "trip_arrival", cell_middle, renderer.content_y + renderer.content_h),
     ):
+      icon_x, icon_y, size = drawn[name]
+      assert icon_x == current_x and top < icon_y - size / 2 < icon_y + size / 2 < bottom
+      assert renderer.icons[name].getbbox()
       title_x, title_y = labels[title]
       value_x, value_y = labels[value]
-      assert title_x == value_x == panel_center
+      assert title_x == value_x == text_center
+      assert max(fonts[title].getlength(title), fonts[value].getlength(value)) < 0.6 * width
       title_bounds = fonts[title].getbbox(title, anchor="mm")
       value_bounds = fonts[value].getbbox(value, anchor="mm")
       assert top <= int(title_y) + title_bounds[1] < int(title_y) + title_bounds[3] < int(value_y) + value_bounds[1]
@@ -580,9 +625,13 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
 
 
 @pytest.mark.parametrize(("turn", "distance", "following", "leg", "total", "expected"), [
-  (1055, 1665, 117, 12847, 38505, ("overpass_entrance_straight", "1.7 km", "turn_slight_right", "13 km", "39 km")),
-  (1041, 406, 1041, 3656, 15866, ("keep_left", "406 m", "keep_left", "3.7 km", "16 km")),
-  (1041, 1354, 117, 3080, 13159, ("keep_left", "1.4 km", "turn_slight_right", "3.1 km", "13 km")),
+  (1055, 1665, 117, 12847, 38505, ("overpass_entrance_straight", "1.7 km", "turn_slight_right", "12.8 km", "38.5 km")),
+  (1041, 406, 1041, 3656, 15866, ("keep_left", "406 m", "keep_left", "3.7 km", "15.9 km")),
+  (1041, 1354, 117, 3080, 13159, ("keep_left", "1.4 km", "turn_slight_right", "3.1 km", "13.2 km")),
+  (1085, 9166, 117, 43968, 67729, ("service_area_dining", "9.2 km", "turn_slight_right", "44.0 km", "67.7 km")),
+  (117, 39232, 117, 229, 53828, ("turn_slight_right", "39.2 km", "turn_slight_right", "229 m", "53.8 km")),
+  (117, 10000, 117, 40100, 99949, ("turn_slight_right", "10.0 km", "turn_slight_right", "40.1 km", "99.9 km")),
+  (117, 999, 117, 1000, 100500, ("turn_slight_right", "999 m", "turn_slight_right", "1.0 km", "101 km")),
   (1008, 158, 1002, 952, 2356, ("turn_unprotected_left_ko", "158 m", "turn_left", "952 m", "2.4 km")),
 ])
 def test_naver_maneuver_icons_and_distance_precision(scene, turn, distance, following, leg, total, expected):
@@ -667,9 +716,37 @@ def test_blind_spot_icons_flank_current_speed_with_navigation(height, monkeypatc
           x, y, (width, _) = drawn[name]
           assert y == renderer.row_centers[0]
           if side == "left":
-            assert renderer.camera_x + renderer.panel_w <= x - width / 2 < x + width / 2 < speed_x - speed_half_width
+            assert renderer.camera_x + round(1.5 * renderer.panel_w) <= x - width / 2 < x + width / 2 < speed_x - speed_half_width
           else:
             assert speed_x + speed_half_width < x - width / 2 < x + width / 2 <= renderer.right_aux_x
+  finally:
+    scene.close()
+
+
+@pytest.mark.parametrize("height", [480, 720])
+def test_blinker_sweep_stays_between_navigation_and_connectivity_columns(height, monkeypatch):
+  scene = H264Scene(ASSETS, height=height)
+  try:
+    renderer = scene.renderer
+    now = [10.]
+    monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    icons = Mock()
+    monkeypatch.setattr(renderer, "_icon", icons)
+    centre = renderer.camera_x + renderer.camera_w / 2
+    seen = {"turnsignal_l": set(), "turnsignal_r": set()}
+    for step in range(20):
+      now[0] = 10 + step * cluster_renderer.BLINKER.sequence_ms / 20_000
+      icons.reset_mock()
+      renderer._draw_blinkers(None, {"left_blinker": True, "right_blinker": True}, renderer._tbt_width)
+      for call in icons.call_args_list:
+        _, name, x, _, (width, _), _ = call.args
+        if name == "turnsignal_l":
+          assert renderer.camera_x + renderer._tbt_width <= x - width / 2 < x + width / 2 <= centre
+        else:
+          assert centre <= x - width / 2 < x + width / 2 <= renderer.right_aux_x
+        if call.kwargs["opacity"] == 204:
+          seen[name].add(x)
+    assert all(len(positions) >= 3 for positions in seen.values())
   finally:
     scene.close()
 
@@ -679,7 +756,7 @@ def test_navigation_blends_with_live_camera_in_software_and_layered_output(scene
   state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_turn_type=117, navdy_distance=750)
   scene.update(state)
   renderer = scene.renderer
-  samples = [(renderer.camera_x + renderer.panel_w - 4, int(y)) for y in renderer.row_centers]
+  samples = [(renderer.camera_x + round(1.5 * renderer.panel_w) - 4, int(y)) for y in renderer.row_centers]
   previous = None
   for level in (40, 220):
     scene.set_video(np.full((720, 1280, 3), level, np.uint8))

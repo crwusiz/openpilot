@@ -559,6 +559,11 @@ def main():
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
   )
+  try:
+    from . import receiver_dependencies
+  except ImportError:
+    import receiver_dependencies
+  receiver_dependencies.activate()
   configure_native_runtime()
 
   try:

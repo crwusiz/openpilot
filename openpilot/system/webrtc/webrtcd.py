@@ -51,7 +51,11 @@ class StreamSession:
       self.video_tracks.append(track)
       builder.add_video_stream(camera, track)
     self.stream = builder.stream()
-    self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
+    # A data-only dashboard may share the device with a live cluster.
+    self.bitrate_controller = None
+    if self.video_tracks:
+      self.bitrate_controller = LivestreamBitrateController(self.stream.get_receiver_report_stats, self.params, self.video_enabled)
+    self.requested_keyframe = False
 
     # start proxies
     self.raw = body.raw
@@ -90,6 +94,13 @@ class StreamSession:
   async def get_answer(self):
     return await self.stream.start()
 
+  def _release_keyframe_request(self):
+    # Once our tracks have seen the requested IDR, the flag may belong to
+    # another peer. A completed session must not cancel that peer's request.
+    if self.requested_keyframe and any(t.waiting_for_keyframe for t in self.video_tracks):
+      self.params.put("LivestreamRequestKeyframe", False)
+    self.requested_keyframe = False
+
   def message_handler(self, message: bytes | str):
     try:
       if self.raw and isinstance(message, bytes):
@@ -112,6 +123,9 @@ class StreamSession:
               self.bitrate_controller.set_quality(payload["data"]["quality"])
           case "livestreamVideoEnable":
             video_enabled = payload["data"]["enabled"]
+            resuming = video_enabled and not self.video_enabled
+            if not video_enabled:
+              self._release_keyframe_request()
             self.video_enabled = video_enabled
             for track in self.video_tracks:
               track.enable(video_enabled)
@@ -119,8 +133,9 @@ class StreamSession:
               self.outgoing_bridge.enable(video_enabled)
             if self.bitrate_controller is not None:
               self.bitrate_controller.enable(video_enabled)
-            if video_enabled:
+            if self.video_tracks and resuming:
               self.params.put("LivestreamRequestKeyframe", True)
+              self.requested_keyframe = True
           case "clockSync":
             pong = json.dumps({"type": "clockSync", "data": {
               "action": "pong", "browserSendTime": payload["data"]["browserSendTime"], "deviceTime": time.time() * 1000, # noqa: TID251
@@ -152,8 +167,9 @@ class StreamSession:
 
   async def run(self):
     try:
-      if self.video_enabled:
+      if self.video_tracks and self.video_enabled:
         self.params.put("LivestreamRequestKeyframe", True)
+        self.requested_keyframe = True
 
       # avoid datachannel race by adding messange_handler immediately
       self.stream.set_message_handler(self.message_handler)
@@ -189,7 +205,7 @@ class StreamSession:
       if self._cleanup_done:
         return
       self._cleanup_done = True
-      self.params.put("LivestreamRequestKeyframe", False)
+      self._release_keyframe_request()
       for task in self.background_tasks:
         task.cancel()
       await asyncio.gather(*self.background_tasks, return_exceptions=True)

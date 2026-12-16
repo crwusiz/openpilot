@@ -1,6 +1,7 @@
 import asyncio
 from dataclasses import dataclass
 import struct
+import threading
 import time
 
 from teleoprtc.tracks import TiciVideoStreamTrack
@@ -40,30 +41,57 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
   def __init__(self, camera_type: str, video_enabled: bool = True):
     super().__init__(camera_type, DT_MDL)
 
-    self._sock = self._make_sock(camera_type)
+    self._camera_type = camera_type
+    self._sock = self._make_sock(camera_type) if video_enabled else None
     self._pts = 0
     self._t0_ns = time.monotonic_ns()
     self.timing_sei_enabled = False
     self.params = Params()
     self._seen_keyframe = False
+    self._owner_thread = threading.get_ident()
+    self._pending_pli = False
     self.video_enabled = video_enabled
 
   def stop(self) -> None:
     super().stop()
+    self._pending_pli = False
     self._sock = None
 
   def _make_sock(self, camera_type: str) -> messaging.SubSocket:
     return messaging.sub_sock(self.camera_to_sock_mapping[camera_type], conflate=True)
 
   def switch_camera(self, camera_type: str) -> None:
-    self._sock = self._make_sock(camera_type)
+    if camera_type not in self.camera_to_sock_mapping:
+      raise ValueError("Invalid livestream camera")
+    self._sock = self._make_sock(camera_type) if self.video_enabled else None
+    self._camera_type = camera_type
+    self._pending_pli = False
+    self._seen_keyframe = False
 
   def enable(self, enabled: bool):
+    if enabled and self._sock is None and self.readyState == "live":
+      self._sock = self._make_sock(self._camera_type)
     self.video_enabled = enabled
     if not enabled:
+      self._pending_pli = False
       self._seen_keyframe = False
 
+  @property
+  def waiting_for_keyframe(self):
+    return self.video_enabled and not self._seen_keyframe
+
   def request_keyframe(self) -> None:
+    if self.video_enabled and self.readyState == "live":
+      # Native PLI and recv() must never write the same Params future
+      # concurrently. Drain at most one pending request on the sender loop.
+      if threading.get_ident() != self._owner_thread:
+        self._pending_pli = True
+      else:
+        self._issue_keyframe_request()
+
+  def _issue_keyframe_request(self):
+    self._pending_pli = False
+    self._seen_keyframe = False
     self.params.put("LivestreamRequestKeyframe", True, block=False)
 
   def _build_frame_data(self, msg) -> bytes:
@@ -88,6 +116,8 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
         continue
 
       assert self._sock is not None
+      if self._pending_pli:
+        self._issue_keyframe_request()
       msg = messaging.recv_one_or_none(self._sock)
       if msg is not None:
         if not self._seen_keyframe and (getattr(msg, msg.which()).idx.flags & V4L2_BUF_FLAG_KEYFRAME):

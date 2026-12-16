@@ -31,6 +31,42 @@ def isolated_environment(monkeypatch):
   monkeypatch.setattr(budget, "flog", Mock())
 
 
+def test_first_connection_limits_startup_burst_then_uses_normal_recovery_and_restore():
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  assert params.writes == []
+  controller.start_stream(1)
+  assert controller.current == 1_500_000 and controller.ceiling == 5_000_000
+  controller.reset_connection()
+  controller.start_stream(2)
+  for second in range(2, 28):
+    controller.sample(second, report(second), 0)
+  assert params.writes == [1_500_000, 2_000_000]
+  controller.reset_connection()
+  controller.start_stream(28)
+  controller.close()
+  assert params.writes == [1_500_000, 2_000_000, 5_000_000]
+
+
+@pytest.mark.parametrize("rate", [500_000, 1_500_000, 5_000_000])
+def test_startup_respects_existing_bitrate_and_changes_during_negotiation(rate):
+  for initial in (rate, None):
+    params = Params(initial)
+    controller = budget.ClusterBitrateController(params)
+    params.value = rate
+    controller.start_stream(0)
+    controller.close()
+    assert not params.writes and params.value == rate
+
+
+def test_initial_rate_never_raises_a_lower_environment_cap(monkeypatch):
+  monkeypatch.setenv("STREAM_BITRATE", "900000")
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  controller.start_stream(0)
+  assert not params.writes and controller.current == 900_000
+
+
 def report(sequence, fraction=0, ssrc=1, *, lost=0):
   return SimpleNamespace(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction, packets_lost=lost)
 

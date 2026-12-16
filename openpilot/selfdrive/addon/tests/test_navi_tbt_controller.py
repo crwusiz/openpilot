@@ -67,6 +67,29 @@ def test_route_rejects_invalid_length_and_coordinates(payload):
     decode_route(payload)
 
 
+def test_route_coordinates_do_not_override_the_phone_steps(caplog):
+  receiver = NaviTbtController()
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  # This route used to trigger a local stop about 600 m ahead.
+  route = b"".join(WIRE.route_point.pack(36.49842 + 0.000216 * i, 127.16898 + 0.001 * i) for i in range(8, -25, -1))
+  receiver.receive(COMMAND.route, route, 2)
+  data = json.loads(guidance_payload(turn_type=117, distance=1800, remaining=2820))
+  rg = data["rgData"]
+  rg.update(naviType=1, nTBTListCount=2, nShowHighway=1, roadcate=0)
+  rg["stGuidePointNext"].update(nTBTTurnType=73, nTBTDist=2029)
+  with caplog.at_level("INFO", logger="navi_tbt"):
+    receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3)
+    status = receiver.status(3)
+    assert (status["turnType"], status["distance"], status["nextTurnType"], status["nextDistance"]) == (117, 1800, 73, 2029)
+    assert status.get("clusterServiceAreaDistance", -1) == -1
+    rg["stGuidePointNext"]["nTBTDist"] = 2035
+    receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3.5)
+    assert "next_type=73 next_m=2035" in caplog.messages[-1]
+  with pytest.raises(ValueError):
+    receiver.receive(COMMAND.route, b"?", 4)
+  assert receiver.status(4)["routePoints"] == 0
+
+
 def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
   receiver = NaviTbtController()
   route = struct.pack("!ffff", 37.5, 127.0, 37.51, 127.01)
@@ -287,6 +310,11 @@ def test_left_turn_log_distinguishes_missing_text_without_saving_labels(caplog):
   (141, "회전교차로에서 왼쪽 11시 방향", 97, 1097),
   (142, "로터리에서 직진 방향", 21, 1021),
   (151, "졸음쉼터", 86, 1086),
+  (151, "가상 졸음쉼터", 86, 1086),
+  (151, "공주휴게소", 85, 1085),
+  (151, "휴게소 진입", 85, 1085),
+  (151, "휴게소IC", 0, 151),
+  (117, "공주휴게소", 0, 117),
   (249, "하이패스 전용 요금소", 122, 1122),
   (249, "원톨링", 123, 1123),
   (117, "왼쪽 지하차도 진입", 0, 117),

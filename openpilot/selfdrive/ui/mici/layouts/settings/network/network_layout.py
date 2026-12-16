@@ -14,8 +14,7 @@ class NetworkLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
 
-    self._wifi_manager = WifiManager()
-    self._wifi_manager.set_active(False)
+    self._wifi_manager = WifiManager(active=False)
     self._wifi_ui = WifiUIMici(self._wifi_manager)
 
     self._wifi_manager.add_callbacks(

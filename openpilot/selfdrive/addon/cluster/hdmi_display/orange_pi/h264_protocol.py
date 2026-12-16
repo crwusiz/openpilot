@@ -14,6 +14,7 @@ MAX_NUMBER = 1e30
 DISCOVERY_QUERY = b"OPCH-D1?"
 DISCOVERY_REPLY = b"OPCH-D1!"
 DISCOVERY_TOKEN_BYTES = 12
+GAP_PROBE = SimpleNamespace(query=b"OPCH-P1?", reply=b"OPCH-P1!", token_bytes=12, serial_bytes=4, min_interval_s=0.09)
 
 
 def discovery_query() -> bytes:

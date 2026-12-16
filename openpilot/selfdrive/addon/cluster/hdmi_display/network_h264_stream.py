@@ -9,6 +9,7 @@ import asyncio
 import re
 import struct
 import time
+from collections import OrderedDict
 from types import SimpleNamespace
 
 from teleoprtc.stream import RTCSessionDescription, RtcpNackResponder, WebRTCAnswerStream
@@ -35,6 +36,13 @@ RTP = SimpleNamespace(
   # Use only recent native write results. A source stall can leave the sender
   # waiting on recv() long after its last failed write.
   send_pressure_max_age_s=0.25,
+  # Spread IDR bursts within the current camera period. Never queue a second
+  # frame or pace data that's already been waiting in the encoder socket.
+  burst_packets=4,
+  burst_interval_s=0.004,
+  max_span_s=0.020,
+  queue_deadline_s=0.030,
+  write_history=4096,  # Ring of send times only. No payloads.
 )
 
 
@@ -136,12 +144,147 @@ class CaptureClock:
     return value
 
 
+def _native_packetizer(config):
+  """Packetize on the sender loop. No Python callback runs on the ICE threads."""
+  from libdatachannel import H264RtpPacketizer, NalUnit, PyMediaHandler, make_message_from_data
+
+  class Collector(PyMediaHandler):
+    def outgoing(self, messages, send):
+      self.packets = [message.to_bytes() for message in messages]
+
+  encoder = H264RtpPacketizer(NalUnit.Separator.LongStartSequence, config, 1200)
+  collector = Collector()
+  encoder.add_to_chain(collector)
+
+  def packetize(data):
+    collector.packets = None
+    encoder.outgoing_chain([make_message_from_data(data)], lambda _message: None)
+    packets, collector.packets = collector.packets, None
+    if not packets:
+      raise ValueError("Empty native RTP frame")
+    return packets
+
+  # Exercise fragmentation and sequence wrap locally before detaching the
+  # track's packetizer. No probe is transmitted and the sequence is restored.
+  sequence = config.sequence_number
+  try:
+    config.sequence_number = 0xFFFF
+    probe = packetize(b"\x00\x00\x00\x01\x65" + b"X" * 2500)
+    if len(probe) < 2 or config.sequence_number != len(probe) - 1:
+      raise ValueError("Unexpected RTP sequence")
+    for index, packet in enumerate(probe):
+      flags, payload, seq, timestamp, ssrc = struct.unpack_from("!BBHII", packet)
+      if (flags >> 6 != 2 or payload & 127 != config.payload_type or bool(payload & 128) != (index == len(probe) - 1)
+          or seq != (index - 1) & 0xFFFF or timestamp != config.timestamp or ssrc != config.ssrc):
+        raise ValueError("Unexpected RTP header")
+  finally:
+    config.sequence_number = sequence
+  return packetize
+
+
+class RtpFramePacer:
+  """One outstanding access unit. Late slots are sent immediately, without accumulating delay."""
+
+  def __init__(self, packetize, original):
+    self.packetize = packetize
+    self.original = original
+    self.next_sequence = None
+    self.writes = [None] * RTP.write_history
+    self.reset_stats()
+
+  def reset_stats(self):
+    self.frames = self.packets = self.max_batch = self.late = self.not_ready = 0
+    self.span = 0.0
+
+  def write_gap_ms(self, endpoints):
+    """Compare the original writes of two identified packets, including within one IDR."""
+    if not isinstance(endpoints, list) or len(endpoints) != 4:
+      return None
+    if any(type(v) is not int or not 0 <= v < limit for v, limit in zip(endpoints, (65536, 2**32, 65536, 2**32), strict=True)):
+      return None
+    seq1, pts1, seq2, pts2 = endpoints
+    if not 0 < ((seq2 - seq1) & 0xffff) < len(self.writes):
+      return None
+    a, b = self.writes[seq1 % len(self.writes)], self.writes[seq2 % len(self.writes)]
+    if a is None or b is None or a[:2] != (seq1, pts1) or b[:2] != (seq2, pts2) or b[2] < a[2]:
+      return None
+    return (b[2] - a[2]) * 1000
+
+  @classmethod
+  def install(cls, track, config, handlers):
+    try:
+      from libdatachannel import H264RtpPacketizer, RtcpSrReporter
+      if len(handlers) < 2 or not isinstance(handlers[0], H264RtpPacketizer) or not isinstance(handlers[1], RtcpSrReporter):
+        raise ValueError("Unknown RTP chain")
+      pacer = cls(_native_packetizer(config), handlers[0])
+    except (ImportError, AttributeError, RuntimeError, TypeError, ValueError, struct.error) as error:
+      flog(f"[CLUSTER_H264_PACING] enabled=0 | reason={error}")
+      return None
+    # Track.send now accepts RTP. Keep the original SR/PLI/NACK chain, ICE
+    # transport and SRTP protection, including the shared RTP configuration.
+    track.set_media_handler(handlers[1])
+    flog(f"[CLUSTER_H264_PACING] enabled=1 | burst_packets={RTP.burst_packets} | max_span_ms={RTP.max_span_s * 1000:.0f}")
+    return pacer
+
+  async def send(self, track, producer, config, data):
+    started = time.perf_counter()
+    sequence = config.sequence_number
+    try:
+      packets = self.packetize(data)
+    except (RuntimeError, TypeError, ValueError) as error:
+      # Nothing has entered the transport yet. Restore the original native
+      # path for this entire frame and the remainder of this session.
+      config.sequence_number = sequence
+      track.set_media_handler(self.original)
+      self.packetize = None
+      flog(f"[CLUSTER_H264_PACING] enabled=0 | reason={error}")
+      return track.send(data) is not False, time.perf_counter() - started
+
+    age = getattr(producer, "encoder_queue_age_s", 0.0)
+    budget = max(0.0, min(RTP.max_span_s, RTP.queue_deadline_s - age))
+    last_group = (len(packets) - 1) // RTP.burst_packets
+    interval = min(RTP.burst_interval_s, budget / max(1, last_group))
+    waited = 0.0
+    batch = 0
+    # The native packetizer allocates the whole sequence range up front.
+    # Feedback polled between batches can only refer to packets already sent.
+    self.next_sequence = sequence
+    submitted = False
+    timestamp = config.timestamp
+    for index, packet in enumerate(packets):
+      if index and index % RTP.burst_packets == 0 and interval:
+        deadline = started + index // RTP.burst_packets * interval
+        now = time.perf_counter()
+        if deadline > now:
+          await asyncio.sleep(deadline - now)
+          if not track.is_open() or producer.readyState != "live":
+            return None, 0.0
+          waited += time.perf_counter() - now
+          batch = 0
+        else:
+          self.late += 1
+      submitted = track.send(packet) is not False
+      seq = (sequence + index) & 0xffff
+      self.writes[seq % len(self.writes)] = (seq, timestamp, time.perf_counter()) if submitted else None
+      self.next_sequence = (sequence + index + 1) & 0xFFFF
+      self.not_ready += not submitted
+      batch += 1
+      self.max_batch = max(self.max_batch, batch)
+    elapsed = time.perf_counter() - started
+    self.frames += int(waited > 0)
+    self.packets += len(packets)
+    self.span = max(self.span, elapsed)
+    return submitted, elapsed - waited
+
+
 class ClusterH264Stream(WebRTCAnswerStream):
   def __init__(self, offer_sdp, track):
     super().__init__(RTCSessionDescription(sdp=offer_sdp, type="offer"), consumed_camera_types=[], consume_audio=False,
                      video_producer_tracks=[track], audio_producer_tracks=[], should_add_data_channel=False)
     self._native_video_handlers = []
+    self._pacer = None
     self._cluster_rtp_configs = {}
+    self._submission_times = OrderedDict()
     self._cluster_rtcp_stats = dict.fromkeys(("nack_packets", "nack_requested", "nack_distance_ge100",
                                             "nack_distance_unavailable", "rtcp_invalid", "rtcp_limited"), 0)
     self._nack_distance_max = None
@@ -163,6 +306,7 @@ class ClusterH264Stream(WebRTCAnswerStream):
       else:
         raise RuntimeError("Unexpected native H.264 media handler chain")
       self._native_video_handlers.extend(self._configure_nack_history(handlers))
+      self._pacer = RtpFramePacer.install(rtc_track, _config, handlers)
 
   @staticmethod
   def _configure_nack_history(handlers):
@@ -197,6 +341,8 @@ class ClusterH264Stream(WebRTCAnswerStream):
     config = self._cluster_rtp_configs.get(ssrc)
     try:
       next_sequence = config.sequence_number
+      if self._pacer is not None and self._pacer.next_sequence is not None:
+        next_sequence = self._pacer.next_sequence
     except (AttributeError, RuntimeError, TypeError, ValueError):
       next_sequence = None
     available = type(next_sequence) is int and 0 <= next_sequence <= 0xFFFF
@@ -218,6 +364,18 @@ class ClusterH264Stream(WebRTCAnswerStream):
     self._nack_distance_max = None
     return snapshot
 
+  def gap_submission_times(self, start_pts, end_pts):
+    """Resolve a receiver's consecutive-packet gap against recent sends in this session."""
+    if type(start_pts) is not int or type(end_pts) is not int or not (0 <= start_pts < 2**32 and 0 <= end_pts < 2**32):
+      return None
+    start, end = self._submission_times.get(start_pts), self._submission_times.get(end_pts)
+    if start is None or end is None or end[0] < start[0]:
+      return None
+    return (end[0] - start[0]) * 1000, max(start[1], end[1]) * 1000
+
+  def gap_packet_write_ms(self, endpoints):
+    return self._pacer.write_gap_ms(endpoints) if self._pacer is not None else None
+
   def get_send_pressure_age(self, now):
     streak = self._failed_send_streak
     if streak is None or now - streak[1] >= RTP.send_pressure_max_age_s:
@@ -227,6 +385,7 @@ class ClusterH264Stream(WebRTCAnswerStream):
 
   async def stop(self):
     await super().stop()
+    self._pacer = None
     self._native_video_handlers.clear()
     self._cluster_rtp_configs.clear()
 
@@ -235,6 +394,8 @@ class ClusterH264Stream(WebRTCAnswerStream):
     waiting_for_idr = False
     sent = invalid = gated = send_not_ready = 0
     access_units = idr_frames = max_access_unit_bytes = max_idr_bytes = 0
+    last_send = None
+    send_gap = send_elapsed = 0.0
     last_keyframe_stats = (0, 0, 0, 0)
     send_not_ready_at = None
     last_request = None
@@ -278,10 +439,28 @@ class ClusterH264Stream(WebRTCAnswerStream):
           idr_frames += 1
           max_idr_bytes = max(max_idr_bytes, len(data))
         pts = clock.pts(getattr(producer_track, "video_timestamp_eof", None), packet.pts)
-        rtp_config.timestamp = (rtp_config.start_timestamp + pts) & 0xFFFFFFFF
-        # Track.send() runs the same media chain (packetization/SR/PLI/NACK)
-        # with the explicit timestamp, without the native FrameInfo overload.
-        submitted = rtc_track.send(data) is not False
+        timestamp = (rtp_config.start_timestamp + pts) & 0xFFFFFFFF
+        rtp_config.timestamp = timestamp
+        # Time the native submission separately from intentional pacing.
+        # A return value is not a delivery acknowledgement.
+        send_started = time.monotonic()
+        if self._pacer is None:
+          submitted = rtc_track.send(data) is not False
+          elapsed = time.monotonic() - send_started
+        else:
+          submitted, elapsed = await self._pacer.send(rtc_track, producer_track, rtp_config, data)
+          if submitted is None:
+            break
+          if self._pacer.packetize is None:
+            self._pacer = None
+        send_elapsed = max(send_elapsed, elapsed)
+        # Store timing only. At 20 Hz this covers 12.8 s of delayed feedback.
+        self._submission_times[timestamp] = send_started, elapsed
+        if len(self._submission_times) > 256:
+          self._submission_times.popitem(last=False)
+        if last_send is not None:
+          send_gap = max(send_gap, send_started - last_send)
+        last_send = send_started
         note_submission(submitted and keyframe)
         if not submitted:
           # The bool is the last RTP transport write's status, not the peer's
@@ -310,18 +489,27 @@ class ClusterH264Stream(WebRTCAnswerStream):
             send_not_ready_at = self._failed_send_streak = None
           sent += 1
         if now - report_at >= 10.0:
+          pacing = "pacing=0"
+          if self._pacer is not None:
+            pace = self._pacer
+            pacing = (f"pacing=1 | paced_frames={pace.frames} | rtp_packets={pace.packets} | "
+                      + f"rtp_not_ready={pace.not_ready} | max_batch_packets={pace.max_batch} | "
+                      + f"late_slots={pace.late} | frame_send_span_max_ms={pace.span * 1000:.2f}")
+            pace.reset_stats()
           keyframe_stats = tuple(getattr(producer_track, name, 0) for name in
                                  ("keyframe_requests", "keyframe_coalesced", "keyframe_deferred", "keyframe_deferred_satisfied"))
           flog(f"[CLUSTER_H264_SEND_PERF] submitted_fps={sent / (now - report_at):.2f} | "
                + f"invalid={invalid} | idr_gated={gated} | send_not_ready={send_not_ready} | "
                + f"last_bytes={len(data)} | max_access_unit_bytes={max_access_unit_bytes} | "
                + f"access_units={access_units} | idr_frames={idr_frames} | max_idr_bytes={max_idr_bytes} | "
+               + f"send_gap_max_ms={send_gap * 1000:.2f} | send_call_max_ms={send_elapsed * 1000:.2f} | {pacing} | "
                + f"idr_requests={keyframe_stats[0] - last_keyframe_stats[0]} | "
                + f"idr_coalesced={keyframe_stats[1] - last_keyframe_stats[1]} | "
                + f"idr_deferred={keyframe_stats[2] - last_keyframe_stats[2]} | "
                + f"idr_deferred_satisfied={keyframe_stats[3] - last_keyframe_stats[3]} | last_pts={pts} | clock=camera_eof")
           report_at, sent = now, 0
           access_units = idr_frames = max_access_unit_bytes = max_idr_bytes = 0
+          send_gap = send_elapsed = 0.0
           last_keyframe_stats = keyframe_stats
     except asyncio.CancelledError:
       raise

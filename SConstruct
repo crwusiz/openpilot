@@ -281,6 +281,7 @@ SConscript([
 
 if arch == "comma_arm64":
   SConscript(['openpilot/system/camerad/SConscript'])
+  env.Program('openpilot/selfdrive/addon/cluster/hdmi_display/cluster_wifi_power.c')
 
 # Build selfdrive
 SConscript([

@@ -148,7 +148,7 @@ _NAVER_INSTRUCTIONS = {
   # Of the numbered exits, only the 11 o'clock rotary and roundabout PNGs differ.
   141: {"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97},
   142: {"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91},
-  151: {"졸음쉼터": 86, "졸음쉼터진입": 86},
+  151: {"휴게소": 85, "휴게소진입": 85, "졸음쉼터": 86, "졸음쉼터진입": 86},
   249: {"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
         "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123},
 }
@@ -167,6 +167,10 @@ def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool 
   if turn_type == 12:
     return instruction in ("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전"), 0
   choices = _NAVER_INSTRUCTIONS[turn_type]
+  if turn_type == 151:
+    # Builds 505 and 506 can send the facility name as the instruction.
+    # Only disambiguate an existing stop, never promote an ordinary turn.
+    return None, next((guide for suffix, guide in choices.items() if instruction.endswith(suffix)), 0)
   if turn_type in (117, 118) and instruction not in choices:
     prefixes = ("오른쪽에", "오른쪽", "우측") if turn_type == 117 else ("왼쪽에", "왼쪽", "좌측")
     for prefix in prefixes:
@@ -205,6 +209,22 @@ def _guidance_values(guidance: dict) -> Guidance | None:
 
 def decode_guidance(payload: bytes) -> Guidance | None:
   return _guidance_values(_guidance_fields(payload))
+
+
+def guidance_log_fields(payload: bytes) -> dict[str, int | None]:
+  """Read only numeric phone fields, before validation or relay coalescing."""
+  if len(payload) > 64 * 1024:
+    return {}
+  try:
+    data = _guidance_fields(payload)
+  except ValueError:
+    return {}
+  fields = {key: _navdy_int(data.get(key)) for key in ("naviType", "eRgStatus", "nShowHighway", "roadcate", "nTBTListCount")}
+  for key, prefix in (("stGuidePoint", ""), ("stGuidePointNext", "next_")):
+    point = data.get(key)
+    fields[prefix + "type"] = _navdy_int(point.get("nTBTTurnType")) if isinstance(point, dict) else None
+    fields[prefix + "m"] = _navdy_int(point.get("nTBTDist")) if isinstance(point, dict) else None
+  return fields
 
 
 def _pack_guidance(guide: Guidance | None) -> bytes:

@@ -35,7 +35,7 @@ def sidebar_module(monkeypatch):
     'openpilot.system.ui.widgets': {'Widget': object},
     'openpilot.common.params': {'Params': Mock()},
     'openpilot.selfdrive.ui': {'Colors': colors, 'colors_alpha': Mock()},
-    'openpilot.system.ui.widgets.network': {'WifiManagerUI': Mock(), 'WifiManager': Mock()},
+    'openpilot.system.ui.lib.wifi_manager': {'WifiManager': Mock()},
   }
   for name, attributes in dependencies.items():
     dependency = ModuleType(name)
@@ -49,6 +49,16 @@ def sidebar_module(monkeypatch):
   module.subprocess = SimpleNamespace(run=Mock(), TimeoutExpired=subprocess.TimeoutExpired)
   module.threading = SimpleNamespace(Thread=lambda *, target, daemon: SimpleNamespace(start=target))
   return module
+
+
+def test_sidebar_reads_current_ip_without_scanning(sidebar_module):
+  layout = sidebar_module.Sidebar()
+  sidebar_module.WifiManager.assert_called_once_with(active=False)
+  state = SimpleNamespace(networkType=SimpleNamespace(raw=1), networkStrength=SimpleNamespace(raw=3))
+  for address in ("192.168.43.15", "172.20.10.5"):
+    layout.wifi_manager.ipv4_address = address
+    layout._update_network_status(state)
+    assert layout._net_type == address
 
 
 @pytest.fixture

@@ -16,21 +16,23 @@ from types import SimpleNamespace
 
 try:
   from .camera_frame import YuvCameraFrame
-  from .h264_jitter import install_h264_jitter_recovery
+  from .h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
     CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
+  from .rtp_arrival import GapProbe, MediaEventLoop
   from .touch_status import PiStatus
 except ImportError:
   from camera_frame import YuvCameraFrame
-  from h264_jitter import install_h264_jitter_recovery
+  from h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from hdmi_profiles import PROFILE
   from h264_protocol import (
     CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
+  from rtp_arrival import GapProbe, MediaEventLoop
   from touch_status import PiStatus
 
 
@@ -54,6 +56,10 @@ PRESENTATION = SimpleNamespace(
   rgb_burst_interval_s=0.025,
   rgb_catchup_age_s=0.030,
   yuv_catchup_age_s=0.040,  # Less than one 20 Hz camera interval.
+  yuv_early_limit_s=0.012,  # Short P pictures can follow a larger IDR early.
+  yuv_gap_s=0.085,
+  yuv_recovery_age_s=0.090,  # At most two camera intervals, including queued slots.
+  yuv_recovery_window_s=0.200,
   video_stale_s=0.5,
   hud_refresh_s=0.1,
   park_hud_refresh_s=0.25,
@@ -107,7 +113,8 @@ def _arrival_metrics(stats):
   return {"decoded_gap_max_ms": stats["decoded_gap"] * 1000 if stats["decoded_intervals"] else None,
           "rgb_gap_max_ms": stats["rgb_gap"] * 1000 if stats["rgb_intervals"] else None,
           "rgb_burst_frames": int(stats["rgb_burst_frames"]), "rgb_intervals": int(stats["rgb_intervals"]),
-          "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"])}
+          "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"]),
+          "yuv_recovery_dequeued": int(stats["yuv_recovery_dequeued"])}
 
 
 def _camera_interval_metrics(stats):
@@ -213,7 +220,7 @@ def configure_udp_receive_buffer(transport, *, phase="endpoint"):
     LOG.warning("[CLUSTER_H264_UDP_BUFFER] action=keep_socket | error=%s | phase=%s", error, phase)
 
 
-class _ReceiverEventLoop(asyncio.SelectorEventLoop):
+class _ReceiverEventLoop(MediaEventLoop):
   def __init__(self, *args, **kwargs):
     super().__init__(*args, **kwargs)
     self.udp_sampler = ReceiverUDPSampler()
@@ -287,6 +294,8 @@ class H264Receiver:
     self.condition = threading.Condition()
     self.latest_rgb = None
     self._burst_frames = []
+    self._yuv_recovery_until = -math.inf
+    self._yuv_due_at = -math.inf
     self._presentation_cost = 0.0
     self.latest_state = None
     self.state_revision = 0
@@ -339,7 +348,7 @@ class H264Receiver:
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
             "decoded_intervals", "decoded_gap", "rgb_intervals", "rgb_gap", "rgb_burst_frames", "rgb_catchup_dequeued",
-            "pending_replaced"]
+            "yuv_recovery_dequeued", "pending_replaced"]
     keys.extend(("path_async_frames", *DIAGNOSTICS.path_counters, *DIAGNOSTICS.hud_counters))
     for prefix, names in DIAGNOSTICS.stages.items():
       for name in names:
@@ -386,8 +395,18 @@ class H264Receiver:
   def _can_catch_up(self):
     return self.gpu_camera and not (self.screen_off or self._park_page_visible or self._camera_view_hidden)
 
-  def _catchup_age(self):
-    return PRESENTATION.yuv_catchup_age_s if self.gpu_yuv else PRESENTATION.rgb_catchup_age_s
+  def _reset_catchup_locked(self):
+    # A fast close/reopen can happen before the next take_updates call.
+    # Only the most recent picture belongs on the newly visible camera.
+    self.dropped_frames += len(self._burst_frames)
+    self._burst_frames.clear()
+    self._yuv_recovery_until = -math.inf
+    self._yuv_due_at = -math.inf
+
+  def _catchup_age(self, now):
+    if not self.gpu_yuv:
+      return PRESENTATION.rgb_catchup_age_s
+    return PRESENTATION.yuv_recovery_age_s if now < self._yuv_recovery_until else PRESENTATION.yuv_catchup_age_s
 
   def _publish_video(self, pixels, received_at=None, convert_elapsed=None, *, convert_timing=None):
     published_at = time.monotonic()
@@ -397,22 +416,41 @@ class H264Receiver:
         return
       # Arrival burst timing is distinct from the original decode timestamp
       # retained below for freshness and queue age. Never refresh that clock.
+      direct = self.gpu_yuv and convert_elapsed is None and self._can_catch_up()
+      previous_due, self._yuv_due_at = self._yuv_due_at, published_at
+      if not direct:
+        self._yuv_recovery_until = -math.inf
+        self._yuv_due_at = -math.inf
       if self._last_rgb_published_at is not None:
         gap = published_at - self._last_rgb_published_at
+        # Resume immediately after a delivery pause. Only spend extra slots on
+        # planes that have already arrived. Exit once regular delivery catches up.
+        if direct and gap >= PRESENTATION.yuv_gap_s:
+          self._yuv_recovery_until = published_at + PRESENTATION.yuv_recovery_window_s
+        elif gap >= PRESENTATION.rgb_burst_interval_s and self.latest_rgb is None:
+          self._yuv_recovery_until = -math.inf
+          if direct:
+            # Only correct short intervals during ordinary delivery. Rebase
+            # immediately on a late picture and bleed off 1 ms per frame.
+            target = previous_due + 1.0 / self.hello["fps"] - 0.001
+            self._yuv_due_at = max(published_at, min(target, received_at + PRESENTATION.yuv_early_limit_s))
         self._stats["rgb_intervals"] += 1
         self._stats["rgb_gap"] = max(self._stats["rgb_gap"], gap)
         self._stats["rgb_burst_frames"] += gap < PRESENTATION.rgb_burst_interval_s
       self._last_rgb_published_at = published_at
       if self.latest_rgb is not None:
         last_decoded_at = self.latest_rgb[1]
+        recovering = published_at < self._yuv_recovery_until
+        interval = PRESENTATION.yuv_gap_s if recovering else PRESENTATION.rgb_burst_interval_s
         keep_previous = (self._can_catch_up()
-                         and 0 < received_at - last_decoded_at < PRESENTATION.rgb_burst_interval_s
-                         and 0 <= published_at - last_decoded_at <= self._catchup_age())
+                         and 0 < received_at - last_decoded_at < interval
+                         and 0 <= published_at - last_decoded_at <= self._catchup_age(published_at))
+        capacity = 0
         if keep_previous:
           self._burst_frames.append(self.latest_rgb)
-        # Two previous YUV frames fit in 40 ms only on a fast GPU. Keep
-        # the newest independently and recheck the budget at dequeue.
-        capacity = (2 if self.gpu_yuv and convert_elapsed is None else 1) if keep_previous else 0
+          capacity = 2 if direct else 1
+          if direct and recovering:
+            capacity = int(PRESENTATION.yuv_recovery_age_s * PRESENTATION.gpu_burst_fps)
         while len(self._burst_frames) > capacity:
           self._burst_frames.pop(0)
           self.dropped_frames += 1
@@ -444,6 +482,7 @@ class H264Receiver:
     with self.condition:
       if hidden != self._camera_view_hidden:
         self._camera_view_hidden = hidden
+        self._reset_catchup_locked()
         self._stats["camera_view_hidden"] = 1
         self._last_camera_display_at = None
 
@@ -540,6 +579,7 @@ class H264Receiver:
       if self._park_page_visible == visible:
         return
       self._park_page_visible = visible
+      self._reset_catchup_locked()
     if not visible:
       self._wake_recovery()
 
@@ -555,10 +595,14 @@ class H264Receiver:
 
   def take_updates(self, timeout=0.02, *, catchup_at=None):
     with self.condition:
+      if self.screen_off:
+        self._reset_catchup_locked()
       # A burst may reach the owner just before its next 60 Hz slot. Keep
       # those planes together until that slot, without delaying HUD or input.
-      slot = (catchup_at if self.gpu_yuv and self._can_catch_up() and catchup_at is not None
-              and time.monotonic() < catchup_at < math.inf else None)
+      scheduled = self.gpu_yuv and self._can_catch_up() and catchup_at is not None and catchup_at < math.inf
+      slot = max(catchup_at, self._yuv_due_at) if scheduled else None
+      if slot is not None and time.monotonic() >= slot:
+        slot = None
       if slot is not None:
         timeout = min(timeout, max(0.0, slot - time.monotonic()))
       self.condition.wait_for(lambda: (self.latest_rgb is not None and (slot is None or time.monotonic() >= slot)) or self.latest_state is not None
@@ -566,7 +610,9 @@ class H264Receiver:
       if self.error is not None:
         raise self.error
       state, self.latest_state = self.latest_state, None
-      if slot is not None and time.monotonic() < slot and not self.done:
+      # A new picture can arrive during the wait. Return any state immediately
+      # and let the owner use the new camera deadline on its next call.
+      if scheduled and time.monotonic() < max(catchup_at, self._yuv_due_at) and not self.done:
         return None, state
       while self._burst_frames:
         remaining = len(self._burst_frames)
@@ -575,10 +621,14 @@ class H264Receiver:
         # The extra frame is opportunistic. Never postpone the newest
         # picture for it if the remaining display slots cannot fit.
         slot_cost = max(self._presentation_cost, 1 / PRESENTATION.gpu_burst_fps)
-        fits = remaining == 1 or (self.gpu_yuv and now - self.latest_rgb[1] + remaining * slot_cost <= self._catchup_age())
+        recovering = now < self._yuv_recovery_until
+        max_age = self._catchup_age(now)
+        fits = ((remaining == 1 and not recovering)
+                or (self.gpu_yuv and now - self.latest_rgb[1] + remaining * slot_cost <= max_age))
         if (fits and self._can_catch_up() and (catchup_at is None or now >= catchup_at)
-            and 0 <= now - previous[1] <= self._catchup_age()):
+            and 0 <= now - previous[1] <= max_age):
           self._stats["rgb_catchup_dequeued"] += 1
+          self._stats["yuv_recovery_dequeued"] += recovering
           return previous, state
         self.dropped_frames += 1
       rgb, self.latest_rgb = self.latest_rgb, None
@@ -701,9 +751,12 @@ class H264Receiver:
       pending = None
 
   async def _read_states(self):
+    arrival = getattr(self.loop, "rtp_arrival", None)
     while True:
       kind, payload = await self._read_control()
       if kind == KIND.state:
+        if arrival is not None:
+          arrival.state(time.monotonic())
         self.publish_state(payload)
       elif kind == KIND.error:
         raise RuntimeError(f"C4 H.264 error: {str(payload.get('error', payload))[:300]}")
@@ -917,7 +970,8 @@ class H264Receiver:
         jitter = self._jitter_recovery.take_metrics()
         payload.update(jitter)
         for key, value in jitter.items():
-          logged_jitter[key] = max(logged_jitter.get(key, 0), value)
+          if key not in ("gap_start_pts", "gap_end_pts", "gap_packets"):
+            logged_jitter[key] = max(logged_jitter.get(key, 0), value)
       recovery = self._take_recovery_request(now)
       if recovery is not None:
         payload.update(recovery)
@@ -1052,6 +1106,7 @@ class H264Receiver:
       raise H264ConfigurationError(detail) from error
 
     peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    probe = None
     tasks = []
     video_tasks = []
 
@@ -1069,9 +1124,9 @@ class H264Receiver:
     try:
       transceiver = peer.addTransceiver("video", direction="recvonly")
       self._rtp_receiver = getattr(transceiver, "receiver", None)
-      h264 = [codec for codec in RTCRtpSender.getCapabilities("video").codecs if codec.mimeType.lower() == "video/h264"]
+      h264 = h264_offer_codecs(RTCRtpSender.getCapabilities("video").codecs)
       if not h264:
-        raise H264ConfigurationError("Pi WebRTC stack has no H.264 decoder")
+        raise H264ConfigurationError("Pi WebRTC stack has no H.264 constrained baseline decoder (42e01f, mode 1)")
       transceiver.setCodecPreferences(h264)
       self._jitter_recovery = install_h264_jitter_recovery(self._rtp_receiver)
       LOG.info("[CLUSTER_H264_JITTER] aiortc=%s | recovery=%s", getattr(sys.modules["aiortc"], "__version__", "unknown"),
@@ -1083,6 +1138,8 @@ class H264Receiver:
         if callable(configure_buffers):
           configure_buffers()
         offer = {"type": "offer", "sdp": peer.localDescription.sdp}
+        if getattr(self._jitter_recovery, "arrival", None) is not None:
+          offer["rtp_gap_probe"] = True
         if self.hello.get("state_dictionary") == SCENE.dictionary_encoding:
           offer["state_compression"] = SCENE.dictionary_encoding
         elif self.hello.get("state_compression") == "zlib":
@@ -1099,7 +1156,7 @@ class H264Receiver:
             self.state_compression = selected
             self._state_dictionary = SceneDictionary() if selected == SCENE.dictionary_encoding else None
             await peer.setRemoteDescription(RTCSessionDescription(sdp=payload["sdp"], type="answer"))
-            return
+            return payload.get("rtp_gap_probe") if offer.get("rtp_gap_probe") else None
           if kind == KIND.state:
             self.publish_state(payload)
           elif kind == KIND.error:
@@ -1107,7 +1164,9 @@ class H264Receiver:
           else:
             raise ValueError(f"Expected C4 WebRTC answer, got {kind}")
 
-      await _wait_for_io(negotiate(), STREAM.negotiation_timeout_s, "H.264 WebRTC negotiation")
+      key = await _wait_for_io(negotiate(), STREAM.negotiation_timeout_s, "H.264 WebRTC negotiation")
+      probe = GapProbe.start(self.loop, self.sock, key,
+                             lambda: not (self.screen_off or self._camera_view_hidden or self._park_page_visible or self.closing))
       LOG.info("[CLUSTER_H264_STATE_ENCODING] encoding=%s | negotiated=1 | decoded_limit_bytes=65536",
                self.state_compression or "json")
       LOG.info("[CLUSTER_H264_MODE] WebRTC H.264, decoder=aiortc_pyav_software, TCP=metadata only")
@@ -1122,6 +1181,8 @@ class H264Receiver:
         raise self._async_error
     finally:
       self._tearing_down = True
+      if probe is not None:
+        probe.close()
       self._rtp_receiver = None
       if self._jitter_recovery is not None:
         self._jitter_recovery.close()

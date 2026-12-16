@@ -113,6 +113,7 @@ class _HudPrefetch:
         setattr(painter, name, font.font_variant())
     painter._tbt_fonts = {size: font.font_variant() for size, font in renderer._tbt_fonts.items()}
     painter._text_cache, painter._icon_cache, painter._rotated_icon_cache = OrderedDict(), OrderedDict(), OrderedDict()
+    painter._panel_cache = {}
     painter._text_cache_bytes = 0
     self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cluster-hud")
     self.future = self.key = None
@@ -163,6 +164,34 @@ class _HudPrefetch:
     self.executor = self.future = self.painter = self.key = None
 
 
+def _trip_icons():
+  """Draw the three trip symbols once. The regular icon cache sizes them for the display."""
+  icons = {name: Image.new("RGBA", (160, 160)) for name in ("trip_distance", "trip_duration", "trip_arrival")}
+  white, blue = (245, 250, 255), (148, 214, 255)
+
+  route = ImageDraw.Draw(icons["trip_distance"])
+  route.line((42, 124, 103, 124), fill=white, width=12)
+  route.arc((81, 74, 137, 130), -90, 90, fill=white, width=12)
+  route.line((51, 80, 109, 80), fill=white, width=12)
+  route.arc((23, 30, 79, 86), 90, 270, fill=white, width=12)
+  route.line((51, 36, 109, 36), fill=white, width=12)
+  route.ellipse((12, 105, 50, 143), outline=blue, width=11)
+  route.ellipse((102, 17, 140, 55), fill=blue)
+
+  timer = ImageDraw.Draw(icons["trip_duration"])
+  timer.rounded_rectangle((58, 6, 102, 20), radius=6, fill=white)
+  timer.line((80, 14, 80, 34), fill=white, width=13)
+  timer.line((119, 48, 132, 34), fill=white, width=13)
+  timer.ellipse((19, 28, 141, 150), outline=white, width=12)
+  timer.pieslice((40, 49, 120, 129), -90, 23, fill=blue)
+  timer.ellipse((71, 80, 89, 98), fill=blue)
+
+  clock = ImageDraw.Draw(icons["trip_arrival"])
+  clock.ellipse((14, 14, 146, 146), outline=white, width=12)
+  clock.line(((80, 40), (80, 80), (111, 98)), fill=blue, width=13, joint="curve")
+  return icons
+
+
 class LayeredRenderer(ClusterRenderer):
   """Keep the common layout/projection; rasterize paths without camera pixels."""
 
@@ -196,7 +225,11 @@ class LayeredRenderer(ClusterRenderer):
     self._hud_cache_key = self._hud_cache_image = None
     self._overlay_storage = None
     self._shared_rgba = self._can_share_rgba()
+    self._panel_cache = {}
     self._tbt_cache_key = self._tbt_cache_image = None
+    self.icons.update(_trip_icons())
+    # Leave room for the speed readout and a blind spot warning on narrow screens.
+    self._tbt_width = min(round(1.5 * self.panel_w), max(1, int(self.camera_w / 2 - self._bsd_speed_clearance - 40)))
     scale = self.panel_w / 152
     self._tbt_fonts = {size: self.font_value.font_variant(size=max(1, round(size * scale)))
                        for size in (10, 12, 15, 18, 21, 24, 28, 32)}
@@ -240,6 +273,7 @@ class LayeredRenderer(ClusterRenderer):
       executor.shutdown(wait=True, cancel_futures=True)
     self._path_frame = None
     self._lead_text_cache.clear()
+    self._panel_cache.clear()
     self._lead_text_bytes = 0
     self._lead_font = None
     self._path_lead_font = None
@@ -401,6 +435,41 @@ class LayeredRenderer(ClusterRenderer):
       self._async_path_failed = True
       return None, "failed"
 
+  def _paint_column(self, image, x, key, paint, *args):
+    # Each side column has a fixed opaque background. Save just its last
+    # raster, before borders and timed warnings, separately for each painter.
+    if image.mode != "RGBA" or self.panel_w < 150 or self.row_h < 150:
+      paint(image, *args)
+      return
+    cached = self._panel_cache.get(x)
+    if cached is not None and cached[0] == key:
+      image.paste(cached[1], (x, self.content_y))
+      return
+    paint(image, *args)
+    box = x, self.content_y, x + self.panel_w, self.content_y + self.content_h
+    self._panel_cache[x] = key, image.crop(box)
+
+  def _draw_left_panel(self, image, draw, data, muted):
+    cruise = data.get("cruise_speed")
+    key = (cruise, data.get("set_speed", cruise), data.get("is_cruise_set"), data.get("enabled"),
+           data.get("steering_pressed"), data.get("brake_pressed"), data.get("left_blinker"), data.get("right_blinker"),
+           self._icon_rotation_key(float(data.get("steering_angle") or 0)), self._active_speed_limit(data)[0], self.config.speed_unit)
+    self._paint_column(image, self.left_panel_x, key, super()._draw_left_panel, draw, data, muted)
+
+  def _draw_left_aux_panel(self, image, draw, data, white, red):
+    limit, remaining = self._active_speed_limit(data)
+    label = hud_render_support.format_speed_limit_distance(remaining) if remaining > 0 else None
+    key = (limit, label, self._sdi_icons(data, limit), data.get("autohold_state"), data.get("brake_pressed"), data.get("gas_pressed"))
+    self._paint_column(image, self.left_aux_x, key, super()._draw_left_aux_panel, draw, data, white, red)
+
+  def _draw_right_aux_panel(self, image, data):
+    key = (data.get("wifi_strength"), data.get("gps_satellites", 0) > 0, self._icon_rotation_key(float(data.get("gps_bearing") or 0)))
+    self._paint_column(image, self.right_aux_x, key, super()._draw_right_aux_panel, data)
+
+  def _draw_right_panel(self, image, draw, data, red):
+    key = (data.get("traffic_state"), self._long_indicator_alphas, tuple(data.get("tpms") or ()))
+    self._paint_column(image, self.right_panel_x, key, super()._draw_right_panel, draw, data, red)
+
   def _tbt_distance(self, distance, *, destination=False, naver=False):
     if type(distance) is not int or not 0 <= distance < 2**31:
       return
@@ -408,7 +477,7 @@ class LayeredRenderer(ClusterRenderer):
       if distance < 1000:
         return f"{distance / 1000:g} km" if destination else f"{distance} m"
       if naver:
-        if distance >= 10_000:
+        if distance >= 99_950:
           return f"{(distance + 500) // 1000} km"
         return f"{(distance + 50) // 100 / 10:.1f} km"
       return f"{distance / 1000:.1f} km"
@@ -457,14 +526,14 @@ class LayeredRenderer(ClusterRenderer):
     guidance = self._tbt_display_value(data)
     self._draw_right_aux_panel(image, data)
     if guidance is None:
-      return
+      return 0
     current, following, clock, duration, distance = guidance
-    x, y, w, h = self.camera_x, self.content_y, min(self.panel_w, self.camera_w), self.row_h
+    x, y, w, h = self.camera_x, self.content_y, self._tbt_width, self.row_h
     # Only the RGBA path completely replaces this rectangle. RGB blends with
     # a different camera image each time and must always draw it afresh.
     if image.mode == "RGBA" and guidance == self._tbt_cache_key:
       image.paste(self._tbt_cache_image, (x, y))
-      return
+      return w
     accent = (148, 214, 255)
     muted = (190, 206, 220)
     panel, highlight = (17, 30, 45, 164), (22, 55, 82, 178)
@@ -473,40 +542,42 @@ class LayeredRenderer(ClusterRenderer):
     split = y + round(h)
     background_draw.rectangle((x, y, x + w - 1, split - 1), fill=highlight)
     background_draw.rectangle((x, split, x + w - 1, y + self.content_h - 1), fill=panel)
-    half_h = h / 2
-    for maneuver, title, top, height, icon_width, text_size, background in (
-      (current, "현재 안내", y, h, 0.40, 32, highlight),
-      (following, "다음 안내", y + h, half_h, 0.22, 24, panel),
-    ):
-      self._tbt_text(draw, x + w / 2, top + 0.22 * height, title, 15, w - 8, accent)
-      cy = top + 0.59 * height
-      if maneuver is None:
-        self._tbt_text(draw, x + w / 2, cy, "—", 24, w - 8, muted)
-        continue
-      icon, label = maneuver
-      cx, size = x + w * 0.20, max(1, round(w * icon_width))
-      if icon is None:
+    cx, text_x = x + 0.20 * w, x + 0.70 * w
+    rows = (
+      ("현재 안내", current),
+      ("다음 안내", following),
+      ("남은 거리", ("trip_distance", distance)),
+      ("남은 시간", ("trip_duration", duration)),
+      ("도착 시간", ("trip_arrival", clock or "--:--")),
+    )
+    top = y
+    for index, (title, item) in enumerate(rows):
+      height = h if index == 0 else h / 2
+      if index > 1:
+        draw.line((x + w * 0.07, top, x + w * 0.93, top), fill=(95, 120, 138))
+      cy = top + height / 2
+      size = max(1, round(min(w * 0.36, height * (0.72 if index < 2 else 0.60))))
+      text_size = 32 if index == 0 else 24
+      icon, label = item or (None, None)
+      if icon is None and item is not None:
         # A waypoint pin marks an unclassified instruction without suggesting a turn.
+        background = highlight if index == 0 else panel
         r = size * 0.22
         draw.polygon(((cx - r, cy), (cx + r, cy), (cx, cy + 1.5 * r)), fill=muted)
         draw.ellipse((cx - r, cy - 1.5 * r, cx + r, cy + 0.5 * r), fill=muted)
         draw.ellipse((cx - 0.4 * r, cy - 0.9 * r, cx + 0.4 * r, cy - 0.1 * r), fill=background)
       elif icon in NAVER_TURN_LABELS.values():
         self._tbt_text(draw, cx, cy, icon, text_size, w * 0.36, Colors.WHITE)
-      else:
+      elif icon:
         self._icon(image, icon, cx, cy, size)
-      self._tbt_text(draw, x + w * 0.69, cy, label, text_size, w * 0.56, Colors.WHITE)
-    for title, value, top in (
-      ("남은 거리", distance or "—", y + 1.5 * h),
-      ("남은 시간", duration or "—", y + 2 * h),
-      ("도착 시간", clock or "--:--", y + 2.5 * h),
-    ):
-      draw.line((x + w * 0.07, top, x + w * 0.93, top), fill=(95, 120, 138))
-      self._tbt_text(draw, x + w / 2, top + half_h * 0.27, title, 15, w - 8, accent)
-      self._tbt_text(draw, x + w / 2, top + half_h * 0.68, value, 24, w - 8, Colors.WHITE)
+      title_y, value_y = (0.32, 0.63) if index == 0 else (0.27, 0.68)
+      self._tbt_text(draw, text_x, top + height * title_y, title, 21 if index == 0 else 15, w * 0.56, accent)
+      self._tbt_text(draw, text_x, top + height * value_y, label or "—", text_size, w * 0.56, Colors.WHITE if label else muted)
+      top += height
     if image.mode == "RGBA":
       self._tbt_cache_image = image.crop((x, y, x + w, y + self.content_h))
       self._tbt_cache_key = guidance
+    return w
 
   def _hud_cache_values(self, hud):
     # Compare the exact display outputs for continuously changing values.

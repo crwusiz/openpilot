@@ -76,6 +76,17 @@ class ClusterBitrateController:
       except (OSError, RuntimeError, ValueError, TypeError) as error:
         self._disable(type(error).__name__)
 
+  def start_stream(self, now):
+    """Start the default stream at the normal adaptation floor until RTCP proves spare capacity."""
+    if self.disabled or self.changed or self.expected is not None or self.current <= BITRATE.minimum_bps:
+      return
+    try:
+      # A viewer may have selected a rate during ICE negotiation.
+      if self._owns_parameter(now):
+        self._publish(BITRATE.minimum_bps, now, "initial_rate")
+    except (OSError, RuntimeError, ValueError, TypeError) as error:
+      self._disable(type(error).__name__)
+
   def reset_connection(self):
     self.last_report = self.report_at = self.healthy_since = None
     self.decoder_error_total = 0

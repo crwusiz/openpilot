@@ -34,11 +34,13 @@ class TestSessionTasks(unittest.IsolatedAsyncioTestCase):
     builder_module = ModuleType('teleoprtc.builder')
     builder_module.WebRTCAnswerBuilder = Mock()
     builder_module.WebRTCAnswerBuilder.return_value.stream.return_value = self.stream
-    with patch.dict(sys.modules, {video_module.__name__: video_module, builder_module.__name__: builder_module}):
-      self.session = self.api.StreamSession(StreamRequestBody(
-        'offer', ['road'], True, bridge_services_out=['carState'],
-      ))
+    self.modules = {video_module.__name__: video_module, builder_module.__name__: builder_module}
+    self.session = self.make_session(['road'])
     self.addAsyncCleanup(self.cleanup_session)
+
+  def make_session(self, cameras):
+    with patch.dict(sys.modules, self.modules):
+      return self.api.StreamSession(StreamRequestBody('offer', cameras, True, bridge_services_out=['carState']))
 
   def make_worker(self):
     worker = SimpleNamespace(started=asyncio.Event(), finishing=asyncio.Event(), finishes=0, add_channel=Mock(), enable=Mock())
@@ -104,6 +106,31 @@ class TestSessionTasks(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(tasks[0].cancelled())
     self.assertEqual(self.bitrate.finishes, 1)
     self.assert_closed_once()
+
+  async def test_data_only_client_does_not_change_shared_encoder(self):
+    self.api.LivestreamBitrateController.reset_mock()
+    session = self.make_session([])
+    try:
+      session.start()
+      await asyncio.wait_for(self.outgoing.started.wait(), timeout=1)
+      session.message_handler(json.dumps({'type': 'livestreamSettings', 'data': {'quality': 'high'}}))
+      for enabled in (False, True):
+        session.message_handler(json.dumps({'type': 'livestreamVideoEnable', 'data': {'enabled': enabled}}))
+    finally:
+      await session.stop()
+    self.api.LivestreamBitrateController.assert_not_called()
+    self.bitrate.run.assert_not_awaited()
+    self.params.put.assert_not_called()
+
+  async def test_repeated_video_enable_does_not_force_extra_idrs(self):
+    self.session.start()
+    await self.wait_started()
+    for _ in range(4):
+      self.session.message_handler(json.dumps({'type': 'livestreamVideoEnable', 'data': {'enabled': True}}))
+    self.params.put.assert_called_once_with('LivestreamRequestKeyframe', True)
+    self.track.waiting_for_keyframe = False
+    await self.session.stop()
+    self.params.put.assert_called_once_with('LivestreamRequestKeyframe', True)
 
   async def test_connection_failure_closes_transport_without_starting_workers(self):
     self.stream.wait_for_connection.side_effect = ConnectionError('ICE failed')

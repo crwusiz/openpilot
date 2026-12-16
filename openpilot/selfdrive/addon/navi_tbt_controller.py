@@ -92,6 +92,8 @@ class NaviTbtController(asyncio.DatagramProtocol):
     except ValueError:
       if control:
         self.pending_live = None
+        if command == navdy_protocol.COMMAND.route:
+          self.route = b""
       self._advance_route_epoch()
       raise
     if control:
@@ -179,8 +181,9 @@ class NaviTbtController(asyncio.DatagramProtocol):
         self._advance_route_epoch()
       self.guidance_seq = _next_counter(self.guidance_seq)
       self.guidance_mono_time = int(received_at * 1e9)
-      if (previous is None or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
-          or guidance.next_turn_type != previous.next_turn_type or guidance.unprotected_left != previous.unprotected_left
+      if (previous is None or guidance.navi_type != previous.navi_type or guidance.turn_type != previous.turn_type or guidance.distance != previous.distance
+          or guidance.next_turn_type != previous.next_turn_type or guidance.next_distance != previous.next_distance
+          or guidance.unprotected_left != previous.unprotected_left
           or guidance.guide_hint != previous.guide_hint or guidance.next_guide_hint != previous.next_guide_hint
           or guidance.next_unprotected_left != previous.next_unprotected_left or now - self.guidance_log_at >= DEBUG.interval_s):
         log.info("[TBT] type=%d distance_m=%d next_type=%d next_m=%d destination_m=%d remaining_s=%s navi_type=%s "

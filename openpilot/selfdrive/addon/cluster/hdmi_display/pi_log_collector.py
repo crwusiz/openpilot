@@ -534,6 +534,10 @@ printf '\n--- Navdy bridge traffic and CPU (current boot, UTC, newest first) ---
 timeout 2s journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=short-iso --reverse \
   --grep='\[NAVDY BRIDGE PERF\]' -n 120 \
   | sed -nE 's/^([^ ]+) .*\[NAVDY BRIDGE PERF\] /\1 [NAVDY BRIDGE PERF] /p' | cut -c1-256
+printf '\n--- Phone guidance received by Pi (current boot, UTC, newest first) ---\n'
+timeout 2s journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=short-iso --reverse \
+  --grep='\[NAVDY BT\]' -n 240 \
+  | sed -nE 's/^([^ ]+) .*\[NAVDY BT\] /\1 [NAVDY BT] /p' | cut -c1-256
 printf '\n--- Installed receiver source (compare with CLUSTER_RX_BUILD startup snapshot) ---\n'
 if [ -r /opt/cluster-receiver/receiver_build.py ] && command -v python3 >/dev/null 2>&1; then
   python3 /opt/cluster-receiver/receiver_build.py

@@ -39,6 +39,25 @@ def crash_logs(tmp_path, monkeypatch):
     cluster_logging.close_crash_log()
 
 
+def test_close_releases_both_handles_and_detaches_camera_logger(crash_logs):
+  records = []
+  cluster_logging.initialize_crash_log()
+  cluster_logging.initialize_log(camera_logger=records.append)
+  debug = cluster_logging._log_handle
+  crash = cluster_logging._crash_handle
+  assert debug is not None and not debug.closed
+  assert crash is not None and not crash.closed
+
+  cluster_logging.flog("[CLUSTER_H264_WIFI] power_save=disabled")
+  cluster_logging.close_log()
+  assert debug.closed and not crash.closed
+  cluster_logging.close_crash_log()
+  assert crash.closed
+  cluster_logging.flog("[CLUSTER_H264_WIFI] power_save=restored")
+  assert len(records) == 1 and records[0].endswith("power_save=disabled")
+  assert "power_save=restored" in (crash_logs / "cluster_debug.log").read_text()
+
+
 def test_camera_telemetry_survives_debug_reset_in_drive_logger(crash_logs):
   records = []
   cluster_logging.initialize_log(camera_logger=records.append)
@@ -50,13 +69,17 @@ def test_camera_telemetry_survives_debug_reset_in_drive_logger(crash_logs):
   cluster_logging.flog("[CLUSTER_H264_ERROR] codec=h264 | phase=connect | private peer detail")
   cluster_logging.flog("[CLUSTER_H264_ERROR] codec=h264 | phase=scene_state | private peer detail")
   cluster_logging.flog("[CLUSTER_H264_DISCONNECTED] codec=h264 | phase=video_transport")
+  cluster_logging.flog("[CLUSTER_H264_PERF] video_fps=20.00 | source_seq_gaps=0")
+  cluster_logging.flog("[CLUSTER_H264_SEND_PERF] submitted_fps=20.00 | pacing=1")
   cluster_logging.close_log()
   cluster_logging.initialize_log()
   cluster_logging.flog("[CLUSTER_H264_CONNECTED] new session")
-  assert len(records) == 5
+  assert len(records) == 7
   assert "camera_display_fps=18.5" in records[1]
   assert records[3].endswith("[CLUSTER_H264_ERROR] codec=h264 | phase=scene_state")
   assert records[4].endswith("[CLUSTER_H264_DISCONNECTED] codec=h264 | phase=video_transport")
+  assert "video_fps=20.00 | source_seq_gaps=0" in records[5]
+  assert "submitted_fps=20.00 | pacing=1" in records[6]
   assert "camera_display_fps" not in (crash_logs / "cluster_debug.log").read_text()
 
 
@@ -158,13 +181,16 @@ def test_truncated_utf8_record_respects_small_byte_budgets(limit):
 def test_fault_handler_has_live_persistent_descriptor(crash_logs):
   cluster_logging.initialize_crash_log()
   assert cluster_logging._fault_handler_enabled
-  faulthandler.dump_traceback(file=cluster_logging._crash_handle)
+  handle = cluster_logging._crash_handle
+  assert handle is not None
+  faulthandler.dump_traceback(file=handle)
   assert "test_cluster_logging.py" in (crash_logs / "cluster_crash.log").read_text()
 
 
 def test_shutdown_stages_survive_debug_session_reset_without_logging_vehicle_data(crash_logs):
   cluster_logging.initialize_crash_log()
   handle = cluster_logging._crash_handle
+  assert handle is not None
   for stage in sorted(cluster_logging.CRASH.shutdown_stages):
     cluster_logging.record_shutdown_stage(stage)
   cluster_logging.initialize_log()
@@ -176,7 +202,12 @@ def test_shutdown_stages_survive_debug_session_reset_without_logging_vehicle_dat
   assert len(lines) == len(cluster_logging.CRASH.shutdown_stages)
   pattern = (r"\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\] \[CLUSTER_SHUTDOWN_STAGE\] "
              + r"pid=\d+ mono=\d+\.\d{6} stage=([a-z_]+)")
-  assert {re.fullmatch(pattern, line).group(1) for line in lines} == cluster_logging.CRASH.shutdown_stages
+  stages = set()
+  for line in lines:
+    match = re.fullmatch(pattern, line)
+    assert match is not None, line
+    stages.add(match.group(1))
+  assert stages == cluster_logging.CRASH.shutdown_stages
   assert "CLUSTER_SHUTDOWN_STAGE" not in (crash_logs / "cluster_debug.log").read_text()
 
 

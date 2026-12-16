@@ -1244,12 +1244,12 @@ class ClusterRenderer:
 
     self._draw_left_panel(image, draw, data, Colors.MUTED_TEXT)
     self._draw_left_aux_panel(image, draw, data, Colors.WHITE, Colors.RED)
-    self._draw_navigation_panel(image, draw, data)
+    navigation_width = self._draw_navigation_panel(image, draw, data)
     if isinstance(data.get("atc"), dict) and not data.get("_state_stale"):
       self._draw_atc(image, draw, data["atc"])
     self._draw_camera_overlays(draw, data, Colors.WHITE)
-    self._draw_blinkers(image, data)
-    self._draw_blind_spot_detect(image, data)
+    self._draw_blinkers(image, data, navigation_width)
+    self._draw_blind_spot_detect(image, data, navigation_width)
     self._draw_right_panel(image, draw, data, Colors.RED)
 
     if not has_camera:
@@ -1296,6 +1296,7 @@ class ClusterRenderer:
     if navdy_status:
       self._centered(draw, self.camera_x + self.camera_w / 2, self.camera_y + self.camera_h - 24,
                      navdy_status, self.font_small, Colors.WHITE, stroke_width=2, stroke_fill=Colors.BLACK)
+    return 0
 
   @staticmethod
   def _get_border_color(data):
@@ -1322,7 +1323,7 @@ class ClusterRenderer:
       fill=colors_alpha(Colors.ORANGE, 150),
     )
 
-  def _draw_blinkers(self, image, data):
+  def _draw_blinkers(self, image, data, navigation_width=0):
     left_blinker = bool(data.get("left_blinker"))
     right_blinker = bool(data.get("right_blinker"))
     if not (left_blinker or right_blinker):
@@ -1338,8 +1339,6 @@ class ClusterRenderer:
     if phase_ms >= BLINKER.sequence_ms:
       return
 
-    step_ms = BLINKER.sequence_ms / BLINKER.draw_count
-    blink_index = min(BLINKER.draw_count - 1, int(phase_ms / step_ms))
     center_x = self.camera_x + self.camera_w / 2
     center_y = self.camera_y + self.camera_h / 2
     alpha_base = 0.8
@@ -1351,10 +1350,20 @@ class ClusterRenderer:
       if not is_active:
         continue
       icon_size = self._icon_size_for_height(name, ICONS.camera_overlay_height)
+      count = BLINKER.draw_count
+      if navigation_width:
+        # Keep the full sweep visible between the speed centreline and the
+        # adjacent panel. Preserve the cycle duration even on a narrow side.
+        span = self.camera_w / 2 - (navigation_width if direction < 0 else 0) - 4
+        count = min(count, max(3, 1 + int((span / icon_size[0] - 1) / 0.6)))
+        scale = span / (icon_size[0] * (1 + 0.6 * (count - 1)))
+        if scale < 1:
+          icon_size = self._icon_size_for_height(name, max(1, int(icon_size[1] * scale)))
+      blink_index = min(count - 1, int(phase_ms * count / BLINKER.sequence_ms))
       icon_w = icon_size[0]
       first_center_x = center_x + direction * icon_w / 2
       spacing = icon_w * 0.6
-      for index in range(BLINKER.draw_count):
+      for index in range(count):
         distance = abs(blink_index - index)
         alpha = alpha_base if distance == 0 else alpha_base / (distance * 2)
         if alpha <= 0.05:
@@ -1365,7 +1374,7 @@ class ClusterRenderer:
           opacity=int(alpha * 255),
         )
 
-  def _draw_blind_spot_detect(self, image, data):
+  def _draw_blind_spot_detect(self, image, data, navigation_width=0):
     center_x = self.camera_x + self.camera_w / 2
     for is_active, side, name in (
       (bool(data.get("left_blindspot")), -1, "blind_spot_left"),
@@ -1374,6 +1383,9 @@ class ClusterRenderer:
       if not is_active:
         continue
       icon_size = self._icon_size_for_height(name, min(ICONS.camera_overlay_height, int(self.row_h * 0.6)))
+      available = int(self.camera_w / 2 - self._bsd_speed_clearance - navigation_width - 4)
+      if navigation_width and 0 < available < icon_size[0]:
+        icon_size = self._icon_size_for_height(name, int(icon_size[1] * available / icon_size[0]))
       icon_x = center_x + side * (self._bsd_speed_clearance + icon_size[0] / 2)
       self._icon(image, name, icon_x, self.row_centers[0], icon_size, True)
 

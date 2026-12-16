@@ -699,6 +699,28 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
   assert "navdy_remaining_seconds" not in hud
 
 
+@pytest.mark.parametrize(("current", "following", "points", "expected"), [
+  ((117, 53134, 0), (73, 53363, 0), 972, (117, 53134, 1042, 229)),
+  ((151, 9166, 85), (117, 53134, 0), 0, (1085, 9166, 117, 43968)),
+  ((117, 1200, 0), (151, 3900, 86), 0, (117, 1200, 1086, 2700)),
+  ((151, 35000, 0), (0, -1, 0), 0, (151, 35000, 0, -1)),
+])
+def test_cluster_follows_phone_facilities_even_with_legacy_route_estimates(cluster_models, current, following, points, expected):
+  state = cluster_models
+  guidance = SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0.1, naviType=1, routePoints=points,
+                             turnType=current[0], distance=current[1], naverGuideHint=current[2],
+                             nextTurnType=following[0], nextDistance=following[1], nextNaverGuideHint=following[2],
+                             destinationDistance=67729, arrivalTime=1_800_000_000, remainingSeconds=2665,
+                             unprotectedLeft=False, nextUnprotectedLeft=False, clusterServiceAreaDistance=9166)
+  state.messages["naviTbt"] = guidance
+  state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
+  state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
+  hud = state.models.get_hud_data()
+  assert (hud["navdy_turn_type"], hud["navdy_distance"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == expected
+  assert (hud["navdy_destination_distance"], hud["navdy_remaining_seconds"]) == (67729, 2665)
+  assert (guidance.turnType, guidance.distance, guidance.nextTurnType, guidance.nextDistance) == (*current[:2], *following[:2])
+
+
 def _atc_inputs(state):
   car = _car_message(20., 3.)
   vars(car).update(gearShifter=2, canValid=True, buttonEvents=[], blinkerLamp=0, blinkerLever=0,

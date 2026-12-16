@@ -16,9 +16,11 @@ from types import SimpleNamespace
 
 try:
   from .receiver_build import ReceiverVersion
+  from .receiver_dependencies import repair_needed
   from .receiver_resources import cpu_percent, read_cpu_times
 except ImportError:
   from receiver_build import ReceiverVersion
+  from receiver_dependencies import repair_needed
   from receiver_resources import cpu_percent, read_cpu_times
 
 DASHBOARD = SimpleNamespace(
@@ -233,7 +235,7 @@ class TouchWorker:
     result = {**(job or {}), **version}
     current, desired = result.get("pi_package_sha256"), result.get("c4_pi_sha256")
     known = all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) for value in (current, desired))
-    result["pi_update_available"] = known and current != desired
+    result["pi_update_available"] = known and (current != desired or repair_needed())
     result["pi_version_state"] = "available" if result["pi_update_available"] else "current" if known else "unknown"
     return result
 

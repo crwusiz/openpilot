@@ -15,9 +15,9 @@ from time import monotonic, process_time
 from types import SimpleNamespace
 
 if __package__:
-  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, read_frame
+  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, read_frame
 else:
-  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, read_frame
+  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, read_frame
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
@@ -163,6 +163,8 @@ class NavdySession:
     self.pending = deque()
     self.pending_bytes = 0
     self.stats = RelayStats(monotonic(), process_time())
+    self.last_guidance_key = None
+    self.last_guidance_log = float("-inf")
     self.worker = Thread(target=self.run, name="navdy-rfcomm", daemon=True)
 
   def stop(self):
@@ -180,7 +182,6 @@ class NavdySession:
     LOG.info("Navdy Bluetooth connected")
     forwarder = Thread(target=self.forward, name="navdy-tcp", daemon=True)
     forwarder.start()
-    last_guidance_log = None
     try:
       with self.bt_socket.makefile("rb") as stream:
         while (frame := read_frame(stream, commands=RELAY.forwarded, on_discard=self.record_discard)) is not None:
@@ -190,11 +191,10 @@ class NavdySession:
             LOG.info("Navdy navigation active=%s", bool(payload[0]))
           elif command == COMMAND.route:
             LOG.info("Navdy route frame points=%d bytes=%d", len(payload) // WIRE.route_point.size, len(payload))
-          elif command == COMMAND.guidance and (last_guidance_log is None or now - last_guidance_log >= 10):
-            LOG.info("Navdy guidance frame bytes=%d", len(payload))
-            last_guidance_log = now
           self.stats.relay_rx_bytes += len(payload)
           self.queue_frame(command, payload, now)
+          if command == COMMAND.guidance:
+            self.log_guidance(payload, now)
           self.report_traffic(now)
     except (OSError, ValueError, EOFError) as exc:
       if not self.stopped:
@@ -204,6 +204,20 @@ class NavdySession:
       self.bt_socket.close()
       self.report_traffic(monotonic(), final=True)
       LOG.info("Navdy Bluetooth disconnected")
+
+  def log_guidance(self, payload, now):
+    fields = guidance_log_fields(payload)
+    # Changes in distance alone are covered by the periodic sample.
+    key = {name: value for name, value in fields.items() if name not in ("m", "next_m")}
+    if key == self.last_guidance_key and now - self.last_guidance_log < RELAY.stats_interval_s:
+      return
+    self.last_guidance_key, self.last_guidance_log = key, now
+    if fields:
+      fields["bytes"] = len(payload)
+      LOG.info("[NAVDY BT] navi_type=%(naviType)s status=%(eRgStatus)s highway=%(nShowHighway)s roadcate=%(roadcate)s "
+               + "count=%(nTBTListCount)s type=%(type)s distance_m=%(m)s next_type=%(next_type)s next_m=%(next_m)s bytes=%(bytes)s", fields)
+    else:
+      LOG.info("[NAVDY BT] unavailable bytes=%d", len(payload))
 
   def record_discard(self, command, size):
     self.stats.ignored_rx_bytes += size
@@ -230,6 +244,7 @@ class NavdySession:
           return
         if self.active != payload:
           self.initial_guidance = None
+          self.last_guidance_key = None
         self.active = payload
         if payload == b"\x00":
           self.route = self.initial_guidance = None
@@ -238,6 +253,7 @@ class NavdySession:
       elif command == COMMAND.route:
         if self.route != payload:
           self.initial_guidance = None
+          self.last_guidance_key = None
         self.route = payload
       elif command == COMMAND.guidance and not self.ever_forwarded:
         self.initial_guidance = (command, payload, now)
