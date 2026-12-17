@@ -644,11 +644,22 @@ def test_naver_maneuver_icons_and_distance_precision(scene, turn, distance, foll
   assert remaining == expected[4]
 
 
+def test_tmap_icons_switch_on_source_without_subtracting_the_leg_again(scene):
+  data = {"navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True, "navdy_navi_type": 0,
+          "navdy_turn_type": 123, "navdy_distance": 1212, "navdy_next_turn_type": 117, "navdy_next_distance": 166}
+  current, following, *_ = scene.renderer._tbt_display_value(data)
+  assert current == ("nav_tbt/direction_underpass_side_road_right.png", "1.2 km")
+  assert following == ("nav_tbt/direction_keep_right.png", "166 m")
+  data["navdy_navi_type"] = 1
+  assert scene.renderer._tbt_display_value(data)[1] == ("nav_tbt/direction_turn_slight_right.png", "166 m")
+
+
 @pytest.mark.parametrize("height", [480, 720])
 def test_naver_text_symbols_fit_both_steps_without_affecting_unknown_legacy_codes(height, monkeypatch):
   scene = H264Scene(ASSETS, width=1920, height=height, clock=lambda: 10.0)
   try:
     renderer = scene.renderer
+    assert renderer is not None
     centered = Mock(wraps=renderer._centered)
     monkeypatch.setattr(renderer, "_centered", centered)
     state = snapshot()
@@ -661,7 +672,7 @@ def test_naver_text_symbols_fit_both_steps_without_affecting_unknown_legacy_code
       labels = {call.args[3] for call in centered.call_args_list}
       assert {"P턴", "교량", "120 m", "650 m"} <= labels
     assert renderer._tbt_maneuver(1007, 120) == (None, "120 m")
-    assert renderer._tbt_maneuver(1999, 120, naver=True) == (None, "120 m")
+    assert renderer._tbt_maneuver(1999, 120, navi_type=1) == (None, "120 m")
   finally:
     scene.close()
 

@@ -3,6 +3,7 @@ import json
 import struct
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
+from time import monotonic
 from types import SimpleNamespace
 from typing import BinaryIO
 
@@ -61,7 +62,8 @@ def _read_bytes(stream: BinaryIO, size: int) -> bytes:
 
 
 def read_frame(stream: BinaryIO, *, commands: Collection[int] | None = None,
-               on_discard: Callable[[int, int], None] | None = None) -> tuple[int, bytes] | None:
+               on_discard: Callable[[int, int], None] | None = None,
+               on_payload_read: Callable[[int, float, float], None] | None = None) -> tuple[int, bytes] | None:
   while True:
     header = _read_bytes(stream, WIRE.header.size)
     if not header:
@@ -70,9 +72,13 @@ def read_frame(stream: BinaryIO, *, commands: Collection[int] | None = None,
       raise EOFError("incomplete Navdy header")
     command, size = unpack_header(header)
     if commands is None or command in commands:
+      # Exclude time spent idle between frames while waiting for a header.
+      started = monotonic() if on_payload_read is not None else 0.
       payload = _read_bytes(stream, size)
       if len(payload) != size:
         raise EOFError("incomplete Navdy payload")
+      if on_payload_read is not None:
+        on_payload_read(command, started, monotonic())
       return command, payload
 
     # Drain unused payloads, including optional guidance images, without

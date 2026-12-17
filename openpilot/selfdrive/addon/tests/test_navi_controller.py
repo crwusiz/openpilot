@@ -350,6 +350,39 @@ def test_udp_diagnostics_report_schema_rejections_and_link_gap(monkeypatch, capl
   assert "published_active=2" in recovered
 
 
+def test_rlog_distinguishes_inactive_heartbeat_from_contact_loss(monkeypatch):
+  transitions = []
+  server = navi_controller.NaviServer(start_broadcast=False, transition_log=transitions.append)
+  sock = MagicMock()
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+
+  def report(now, active=None):
+    monkeypatch.setattr(navi_controller.time, "monotonic", lambda: now)
+    if active is not None:
+      payload = {"active": active, "road_limit": {"current_road_name": "private"} if active else {}}
+      sock.recvfrom.return_value = (json.dumps(payload).encode(), ("192.0.2.1", 20000))
+      assert server.udp_recv(sock)
+    server.check()
+    server.log_udp_diagnostics(
+      now, connected=server.remote_addr is not None, road_present=server.json_road_limit is not None,
+      road_at=server.last_updated, heartbeat_at=server.last_updated_active,
+      source_age=None, source_expired=False, active=server.active,
+    )
+
+  report(100, 1)
+  report(101, 2)  # Still active.
+  report(103, 0)
+  report(104, 0)
+  report(108, 0)  # A periodic summary is file-only.
+  report(115)
+  start, stopped, gap = transitions
+  assert "event=started" in start
+  assert "event=active_changed" in stopped and "connected=1" in stopped
+  assert "published_active=0 inactive_heartbeat=1" in stopped
+  assert "event=gap" in gap and "connected=0" in gap and "inactive_heartbeat=0" in gap
+  assert all("private" not in line and "192.0.2.1" not in line for line in transitions)
+
+
 def test_target_speed_logs_new_deceleration_immediately(limiter, monkeypatch, caplog):
   limiter.naviData = make_navi_data(75, distance=399)
   monotonic = MagicMock()

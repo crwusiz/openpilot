@@ -1,7 +1,8 @@
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import (
-  NAVER_DISPLAY_CODES, NAVER_GUIDES_BY_TURN, NAVER_TURN_LABELS, TBT_IMAGE_BY_CODE, cluster_guidance, tbt_symbol,
+  NAVER_DISPLAY_CODES, NAVER_GUIDES_BY_TURN, NAVER_TURN_LABELS, TBT_IMAGE_BY_CODE, TMAP_CODES_BY_IMAGE,
+  TMAP_TURN_LABELS, cluster_guidance, tbt_symbol,
 )
 
 
@@ -34,14 +35,14 @@ def test_all_naver_guides_resolve_in_both_wire_formats_and_both_slots():
       current, following, leg = cluster_guidance(1, code, 250, code, 450)
       assert current == following and leg == 200
       assert current in TBT_IMAGE_BY_CODE or current in NAVER_TURN_LABELS, (guide, code)
-      assert tbt_symbol(code, naver=True) == tbt_symbol(current, naver=True) is not None
-      assert cluster_guidance(0, code, 250, code, 450) == (code, code, 450)
+      assert tbt_symbol(code, navi_type=1) == tbt_symbol(current, navi_type=1) is not None
+      assert cluster_guidance(-1, code, 250, code, 450) == (code, code, 450)
 
 
 def test_legacy_only_codes_do_not_supply_an_unrelated_naver_symbol():
   for turn in (74, 76, 153, 154):
-    assert tbt_symbol(turn, naver=True) is None
-    assert tbt_symbol(turn, naver=False) == TBT_IMAGE_BY_CODE[turn]
+    assert tbt_symbol(turn, navi_type=1) is None
+    assert tbt_symbol(turn, navi_type=-1) == TBT_IMAGE_BY_CODE[turn]
 
 
 @pytest.mark.parametrize(("turn", "image"), [
@@ -51,9 +52,9 @@ def test_legacy_only_codes_do_not_supply_an_unrelated_naver_symbol():
 def test_straight_ramps_in_current_and_next_guidance(turn, image):
   for source in (0, 1):
     current, following, distance = cluster_guidance(source, turn, 150, turn, 400)
-    assert distance == (250 if source else 400)
+    assert distance == 250
     for icon in (current, following):
-      assert tbt_symbol(icon, naver=source == 1) == f"nav_tbt/direction_{image}.png"
+      assert tbt_symbol(icon, navi_type=source) == f"nav_tbt/direction_{image}.png"
 
 
 @pytest.mark.parametrize(("turn", "image"), [
@@ -77,4 +78,42 @@ def test_incompatible_hints_do_not_change_turns_or_override_native_codes():
   assert cluster_guidance(1, 117, 10, 118, 30, guide_hint=64, next_guide_hint=73) == (117, 118, 20)
   assert cluster_guidance(1, 1071, 10, 1086, 30, guide_hint=73, next_guide_hint=85) == (1071, 1086, 20)
   assert cluster_guidance(1, 117, 10, 118, 9, guide_hint=71, next_guide_hint=64) == (1071, 0, -1)
-  assert cluster_guidance(0, 117, 10, 118, 30, guide_hint=71, next_guide_hint=64) == (117, 118, 30)
+  assert cluster_guidance(0, 117, 10, 118, 30, guide_hint=71, next_guide_hint=64) == (117, 118, 20)
+
+
+@pytest.mark.parametrize(("turn", "image"), [
+  (12, "turn_left"), (13, "turn_right"), (14, "turn_uturn"), (16, "turn_sharp_left"),
+  (17, "turn_slight_left"), (18, "turn_slight_right"), (103, "highway_entrance_straight"),
+  (104, "highway_exit_right"), (117, "keep_right"), (118, "keep_left"),
+  (121, "tunnel_entrance"), (123, "underpass_side_road_right"), (124, "overpass_side_road_right"),
+  (151, "service_area_dining"), (153, "tollgate"), (201, "destination_ko"),
+])
+def test_tmap_turns_in_both_slots(turn, image):
+  current, following, leg = cluster_guidance(0, turn, 1212, turn, 1378)
+  assert leg == 166
+  for code in (current, following):
+    path = tbt_symbol(code, navi_type=0)
+    assert path and path.endswith(f"/direction_{image}.png")
+
+
+def test_tmap_first_and_second_icon_inventory():
+  codes = [6, 7, *range(11, 20), 43, 44, *range(51, 56), *range(73, 77), *range(101, 107),
+           *range(111, 122), 123, 124, *range(131, 143), *range(151, 155), *range(185, 190), 200, 201, 248, 249]
+  assert sorted([*TMAP_TURN_LABELS, *(code for group in TMAP_CODES_BY_IMAGE.values() for code in group)]) == codes
+  for turn in codes:
+    current, following, _ = cluster_guidance(0, turn, 90, turn, 120)
+    assert tbt_symbol(current, navi_type=0) == tbt_symbol(following, navi_type=0) is not None
+  for hour in range(1, 13):
+    assert tbt_symbol(130 + hour, navi_type=0) == f"nav_tbt/direction_roundabout_exit_{hour}_oclock.png"
+  assert tbt_symbol(15, navi_type=0) == "P턴"
+  assert tbt_symbol(189, navi_type=0) == "경유5"
+  assert tbt_symbol(249, navi_type=0) == "navigation/direction_turn_straight.png"
+  assert tbt_symbol(1005, navi_type=0) is None
+
+
+@pytest.mark.parametrize("source", [0, 1])
+def test_only_valid_distances_produce_a_second_leg(source):
+  assert cluster_guidance(source, 12, 508, 13, 963)[2] == 455
+  assert cluster_guidance(source, 12, 326, 13, 781)[2] == 455
+  for distance, next_turn, following in ((10, 13, 9), (-1, 13, 20), (10, 0, 10), (10, 13, -1)):
+    assert cluster_guidance(source, 12, distance, next_turn, following)[1:] == (0, -1)

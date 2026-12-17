@@ -45,6 +45,8 @@ assets/navigation/direction_turn_uturn.png
 assets/navigation/direction_turn_sharp_left.png
 assets/navigation/direction_turn_sharp_right.png
 assets/navigation/direction_turn_slight_right.png
+assets/navigation/direction_turn_slight_left.png
+assets/navigation/direction_depart_straight.png
 assets/navigation/direction_fork_left.png
 assets/navigation/direction_fork_right.png
 assets/navigation/direction_off_ramp_slight_left.png

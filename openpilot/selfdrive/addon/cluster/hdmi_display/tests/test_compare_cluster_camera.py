@@ -1,8 +1,9 @@
 import json
+import sys
 
 import pytest
 
-from scripts.compare_cluster_camera import camera_lines, compare, rtp_gap_stage
+from scripts.compare_cluster_camera import DriveFeedback, camera_lines, compare, main, rtp_gap_stage, rtp_link_evidence
 
 
 def report(clock, fps, gap, *, parked=0, off=0, hidden=0, extra=""):
@@ -32,7 +33,7 @@ def test_rtp_gap_summary_handles_mixed_receiver_versions():
   peak = (" | rtp_gap_max_ms=600 | udp_rtp_timed=100 | udp_rtp_seen=101 | rtp_gap_seq_step=1 | rtp_gap_kernel_ms=600"
           + " | rtp_gap_socket_wait_ms=3 | rtp_gap_dispatch_ms=0 | rtp_gap_prev_wait_ms=3 | rtp_gap_write_ms=47"
           + " | rtp_gap_tcp_updates=2 | c4_wifi_ps=disabled | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=1 | rtp_gap_probe_min_ms=27")
-  lines = [report("08:10:00", 12, 611, extra=peak),
+  lines = [report("08:10:00", 12, 611, extra=peak + " | rtp_preprobe_path_ms=52.5"),
            report("08:10:01", 20, 59, extra=" | rtp_gap_max_ms=54 | c4_wifi_ps=disabled"),
            report("08:10:02", 15, 625, extra=" | rtp_gap_max_ms=500"),
            report("08:10:03", 19, 500, extra=peak, parked=1)]
@@ -44,7 +45,140 @@ def test_rtp_gap_summary_handles_mixed_receiver_versions():
   assert "C4 handoff to Pi kernel 1, unmatched 1" in result
   assert "TCP state updates during measured RTP gaps: 1/1" in result
   assert "UDP round trip completed during RTP gap: 1/1 reports, within 100 ms: 1/1" in result
+  assert "excluding Pi wait (consecutive RTP): median 52.50 ms over 1 reports" in result
+  assert "2026-12-17 D-only -> selected D-only: RTP gap reports 2.28% -> 66.67%" in result
   assert "RTP gap stages" not in compare(lines[2:])
+
+
+@pytest.mark.parametrize("changes,expected", [
+  ({}, "echo delayed or absent, TCP also quiet"),
+  ({"rtp_gap_probe_acks": 1, "rtp_gap_probe_first_ms": 380, "rtp_gap_tcp_updates": 3}, "echo delayed or absent, TCP progressed"),
+  ({"rtp_gap_probe_acks": 1, "rtp_gap_probe_first_ms": 80}, "small UDP round trip fast during media gap"),
+  ({"rtp_gap_probe_acks": 1, "rtp_gap_probe_min_ms": 20}, "first echo timing unknown"),
+  ({"rtp_gap_probe_acks": 0, "rtp_gap_probe_first_ms": 10}, "inconsistent echo timing"),
+  ({"rtp_gap_probe_acks": 1, "rtp_gap_probe_first_ms": 480}, "inconsistent echo timing"),
+  ({"rtp_gap_probe_acks": 1, "rtp_gap_probe_first_ms": 150}, "intermediate echo delay"),
+  ({"rtp_preprobe_path_ms": 300}, "previous RTP or return to C4 delayed"),
+  ({"rtp_gap_probe_delay_ms": 525}, "insufficient early probe window"),
+  ({"rtp_probe_echo_submitted": 0}, "C4 echo send error"),
+  ({"rtp_probe_echo_submitted": None}, "unmatched probe"),
+  ({"rtp_gap_prev_wait_ms": 40}, "unmatched probe"),
+  ({"rtp_preprobe_path_ms": "nan"}, "unmatched probe"),
+])
+def test_udp_evidence_compares_the_first_query_with_its_own_reply(changes, expected):
+  fields = {"rtp_gap_kernel_ms": 600, "rtp_gap_max_ms": 600, "rtp_gap_prev_wait_ms": 2, "rtp_preprobe_path_ms": 20,
+            "rtp_gap_probe_delay_ms": 130, "rtp_probe_echo_submitted": 1, "rtp_gap_probe_acks": 0, "rtp_gap_tcp_updates": 0}
+  assert rtp_link_evidence(fields | changes) == expected
+
+
+def test_burst_and_tcp_evidence_is_scoped_to_measured_visible_gaps():
+  peak = (" | rtp_gap_max_ms=600 | rtp_gap_kernel_ms=600 | rtp_gap_prev_wait_ms=3 | rtp_gap_socket_wait_ms=3 | rtp_gap_dispatch_ms=0"
+          + " | rtp_gap_write_ms=40 | rtp_gap_prev_1ms=3 | rtp_gap_next_1ms=6 | rtp_gap_socket_drops=2 | rtp_gap_tcp_updates=1"
+          + " | rtp_probe_tcp_unacked=2 | rtp_probe_tcp_last_ack_ms=210 | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=0"
+          + " | rtp_gap_probe_delay_ms=130 | rtp_preprobe_path_ms=45 | rtp_probe_echo_submitted=1"
+          + " | rtp_probe_tcp_retrans_total=66 | rtp_probe_tcp_span_ms=260 | rtp_probe_tcp_retrans_delta=3")
+  sender = "[10:00:00] [CLUSTER_H264_SEND_PERF] pacing=1 | rtp_packets=240 | rtp_peak_1ms=6 | pacing_overdue_frames=1"
+  result = compare([
+    "[10:00:00] [CLUSTER_H264_CONNECTED] codec=h264 | bitrate_start_target_bps=1500000 | bitrate_ceiling_bps=5000000",
+    sender, sender + " | rtp_over4_1ms=6", sender + " | rtp_over4_1ms=999",
+    report("10:00:01", 10, 600, extra=peak + " | rtp_gap_seq_step=1"),
+    report("10:00:02", 10, 600, extra=peak + " | rtp_gap_seq_step=2"),
+    report("10:00:03", 10, 600, extra=peak + " | rtp_gap_seq_step=1", parked=1),
+    "[10:00:04] [CLUSTER_H264_CONNECTED] codec=h264 | bitrate_start_target_bps=external",
+  ])
+  assert "1500000 bps x 1, external x 1" in result
+  assert "peak 6, attempts above 4: 6/240 (2.50%), frames with expired pacing budget: 1 (1 reports)" in result
+  assert "4 datagrams in 2/2 measured gaps" in result
+  assert "with >4 writes in 1 ms at either edge: 1/1" in result
+  assert "echo delayed or absent, TCP progressed 1" in result
+  assert "last ACK >= 200 ms old at first probe on C4: 1/1" in result
+  assert "TCP retransmissions between matching C4 probes: 3 segments in 1/1 windows" in result
+
+
+def test_reordered_peak_just_below_threshold_is_context_only_for_a_completed_display_stall():
+  extra = (" | rtp_gap_max_ms=496.98 | rtp_gap_kernel_ms=498.44 | rtp_gap_seq_step=65533 | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=0"
+           + " | rtp_probe_pi_span_ms=250 | rtp_probe_c4_seen=3 | rtp_probe_c4_echoes=1 | rtp_probe_c4_span_ms=10")
+  lines = [report("19:09:40", 13, 566.61, extra=extra), report("19:09:41", 20, 250, extra=extra)]
+  assert "RTP peaks under" not in compare(lines)
+  result = compare(lines, gap_details=True)
+  assert "RTP gap >= 500 ms: 0/2 reports" in result
+  assert "RTP peaks under 500 ms" in result and "19:09:40 | non-consecutive" in result
+  assert "probe_c4_span_ms=10" in result and "19:09:41 | non-consecutive" not in result
+  assert "Three UDP queries" not in result
+
+
+def test_queries_are_counted_by_group_even_when_rtp_is_reordered():
+  peak = (" | rtp_gap_max_ms=560 | rtp_gap_seq_step=65533 | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=0"
+          + " | rtp_probe_pi_span_ms=260 | rtp_probe_c4_seen=3 | rtp_probe_c4_echoes=1 | rtp_probe_c4_span_ms=20")
+  result = compare([
+    report("10:00:01", 10, 570, extra=peak),
+    report("10:00:02", 10, 570, extra=peak.replace("echoes=1", "echoes=3").replace("c4_span_ms=20", "c4_span_ms=280")),
+    report("10:00:03", 10, 570, extra=peak.partition(" | rtp_probe_c4_span")[0].replace("seen=3", "seen=2")),
+    report("10:00:04", 10, 570, extra=peak.replace("seen=3", "seen=0")),
+    report("10:00:05", 10, 570, extra=peak, parked=1),
+  ], gap_details=True)
+  assert "all seen by C4 at feedback 2/3, all echoes submitted 1/3" in result
+  assert "C4 event loop within 50 ms: 1/2 measured groups" in result
+  assert "probe_c4_span_ms=20" in result
+
+
+def test_extra_delay_is_weighted_by_presentations_and_skips_unknown_windows():
+  def delay(samples, total, maximum, slow, stalled):
+    return (f" | camera_delay_samples={samples} | camera_extra_delay_sum_ms={total} | camera_extra_delay_max_ms={maximum}"
+            + f" | camera_extra_delay_250ms={slow} | camera_extra_delay_500ms={stalled}")
+
+  result = compare([report("12:00:00", 19, 100), report("12:00:01", 15, 180, extra=delay(15, 300, 100, 0, 0)),
+                    report("12:00:02", 5, 650, extra=delay(5, 1800, 650, 4, 1)),
+                    report("12:00:03", 5, 650, extra=delay(5, 1800, 650, 4, 6)),
+                    report("12:00:04", 5, 650, extra=delay(5, 1900, 650, 4, 3), parked=1)])
+  assert "mean 105.00 ms, max 650.00 ms, >= 250 ms 4/20, >= 500 ms 1/20 displayed frames" in result
+
+
+def test_gap_details_match_the_completed_stall_even_after_rtp_metrics_rolled_over():
+  extra = (" | camera_gap_rtp_count=2 | camera_gap_rtp_total_ms=1410 | camera_gap_rtp_max_ms=890"
+           + " | camera_gap_rtp_to_decode_ms=40 | camera_gap_decode_to_display_ms=9 | rtp_shared_gaps=2")
+  reports = [report("15:53:00", 0, 0, extra=" | rtp_gap_max_ms=890"),
+             report("15:53:01", 10, 2070, extra=" | rtp_gap_max_ms=52" + extra),
+             report("15:53:02", 12, 550, extra=extra),  # Inconsistent sum.
+             report("15:53:03", 3, 600, extra=" | camera_gap_rtp_count=0 | camera_gap_rtp_total_ms=0"
+                    + " | camera_gap_rtp_max_ms=0 | camera_gap_decode_to_display_ms=560"),
+             report("15:53:04", 0, 1570, extra=extra, parked=1)]
+  details = compare(reports, gap_details=True)
+  assert "matching RTP history: 2/3, 1 containing multiple RTP gaps" in details
+  assert "15:53:01 | display_gap_ms=2070.00 | rtp_gaps=2 | rtp_total_ms=1410.00 | rtp_max_ms=890.00" in details
+  assert "last_rtp_resume_to_decode_ms=40.00 | decode_to_display_ms=9.00" in details
+  assert "last_rtp_resume_to_decode_ms=n/a | decode_to_display_ms=560.00" in details
+  assert "15:53:02 | display_gap" not in details and "15:53:04 | display_gap" not in details
+  assert "last_rtp_resume_to_decode_ms" not in compare(reports)
+
+
+def test_gap_details_compare_only_matching_probe_windows_and_show_unknowns_separately():
+  peak = (" | rtp_gap_max_ms=600 | rtp_gap_seq_step=1 | rtp_gap_kernel_ms=600 | rtp_gap_prev_wait_ms=3 | rtp_gap_socket_wait_ms=3"
+          + " | rtp_gap_dispatch_ms=0 | rtp_gap_write_ms=35 | rtp_gap_probe_sent=3 | rtp_gap_probe_acks=0 | rtp_gap_probe_delay_ms=130"
+          + " | rtp_probe_echo_submitted=1 | rtp_gap_tcp_updates=0 | rtp_c4_tx_span_ms=260 | rtp_c4_tx_packets=81 | rtp_pi_rx_packets=0"
+          + " | rtp_c4_tx_errors=0 | rtp_c4_tx_dropped=0 | rtp_pi_rx_errors=0 | rtp_pi_rx_dropped=3")
+  reports = [report("10:00:01", 12, 651, extra=peak + " | rtp_pi_rx_span_ms=260 | rtp_preprobe_path_ms=15 | rtp_gap_kernel_end_s=4321.321"
+                    + " | rtp_probe_tcp_span_ms=261 | rtp_probe_tcp_retrans_delta=0 | c4_wifi_ps=disabled"
+                    + " | pi_wifi_freq_mhz=2457 | pi_wifi_signal_dbm=-46 | pi_resource_age_ms=120"),
+             report("10:00:02", 12, 651, extra=peak + " | rtp_pi_rx_span_ms=260 | rtp_preprobe_path_ms=280"),
+             report("10:00:03", 12, 651, extra=peak + " | rtp_pi_rx_span_ms=420 | rtp_preprobe_path_ms=15"
+                    + " | pi_wifi_freq_mhz=5200 | pi_wifi_signal_dbm=-84 | pi_resource_age_ms=5001"),
+             report("10:00:04", 12, 651, extra=peak + " | rtp_preprobe_path_ms=15 | rtp_probe_tcp_span_ms=610 | rtp_probe_tcp_retrans_delta=5"),
+             report("10:00:05", 12, 651, extra=peak, hidden=1)]
+  summary = compare(reports)
+  assert "C4 TX active / Pi RX quiet 1" in summary
+  assert "C4 TX device error/drop counters increased: 0/1" in summary
+  assert "Pi RX device error/drop counters increased: 1/1" in summary
+  assert "TCP retransmissions between matching C4 probes: 0 segments in 0/1 windows" in summary
+  assert "gap_kernel_ms=" not in summary
+  details = compare(reports, gap_details=True)
+  assert "10:00:01 | C4 handoff to Pi kernel | echo delayed or absent, TCP also quiet" in details
+  assert "10:00:02 | C4 handoff to Pi kernel | previous RTP or return to C4 delayed" in details
+  assert details.count("gap_kernel_ms=600") == 4 and "10:00:05" not in details
+  assert "c4_tx_packets=81" in details and "pi_rx_packets=0" in details
+  assert "gap_kernel_end_s=4321.321" in details and "probe_tcp_retrans_delta=0" in details
+  assert "pi_wifi_freq_mhz=2457 | pi_wifi_signal_dbm=-46 | pi_resource_age_ms=120 | c4_wifi_ps=disabled" in details
+  assert "pi_wifi_freq_mhz=5200" not in details and "pi_wifi_signal_dbm=-84" not in details
 
 
 def test_debug_and_segmented_rlog_reports_match_in_numeric_segment_order(tmp_path):
@@ -104,6 +238,51 @@ def test_drive_filter_matches_preceding_valid_gear_across_contiguous_segments_on
   assert "decode 0/1" in compare(lines)
   with pytest.raises(ValueError, match="carState"):
     list(camera_lines(tmp_path / "cluster_debug.log", drive_only=True))
+
+
+def test_drive_feedback_separates_boot_and_outages_without_extending_visible_stalls():
+  def gears(first, last):
+    return [(i * 100_000_000, True) for i in range(first, last + 1)]
+
+  perf = report("10:00:00", 20, 50)
+  recovery = "[10:00:06] [CLUSTER_H264_PI_PERF] codec=h264 | recovery_reason=video_stale"
+  feedback = DriveFeedback()
+  feedback.observe(gears(0, 30), [(1_050_000_000, perf)])
+  feedback.observe(gears(30, 55), [(4_550_000_000, recovery)])
+  feedback.observe(gears(55, 75), [(6_050_000_000, perf)])
+  assert feedback.drive_ns == 7_500_000_000
+  assert feedback.initial_ns == 1_050_000_000
+  assert feedback.stale_ns == feedback.longest_ns == 2_000_000_000
+  assert "Pi report age > 3 s: 2.00 s" in feedback.summary()
+
+
+def test_drive_feedback_breaks_at_park_invalid_or_missing_gears_and_ignores_earlier_routes():
+  feedback = DriveFeedback()
+  perf = report("10:00:00", 0, 0, parked=1)
+  feedback.observe([(0, False)], [(0, perf)])
+  feedback.observe([(i * 100_000_000, i != 43) for i in (40, 41, 42, 43, 44, 45, 50, 51)], [])
+  assert feedback.drive_ns == feedback.stale_ns == 400_000_000
+  assert feedback.longest_ns == 200_000_000
+  feedback.new_span()
+  feedback.observe([(0, True), (100_000_000, True)], [])
+  assert feedback.initial_ns == 100_000_000
+  assert feedback.stale_ns == 400_000_000
+
+
+def test_full_drive_reports_absent_feedback_even_if_no_camera_intervals_exist(tmp_path, monkeypatch, capsys):
+  zstandard = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  data = b"".join(log.Event.new_message(logMonoTime=t, valid=True, carState={"gearShifter": "drive"}).to_bytes()
+                  for t in range(0, 1_100_000_000, 100_000_000))
+  (tmp_path / "rlog.zst").write_bytes(zstandard.ZstdCompressor().compress(data))
+  monkeypatch.setattr(sys, "argv", ["compare_cluster_camera.py", str(tmp_path), "--drive-only"])
+  with pytest.raises(SystemExit, match="1"):
+    main()
+  errors = capsys.readouterr().err
+  assert "before first Pi report in each log span: 1.00 s" in errors
+  assert "No eligible camera reports" in errors
 
 
 def test_optional_resource_samples_exclude_stale_hidden_and_invalid_readings():
@@ -193,6 +372,8 @@ def test_drive_reference_normalizes_by_camera_time_and_requires_complete_counts(
   output = compare([sample, report("11:02:01", 0, 1000, hidden=1)], drive_reference=True)
   assert "2026-12-16 D-only -> selected D-only: camera FPS 16.37 -> 15.00" in output
   assert "longest gap 1436.01 -> 550.00 ms, stalls >= 500 ms per minute 15.04 -> 30.00" in output
+  assert "2026-12-17 D-only -> selected D-only: camera FPS 17.98 -> 15.00" in output
+  assert "longest gap 2070.56 -> 550.00 ms, stalls >= 500 ms per minute 4.76 -> 30.00" in output
   assert "D-only" not in compare([sample])
   assert "D-only" not in compare([sample, report("11:02:02", 20, 60, extra=counts)], drive_reference=True)
   assert "D-only" not in compare([report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=2")], drive_reference=True)

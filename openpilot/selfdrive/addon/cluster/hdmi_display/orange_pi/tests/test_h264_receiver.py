@@ -23,6 +23,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol impo
   CONTROL, KIND, SceneDictionary, decode_payload, pack_control, pack_scene, unpack_control_header,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import ResourceSampleWorker
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.rtp_arrival import RtpArrival
 
 
 HELLO_DATA = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 480, "fps": 20}
@@ -660,6 +661,68 @@ def test_feedback_counts_short_gaps_between_visible_camera_pictures_only(monkeyp
   assert (first["camera_gaps_100ms"], first["camera_gaps_250ms"], first["camera_stalls_500ms"]) == (2, 1, 0)
   assert all(r["camera_intervals"] == r["camera_interval_sum_ms"] == r["camera_gaps_100ms"] == r["camera_gaps_250ms"] == 0 for r in rest)
   assert "camera_intervals=3.00 | camera_interval_sum_ms=500.00 | camera_gaps_100ms=2.00 | camera_gaps_250ms=1.00" in caplog.text
+
+
+def test_camera_delay_tracks_displayed_pts_and_resets_on_hidden_view_or_timestamp_jump():
+  clock = h264_receiver._CameraDelay()
+  clock.decoded.extend([(1.0, 9.9), (1.01, 10.0), (1.7, 10.05), (1.8, 10.5)])
+  assert clock.displayed(1.01, 1.05, reset=True) == 0
+  assert clock.displayed(1.7, 1.75, reset=False) == pytest.approx(0.65)
+  assert clock.displayed(1.8, 1.85, reset=False) == pytest.approx(0.30)
+  assert clock.displayed(1.9, 1.95, reset=False) is None
+  clock.decoded.extend([(5, 10.6), (12, 0), (48, 1)])
+  assert clock.displayed(5, 5.01, reset=True) == 0
+  assert clock.displayed(12, 12.01, reset=False) == 0
+  assert clock.displayed(48, 48.01, reset=False) == 0
+
+
+def test_extra_delay_counts_only_new_camera_presentations(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+
+  def update(tick, now):
+    if tick == 1:
+      receiver._camera_delay.decoded.append((0.99, 15.0))
+      receiver.record_display(0.99, 1, 1, 0.99)
+    elif tick == 2:
+      receiver._camera_delay.decoded.extend([(1.59, 15.05), (1.72, 15.10), (1.84, 15.55)])
+      receiver.record_display(1.5, 1.5, 1.5)
+      receiver.record_display(1.59, 1.6, 1.6, 1.59)
+      receiver.record_display(1.72, 1.73, 1.74, 1.72, presented=False)
+      receiver.record_display(1.84, 1.85, 1.85, 1.84)
+
+  reports = run_feedback_ticks(monkeypatch, receiver, 3, update)
+  assert reports[0]["camera_extra_delay_max_ms"] == 0
+  assert reports[1]["camera_delay_samples"] == 2
+  assert reports[1]["camera_extra_delay_250ms"] == 2 and reports[1]["camera_extra_delay_500ms"] == 1
+  assert reports[1]["camera_extra_delay_sum_ms"] == pytest.approx(850)
+  assert reports[1]["camera_extra_delay_max_ms"] == pytest.approx(550)
+  assert "camera_delay_samples" not in reports[2]
+
+
+def test_feedback_matches_longest_completed_camera_stall_to_packet_history(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  timing = RtpArrival()
+  receiver.loop = SimpleNamespace(rtp_arrival=timing)
+
+  def update(tick, now):
+    if tick == 1:
+      timing.packet(SimpleNamespace(sequence_number=1, timestamp=0, ssrc=1), 0.99)
+      receiver.record_display(0.99, 1, 1, 0.99)
+    if tick == 2:
+      timing.packet(SimpleNamespace(sequence_number=2, timestamp=1, ssrc=1), 1.90)
+      receiver.record_display(1.91, 1.92, 1.93, None)
+      timing.take_metrics()
+    if tick == 3:
+      timing.packet(SimpleNamespace(sequence_number=3, timestamp=2, ssrc=1), 2.42)
+      receiver.record_display(2.45, 2.46, 2.47, 2.44)
+      receiver.record_display(2.99, 2.99, 3, 2.98)
+
+  reports = run_feedback_ticks(monkeypatch, receiver, 4, update)
+  assert all("camera_gap_rtp_count" not in reports[i] for i in (0, 1, 3))
+  assert reports[2]["camera_stalls_500ms"] == 2 and reports[2]["camera_gap_rtp_count"] == 2
+  assert reports[2]["camera_gap_rtp_total_ms"] == pytest.approx(1420)
+  assert reports[2]["camera_gap_rtp_to_decode_ms"] == pytest.approx(20)
+  assert reports[2]["camera_gap_decode_to_display_ms"] == pytest.approx(30)
 
 
 def test_feedback_counts_completed_stalls_and_separates_state_gaps_from_local_display_delay(monkeypatch, caplog):
@@ -2035,6 +2098,27 @@ def test_yuv_recovery_limits_backlog_and_reserves_a_slot_for_the_latest_picture(
   assert result == expected
   assert receiver.dropped_frames == 7 - len(result)
   assert receiver._stats["yuv_recovery_dequeued"] == len(result) - 1
+
+
+def test_yuv_burst_budget_survives_a_single_slow_flip_but_never_retimes_old_video(monkeypatch):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video(0)
+  receiver.take_updates(timeout=0)
+  receiver.record_display(10., 10.003, 10.017)
+  receiver.record_display(10.1, 10.120, 10.135)
+  for frame in range(4):
+    now[0] = 10.4 + frame * 0.002
+    receiver._publish_video(frame)
+  assert receiver.take_updates(timeout=0)[0] == (0, 10.4)
+  # A second long flip consumes the actual budget regardless of the estimate.
+  now[0] += 0.080
+  assert receiver.take_updates(timeout=0)[0] == (3, pytest.approx(10.406))
+  assert receiver.dropped_frames == 2
+  receiver.set_camera_view_hidden(True)
+  assert receiver._presentation_cost == 0
 
 
 @pytest.mark.parametrize("reset", ["empty", "park", "hidden", "screen_off", "expired", "rgb"])

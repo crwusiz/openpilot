@@ -44,19 +44,78 @@ def test_first_connection_limits_startup_burst_then_uses_normal_recovery_and_res
   assert params.writes == [1_500_000, 2_000_000]
   controller.reset_connection()
   controller.start_stream(28)
+  assert controller.current == 1_500_000
   controller.close()
-  assert params.writes == [1_500_000, 2_000_000, 5_000_000]
+  assert params.writes == [1_500_000, 2_000_000, 1_500_000, 5_000_000]
 
 
-@pytest.mark.parametrize("rate", [500_000, 1_500_000, 5_000_000])
-def test_startup_respects_existing_bitrate_and_changes_during_negotiation(rate):
-  for initial in (rate, None):
-    params = Params(initial)
+def test_next_drive_limits_the_restored_ceiling_with_a_persistent_manager():
+  params = Params()
+  for _ in range(2):
     controller = budget.ClusterBitrateController(params)
-    params.value = rate
-    controller.start_stream(0)
+    controller.start_stream(1)
+    assert params.value == controller.current == 1_500_000
+    assert controller.ceiling == 5_000_000
     controller.close()
-    assert not params.writes and params.value == rate
+    assert params.value == 5_000_000
+  assert params.writes == [1_500_000, 5_000_000] * 2
+
+
+@pytest.mark.parametrize("rate", [500_000, 1_500_000, 2_800_000, 5_000_000])
+def test_startup_limits_existing_ceiling_and_yields_to_changes_during_negotiation(rate):
+  params = Params(rate)
+  controller = budget.ClusterBitrateController(params)
+  controller.start_stream(0)
+  assert params.value == controller.current == min(rate, 1_500_000)
+  controller.close()
+  assert params.value == rate
+  assert params.writes == ([1_500_000, rate] if rate > 1_500_000 else [])
+
+  params = Params()
+  controller = budget.ClusterBitrateController(params)
+  params.value = rate
+  controller.start_stream(0)
+  controller.close()
+  assert controller.disabled and not params.writes and params.value == rate
+
+
+def test_reconnect_does_not_raise_a_congestion_limit_or_undo_an_external_change():
+  params = Params(5_000_000)
+  controller = budget.ClusterBitrateController(params)
+  controller.start_stream(1)
+  controller.sample(2, report(10), 0)
+  controller._publish(750_000, 4, "repeated_delivery_stall")
+  controller.reset_connection()
+  controller.start_stream(5)
+  assert params.value == controller.current == 750_000
+  params.value = 2_000_000
+  controller.close()
+  assert params.value == 2_000_000
+
+
+@pytest.mark.parametrize("persisted", [2_000_000, 800_000])
+def test_reconnect_during_unconfirmed_raise_retries_once_unless_another_writer_took_over(persisted):
+  params = Params(5_000_000)
+  controller = budget.ClusterBitrateController(params)
+  controller.start_stream(1)
+  controller.sample(2, report(10), 0)
+  params.deferred = True
+  controller._publish(2_000_000, 25, "link_recovered")
+  controller.reset_connection()
+  controller.start_stream(25.1)
+  controller.reset_connection()  # The new transport starts the budget loop.
+  controller.sample(25.2, None, 0)
+  assert params.writes == [1_500_000, 2_000_000]
+  params.value = persisted
+  controller.sample(25.6, None, 0)
+  controller.sample(26, None, 0)
+  if persisted == 2_000_000:
+    assert controller.current == 1_500_000 and not controller.disabled
+    assert params.writes == [1_500_000, 2_000_000, 1_500_000]
+  else:
+    assert controller.disabled
+    controller.close()
+    assert params.value == persisted and params.writes == [1_500_000, 2_000_000]
 
 
 def test_initial_rate_never_raises_a_lower_environment_cap(monkeypatch):
@@ -75,6 +134,72 @@ def delivery_report(**changes):
   return {"screen_off": False, "hidden_camera_fps": 0, "park_page_visible": 0, "camera_view_hidden": 0,
           "camera_display_fps": 9.2, "camera_stalls_500ms": 1, "camera_display_gap_max_ms": 628,
           "decoded_gap_max_ms": 592, "rtp_gap_max_ms": 435, "state_gap_max_ms": 591, "loop_lag_max_ms": 4, **changes}
+
+
+def shared_report(**changes):
+  return delivery_report(**{"camera_stalls_500ms": 0, "rtp_gap_max_ms": 370.54, "rtp_gap_kernel_ms": 370.28,
+                            "rtp_gap_socket_wait_ms": 0.21, "rtp_gap_dispatch_ms": 1.2, "rtp_gap_prev_wait_ms": 1.15,
+                            "rtp_gap_tcp_max_ms": 370.54, "rtp_gap_probe_sent": 2, "rtp_gap_probe_acks": 0,
+                            "rtp_gap_socket_drops": 0, "decoded_gap_max_ms": 403.41, "camera_display_gap_max_ms": 394.46, **changes})
+
+
+def test_shared_path_delay_precedes_stalls_and_needs_fresh_evidence_at_each_rate():
+  params = Params(budget.BITRATE.minimum_bps)
+  controller = budget.ClusterBitrateController(params)
+  controller.sample(0, report(0), 0)
+  for start, target in ((0, 1_125_000), (5, 1_000_000), (10, 750_000), (15, 600_000)):
+    for i in (1, 2, 3):
+      now = start + i
+      assert controller.note_delivery_report(now, shared_report(), writes=(53.68, 700)) == i
+      assert controller.sample(now + 0.25, report(now), 0) == (i == 3)
+    assert controller.recovery_blocked == "repeated_shared_gap" and controller.current == target
+    assert not controller.sample(now + 0.5, report(now), 0)
+    # Feedback for the same original pair, delayed past the bitrate change.
+    assert controller.note_delivery_report(now + 1, shared_report(), writes=(53.68, 1700)) == 0
+  assert params.writes == [1_125_000, 1_000_000, 750_000, 600_000]
+  for now in range(20, 45):
+    controller.sample(now, report(now), 0)
+  assert controller.current > 600_000
+
+
+@pytest.mark.parametrize("changes", [
+  {"screen_off": True}, {"hidden_camera_fps": 1}, {"park_page_visible": 1}, {"camera_view_hidden": 1},
+  {"rtp_gap_max_ms": 299}, {"rtp_gap_kernel_ms": 101}, {"rtp_gap_kernel_ms": float("nan")}, {"rtp_gap_tcp_max_ms": 251},
+  {"rtp_gap_prev_wait_ms": 10}, {"rtp_gap_socket_wait_ms": None}, {"rtp_gap_dispatch_ms": 150, "rtp_gap_prev_wait_ms": 149.95},
+  {"rtp_gap_probe_sent": 1}, {"rtp_gap_probe_acks": 1}, {"rtp_gap_socket_drops": 1, "udp_drops_delta": 0},
+  {"rtp_gap_probe_acks": False}, {"decoded_gap_max_ms": 90}, {"camera_display_gap_max_ms": 50}, {"loop_lag_max_ms": 211},
+])
+def test_shared_pressure_ignores_local_or_unconfirmed_gaps(changes):
+  controller = budget.ClusterBitrateController(Params(1_500_000))
+  for now in range(5):
+    assert not controller.note_delivery_report(now, shared_report(**changes), writes=(1, 500))
+    assert not controller.sample(now, report(now), 0)
+  assert controller.current == 1_500_000
+
+
+@pytest.mark.parametrize("writes", [None, (-1, 700), (100.1, 700), (1, 100), (1, 3000)])
+def test_shared_pressure_requires_timely_local_writes(writes):
+  controller = budget.ClusterBitrateController(Params(1_500_000))
+  assert controller.note_delivery_report(1, shared_report(), writes=writes) == 0
+
+
+def test_shared_evidence_expires_across_batches_idle_time_and_visibility_changes():
+  controller = budget.ClusterBitrateController(Params(1_500_000))
+  payload = shared_report()
+  writes = (1, 800)
+  assert controller.note_delivery_report(10, payload, writes=writes) == 1
+  assert controller.note_delivery_report(10.1, payload, writes=(1, 300)) == 0
+  assert controller.note_delivery_report(11, payload, writes=(1, 1800)) == 0
+  assert controller.note_delivery_report(12, payload, writes=writes) == 2
+  assert controller.note_delivery_report(21, payload, writes=writes) == 1
+  assert controller.note_delivery_report(22, payload, writes=writes) == 2
+  assert controller.note_delivery_report(23, shared_report(camera_view_hidden=1), writes=writes) == 0
+  assert controller.note_delivery_report(24, payload, writes=writes) == 1
+  controller.reset_connection()
+  assert controller.note_delivery_report(25, payload, writes=writes) == 1
+  assert controller.note_delivery_report(26, payload, writes=writes) == 2
+  assert controller.note_delivery_report(27, payload, writes=writes) == 3
+  assert not controller.sample(28.1, None, 0)
 
 
 def freeze_report(age, **changes):

@@ -1,4 +1,5 @@
-"""Bounded, read-only receiver process and owned UDP socket resource samples."""
+"""Bounded, read-only process, network interface and UDP socket samples."""
+import asyncio
 from itertools import islice
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ import threading
 import time
 import weakref
 from types import SimpleNamespace
+from typing import NamedTuple
 
 
 SAMPLE = SimpleNamespace(
@@ -18,6 +20,7 @@ SAMPLE = SimpleNamespace(
   max_status_bytes=16384,
   max_sensor_bytes=128,
   max_cpu_line_bytes=512,
+  max_interface_read_s=0.04,
 )
 
 UDP = SimpleNamespace(
@@ -81,6 +84,65 @@ class ResourceSampleWorker:
 
 
 RESOURCE_SAMPLE_WORKER = ResourceSampleWorker()
+
+
+class _InterfaceSample(NamedTuple):
+  start: float
+  end: float
+  index: int
+  counters: tuple[int, ...]
+
+
+class GapInterfaceSampler:
+  """Read device-wide counters off the media loop only during existing gap probes."""
+
+  def __init__(self, interface, *, transmit=False, clock=time.monotonic):
+    self.interface = interface
+    self.offset = 8 if transmit else 0
+    self.clock = clock
+    self.pending = None
+
+  def _sample(self, requested):
+    try:
+      start = self.clock()
+      index = socket.if_nametoindex(self.interface)
+      text = _read(Path("/proc/net/dev"), SAMPLE.max_status_bytes)
+      end = self.clock()
+      if text and 0 <= end - requested <= SAMPLE.max_interface_read_s:
+        for line in text.splitlines():
+          name, _, data = line.partition(":")
+          if name.strip() == self.interface:
+            values = tuple(map(int, data.split()[self.offset:self.offset + 4]))
+            if len(values) == 4 and all(value >= 0 for value in values):
+              return _InterfaceSample(start, end, index, values)
+    except (AttributeError, OSError, ValueError):
+      pass
+    return None
+
+  def request(self):
+    if sys.platform != "linux" or not isinstance(self.interface, str) or not self.interface:
+      return None
+    if self.pending is not None and not self.pending.done():
+      return None
+    try:
+      self.pending = asyncio.get_running_loop().run_in_executor(None, self._sample, self.clock())
+      return self.pending
+    except RuntimeError:
+      return None
+
+  @staticmethod
+  def delta(first, last, until):
+    # Never wait for a read. Both snapshots must have finished before the
+    # packet ending this gap, with no device change or reset in between.
+    if any(f is None or not f.done() or f.cancelled() or f.exception() is not None for f in (first, last)):
+      return {}
+    a, b = first.result(), last.result()
+    if a is None or b is None or a.index != b.index or b.end > until or b.start - a.end < 0.1:
+      return {}
+    changes = [y - x for x, y in zip(a.counters, b.counters, strict=True)]
+    if any(not 0 <= value <= 1e9 for value in changes):
+      return {}
+    return dict(zip(("bytes", "packets", "errors", "dropped"), changes, strict=True), span_ms=round((b.end - a.start) * 1000, 2))
 
 
 class ReceiverUDPSampler:

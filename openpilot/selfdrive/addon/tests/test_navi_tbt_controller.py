@@ -223,7 +223,7 @@ def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
   (1, (73, 900), (120, 1800), (1042, 1055, 900)),
   (1, (12, 158), (12, 1110), (1002, 1002, 952)),
   (1, (1008, 158), (12, 1110), (1008, 1002, 952)),
-  (0, (75, 406), (73, 4062), (75, 73, 4062)),
+  (0, (75, 406), (73, 4062), (75, 73, 3656)),
   (None, (120, 1665), (75, 14512), (120, 75, 14512)),
   (1, (118, 644), (123, 3893), (118, 1074, 3249)),
   (1, (123, 719), (13, 859), (1074, 1003, 140)),
@@ -232,7 +232,8 @@ def test_next_step_and_arrival_follow_the_latest_guidance_frame(monkeypatch):
   (1, (1064, 0), (124, 0), (1064, 1072, 0)),
   (1, (117, 500), (201, 499), (117, 0, -1)),
   (1, (117, 500), (0, -1), (117, 0, -1)),
-  (0, (123, 719), (13, 859), (123, 13, 859)),
+  (0, (123, 719), (13, 859), (123, 13, 140)),
+  (0, (123, 1212), (13, 1378), (123, 13, 166)),
   (None, (123, 719), (201, 227), (123, 201, 227)),
 ])
 def test_source_specific_display_preserves_wire_codes_and_distances(source, current, following, expected):
@@ -271,7 +272,7 @@ def test_unprotected_instruction_is_scoped_to_one_step_and_expires(source, text,
   assert (status["turnType"], status["nextTurnType"]) == (12, 12)
   assert "비보호" not in caplog.text
   assert cluster_guidance(source, 12, 158, 12, 1110, unprotected_left=status["unprotectedLeft"],
-                          next_unprotected_left=status["nextUnprotectedLeft"]) == (*icons, 952 if source == 1 else 1110)
+                           next_unprotected_left=status["nextUnprotectedLeft"]) == (*icons, 952)
   stale = receiver.status(1 + STATUS.guidance_timeout_s)
   assert not stale["unprotectedLeft"] and not stale["nextUnprotectedLeft"]
   rg["stGuidePoint"].pop("szTBTMainText")

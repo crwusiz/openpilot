@@ -1,3 +1,5 @@
+import asyncio
+from concurrent.futures import Future
 import gc
 import struct
 import threading
@@ -10,11 +12,48 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_re
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import (
   SAMPLE,
   UDP,
+  GapInterfaceSampler,
   ReceiverResourceSampler,
   ReceiverUDPSampler,
   ResourceSampleWorker,
   format_receiver_resources,
 )
+
+
+@pytest.mark.parametrize("transmit", [False, True])
+def test_interface_samples_use_one_device_and_no_blocking_wait(monkeypatch, transmit):
+  current = [0.0]
+  raw = ["wlan00: " + "9 " * 16 + "\nwlan0: 200 20 10 5 1 2 3 4 300 30 20 6 7 8 9 10"]
+  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources.socket, "if_nametoindex", lambda name: 2, raising=False)
+  monkeypatch.setattr(receiver_resources, "_read", lambda *_: raw[0])
+  sampler = GapInterfaceSampler("wlan0", transmit=transmit, clock=lambda: current[0])
+  pending = Future()
+  sampler.pending = pending
+  assert sampler.request() is None and sampler.delta(pending, None, 1.0) == {}
+  pending.cancel()
+  assert sampler.delta(pending, pending, 1.0) == {}
+
+  async def run():
+    first = sampler.request()
+    initial = await first
+    assert initial.counters == ((300, 30, 20, 6) if transmit else (200, 20, 10, 5))
+    current[0] = 0.26
+    raw[0] = " wlan0: 240 23 12 6 1 2 3 4 390 34 21 6 7 8 9 10"
+    last = sampler.request()
+    final = await last
+    assert sampler.delta(first, last, 0.259) == {}
+    expected = {"bytes": 90, "packets": 4, "errors": 1, "dropped": 0} if transmit else {"bytes": 40, "packets": 3, "errors": 2, "dropped": 1}
+    assert sampler.delta(first, last, 0.5) == expected | {"span_ms": 260.0}
+    for changed in (final._replace(index=4), final._replace(start=0.010), final._replace(counters=(10, 2, 0, 0))):
+      reset = Future()
+      reset.set_result(changed)
+      assert sampler.delta(first, reset, 0.5) == {}
+
+  asyncio.run(run())
+  assert sampler._sample(0) is None  # Worker started too late.
+  for raw[0] in (None, "eth0: 1 2 3 4", "wlan0: 42", "wlan0: malformed"):
+    assert sampler._sample(current[0]) is None
 
 
 class _ResourceThread:

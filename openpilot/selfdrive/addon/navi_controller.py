@@ -127,7 +127,7 @@ def navi_debug_logging():
 
 
 class NaviServer:
-  def __init__(self, start_broadcast=True):
+  def __init__(self, start_broadcast=True, *, transition_log=None):
     self.json_road_limit = None
     self.json_traffic_signal = None
     self.active = 0
@@ -144,6 +144,7 @@ class NaviServer:
     self._udp_log_rejections = Counter()
     self._udp_log_at = 0.0
     self._udp_log_state = None
+    self._transition_log = transition_log
 
     if start_broadcast:
       Thread(target=self.broadcast_thread, daemon=True).start()
@@ -343,6 +344,7 @@ class NaviServer:
       if result == "accepted":
         counts["accepted"] += 1
         counts["heartbeat"] += "active" in packet
+        counts["inactive_heartbeat"] += packet.get("active") == 0
         counts["road_limit"] += "road_limit" in packet
         counts["empty_road_limit"] += road == {}
         counts["source_age_packets"] += "cam_distance_age" in road_fields
@@ -353,13 +355,15 @@ class NaviServer:
   def log_udp_diagnostics(self, now, *, connected, road_present, road_at, heartbeat_at,
                           source_age, source_expired, active):
     with self.lock:
-      old_connected, old_road_present, old_source_expired = self._udp_log_state or (False, False, False)
+      old_connected, old_road_present, old_source_expired, old_active = self._udp_log_state or (False, False, False, False)
       gap = (old_connected and not connected) or (old_road_present and not road_present)
       link_restored = (connected and not old_connected) or (road_present and not old_road_present)
       expiry_changed = old_source_expired != source_expired
+      active_changed = old_active != bool(active)
       counts = self._udp_log_counts
       rejected = self._udp_log_rejections
-      if not (gap or link_restored or expiry_changed):
+      transition = gap or link_restored or expiry_changed or active_changed
+      if not transition:
         relevant = connected or road_present or counts["accepted"] or rejected
         if not relevant or now - self._udp_log_at < DEBUG.udp_interval_s:
           return
@@ -370,8 +374,10 @@ class NaviServer:
         event = "started" if self._udp_log_state is None else "recovered"
       elif expiry_changed:
         event = "source_expired" if source_expired else "source_expiry_cleared"
-      if gap or link_restored or expiry_changed:
-        self._udp_log_state = (connected, road_present, source_expired)
+      elif active_changed:
+        event = "active_changed"
+      if transition:
+        self._udp_log_state = (connected, road_present, source_expired, bool(active))
       self._udp_log_at = now
       self._udp_log_counts = Counter()
       self._udp_log_rejections = Counter()
@@ -396,8 +402,14 @@ class NaviServer:
       "source_age_s": f"{source_age:.2f}" if source_age is not None else "-",
       "source_expired": int(source_expired),
       "published_active": active,
+      "inactive_heartbeat": counts["inactive_heartbeat"],
     }
-    log.debug("[NAVI UDP] %s", " ".join(f"{key}={value}" for key, value in fields.items()))
+    summary = " ".join(f"{key}={value}" for key, value in fields.items())
+    log.debug("[NAVI UDP] %s", summary)
+    # The driving summary only retains recent messages. Keep link transitions
+    # in the rlog so a sender stop can be distinguished from a timeout later.
+    if transition and self._transition_log is not None:
+      self._transition_log(f"[NAVI UDP] {summary}")
 
   def check(self):
     now = time.monotonic()
@@ -528,6 +540,8 @@ def publish_thread(server):
 
 
 def main():
+  from openpilot.common.swaglog import cloudlog
+
   try:
     with open(DEBUG.log_path, "w") as f:
       f.write(f"=== Navi Session Started at {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n")
@@ -535,7 +549,7 @@ def main():
     pass
 
   with navi_debug_logging():
-    server = NaviServer()
+    server = NaviServer(transition_log=cloudlog.info)
     Thread(target=publish_thread, args=[server], daemon=True).start()
 
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:

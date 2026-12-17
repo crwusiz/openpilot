@@ -310,6 +310,41 @@ def test_overloaded_repair_window_yields_to_fresh_pictures_then_recovers():
   assert not nack.add(packet(15, 13500, b"\x61\xb0"))
 
 
+@pytest.mark.parametrize("slice_start", (b"\x65\x01", b"\x7c\x85\x01"))
+def test_loss_ending_at_idr_start_requests_only_the_preceding_packet(slice_start):
+  recovery, nack = nack_adapter([0.0])
+  assert not nack.add(packet(65520, 0, b"\x61\x01"))
+  assert nack.add(packet(0, 9000, slice_start, len(slice_start) == 2))
+  assert nack.missing == {65535} and nack.pending is None
+  assert not nack.add(packet(2, 9000, b"\x7c\x45\x01"))
+  assert recovery.take_metrics()["jitter_idr_nacks"] == 1
+
+
+@pytest.mark.parametrize("payload", (b"\x61\x01", b"\x7c\x81\x01", b"\x7c\x05\x01"))
+def test_large_loss_does_not_replay_a_previous_group_or_long_fragment_run(payload):
+  recovery, nack = nack_adapter([0.0])
+  assert not nack.add(packet(0, 0, b"\x61\x01"))
+  assert not nack.add(packet(14, 9000, payload, False))
+  assert not nack.missing and nack.pending is None
+  assert recovery.take_metrics()["jitter_idr_nacks"] == 0
+
+
+def test_large_old_loss_still_allows_one_small_repair_inside_the_new_idr():
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  base = 65524
+  assert not nack.add(packet(base, 0, b"\x61\x01"))
+  assert not nack.add(packet(base + 10, 4500, b"\x61\x01"))
+  # The IDR starts after the old missing range. Only request its two lost
+  # fragments, even when the sequence wraps in the middle of the picture.
+  assert not nack.add(packet(base + 11, 9000, b"\x7c\x85\x01", False))
+  assert nack.add(packet(base + 14, 9000, b"\x7c\x05\x01", False))
+  assert nack.missing == {0, 1} and nack.pending is None
+  assert not nack.add(packet(base + 16, 9000, b"\x7c\x45\x01"))
+  assert not nack.add(packet(base + 18, 13500, b"\x61\x01"))
+  assert recovery.take_metrics()["jitter_idr_nacks"] == 1
+
+
 @pytest.mark.parametrize("reason", ("repaired", "expired", "ssrc", "large", "resynced", "uncached"))
 def test_no_retry_for_repaired_superseded_or_unrecoverable_packets(reason):
   clock = [0.0]
@@ -587,6 +622,37 @@ def test_repairing_one_of_two_holes_does_not_cancel_a_later_keyframe(contiguous)
     actual = [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())]
     assert actual == ([0, 4500, 9000, 18000] if contiguous else [0, 4500, 18000])
     assert recovery.deadline_releases == 1
+    recovery.close()
+  asyncio.run(run())
+
+
+@pytest.mark.parametrize("second", ["complete", "reordered", "truncated", "contiguous"])
+def test_two_blocked_idrs_in_a_single_burst_do_not_strand_the_new_picture(second):
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    base = 65532
+    start = 0xffffe000
+    packets = [packet(base, start, key), packet(base + 2, start + 9000, key)]
+    if second == "contiguous":
+      packets.append(packet(base + 3, start + 13500, b"\x61\x03"))
+    fragments = [packet(base + 4, start + 18000, key[:9], False),
+                 packet(base + 5, start + 18000, b"\x7c\x85\x03", False),
+                 packet(base + 6, start + 18000, b"\x7c\x45\x03")]
+    if second == "reordered":
+      fragments.reverse()
+    if second == "truncated":
+      fragments.pop(1)
+    for item in [*packets, *fragments]:
+      await rtc._handle_rtp_packet(item, arrival_time_ms=100)
+    await asyncio.sleep(0.19)
+    actual = [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())]
+    assert actual[0] == 0 and actual == sorted(set(actual))
+    if second == "contiguous":
+      assert actual == [0, 9000, 13500, 18000]
+    else:
+      assert actual[-1] == (9000 if second == "truncated" else 18000)
+    assert recovery._timer is None
     recovery.close()
   asyncio.run(run())
 

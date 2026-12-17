@@ -96,6 +96,7 @@ class _NackRetry:
     self.recovery = recovery
     self.missing = set()
     self.retried = set()
+    self.last_idr_request = None
     self.pending = None
     self._timer = self._task = None
 
@@ -121,7 +122,7 @@ class _NackRetry:
       if (receiver is None or self.pending is not pending or not getattr(receiver, "_enabled", True)
           or receiver._RTCRtpReceiver__nack_generator is not self):
         return
-      if self._select(self.recovery.clock(), pending[1], False):
+      if self._select(self.recovery.clock(), pending[1]):
         await receiver._send_rtcp_nack(pending[1], sorted(self.missing))
     except OSError:
       pass
@@ -135,21 +136,20 @@ class _NackRetry:
       self._clear_pending()
       self.retried.clear()
       return False
-    if not missed and self.pending is None:
-      return False
-
     now = self.recovery.clock()
     if not missed:
+      if self.pending is None:
+        return False
       started, ssrc = self.pending
       if packet.ssrc != ssrc:
         self._clear_pending()
         return False
       if now - started < JITTER.nack_retry_s:
         return False
-    return self._select(now, packet.ssrc, missed, previous_max)
+    return self._select(now, packet.ssrc, packet if missed else None, previous_max)
 
-  def _select(self, now, media_ssrc, missed, previous_max=None):
-    if not missed and now - self.pending[0] >= JITTER.repair_grace_s:
+  def _select(self, now, media_ssrc, packet=None, previous_max=None):
+    if packet is None and (self.pending is None or now - self.pending[0] >= JITTER.repair_grace_s):
       self._clear_pending()
       return False
 
@@ -161,16 +161,31 @@ class _NackRetry:
     self._clear_pending()
     if not self.missing:
       return False
-    if missed:
+    if packet is not None:
       self.retried.intersection_update(self.missing)
       # The native generator reports *all* outstanding packets on each
       # new gap. Replaying the old list on a saturated link can crowd out
       # the next IDR. Request only the new range, with a bounded backlog.
       outstanding = len(self.missing)
-      if outstanding > JITTER.max_outstanding_repairs:
-        self.missing.clear()
-      elif previous_max is not None:
+      if previous_max is not None:
         self.missing = {seq for seq in self.missing if 0 < ((seq - previous_max) & 0xffff) < 0x8000}
+      if outstanding > JITTER.max_outstanding_repairs:
+        # A burst can take the parameter sets just before an IDR. Limit
+        # recovery to the preceding packet at a slice start or a short
+        # hole inside a fragmented slice. Send at most once per IDR.
+        payload = packet.payload
+        kind = payload[0] & 31 if len(payload) >= 2 else None
+        idr_fragment = kind == 28 and len(payload) >= 3 and payload[1] & 31 == 5
+        if kind == 5 or (idr_fragment and payload[1] & 0x80):
+          self.missing.intersection_update({(packet.sequence_number - 1) & 0xffff})
+        elif not idr_fragment:
+          self.missing.clear()
+        picture = media_ssrc, packet.timestamp
+        if 0 < len(self.missing) <= JITTER.max_retry_packets and self.last_idr_request != picture:
+          self.last_idr_request = picture
+          self.recovery.idr_nacks += 1
+        else:
+          self.missing.clear()
       self.recovery.nack_suppressed += outstanding - len(self.missing)
       if not self.missing:
         return False
@@ -203,7 +218,7 @@ class H264JitterRecovery:
     self.waiting_for_idr = True
     self.initial_fragments = deque(maxlen=native.capacity)
     self.late_discards = self.broken_references = 0
-    self.resyncs = 0
+    self.resyncs = self.idr_nacks = self.newer_idrs = 0
     self.marker_frames = self.nack_retries = self.nack_suppressed = 0
     self.last_packet_at = self.last_picture_at = None
     self.last_packet_seq = self.last_packet_pts = None
@@ -221,6 +236,7 @@ class H264JitterRecovery:
     fields = {"rtp_gap_max_ms": self.packet_gap * 1000, "jitter_output_gap_max_ms": self.picture_gap * 1000,
               "jitter_marker_frames": self.marker_frames, "jitter_nack_retries": self.nack_retries,
               "jitter_nack_suppressed": self.nack_suppressed,
+              "jitter_idr_nacks": self.idr_nacks, "jitter_newer_idrs": self.newer_idrs,
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases,
               "rtp_contiguous_gap_max_ms": self.contiguous_gap * 1000}
@@ -483,6 +499,24 @@ class H264JitterRecovery:
 
     return self._check_marker(marker, now, pli, frames, retained=retained, **kwargs)
 
+  def _independent_start(self, marker, missing, end):
+    # Scan backwards within this timestamp. A gap inside a fragmented IDR
+    # cannot qualify: the tail lacks the parameter sets and slice start.
+    ring, origin = self.native._packets, self.native._origin
+    start = end
+    while start > missing + 1:
+      previous = ring[(origin + start - 1) % len(ring)]
+      if (previous is None or previous.timestamp != marker.timestamp or previous.ssrc != marker.ssrc
+          or previous.payload_type != marker.payload_type or previous.marker):
+        break
+      start -= 1
+    if not _valid_picture((ring[(origin + i) % len(ring)] for i in range(start, end + 1)), independent=True):
+      return None
+    if any(earlier is not None and earlier.timestamp == marker.timestamp and earlier.ssrc == marker.ssrc
+           for earlier in (ring[(origin + i) % len(ring)] for i in range(start))):
+      return None
+    return start
+
   def _check_marker(self, marker, now, pli, frames, *, retained=False, **kwargs):
     # Examine only a marked frame still held by the native jitter buffer.
     # A successful repair before the grace expires follows the native path.
@@ -500,23 +534,29 @@ class H264JitterRecovery:
     if not retained and sequence != self.missing_seq:
       self.missing_seq, self.missing_since = sequence, now
 
-    # Scan backwards within this timestamp. A gap inside a fragmented IDR
-    # cannot qualify: its remaining packets lack the SPS/PPS and slice start.
-    start = end
-    while start > missing + 1:
-      previous = ring[(origin + start - 1) % len(ring)]
-      if previous is None or previous.timestamp != marker.timestamp or previous.ssrc != marker.ssrc or previous.marker:
-        break
-      start -= 1
-    if not _valid_picture((ring[(origin + i) % len(ring)] for i in range(start, end + 1)), independent=True):
-      return pli, frames
-    if any(earlier is not None and earlier.timestamp == marker.timestamp and earlier.ssrc == marker.ssrc
-           for earlier in (ring[(origin + i) % len(ring)] for i in range(start))):
+    start = self._independent_start(marker, missing, end)
+    if start is None:
       return pli, frames
     if self._wait_for_repair(marker, now):
       self.complete_marker = marker
       self._arm_deadline(marker, now)
       return pli, frames
+
+    if retained:
+      # During the grace period a burst can put another intact IDR beyond
+      # a second hole. Native draining stops at that hole and the radio may
+      # already be quiet. Recheck only on release, retaining contiguous runs.
+      hole = None
+      for i in range(end + 1, len(ring)):
+        part = ring[(origin + i) % len(ring)]
+        if part is None:
+          hole = i
+        elif hole is not None and part.marker and part.ssrc == marker.ssrc and part.payload_type == marker.payload_type:
+          newer = self._independent_start(part, hole, i)
+          if newer is not None:
+            start, end, marker = newer, i, part
+            hole = None
+            self.newer_idrs += 1
 
     # Native reassembly owns the verified frame and all following packets.
     # Its add API returns a list in 1.17 and a single frame or None in 1.14/1.15.

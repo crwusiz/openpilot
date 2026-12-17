@@ -4,6 +4,7 @@ The existing hardware livestream is reused without C4 camera RGB conversion
 or cluster composition. The Pi renders the HUD locally.
 """
 import asyncio
+from collections import deque
 import contextlib
 import json
 import math
@@ -26,6 +27,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_wifi import StreamWifiPower
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import GapInterfaceSampler
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
   CONTROL, GAP_PROBE, KIND, SCENE, SceneDictionary,
   decode_payload, discovery_reply, pack_control, pack_scene, unpack_control_header, validate_scene,
@@ -47,6 +49,8 @@ STATE = SimpleNamespace(
 
 VIDEO = SimpleNamespace(
   keyframe_request_interval_s=1.0,
+  probe_history=32,
+  probe_clock=time.perf_counter,  # Same clock as the native RTP write history.
   # Pi requests video_stale recovery after 350ms without a decoded picture.
   receiver_stall_min_ms=350,
   receiver_stall_max_ms=2000,
@@ -87,24 +91,29 @@ def configure_state_transport(writer):
         flog("[CLUSTER_H264_STATE] tcp_notsent_lowat=1")
 
 
-def _state_tcp_fields(writer):
-  """Sample the Linux scene socket only on a slow write or periodic report."""
+def _state_tcp_info(writer) -> dict[str, int]:
+  """Read the scene socket on slow writes, periodic reports and authenticated gap probes."""
   if sys.platform != "linux" or not hasattr(socket, "TCP_INFO"):
-    return ""
+    return {}
   try:
     info = writer.get_extra_info("socket").getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 148)
     # Byte offsets in include/uapi/linux/tcp.h up to tcpi_notsent_bytes.
     # Older kernels can return a shorter prefix of struct tcp_info.
     if len(info) < 104:
-      return ""
-    unacked, ack_ms, rtt_us, retrans = (struct.unpack_from("=I", info, offset)[0] for offset in (24, 56, 68, 100))
-    fields = (f" | state_tcp_unacked={unacked} | state_tcp_last_ack_ms={ack_ms}"
-              + f" | state_tcp_rtt_ms={rtt_us / 1000:.2f} | state_tcp_retrans_total={retrans}")
-    if len(info) >= 148:
-      fields += f" | state_tcp_notsent_bytes={struct.unpack_from('=I', info, 144)[0]}"
-    return fields
+      return {}
+    offsets = (("unacked", 24), ("last_ack_ms", 56), ("rtt_us", 68), ("retrans_total", 100), ("notsent_bytes", 144))
+    return {key: struct.unpack_from("=I", info, offset)[0] for key, offset in offsets if len(info) >= offset + 4}
   except (AttributeError, OSError, TypeError, ValueError, struct.error):
-    return ""
+    return {}
+
+
+def _tcp_fields(info, prefix):
+  return "".join(f" | {prefix}_rtt_ms={value / 1000:.2f}" if key == "rtt_us" else f" | {prefix}_{key}={value}"
+                 for key, value in info.items())
+
+
+def _state_tcp_fields(writer):
+  return _tcp_fields(_state_tcp_info(writer), "state_tcp")
 
 
 async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage):
@@ -427,7 +436,7 @@ def create_camera_stream(offer_sdp):
           return
         self.keyframe_deferred += 1
       now = time.monotonic()
-      if self._keyframe_requested_ns is None and now - self._keyframe_at >= VIDEO.keyframe_request_interval_s:
+      if self._keyframe_requested_ns is None and (self._keyframe_at is None or now - self._keyframe_at >= VIDEO.keyframe_request_interval_s):
         self._write_keyframe_request(now, camera_clock_ns())
 
     def request_recovery(self):
@@ -467,7 +476,7 @@ def create_camera_stream(offer_sdp):
 
     def _record_source_publish_timing(self, received_ns, previous_eof, encode_gap):
       published_ns = self._current_publish_ns
-      captured_ns = self.video_timestamp_eof
+      captured_ns = self.video_timestamp_eof or 0
       last_publish_ns = self._source_last_publish_ns
       if (type(published_ns) is not int or not 0 < captured_ns <= published_ns <= received_ns
           or (previous_eof and captured_ns < previous_eof)
@@ -491,7 +500,7 @@ def create_camera_stream(offer_sdp):
         now = time.monotonic()
         gap = self._encode_id is not None and self._current_encode_id != self._encode_id + 1
         self._encode_id = self._current_encode_id
-        captured_ns = self.video_timestamp_eof
+        captured_ns = self.video_timestamp_eof or 0
         received_ns = camera_clock_ns() if captured_ns else 0
         stale = captured_ns and received_ns - captured_ns > 250_000_000
         published_ns = self._current_publish_ns
@@ -506,8 +515,8 @@ def create_camera_stream(offer_sdp):
           arrival_gap_ms = (now - self._source_last_input_at) * 1000
           window["source_input_gap_max_ms"] = max(window["source_input_gap_max_ms"] or 0.0, arrival_gap_ms)
         self._source_last_input_at = now
-        if previous_eof and self.video_timestamp_eof > previous_eof:
-          capture_gap_ms = (self.video_timestamp_eof - previous_eof) / 1e6
+        if previous_eof and captured_ns > previous_eof:
+          capture_gap_ms = (captured_ns - previous_eof) / 1e6
           window["source_capture_gap_max_ms"] = max(window["source_capture_gap_max_ms"] or 0.0, capture_gap_ms)
         if gap or stale:
           self._ready = False
@@ -546,15 +555,19 @@ class H264NetworkServer(asyncio.DatagramProtocol):
   def __init__(self, config, models, stream_factory=create_camera_stream):
     self.config, self.models, self.stream_factory = config, models, stream_factory
     self.server = None
-    self.discovery = None
-    self._probe_token = None
+    self.discovery: asyncio.DatagramTransport | None = None
+    self._probe_token: bytes | None = None
+    self._probe_writer = None
     self._last_probe = None
+    self._probe_arrivals: deque[tuple[int, float]] = deque(maxlen=VIDEO.probe_history)
+    self._probe_receipts = deque(maxlen=VIDEO.probe_history)
+    self._probe_interface = GapInterfaceSampler("wlan0", transmit=True, clock=VIDEO.probe_clock)
     self.clients = set()
     self.active = None
     self.health = {}
     self.degraded = False
     self.screen_off = False
-    self.wifi_power = None
+    self.wifi_power: StreamWifiPower | None = None
     self.peer_ip = None
     self.status_updated = 0.0
     self.bitrate = ClusterBitrateController(getattr(config, "params", None))
@@ -590,15 +603,89 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       if (self._probe_token is not None and addr[0] == self.peer_ip
           and len(data) == size + GAP_PROBE.token_bytes + GAP_PROBE.serial_bytes and data.startswith(GAP_PROBE.query)
           and secrets.compare_digest(data[size:-GAP_PROBE.serial_bytes], self._probe_token)):
+        # Delayed queries can arrive together. Record them before the echo
+        # rate limit so a suppressed reply is distinguishable from no query.
+        serial = int.from_bytes(data[-GAP_PROBE.serial_bytes:], "big")
+        received_at = VIDEO.probe_clock()
+        self._probe_arrivals.append((serial, received_at))
         now = time.monotonic()
         if self._last_probe is None or now - self._last_probe >= GAP_PROBE.min_interval_s:
           self._last_probe = now
-          with contextlib.suppress(OSError):
+          try:
             self.discovery.sendto(GAP_PROBE.reply + data[size:], addr)
+          except OSError:
+            submitted = False
+          else:
+            submitted = True
+          # Save the TCP state alongside this exact query. The eventual
+          # feedback report may arrive long after both paths have recovered.
+          tcp = _state_tcp_info(self._probe_writer) if self._probe_writer is not None else {}
+          # The power helper verifies that the active source address belongs
+          # to wlan0. Exclude other interfaces and unconfirmed connections.
+          wifi = self.wifi_power is not None and self.wifi_power.status in ("already_off", "disabled")
+          sample = self._probe_interface.request() if wifi else None
+          self._probe_receipts.append((serial, received_at, submitted, tcp, sample))
       return
     reply = discovery_reply(data)
     if reply is not None:
       self.discovery.sendto(reply, addr)
+
+  def _probe_group_fields(self, payload):
+    # All three attempts succeeded on the Pi. Their IDs are consecutive even
+    # when the RTP pair is reordered or a repeat prevents write matching.
+    first, span, gap = payload.get("gap_probe_id"), payload.get("rtp_probe_pi_span_ms"), payload.get("rtp_gap_max_ms")
+    if (self._probe_token is None or payload.get("rtp_gap_probe_sent") != 3 or type(first) is not int or not 0 <= first < 2**32
+        or type(span) not in (int, float) or type(gap) not in (int, float) or not 200 <= span <= gap <= 10_000):
+      return []
+    seen = {}
+    for serial, stamp in self._probe_arrivals:
+      if ((serial - first) & 0xffffffff) < 3:
+        seen.setdefault(serial, stamp)
+    echoed = {serial for serial, _, submitted, _, _ in self._probe_receipts if submitted and serial in seen}
+    fields = [f"rtp_probe_pi_span_ms={span:.2f}", f"rtp_probe_c4_seen={len(seen)}", f"rtp_probe_c4_echoes={len(echoed)}"]
+    if len(seen) == 3:
+      fields.append(f"rtp_probe_c4_span_ms={(max(seen.values()) - min(seen.values())) * 1000:.2f}")
+    return fields
+
+  def _probe_window(self, serial, start, until, tcp, first):
+    # Three successful sends in this gap make serial+2 the last query. Only
+    # compare counters if it reached this connection before media resumed.
+    last_id = (serial + 2) & 0xffffffff
+    for probe_id, end, _, end_tcp, sample in self._probe_receipts:
+      if probe_id != last_id or not start + 0.1 <= end <= until:
+        continue
+      fields = ""
+      if "retrans_total" in tcp and "retrans_total" in end_tcp:
+        delta = (end_tcp["retrans_total"] - tcp["retrans_total"]) & 0xffffffff
+        if delta < 2**31:
+          fields = f" | rtp_probe_tcp_span_ms={(end - start) * 1000:.2f} | rtp_probe_tcp_retrans_delta={delta}"
+      if first is not None and sample is not None:
+        changes = self._probe_interface.delta(first, sample, until)
+        fields += "".join(f" | rtp_c4_tx_{key}={value}" for key, value in changes.items())
+      return fields
+    return ""
+
+  def _probe_fields(self, payload, match_writes):
+    # C4 write -> Pi reception -> Pi wait -> C4 probe reception. Subtract
+    # only the Pi-local wait. No wall clock sync or timely echo is required.
+    serial, delay = payload.get("gap_probe_id"), payload.get("gap_probe_delay_ms")
+    if type(serial) is not int or type(delay) not in (float, int) or not 0 <= delay <= 10_000:
+      return None
+    for probe_id, received_at, submitted, tcp, first in self._probe_receipts:
+      if serial == probe_id:
+        total = match_writes(payload["gap_packets"], end_at=received_at)
+        if total is not None and 0 <= total - delay <= 10_000:
+          kernel = payload.get("rtp_gap_kernel_ms")
+          fields = _tcp_fields(tcp, "rtp_probe_tcp")
+          if payload.get("rtp_gap_probe_sent") == 3 and type(kernel) in (int, float) and 0 < kernel <= 10_000:
+            # The previous write is a conservative lower bound for the start
+            # of the Pi kernel interval on the C4 clock.
+            until = received_at + (kernel - total - 5) / 1000
+            fields += self._probe_window(serial, received_at, until, tcp, first)
+          return (f"rtp_preprobe_path_ms={total - delay:.2f} | rtp_gap_probe_delay_ms={delay:.2f}"
+                  + f" | rtp_probe_echo_submitted={int(submitted)}" + fields)
+        break
+    return None
 
   async def close(self):
     record_shutdown_stage("network_close_begin")
@@ -633,9 +720,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       return min(self.config.fps, STATE.low_bandwidth_hz)
     return min(self.config.fps, STATE.congestion_hz if now < self.state_congestion_until else 20)
 
-  def _reduce_state_rate(self, now, reason):
+  def _reduce_state_rate(self, now, reason, *, allow_low_bandwidth=True):
     previous = self._state_hz(now)
-    if not self.bitrate.disabled and self.bitrate.current < min(BITRATE.minimum_bps, self.bitrate.ceiling):
+    if allow_low_bandwidth and not self.bitrate.disabled and self.bitrate.current < min(BITRATE.minimum_bps, self.bitrate.ceiling):
       self.state_low_bandwidth_until = now + STATE.low_bandwidth_hold_s
     self.state_congestion_until = max(now, self.state_low_bandwidth_until) + STATE.congestion_hold_s
     if self._state_hz(now) < previous:
@@ -688,7 +775,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         if ((shared_pressure or visible_pressure) and not self.degraded and not self.screen_off and not self.bitrate.disabled
             and self.bitrate.current <= min(BITRATE.minimum_bps, self.bitrate.ceiling)):
           scene_pressure = "receiver_tcp_at_bitrate_floor" if shared_pressure else "decode_stall_rtcp_at_bitrate_floor"
-          if self.bitrate.recovery_blocked in ("repeated_delivery_stall", "prolonged_delivery_stall", "delivery_rtcp_loss"):
+          if self.bitrate.recovery_blocked in ("repeated_delivery_stall", "prolonged_delivery_stall", "delivery_rtcp_loss", "repeated_shared_gap"):
             scene_pressure = self.bitrate.recovery_blocked
           self._reduce_state_rate(now, scene_pressure)
         self.receiver_stall_pending = False
@@ -767,13 +854,11 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         connected = displaying and not payload["state_stale"]
         publish_cluster_connection("network", connected)
       recovery_requested = payload.get("keyframe_request") is True
-      if not recovery_requested and not self.degraded and "camera_display_fps" in payload:
-        self.bitrate.note_delivery_report(time.monotonic(), payload)
+      now = time.monotonic()
       recovery_reason = payload.get("recovery_reason")
       fresh_stall = False
       wait_for_rtp = False
       if recovery_requested:
-        now = time.monotonic()
         if recovery_reason == "video_stale":
           # One outage can ask for an IDR every half second. Count a new stall
           # only after the Pi has displayed a fresh camera frame in between.
@@ -791,7 +876,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         idr_at = getattr(track, "last_submitted_idr_at", None)
         wait_for_rtp = (recovery_reason == "video_stale" and type(rtp_age_ms) in (int, float)
                         and VIDEO.receiver_stall_min_ms <= rtp_age_ms <= 10_000
-                        and type(idr_at) in (int, float) and 0 <= (now - idr_at) * 1000 <= VIDEO.receiver_stall_min_ms)
+                        and idr_at is not None and type(idr_at) in (int, float) and 0 <= (now - idr_at) * 1000 <= VIDEO.receiver_stall_min_ms)
         if not wait_for_rtp and (last_keyframe_request is None or now - last_keyframe_request >= 0.5):
           resync = getattr(track, "request_recovery", None)
           if callable(resync):
@@ -806,12 +891,43 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         if pair is not None:
           fields.extend((f"rtp_submit_gap_ms={pair[0]:.2f}", f"rtp_submit_call_max_ms={pair[1]:.2f}"))
       match_writes = getattr(stream, "gap_packet_write_ms", None)
+      writes = None
       if self.wifi_power is not None:
         fields.append(f"c4_wifi_ps={self.wifi_power.status}")
+      fields.extend(self._probe_group_fields(payload))
       if "gap_packets" in payload and callable(match_writes):
-        elapsed = match_writes(payload["gap_packets"])
-        if elapsed is not None:
+        edges = payload["gap_packets"]
+        elapsed = match_writes(edges)
+        if isinstance(elapsed, (float, int)):
           fields.append(f"rtp_gap_write_ms={elapsed:.2f}")
+          # Only the native write history can validate both packet identities.
+          # Use elapsed time on C4, without comparing clocks across devices.
+          if (payload.get("rtp_gap_seq_step") == 1 and (edges[2] - edges[0]) & 0xffff == 1
+              and 0 <= elapsed <= BITRATE.shared_gap_write_max_ms):
+            age_ms = match_writes(edges, end_at=VIDEO.probe_clock())
+            if isinstance(age_ms, (float, int)) and 0 <= age_ms <= 60_000:
+              fields.append(f"rtp_gap_write_age_ms={age_ms:.2f}")
+              writes = elapsed, age_ms
+          # Compare writes at the two gap edges with the sender's rolling peak.
+          match_burst = getattr(stream, "gap_packet_burst", None)
+          burst = match_burst(payload["gap_packets"]) if callable(match_burst) else None
+          if isinstance(burst, tuple):
+            fields.append(f"rtp_gap_prev_1ms={burst[0]} | rtp_gap_next_1ms={burst[1]}")
+          probe_fields = self._probe_fields(payload, match_writes)
+          if probe_fields is not None:
+            fields.append(probe_fields)
+      if not recovery_requested and not self.degraded and "camera_display_fps" in payload:
+        count = self.bitrate.note_delivery_report(now, payload, writes=writes)
+        if count:
+          fields.append(f"rtp_shared_gaps={count}")
+          if count >= 2:
+            protect = getattr(stream, "protect_keyframes_until", None)
+            if callable(protect):
+              protect(now + BITRATE.shared_gap_window_s)
+            # First reduce competing scene traffic. A third independent
+            # observation is needed to reduce the shared hardware stream.
+            self._reduce_state_rate(now, "shared_gap", allow_low_bandwidth=False)
+        fields.append(f"state_target_hz={self._state_hz(now)}")
       if recovery_requested and recovery_reason in ("video_stale", "video_startup", "decoder_error"):
         fields.append(f"recovery_reason={recovery_reason}")
         if wait_for_rtp:
@@ -822,7 +938,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
             fields.append(f"{key}={value:.2f}")
         # Read the last usable frame time from our track, on the C4 clock.
         track_at = getattr(track, "last_video_at", None)
-        if type(track_at) in (float, int) and 0 <= track_at <= now:
+        if track_at is not None and type(track_at) in (float, int) and 0 <= track_at <= now:
           track_age_ms = (now - track_at) * 1000
           fields.append(f"video_track_age_ms={track_age_ms:.2f}")
           rtp_age_ms = payload.get("latest_rtp_age_ms")
@@ -834,23 +950,31 @@ class H264NetworkServer(asyncio.DatagramProtocol):
               decode_age_ms = payload.get("decode_age_ms")
               if type(decode_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= decode_age_ms <= VIDEO.receiver_stall_max_ms:
                 self.bitrate.note_decode_stall(now)
+      # RSSI is the only signed receiver metric.
+      signal_dbm = payload.get("pi_wifi_signal_dbm")
+      if type(signal_dbm) is int and -150 <= signal_dbm < 0:
+        fields.append(f"pi_wifi_signal_dbm={signal_dbm}")
       for key in ("video_fps", "decoded_fps", "skipped_rgb", "display_fps", "camera_display_fps", "metadata_display_fps",
                   "hidden_camera_fps", "park_page_visible", "camera_view_hidden", "gpu_camera", "rgb_convert_avg_ms",
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
                   "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
-                  "jitter_drained_frames", "jitter_deadline_releases",
+                  "jitter_drained_frames", "jitter_deadline_releases", "jitter_idr_nacks", "jitter_newer_idrs",
                   "rtp_contiguous_gap_max_ms",
-                  "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",
+                  "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_kernel_end_s", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",
                   "rtp_gap_tcp_updates", "rtp_gap_tcp_max_ms", "udp_read_batch_max", "udp_rtp_timed", "udp_rtp_seen",
-                  "rtp_gap_probe_sent", "rtp_gap_probe_acks", "rtp_gap_probe_min_ms",
+                  "rtp_gap_probe_sent", "rtp_gap_probe_acks", "rtp_gap_probe_min_ms", "rtp_gap_probe_first_ms", "rtp_gap_socket_drops",
+                  "rtp_pi_rx_span_ms", "rtp_pi_rx_packets", "rtp_pi_rx_bytes", "rtp_pi_rx_errors", "rtp_pi_rx_dropped",
                   "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued", "yuv_recovery_dequeued",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
                   "hud_prepare_jobs", "hud_prepared", "hud_reused",
-                  "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz", "pi_wifi_signal_dbm",
+                  "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz",
                   "camera_intervals", "camera_interval_sum_ms", "camera_gaps_100ms", "camera_gaps_250ms",
                   "camera_stalls_500ms", "camera_decode_to_display_max_ms", "state_gap_max_ms",
+                  "camera_gap_rtp_count", "camera_gap_rtp_total_ms", "camera_gap_rtp_max_ms",
+                  "camera_gap_rtp_to_decode_ms", "camera_gap_decode_to_display_ms",
+                  "camera_delay_samples", "camera_extra_delay_sum_ms", "camera_extra_delay_max_ms", "camera_extra_delay_250ms", "camera_extra_delay_500ms",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
                   "dropped_display", "pending_replaced_frames", "decoder_errors", "jitter_idr_resyncs"):
@@ -858,11 +982,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         if key in ("park_page_visible", "camera_view_hidden"):
           if type(value) is int and value in (0, 1):
             fields.append(f"{key}={value}")
-        elif key == "pi_wifi_signal_dbm":
-          if type(value) is int and -150 <= value < 0:
-            fields.append(f"{key}={value}")
         elif type(value) in (float, int) and 0 <= value <= 1e9:
-          fields.append(f"{key}={value:.2f}")
+          fields.append(f"{key}={value:.3f}" if key == "rtp_gap_kernel_end_s" else f"{key}={value:.2f}")
       flog("[CLUSTER_H264_PI_PERF] codec=h264 | transport=webrtc | " + " | ".join(fields)
            + f" | screen_off={int(self.screen_off)}")
 
@@ -1022,15 +1143,22 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       response = {"sdp": answer.sdp, "type": answer.type}
       if offer.get("rtp_gap_probe") is True and self.discovery is not None:
         self._probe_token = secrets.token_bytes(GAP_PROBE.token_bytes)
+        self._probe_writer = writer
         response["rtp_gap_probe"] = self._probe_token.hex()
       if compression is not None:
         response["state_compression"] = compression
       await write_control(writer, KIND.answer, response, budget_s=2)
       phase = "connect"
-      await asyncio.wait_for(stream.wait_for_connection(), 15)
-      self.wifi_power = StreamWifiPower.for_connection(writer)
+      # The connection coroutine schedules the sender. Stay on this task
+      # through the rate request so a queued first IDR cannot run ahead of it.
+      async with asyncio.timeout(15):
+        await stream.wait_for_connection()
       self.bitrate.start_stream(time.monotonic())
-      flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only")
+      self.wifi_power = StreamWifiPower.for_connection(writer)
+      start_bps = "external" if self.bitrate.disabled else min(self.bitrate.current, BITRATE.minimum_bps)
+      flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only"
+           + f" | bitrate_start_target_bps={start_bps} | bitrate_ceiling_bps={self.bitrate.ceiling}"
+           + f" | bitrate_start_deferred={int(self.bitrate.startup_deferred)}")
       flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes={CONTROL.max_size}")
       workers = [asyncio.create_task(self._states(writer, track, stream, compression=compression), name="scene_state"),
                  asyncio.create_task(self._network_budget(writer, stream), name="network_budget"),
@@ -1051,7 +1179,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       for worker in workers:
         worker.cancel()
       if owns:
-        self._probe_token = self._last_probe = None
+        self._probe_token = self._last_probe = self._probe_writer = None
+        self._probe_arrivals.clear()
+        self._probe_receipts.clear()
         publish_cluster_connection("network", False)
         if self.wifi_power is not None:
           power, self.wifi_power = self.wifi_power, None

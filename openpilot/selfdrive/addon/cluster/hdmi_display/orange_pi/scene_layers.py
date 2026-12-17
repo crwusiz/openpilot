@@ -29,11 +29,11 @@ except ImportError:
 try:
   from .camera_frame import YuvCameraFrame
   from .path_worker import LatestPathWorker, PathRequest
-  from .tbt_icons import NAVER_TURN_LABELS, TBT_CODES_BY_IMAGE, tbt_symbol
+  from .tbt_icons import TBT_CODES_BY_IMAGE, TBT_TEXT_SYMBOLS, TMAP_CODES_BY_IMAGE, tbt_symbol
 except ImportError:
   from camera_frame import YuvCameraFrame
   from path_worker import LatestPathWorker, PathRequest
-  from tbt_icons import NAVER_TURN_LABELS, TBT_CODES_BY_IMAGE, tbt_symbol
+  from tbt_icons import TBT_CODES_BY_IMAGE, TBT_TEXT_SYMBOLS, TMAP_CODES_BY_IMAGE, tbt_symbol
 
 
 LAYER = SimpleNamespace(
@@ -198,6 +198,7 @@ class LayeredRenderer(ClusterRenderer):
   icon_paths = {
     **ClusterRenderer.icon_paths,
     **{path: path for path in TBT_CODES_BY_IMAGE},
+    **{path: path for path in TMAP_CODES_BY_IMAGE},
   }
 
   def __init__(self, config):
@@ -484,10 +485,10 @@ class LayeredRenderer(ClusterRenderer):
     miles = distance / 1609.344
     return f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
 
-  def _tbt_maneuver(self, turn, distance, *, naver=False):
-    label = self._tbt_distance(distance, naver=naver)
+  def _tbt_maneuver(self, turn, distance, *, navi_type=-1):
+    label = self._tbt_distance(distance, naver=navi_type == 1)
     if type(turn) is int and turn > 0 and label is not None:
-      return tbt_symbol(turn, naver=naver), label
+      return tbt_symbol(turn, navi_type=navi_type), label
 
   @staticmethod
   def _tbt_duration(seconds, *, naver=False):
@@ -500,11 +501,12 @@ class LayeredRenderer(ClusterRenderer):
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
-    naver = data.get("navdy_navi_type") == 1
-    current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"), naver=naver)
+    navi_type = data.get("navdy_navi_type", -1)
+    naver = navi_type == 1
+    current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"), navi_type=navi_type)
     if current is None:
       return
-    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"), naver=naver)
+    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"), navi_type=navi_type)
     arrival, offset = data.get("navdy_arrival_time"), data.get("navdy_utc_offset_s")
     clock = None
     if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
@@ -566,7 +568,7 @@ class LayeredRenderer(ClusterRenderer):
         draw.polygon(((cx - r, cy), (cx + r, cy), (cx, cy + 1.5 * r)), fill=muted)
         draw.ellipse((cx - r, cy - 1.5 * r, cx + r, cy + 0.5 * r), fill=muted)
         draw.ellipse((cx - 0.4 * r, cy - 0.9 * r, cx + 0.4 * r, cy - 0.1 * r), fill=background)
-      elif icon in NAVER_TURN_LABELS.values():
+      elif icon in TBT_TEXT_SYMBOLS:
         self._tbt_text(draw, cx, cy, icon, text_size, w * 0.36, Colors.WHITE)
       elif icon:
         self._icon(image, icon, cx, cy, size)

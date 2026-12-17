@@ -2,7 +2,7 @@
 import argparse
 from collections import deque
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import ipaddress
 import logging
 import os
@@ -37,6 +37,8 @@ RELAY = SimpleNamespace(
   max_pending_bytes=2 * WIRE.max_frame_size,
   send_chunk_bytes=65_536,
   stats_interval_s=30.0,
+  slow_read_s=0.100,
+  read_history=32,
 )
 
 
@@ -50,6 +52,7 @@ class RelayStats:
   image_rx_bytes: int = 0
   queue_peak: int = 0
   coalesced: int = 0
+  slow_reads: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=RELAY.read_history))
 
 
 def send_frame(conn, command, payload):
@@ -165,6 +168,11 @@ class NavdySession:
     self.stats = RelayStats(monotonic(), process_time())
     self.last_guidance_key = None
     self.last_guidance_log = float("-inf")
+    self.phone_started_at = None
+    self.phone_guidance_at = None
+    self.phone_guidance_count = 0
+    self.phone_progress_count = 0
+    self.phone_route_count = 0
     self.worker = Thread(target=self.run, name="navdy-rfcomm", daemon=True)
 
   def stop(self):
@@ -184,17 +192,13 @@ class NavdySession:
     forwarder.start()
     try:
       with self.bt_socket.makefile("rb") as stream:
-        while (frame := read_frame(stream, commands=RELAY.forwarded, on_discard=self.record_discard)) is not None:
+        while (frame := read_frame(stream, commands=RELAY.forwarded, on_discard=self.record_discard,
+                                  on_payload_read=self.record_payload_read)) is not None:
           command, payload = frame
           now = monotonic()
-          if command == COMMAND.active and payload in (b"\x00", b"\x01") and payload != self.active:
-            LOG.info("Navdy navigation active=%s", bool(payload[0]))
-          elif command == COMMAND.route:
-            LOG.info("Navdy route frame points=%d bytes=%d", len(payload) // WIRE.route_point.size, len(payload))
           self.stats.relay_rx_bytes += len(payload)
           self.queue_frame(command, payload, now)
-          if command == COMMAND.guidance:
-            self.log_guidance(payload, now)
+          self.record_phone_frame(command, payload, now)
           self.report_traffic(now)
     except (OSError, ValueError, EOFError) as exc:
       if not self.stopped:
@@ -202,8 +206,37 @@ class NavdySession:
     finally:
       self.stop()
       self.bt_socket.close()
+      self.log_phone_end("disconnect", monotonic())
       self.report_traffic(monotonic(), final=True)
       LOG.info("Navdy Bluetooth disconnected")
+
+  def record_phone_frame(self, command, payload, now):
+    # Count original Bluetooth frames, including identical samples and updates coalesced for forwarding.
+    if command == COMMAND.active:
+      if payload == b"\x01" and self.phone_started_at is None:
+        self.phone_started_at = now
+        self.phone_guidance_at = None
+        self.phone_guidance_count = self.phone_progress_count = self.phone_route_count = 0
+        LOG.info("[NAVDY BT] event=start")
+      elif payload == b"\x00":
+        self.log_phone_end("stop", now)
+    elif command == COMMAND.guidance:
+      self.phone_guidance_count += 1
+      self.phone_guidance_at = now
+      self.log_guidance(payload, now)
+    elif command == COMMAND.progress:
+      self.phone_progress_count += 1
+    elif command == COMMAND.route:
+      self.phone_route_count += 1
+      LOG.info("Navdy route frame points=%d bytes=%d", len(payload) // WIRE.route_point.size, len(payload))
+
+  def log_phone_end(self, reason, now):
+    if self.phone_started_at is not None:
+      age = round((now - self.phone_guidance_at) * 1000) if self.phone_guidance_at is not None else -1
+      LOG.info("[NAVDY BT] event=%s duration_ms=%d guidance_rx=%d progress_rx=%d route_rx=%d last_guidance_age_ms=%d",
+               reason, round((now - self.phone_started_at) * 1000), self.phone_guidance_count, self.phone_progress_count,
+               self.phone_route_count, age)
+      self.phone_started_at = None
 
   def log_guidance(self, payload, now):
     fields = guidance_log_fields(payload)
@@ -219,6 +252,10 @@ class NavdySession:
     else:
       LOG.info("[NAVDY BT] unavailable bytes=%d", len(payload))
 
+  def record_payload_read(self, command, start, end):
+    if command == COMMAND.guidance and end - start >= RELAY.slow_read_s:
+      self.stats.slow_reads.append((end, end - start))
+
   def record_discard(self, command, size):
     self.stats.ignored_rx_bytes += size
     if command == COMMAND.tbt_image:
@@ -231,10 +268,15 @@ class NavdySession:
     if elapsed <= 0 or (not final and elapsed < RELAY.stats_interval_s) or not (stats.relay_rx_bytes or stats.ignored_rx_bytes):
       return
     cpu_now = process_time()
+    # Compare read windows with kernel RTP arrivals on the same Pi boot.
+    timing = ""
+    if stats.slow_reads:
+      spans = ",".join(f"{round((now - end) * 1000)}/{round(duration * 1000)}" for end, duration in stats.slow_reads)
+      timing = f" bt_end_s={now:.3f} bt_reads_ms={spans}"
     LOG.info("[NAVDY BRIDGE PERF] window_s=%.2f relay_rx_bytes=%d ignored_rx_bytes=%d image_rx_bytes=%d coalesced=%d queue_peak=%d cpu_pct=%.2f"
-             + " guidance_saved_bytes=%d",
+             + " guidance_saved_bytes=%d%s",
              elapsed, stats.relay_rx_bytes, stats.ignored_rx_bytes, stats.image_rx_bytes,
-             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed, stats.guidance_saved_bytes)
+             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed, stats.guidance_saved_bytes, timing)
     self.stats = RelayStats(now, cpu_now)
 
   def queue_frame(self, command, payload, now):

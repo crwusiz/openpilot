@@ -1,16 +1,19 @@
-"""Compare Pi camera presentation with the Dec 11 clip and, for D-only rlogs, the Dec 16 drives."""
+"""Compare Pi camera presentation with the Dec 11 clip and the Dec 16 and 17 drives in D."""
 
 import argparse
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import time
+from itertools import pairwise
 import json
 from math import isfinite
 from pathlib import Path
 import re
 from statistics import fmean, median
 import sys
+from types import SimpleNamespace
 import warnings
 
 
@@ -20,12 +23,11 @@ BASELINE_WINDOW = "2026-12-11 15:59:31 to 16:00:27"
 BASELINE_REPORTS = 57
 BASELINE_FPS = 8.99
 BASELINE_GAP_MS = 2744.31
-# D-only, visible camera, all 136 segments. Rates use completed interval time.
-DRIVE_INTERVAL_MS = 5_806_849.63
-DRIVE_FPS = 95_082 * 1000 / DRIVE_INTERVAL_MS
-DRIVE_STALLS_PER_MIN = 1_456 * 60_000 / DRIVE_INTERVAL_MS
-DRIVE_GAP_MS = 1436.01
-DRIVE_RTP_PAUSE_RATE = 1175 / 5784
+# D-only, visible camera, all 136 and 274 segments respectively. Use completed interval time.
+DRIVE_REFERENCES = (
+  SimpleNamespace(date="2026-12-16", intervals=95_082, interval_ms=5_806_849.63, stalls=1456, gap_ms=1436.01, rtp_rate=1175 / 5784),
+  SimpleNamespace(date="2026-12-17", intervals=227_547, interval_ms=12_653_833.58, stalls=1003, gap_ms=2070.56, rtp_rate=287 / 12596),
+)
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
 REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
@@ -34,7 +36,55 @@ CONNECTION = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(?:CONNECTED\]|(?
                         + r"phase=(scene_state|network_budget|receiver_feedback|video_transport)\b)")
 
 
-def camera_lines(path: Path, *, drive_only: bool = False) -> Iterable[str | None]:
+GEAR_AGE_NS = 250_000_000
+FEEDBACK_AGE_NS = 3_000_000_000
+
+
+@dataclass
+class DriveFeedback:
+  """Count D time outside regular Pi reports, separate from measured display intervals."""
+  drive_ns: int = 0
+  initial_ns: int = 0
+  stale_ns: int = 0
+  longest_ns: int = 0
+  _last_report: int | None = None
+  _run: int = 0
+
+  def new_span(self):
+    self._last_report = None
+    self._run = 0
+
+  def observe(self, gears, messages):
+    reports = sorted(t for t, line in messages if REPORT.match(line) and "camera_display_fps=" in line)
+    for (start, was_driving), (end, driving) in pairwise(gears):
+      if not (was_driving and driving and 0 < end - start <= GEAR_AGE_NS):
+        self._run = 0
+        continue
+      self.drive_ns += end - start
+      # Each valid gear interval is shorter than the feedback timeout.
+      # A report anywhere inside it covers the rest of that interval.
+      i = bisect_right(reports, start)
+      last = reports[i - 1] if i else self._last_report
+      until = min(end, reports[i]) if i < len(reports) else end
+      if last is None:
+        self.initial_ns += until - start
+      else:
+        stale = max(0, until - max(start, last + FEEDBACK_AGE_NS))
+        self.stale_ns += stale
+        self._run = self._run + stale if stale else 0
+        self.longest_ns = max(self.longest_ns, self._run)
+        if until < end:
+          self._run = 0
+    if reports:
+      self._last_report = reports[-1]
+
+  def summary(self):
+    return (f"D with continuous gear samples: {self.drive_ns / 1e9:.2f} s, before first Pi report in each log span: "
+            + f"{self.initial_ns / 1e9:.2f} s, Pi report age > {FEEDBACK_AGE_NS / 1e9:g} s: {self.stale_ns / 1e9:.2f} s "
+            + f"(longest {self.longest_ns / 1e9:.2f} s). Missing reports do not measure a camera freeze.")
+
+
+def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedback | None = None) -> Iterable[str | None]:
   """Read camera reports. None separates disjoint groups of driving samples."""
   if not path.is_dir() and path.suffix != ".zst":
     if drive_only:
@@ -74,6 +124,8 @@ def camera_lines(path: Path, *, drive_only: bool = False) -> Iterable[str | None
     route, index = segment_key(segment)
     if route != previous_route or index != previous_index + 1:
       gears.clear()
+      if feedback is not None:
+        feedback.new_span()
       if previous_route is not None:
         yield None
     previous_route, previous_index = route, index
@@ -90,9 +142,11 @@ def camera_lines(path: Path, *, drive_only: bool = False) -> Iterable[str | None
       # Services can be interleaved out of timestamp order. Use only a
       # preceding valid drive sample, never a future or stale gear reading.
       gears.sort(key=lambda gear: gear[0])
+      if feedback is not None:
+        feedback.observe(gears, messages)
       for stamp, message in sorted(messages, key=lambda item: item[0]):
         i = bisect_right(gears, stamp, key=lambda gear: gear[0]) - 1
-        driving = i >= 0 and gears[i][1] and stamp - gears[i][0] <= 250_000_000
+        driving = i >= 0 and gears[i][1] and stamp - gears[i][0] <= GEAR_AGE_NS
         yield message if driving else None
       gears = gears[-1:]
 
@@ -110,9 +164,14 @@ def clock_time(value: str) -> str:
 def number(fields: dict[str, str], key: str, *, minimum=0) -> float | None:
   try:
     value = float(fields[key])
-  except (KeyError, ValueError):
+  except (KeyError, ValueError, TypeError, OverflowError):
     return None
   return value if isfinite(value) and value >= minimum else None
+
+
+def counter(fields: dict[str, str], key: str) -> int | None:
+  value = number(fields, key)
+  return int(value) if value is not None and value.is_integer() and value <= 1e9 else None
 
 
 def rtp_gap_stage(fields):
@@ -124,7 +183,7 @@ def rtp_gap_stage(fields):
     return "non-consecutive"
   kernel, read, dispatch, prev, write = (number(fields, "rtp_gap_" + key + "_ms")
                                          for key in ("kernel", "socket_wait", "dispatch", "prev_wait", "write"))
-  if None in (kernel, read, dispatch, prev):
+  if kernel is None or read is None or dispatch is None or prev is None:
     return "unmatched"
   # The interval between application callbacks must agree with the kernel
   # interval plus the change in local delay. Do not compare device clocks.
@@ -144,17 +203,240 @@ def rtp_gap_stage(fields):
   return "mixed"
 
 
-def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, *, drive_reference: bool = False) -> str:
+def rtp_link_evidence(fields):
+  """Cross-check an already matched C4 handoff to Pi kernel gap with the first UDP probe."""
+  path = number(fields, "rtp_preprobe_path_ms")
+  delay = number(fields, "rtp_gap_probe_delay_ms")
+  echo = number(fields, "rtp_probe_echo_submitted")
+  kernel = number(fields, "rtp_gap_kernel_ms")
+  prev_wait = number(fields, "rtp_gap_prev_wait_ms")
+  if (path is None or delay is None or kernel is None or prev_wait is None or echo not in (0, 1)
+      or delay < 100 or delay > 10_000 or path > 10_000 or path + 5 < prev_wait):
+    return "unmatched probe"
+  # Use only durations. The first probe path includes the previous RTP forward
+  # trip and the reverse request to C4, so it cannot isolate either radio hop.
+  if path >= 250:
+    return "previous RTP or return to C4 delayed"
+  if path > 100 or delay + path + 100 > kernel:
+    return "insufficient early probe window"
+  if not echo:
+    return "C4 echo send error"
+  first = number(fields, "rtp_gap_probe_first_ms")
+  acks = number(fields, "rtp_gap_probe_acks")
+  if first is None:
+    if acks != 0 or "rtp_gap_probe_first_ms" in fields:
+      return "first echo timing unknown"
+  elif not acks or first + delay > (number(fields, "rtp_gap_max_ms") or 0) + 5:
+    return "inconsistent echo timing"
+  elif first <= 100 and prev_wait + delay + first <= kernel:
+    return "small UDP round trip fast during media gap"
+  elif first < 250:
+    return "intermediate echo delay"
+  # The request reached C4 early, but the Pi saw no prompt echo. TCP updates
+  # may have been buffered, so report progress without assigning RF causality.
+  updates = number(fields, "rtp_gap_tcp_updates")
+  if updates is None or not updates.is_integer():
+    return "echo delayed or absent, TCP unknown"
+  return "echo delayed or absent, TCP progressed" if updates else "echo delayed or absent, TCP also quiet"
+
+
+def wifi_sample(fields):
+  """Return only recent Pi radio samples from this report, with their age."""
+  age = number(fields, "pi_resource_age_ms")
+  if age is None or age > 5000:
+    return {}
+  sample = {}
+  freq = number(fields, "pi_wifi_freq_mhz")
+  signal = number(fields, "pi_wifi_signal_dbm", minimum=-150)
+  if freq is not None and 2000 <= freq <= 71000 and freq.is_integer():
+    sample["pi_wifi_freq_mhz"] = int(freq)
+  if signal is not None and signal < 0:
+    sample["pi_wifi_signal_dbm"] = signal
+  if sample:
+    sample["pi_resource_age_ms"] = age
+  return sample
+
+
+def camera_gap_timing(fields, gap):
+  """Read the longest completed display interval independently of per-second RTP peaks."""
+  count = counter(fields, "camera_gap_rtp_count")
+  total = number(fields, "camera_gap_rtp_total_ms")
+  longest = number(fields, "camera_gap_rtp_max_ms")
+  tail = number(fields, "camera_gap_rtp_to_decode_ms")
+  display = number(fields, "camera_gap_decode_to_display_ms")
+  if count is None or total is None or longest is None or display is None or longest > total:
+    return None
+  if count == 0:
+    if total or longest or "camera_gap_rtp_to_decode_ms" in fields:
+      return None
+  elif tail is None or total > longest * count + 1:
+    return None
+  # The matched, clipped intervals are disjoint. Allow for log rounding.
+  if total + (tail or 0) + display > gap + 0.1:
+    return None
+  return count, total, longest, tail, display
+
+
+class RtpGapSummary:
+  """Accumulate one peak per visible feedback report. Keep event detail opt-in."""
+
+  def __init__(self, details):
+    self.stages, self.evidence, self.interfaces = Counter(), Counter(), Counter()
+    self.paths = []
+    self.details = [] if details else None
+    self.counts = Counter()
+
+  def observe(self, clock, fields):
+    stage = rtp_gap_stage(fields)
+    self.stages[stage] += 1
+    counts = self.counts
+    drops = counter(fields, "rtp_gap_socket_drops")
+    if drops is not None:
+      counts["drop_samples"] += 1
+      counts["drop_events"] += drops > 0
+      counts["drops"] += drops
+    updates = counter(fields, "rtp_gap_tcp_updates")
+    if updates is not None:
+      counts["tcp_observed"] += 1
+      counts["tcp_progress"] += updates > 0
+    sent, acks = counter(fields, "rtp_gap_probe_sent"), counter(fields, "rtp_gap_probe_acks")
+    valid = sent is not None and acks is not None and 0 < sent <= 3 and acks <= sent
+    if valid:
+      counts["probes"] += 1
+      counts["replies"] += bool(acks)
+      rtt = number(fields, "rtp_gap_probe_min_ms")
+      if acks and rtt is not None and rtt <= 100:
+        counts["quick"] += 1
+      if sent == 3:
+        seen, echoed = counter(fields, "rtp_probe_c4_seen"), counter(fields, "rtp_probe_c4_echoes")
+        pi_ms, c4_ms = number(fields, "rtp_probe_pi_span_ms"), number(fields, "rtp_probe_c4_span_ms")
+        gap = number(fields, "rtp_gap_max_ms")
+        if (seen is not None and echoed is not None and acks <= echoed <= seen <= sent and pi_ms is not None
+            and gap is not None and 200 <= pi_ms <= gap <= 10_000):
+          counts["groups"] += 1
+          counts["all_seen"] += seen == sent
+          counts["all_echoed"] += echoed == sent
+          if seen == sent and c4_ms is not None and c4_ms <= 10_000:
+            counts["spans"] += 1
+            counts["bunched"] += c4_ms <= 50
+      path_ms = number(fields, "rtp_preprobe_path_ms")
+      if path_ms is not None and path_ms <= 10_000 and number(fields, "rtp_gap_seq_step") == 1:
+        self.paths.append(path_ms)
+    reason = ""
+    if stage == "C4 handoff to Pi kernel":
+      prev, following = counter(fields, "rtp_gap_prev_1ms"), counter(fields, "rtp_gap_next_1ms")
+      if prev and following:
+        counts["edges"] += 1
+        counts["busy"] += max(prev, following) > 4
+      if valid:
+        reason = rtp_link_evidence(fields)
+        self.evidence[reason] += 1
+        outstanding = counter(fields, "rtp_probe_tcp_unacked")
+        age_ms = number(fields, "rtp_probe_tcp_last_ack_ms")
+        if outstanding is not None and age_ms is not None:
+          counts["ack_samples"] += 1
+          counts["stalled_acks"] += outstanding > 0 and age_ms >= 200
+        if sent == 3:
+          retrans = counter(fields, "rtp_probe_tcp_retrans_delta")
+          span_ms = number(fields, "rtp_probe_tcp_span_ms")
+          kernel_ms = number(fields, "rtp_gap_kernel_ms")
+          if retrans is not None and span_ms is not None and kernel_ms is not None and 100 <= span_ms <= kernel_ms:
+            counts["tcp_windows"] += 1
+            counts["retrans_windows"] += retrans > 0
+            counts["retrans_segments"] += retrans
+          self._interfaces(fields)
+    if self.details is not None:
+      keys = ("gap_max_ms", "gap_seq_step", "gap_write_ms", "gap_write_age_ms", "shared_gaps",
+              "gap_prev_1ms", "gap_next_1ms", "gap_kernel_ms", "gap_socket_wait_ms",
+              "gap_dispatch_ms", "gap_prev_wait_ms", "gap_socket_drops", "gap_tcp_updates", "gap_tcp_max_ms", "gap_probe_sent", "gap_probe_acks",
+              "gap_probe_delay_ms", "preprobe_path_ms", "probe_echo_submitted", "gap_probe_first_ms", "gap_probe_min_ms",
+              "probe_pi_span_ms", "probe_c4_seen", "probe_c4_echoes", "probe_c4_span_ms",
+              "probe_tcp_unacked", "probe_tcp_last_ack_ms", "probe_tcp_rtt_ms", "probe_tcp_notsent_bytes", "probe_tcp_span_ms",
+              "probe_tcp_retrans_delta", "c4_tx_span_ms", "c4_tx_packets", "c4_tx_bytes", "c4_tx_errors", "c4_tx_dropped",
+              "pi_rx_span_ms", "pi_rx_packets", "pi_rx_bytes", "pi_rx_errors", "pi_rx_dropped")
+      metrics = [f"{k}={x:g}" for k in keys if (x := number(fields, "rtp_" + k)) is not None]
+      if (end := number(fields, "rtp_gap_kernel_end_s")) is not None:
+        metrics.append(f"gap_kernel_end_s={end:.3f}")
+      metrics.extend(f"{key}={value:g}" for key, value in wifi_sample(fields).items())
+      if (ps := fields.get("c4_wifi_ps")) in ("already_off", "disabled", "unavailable", "restored"):
+        metrics.append(f"c4_wifi_ps={ps}")
+      self.details.append(" | ".join([clock, stage] + ([reason] if reason else []) + metrics))
+
+  def _interfaces(self, fields):
+    # Device counters include other traffic. Compare only the first-to-third
+    # probe windows with a prompt return path and similar sample durations.
+    path = number(fields, "rtp_preprobe_path_ms")
+    tx_ms, rx_ms = number(fields, "rtp_c4_tx_span_ms"), number(fields, "rtp_pi_rx_span_ms")
+    tx, rx = counter(fields, "rtp_c4_tx_packets"), counter(fields, "rtp_pi_rx_packets")
+    if (path is None or path > 100 or tx is None or rx is None or tx_ms is None or rx_ms is None
+        or min(tx_ms, rx_ms) < 100 or abs(tx_ms - rx_ms) > 100):
+      return
+    label = ("C4 TX active" if tx else "C4 TX quiet") + (" / Pi RX active" if rx else " / Pi RX quiet")
+    self.interfaces[label] += 1
+    for direction in ("c4_tx", "pi_rx"):
+      errors = counter(fields, f"rtp_{direction}_errors")
+      dropped = counter(fields, f"rtp_{direction}_dropped")
+      if errors is not None and dropped is not None:
+        self.counts[direction] += 1
+        self.counts[direction + "_issues"] += errors + dropped > 0
+
+  def rows(self, timed):
+    c = self.counts
+    if self.stages and (timed or c["tcp_observed"] or c["probes"] or c["drop_samples"] or c["edges"]):
+      yield "RTP gap stages (one peak per report): " + ", ".join(f"{k} {n}" for k, n in sorted(self.stages.items()))
+    if c["tcp_observed"]:
+      yield f"TCP state updates during measured RTP gaps: {c['tcp_progress']}/{c['tcp_observed']} reports"
+    if c["probes"]:
+      yield (f"UDP round trip completed during RTP gap: {c['replies']}/{c['probes']} reports, "
+             + f"within 100 ms: {c['quick']}/{c['probes']}")
+    if self.paths:
+      yield ("Last RTP write through first probe reception excluding Pi wait (consecutive RTP): "
+             + f"median {median(self.paths):.2f} ms over {len(self.paths)} reports")
+    if c["groups"]:
+      yield (f"Three UDP queries sent over >= 200 ms on Pi: all seen by C4 at feedback {c['all_seen']}/{c['groups']}, "
+             + f"all echoes submitted {c['all_echoed']}/{c['groups']}")
+    if c["spans"]:
+      yield f"All three queries arrived at the C4 event loop within 50 ms: {c['bunched']}/{c['spans']} measured groups"
+    if c["drop_samples"]:
+      yield f"Pi media socket drops between gap packets: {c['drops']} datagrams in {c['drop_events']}/{c['drop_samples']} measured gaps"
+    if c["edges"]:
+      yield f"C4 handoff to Pi kernel gaps with >4 writes in 1 ms at either edge: {c['busy']}/{c['edges']}"
+    if self.evidence:
+      yield "C4 handoff to Pi kernel gaps with UDP probes: " + ", ".join(f"{k} {n}" for k, n in sorted(self.evidence.items()))
+    if c["ack_samples"]:
+      yield f"TCP data outstanding and last ACK >= 200 ms old at first probe on C4: {c['stalled_acks']}/{c['ack_samples']}"
+    if c["tcp_windows"]:
+      yield f"TCP retransmissions between matching C4 probes: {c['retrans_segments']} segments in {c['retrans_windows']}/{c['tcp_windows']} windows"
+    if self.interfaces:
+      yield "Interface activity during matched probes (all traffic): " + ", ".join(f"{k} {n}" for k, n in sorted(self.interfaces.items()))
+      for key, label in (("c4_tx", "C4 TX"), ("pi_rx", "Pi RX")):
+        if c[key]:
+          yield f"{label} device error/drop counters increased: {c[key + '_issues']}/{c[key]} windows"
+    if self.details:
+      yield "RTP gaps >= 500 ms by C4 feedback time:"
+      yield from self.details
+
+
+def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, *, drive_reference: bool = False,
+            gap_details: bool = False) -> str:
   rates = []
   input_rates, submitted_rates, decoded_rates = [], [], []
   pacing, batches, spans, late_slots, source_gaps = [], [], [], [], []
+  startup, peaks = Counter(), []
+  over4 = attempts = overdue = 0
   longest_gap = 0.0
   longest_clock = None
   stage_peaks = {}
   stage_reports, stage_pauses = Counter(), Counter()
-  rtp_reports, rtp_pauses, rtp_stages = Counter(), Counter(), Counter()
-  rtp_timed = rtp_seen = tcp_observed = tcp_progress = 0
-  probes = replies = quick_replies = 0
+  matched_display = []
+  shared_alerts = Counter()
+  parameter_copies = []
+  delay_samples = delayed_250 = delayed_500 = 0
+  delay_sum = delay_max = 0.0
+  rtp_reports, rtp_pauses = Counter(), Counter()
+  rtp_timed = rtp_seen = 0
+  gaps = RtpGapSummary(gap_details)
+  shorter_peaks = RtpGapSummary(gap_details)
   previous = {}
   pauses = long_pauses = 0
   counted_stalls = counted_reports = 0
@@ -184,8 +466,15 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       if (start <= end and not start <= clock <= end) or (start > end and end < clock < start):
         previous, disconnected = {}, None
         continue
+    fields = dict(field.split("=", 1) for field in line[match.end():].strip().split(" | ") if "=" in field)
     if match.re is CONNECTION:
       previous = {}
+      if not match[2]:
+        target = number(fields, "bitrate_start_target_bps")
+        if target is not None and target.is_integer() and 0 < target <= 1e9:
+          startup[f"{int(target)} bps"] += 1
+        elif fields.get("bitrate_start_target_bps") == "external":
+          startup["external"] += 1
       hour, minute, second = map(int, clock.split(":"))
       seconds = hour * 3600 + minute * 60 + second
       if match[2] and disconnected is None:
@@ -195,7 +484,6 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
         reconnect_s.append((seconds - disconnected) % 86400)
         disconnected = None
       continue
-    fields = dict(field.split("=", 1) for field in line[match.end():].strip().split(" | ") if "=" in field)
     if match.re is SENDER:
       # C4 samples every 10 s, independently of the Pi's visible 1 s reports.
       if match[2] == "PERF":
@@ -206,12 +494,20 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       else:
         if (value := number(fields, "submitted_fps")) is not None:
           submitted_rates.append(value)
+        if (copies := counter(fields, "rtp_parameter_copies")) is not None:
+          parameter_copies.append(copies)
         if (value := number(fields, "pacing")) in (0, 1):
           pacing.append(int(value))
           if value:
             for key, samples in (("max_batch_packets", batches), ("frame_send_span_max_ms", spans), ("late_slots", late_slots)):
               if (sample := number(fields, key)) is not None:
                 samples.append(sample)
+            peak, busy, count, late = (counter(fields, key) for key in ("rtp_peak_1ms", "rtp_over4_1ms", "rtp_packets", "pacing_overdue_frames"))
+            if peak and count and busy is not None and late is not None and busy <= count and (peak > 4) == (busy > 0):
+              peaks.append(peak)
+              over4 += busy
+              attempts += count
+              overdue += late
       continue
     disconnected = None
     if "camera_display_fps" not in fields and "recovery_reason" in fields:
@@ -231,6 +527,21 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       previous = {}
       continue
     rates.append(rate)
+    samples = counter(fields, "camera_delay_samples")
+    total = number(fields, "camera_extra_delay_sum_ms")
+    peak = number(fields, "camera_extra_delay_max_ms")
+    lag_250, lag_500 = counter(fields, "camera_extra_delay_250ms"), counter(fields, "camera_extra_delay_500ms")
+    if (samples and total is not None and peak is not None and peak <= total <= (peak + 0.01) * samples
+        and lag_250 is not None and lag_500 is not None and lag_500 <= lag_250 <= samples):
+      delay_samples += samples
+      delay_sum += total
+      delay_max = max(delay_max, peak)
+      delayed_250 += lag_250
+      delayed_500 += lag_500
+    if (count := counter(fields, "rtp_shared_gaps")) in (1, 2, 3):
+      shared_alerts[count] += 1
+    if gap >= 500 and (timing := camera_gap_timing(fields, gap)) is not None:
+      matched_display.append((match[1], gap, *timing))
     if (rtp := number(fields, "rtp_gap_max_ms")) is not None:
       ps = fields.get("c4_wifi_ps", "unknown")
       if ps not in ("already_off", "disabled", "unavailable", "restored"):
@@ -242,18 +553,11 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
         rtp_seen += int(seen)
       if rtp >= 500:
         rtp_pauses[ps] += 1
-        rtp_stages[rtp_gap_stage(fields)] += 1
-        updates = number(fields, "rtp_gap_tcp_updates")
-        if updates is not None and updates.is_integer():
-          tcp_observed += 1
-          tcp_progress += updates > 0
-        sent, acks = number(fields, "rtp_gap_probe_sent"), number(fields, "rtp_gap_probe_acks")
-        rtt = number(fields, "rtp_gap_probe_min_ms")
-        if (sent is not None and acks is not None and sent.is_integer() and acks.is_integer()
-            and 0 < sent <= 3 and acks <= sent):
-          probes += 1
-          replies += acks > 0
-          quick_replies += acks > 0 and rtt is not None and rtt <= 100
+        gaps.observe(clock, fields)
+      elif gap_details and gap >= 500 and rtp >= 100:
+        # The first packet can arrive just before the display threshold.
+        # Keep this context separate from the >= 500 ms RTP population.
+        shorter_peaks.observe(clock, fields)
     if (value := number(fields, "decoded_fps")) is not None:
       decoded_rates.append(value)
     age = number(fields, "pi_resource_age_ms")
@@ -262,11 +566,10 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
         value = number(fields, key)
         if value is not None and value <= maximum:
           samples.append(value)
-      freq = number(fields, "pi_wifi_freq_mhz")
-      signal = number(fields, "pi_wifi_signal_dbm", minimum=-150)
-      if freq is not None and 2000 <= freq <= 71000 and freq.is_integer():
-        frequencies.add(int(freq))
-      if signal is not None and signal < 0:
+      wifi = wifi_sample(fields)
+      if (freq := wifi.get("pi_wifi_freq_mhz")) is not None:
+        frequencies.add(freq)
+      if (signal := wifi.get("pi_wifi_signal_dbm")) is not None:
         signals.append(signal)
     jobs, prepared, reused = (number(fields, key) for key in ("hud_prepare_jobs", "hud_prepared", "hud_reused"))
     if (jobs is not None and prepared is not None and reused is not None
@@ -353,10 +656,20 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       rows.append(f"{label} FPS: mean {fmean(samples):.2f}, min {min(samples):.2f} ({len(samples)} reports)")
   if source_gaps:
     rows.append(f"C4 input sequence gaps: {sum(source_gaps)} ({len(source_gaps)} reports)")
+  if parameter_copies:
+    rows.append(f"C4 extra SPS/PPS packets sent: {sum(parameter_copies)} ({len(parameter_copies)} reports)")
+  if delay_samples:
+    rows.append(f"Extra camera delay above recent minimum: mean {delay_sum / delay_samples:.2f} ms, max {delay_max:.2f} ms, "
+                + f">= 250 ms {delayed_250}/{delay_samples}, >= 500 ms {delayed_500}/{delay_samples} displayed frames")
+  if startup:
+    rows.append("C4 startup bitrate requests by connection: " + ", ".join(f"{k} x {n}" for k, n in sorted(startup.items())))
   if pacing:
     rows.append(f"C4 RTP pacing enabled: {sum(pacing)}/{len(pacing)} reports")
     if batches and spans and late_slots:
       rows.append(f"Peak batch: {max(batches):.0f} packets, longest frame send span: {max(spans):.2f} ms, late slots: {sum(late_slots):.0f}")
+  if peaks:
+    rows.append(f"C4 writes in trailing 1 ms: peak {max(peaks)}, attempts above 4: {over4}/{attempts} ({over4/attempts:.2%}), "
+                + f"frames with expired pacing budget: {overdue} ({len(peaks)} reports)")
   if intervals:
     rows.append(f"Camera FPS over completed intervals: {1000 * intervals / interval_ms:.2f} "
                 + f"({intervals} intervals, {interval_reports}/{len(rates)} reports with counts)")
@@ -364,9 +677,10 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   if counted_reports:
     rows.append(f"Completed camera stalls >= 500 ms: {counted_stalls} ({counted_reports}/{len(rates)} reports with counts)")
   if drive_reference and intervals and longest_gap and counted_reports == interval_reports == len(rates) and counted_stalls <= gaps_250:
-    rows.append(f"2026-12-16 D-only -> selected D-only: camera FPS {DRIVE_FPS:.2f} -> {1000 * intervals / interval_ms:.2f}, "
-                + f"longest gap {DRIVE_GAP_MS:.2f} -> {longest_gap:.2f} ms, "
-                + f"stalls >= 500 ms per minute {DRIVE_STALLS_PER_MIN:.2f} -> {60_000 * counted_stalls / interval_ms:.2f}")
+    for ref in DRIVE_REFERENCES:
+      rows.append(f"{ref.date} D-only -> selected D-only: camera FPS {1000 * ref.intervals / ref.interval_ms:.2f} -> {1000 * intervals / interval_ms:.2f}, "
+                  + f"longest gap {ref.gap_ms:.2f} -> {longest_gap:.2f} ms, "
+                  + f"stalls >= 500 ms per minute {60_000 * ref.stalls / ref.interval_ms:.2f} -> {60_000 * counted_stalls / interval_ms:.2f}")
   if endings:
     rows.append(f"Transport session ends: {sum(endings.values())} (" + ", ".join(f"{k} {v}" for k, v in sorted(endings.items())) + ")")
     if reconnect_s:
@@ -374,6 +688,17 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
                   + f"total {sum(reconnect_s)} s, max {max(reconnect_s)} s. Excluded from camera intervals.")
   if display_delay is not None:
     rows.append(f"Longest decode-to-display time on Pi: {display_delay:.2f} ms")
+  if shared_alerts:
+    rows.append(f"Confirmed shared path delays: {shared_alerts.total()} reports, "
+                + f"{shared_alerts[2] + shared_alerts[3]} repeated, {shared_alerts[3]} with three recent observations")
+  if matched_display:
+    rows.append(f"Display gap reports >= 500 ms with matching RTP history: {len(matched_display)}/{pauses}, "
+                + f"{sum(n > 1 for _, _, n, *_ in matched_display)} containing multiple RTP gaps")
+    if gap_details:
+      for clock, gap_ms, count, total_ms, peak_ms, tail_ms, display_ms in matched_display:
+        tail_value = "n/a" if tail_ms is None else f"{tail_ms:.2f}"
+        rows.append(f"{clock} | display_gap_ms={gap_ms:.2f} | rtp_gaps={count} | rtp_total_ms={total_ms:.2f} | rtp_max_ms={peak_ms:.2f}"
+                    + f" | last_rtp_resume_to_decode_ms={tail_value} | decode_to_display_ms={display_ms:.2f}")
   if recovery_reports:
     rows.append(f"YUV frames dequeued during burst recovery: {recovered} ({recovery_reports}/{len(rates)} reports with counts)")
   if matched_pauses:
@@ -382,19 +707,17 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     total, paused = sum(rtp_reports.values()), sum(rtp_pauses.values())
     rows.append(f"RTP gap >= 500 ms: {paused}/{total} reports ({paused/total:.2%})")
     if drive_reference:
-      rows.append(f"2026-12-16 D-only -> selected D-only: RTP gap reports {DRIVE_RTP_PAUSE_RATE:.2%} -> {paused/total:.2%}")
+      for ref in DRIVE_REFERENCES:
+        rows.append(f"{ref.date} D-only -> selected D-only: RTP gap reports {ref.rtp_rate:.2%} -> {paused/total:.2%}")
     if set(rtp_reports) != {"unknown"}:
       rows.append("RTP gap reports by C4 Wi-Fi power save: " +
                   ", ".join(f"{k} {rtp_pauses[k]}/{n} ({rtp_pauses[k]/n:.2%})" for k, n in sorted(rtp_reports.items())))
     if rtp_seen:
       rows.append(f"Kernel timestamp coverage: {rtp_timed}/{rtp_seen} RTP packets ({rtp_timed/rtp_seen:.2%})")
-    if rtp_seen or tcp_observed or probes:
-      if paused:
-        rows.append("RTP gap stages (one peak per report): " + ", ".join(f"{k} {n}" for k, n in sorted(rtp_stages.items())))
-      if tcp_observed:
-        rows.append(f"TCP state updates during measured RTP gaps: {tcp_progress}/{tcp_observed} reports")
-      if probes:
-        rows.append(f"UDP round trip completed during RTP gap: {replies}/{probes} reports, within 100 ms: {quick_replies}/{probes}")
+    rows.extend(gaps.rows(rtp_seen))
+    if shorter_peaks.details:
+      rows.append("RTP peaks under 500 ms reported alongside display gaps >= 500 ms (same report only, intervals may differ):")
+      rows.extend(shorter_peaks.details)
   for name, (value, clock) in stage_peaks.items():
     rows.append(f"Longest completed {name} gap: {value:.2f} ms at {clock}")
   if stage_reports:
@@ -420,16 +743,24 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("log", type=Path, help="C4 cluster_debug.log, rlog.zst, or a local drive folder containing rlogs")
+  parser.add_argument("--gap-details", action="store_true", help="show matched evidence for visible RTP and camera display gaps of at least 500 ms")
   parser.add_argument("--drive-only", action="store_true", help="require a valid drive gear sample within 250 ms before each report (rlogs)")
   parser.add_argument("--window", nargs=2, metavar=("START", "END"), type=clock_time,
                       help="inclusive C4 log times (HH:MM:SS); default is the entire drive log")
   args = parser.parse_args()
+  feedback = DriveFeedback() if args.drive_only and not args.window else None
   try:
-    result = compare(camera_lines(args.log, drive_only=args.drive_only), tuple(args.window) if args.window else None, drive_reference=args.drive_only)
+    lines = camera_lines(args.log, drive_only=args.drive_only, feedback=feedback)
+    window = (args.window[0], args.window[1]) if args.window else None
+    result = compare(lines, window, drive_reference=args.drive_only, gap_details=args.gap_details)
   except (ImportError, OSError, ValueError) as exc:
+    if feedback is not None and feedback.drive_ns:
+      print(feedback.summary(), file=sys.stderr)
     parser.exit(1, f"{exc}\n")
   if args.drive_only:
     print("Gear filter: D at C4 report time (carState age <= 250 ms)")
+  if feedback is not None and feedback.drive_ns:
+    print(feedback.summary())
   print(result)
 
 

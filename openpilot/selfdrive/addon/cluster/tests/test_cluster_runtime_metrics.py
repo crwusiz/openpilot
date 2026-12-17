@@ -695,8 +695,9 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
   guidance.turnType, guidance.nextTurnType = 12, 12
   guidance.naviType, guidance.remainingSeconds = 0, 570
   hud = state.models.get_hud_data()
-  assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (12, 12, 1110)
-  assert "navdy_remaining_seconds" not in hud
+  assert (hud["navdy_turn_type"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == (12, 12, 952)
+  assert hud["navdy_remaining_seconds"] == 570
+  assert (guidance.distance, guidance.nextDistance) == (158, 1110)
 
 
 @pytest.mark.parametrize(("current", "following", "points", "expected"), [

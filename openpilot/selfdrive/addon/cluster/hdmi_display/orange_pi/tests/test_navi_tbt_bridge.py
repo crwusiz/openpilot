@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navi_tbt_bridge as bridge
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_protocol
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
   COMMAND, LIVE, WIRE, compact_guidance, decode_guidance, decode_live, encode_frame, encode_live, read_frame, unpack_live_guidance,
 )
@@ -101,6 +102,30 @@ def test_phone_guidance_log_handles_invalid_frames_and_resets_on_new_routes(capl
   assert caplog.messages[0] == "[NAVDY BT] unavailable bytes=6"
   assert len(caplog.messages) == 3 and caplog.messages[1] == caplog.messages[2]
   assert "type=151 distance_m=None" in caplog.messages[1] and "secret" not in caplog.text
+
+
+def test_phone_session_distinguishes_stop_from_disconnect_and_counts_unsampled_guidance(caplog):
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  data = b'{"rgData":{"naviType":1,"stGuidePoint":{"nTBTTurnType":12,"szTBTMainText":"secret"}}}'
+  with caplog.at_level("INFO", logger="navi_tbt_bridge"):
+    session.record_phone_frame(COMMAND.active, b"\x01", 0)
+    session.record_phone_frame(COMMAND.guidance, data, 0.1)
+    session.record_phone_frame(COMMAND.active, b"\x01", 0.2)
+    session.record_phone_frame(COMMAND.route, b"secret", 0.3)
+    session.record_phone_frame(COMMAND.guidance, data, 0.4)
+    session.record_phone_frame(COMMAND.progress, b"secret", 0.5)
+    session.record_phone_frame(COMMAND.active, b"\x00", 5.4)
+    session.log_phone_end("disconnect", 6)
+    session.record_phone_frame(COMMAND.active, b"\x01", 7)
+    session.log_phone_end("disconnect", 8)
+  assert [m for m in caplog.messages if "event=" in m] == [
+    "[NAVDY BT] event=start",
+    "[NAVDY BT] event=stop duration_ms=5400 guidance_rx=2 progress_rx=1 route_rx=1 last_guidance_age_ms=5000",
+    "[NAVDY BT] event=start",
+    "[NAVDY BT] event=disconnect duration_ms=1000 guidance_rx=0 progress_rx=0 route_rx=0 last_guidance_age_ms=-1",
+  ]
+  assert caplog.text.count("[NAVDY BT] navi_type=1") == 1
+  assert "secret" not in caplog.text
 
 
 def test_live_packet_only_contains_validated_guidance_or_progress():
@@ -228,6 +253,30 @@ def test_stalled_tcp_retains_latest_updates_in_order_between_route_changes(monke
   session.queue_frame(COMMAND.active, b"\x00", 41)
   assert list(session.pending) == [(COMMAND.active, b"\x00", 41)]
   assert session.pending_bytes == 1
+
+
+def test_guidance_read_span_excludes_idle_and_truncated_frames(monkeypatch, caplog):
+  clock = iter([10., 10.250, 15., 15.005, 18., 19., 21.])
+  monkeypatch.setattr(navdy_protocol, "monotonic", lambda: next(clock))
+  monkeypatch.setattr(bridge, "monotonic", lambda: 0.)
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  raw = encode_frame(COMMAND.guidance, b"private")
+  stream = BytesIO(raw + raw + encode_frame(COMMAND.route, b"route") + raw[:-1])
+  for _ in range(3):
+    frame = read_frame(stream, on_payload_read=session.record_payload_read)
+    assert frame is not None
+    session.stats.relay_rx_bytes += len(frame[1])
+  with pytest.raises(EOFError):
+    read_frame(stream, on_payload_read=session.record_payload_read)
+  assert list(session.stats.slow_reads) == [(10.25, 0.25)]
+  with caplog.at_level("INFO", logger=bridge.LOG.name):
+    session.report_traffic(30.)
+  assert caplog.messages[-1].endswith("bt_end_s=30.000 bt_reads_ms=19750/250")
+  assert "private" not in caplog.text and not session.stats.slow_reads
+  for index in range(100):
+    session.record_payload_read(COMMAND.guidance, index, index + 0.125)
+  assert len(session.stats.slow_reads) == bridge.RELAY.read_history
+  assert session.stats.slow_reads[-1] == (99.125, 0.125)
 
 
 def test_bridge_reports_windowed_cpu_and_image_bytes_even_with_only_ignored_traffic(monkeypatch, caplog):

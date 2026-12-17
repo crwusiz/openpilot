@@ -162,10 +162,125 @@ async def test_only_connected_peer_can_check_udp_during_rtp_gap(monkeypatch):
       pi.settimeout(0.1)
       with pytest.raises(TimeoutError):
         await asyncio.to_thread(pi.recvfrom, 256)
+      assert len(server._probe_receipts) == 1
+      serial, received, submitted, _, _ = server._probe_receipts[0]
+      assert submitted and server._probe_writer is not None
+      match = Mock(return_value=171.0)
+      sample = {"gap_packets": [9, 33, 10, 33], "gap_probe_id": serial, "gap_probe_delay_ms": 131}
+      assert server._probe_fields(sample, match).startswith("rtp_preprobe_path_ms=40.00 | rtp_gap_probe_delay_ms=131.00 | rtp_probe_echo_submitted=1")
+      match.assert_called_once_with(sample["gap_packets"], end_at=received)
+      for patch in ({"gap_probe_id": serial + 1}, {"gap_probe_id": False}, {"gap_probe_delay_ms": "131"},
+                    {"gap_probe_delay_ms": 200}, {"gap_probe_delay_ms": float("nan")}):
+        assert server._probe_fields(sample | patch, match) is None
   finally:
     writer.close()
     await server.close()
-  assert server._probe_token is server._last_probe is None
+  assert server._probe_token is server._last_probe is server._probe_writer is None
+  assert not server._probe_receipts
+  assert not server._probe_arrivals
+
+
+@asyncio_test
+async def test_unmatched_rtp_and_coalesced_queries_keep_c4_observations_before_echo_throttling(monkeypatch):
+  messages = []
+  monkeypatch.setattr(network, "flog", messages.append)
+  server = network.H264NetworkServer(config(), models())
+  server.active = object()
+  server.peer_ip = "192.0.2.1"
+  server.discovery = Mock()
+  server._probe_token = b"a" * wire.GAP_PROBE.token_bytes
+  first = 2**32 - 1
+  payload = {"gap_packets": [11, 42, 8, 42], "rtp_gap_seq_step": 65533, "gap_probe_id": first, "rtp_gap_max_ms": 550,
+             "rtp_gap_probe_sent": 3, "rtp_gap_probe_acks": 0, "rtp_probe_pi_span_ms": 265, "rtp_probe_c4_seen": 99}
+  assert "rtp_probe_c4_seen=0" in server._probe_group_fields(payload)
+  monkeypatch.setattr(network.VIDEO, "probe_clock", Mock(side_effect=[15, 15.001, 15.005, 15.01]))
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 15))
+  for serial in (first, first, 1, 0):
+    data = wire.GAP_PROBE.query + server._probe_token + serial.to_bytes(wire.GAP_PROBE.serial_bytes, "big")
+    server.datagram_received(data, (server.peer_ip, 9200))
+  assert server.discovery.sendto.call_count == 1
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace(), SimpleNamespace(gap_packet_write_ms=lambda _: None))
+  assert len(messages) == 1
+  assert "rtp_probe_pi_span_ms=265.00 | rtp_probe_c4_seen=3 | rtp_probe_c4_echoes=1 | rtp_probe_c4_span_ms=10.00" in messages[0]
+  assert "rtp_gap_write_ms" not in messages[0] and "rtp_probe_c4_seen=99" not in messages[0]
+  partial = server._probe_group_fields(payload | {"gap_probe_id": 0})
+  assert "rtp_probe_c4_seen=2" in partial and all("c4_span" not in key for key in partial)
+  for change in ({"rtp_probe_pi_span_ms": 551}, {"rtp_probe_pi_span_ms": None}, {"gap_probe_id": True}, {"gap_probe_id": 2**32},
+                 {"rtp_probe_pi_span_ms": float("nan")}, {"rtp_gap_probe_sent": 2}):
+    assert not server._probe_group_fields(payload | change)
+
+
+def test_c4_interface_samples_are_bounded_by_the_same_gap_across_query_wrap():
+  server = network.H264NetworkServer(config(), models())
+  sampler = server._probe_interface = Mock()
+  sampler.delta.return_value = {"packets": 17, "span_ms": 261}
+  server._probe_receipts.extend([(2**32 - 1, 10.15, True, {"retrans_total": 2**32 - 1}, "first"), (0, 10.28, True, {}, "second"),
+                                 (1, 10.41, True, {"retrans_total": 2}, "last")])
+  payload = {"gap_packets": [1, 42, 2, 42], "gap_probe_id": 2**32 - 1, "gap_probe_delay_ms": 130,
+             "rtp_gap_probe_sent": 3, "rtp_gap_kernel_ms": 600}
+  match = Mock(return_value=150)
+  fields = server._probe_fields(payload, match)
+  sampler.delta.assert_called_once_with("first", "last", pytest.approx(10.595))
+  assert "rtp_c4_tx_packets=17" in fields and "rtp_c4_tx_span_ms=261" in fields
+  assert "rtp_probe_tcp_span_ms=260.00 | rtp_probe_tcp_retrans_delta=3" in fields
+  assert "rtp_c4_tx" not in server._probe_fields(payload | {"rtp_gap_probe_sent": 2}, match)
+  assert "rtp_c4_tx" not in server._probe_fields(payload | {"rtp_gap_kernel_ms": float('nan')}, match)
+  assert "rtp_probe_tcp_retrans_delta" not in server._probe_fields(payload | {"rtp_gap_probe_sent": 2}, match)
+  assert "rtp_probe_tcp_retrans_delta" not in server._probe_fields(payload | {"rtp_gap_kernel_ms": 400}, match)
+  sampler.delta.assert_called_once()
+
+
+@pytest.mark.parametrize("end, totals, expected", [(10.26, (98, 98), 0), (10.26, (98, 100), 2), (10.26, (98, 0), None),
+                                                  (10.05, (98, 100), None), (10.52, (98, 100), None)])
+def test_tcp_retransmissions_only_during_the_probe_window_without_interface_samples(end, totals, expected):
+  server = network.H264NetworkServer(config(), models())
+  server._probe_receipts.extend([(1, 10.0, True, {"retrans_total": totals[0]}, None), (3, end, True, {"retrans_total": totals[1]}, None)])
+  payload = {"gap_packets": [1, 42, 2, 42], "gap_probe_id": 1, "gap_probe_delay_ms": 130,
+             "rtp_gap_probe_sent": 3, "rtp_gap_kernel_ms": 600}
+  fields = server._probe_fields(payload, Mock(return_value=150))
+  assert "rtp_probe_tcp_retrans_total=98" in fields
+  if expected is None:
+    assert "rtp_probe_tcp_retrans_delta" not in fields
+  else:
+    assert f"rtp_probe_tcp_retrans_delta={expected}" in fields
+
+
+@pytest.mark.parametrize("echo", [False, True])
+@asyncio_test
+async def test_first_probe_tcp_snapshot_and_packet_counts_follow_the_matched_gap(monkeypatch, echo):
+  messages = []
+  monkeypatch.setattr(network, "flog", messages.append)
+  server = network.H264NetworkServer(config(), models())
+  server.active = object()
+  server.peer_ip = "192.0.2.1"
+  server.discovery = Mock()
+  server._probe_token = b"a" * wire.GAP_PROBE.token_bytes
+  server._probe_writer = Mock()
+  if not echo:
+    server.discovery.sendto.side_effect = OSError("no route")
+  snapshot = Mock(side_effect=[{"unacked": 5, "last_ack_ms": 220}, {"unacked": 0}])
+  monkeypatch.setattr(network, "_state_tcp_info", snapshot)
+  for serial in (11, 12):
+    server._last_probe = None
+    data = wire.GAP_PROBE.query + server._probe_token + serial.to_bytes(wire.GAP_PROBE.serial_bytes, "big")
+    server.datagram_received(data, (server.peer_ip, 9200))
+  assert snapshot.call_args_list == [call(server._probe_writer)] * 2
+  payload = {"gap_packets": [1, 42, 2, 42], "gap_probe_id": 11, "gap_probe_delay_ms": 130, "rtp_gap_probe_first_ms": 440,
+             "rtp_gap_socket_drops": 2, "rtp_probe_tcp_unacked": 9999, "rtp_gap_prev_1ms": 9999, "rtp_pi_rx_packets": 7, "rtp_c4_tx_packets": 9999}
+  stream = SimpleNamespace(gap_packet_write_ms=Mock(side_effect=[0.1, 152]), gap_packet_burst=Mock(return_value=(4, 5)))
+  monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace(), stream)
+  assert len(messages) == 1
+  assert "rtp_probe_tcp_unacked=5 | rtp_probe_tcp_last_ack_ms=220" in messages[0]
+  assert f"rtp_probe_echo_submitted={int(echo)}" in messages[0]
+  assert "rtp_gap_write_ms=0.10 | rtp_gap_prev_1ms=4 | rtp_gap_next_1ms=5" in messages[0]
+  assert "rtp_preprobe_path_ms=22.00" in messages[0] and "rtp_gap_probe_first_ms=440.00" in messages[0]
+  assert "rtp_gap_socket_drops=2.00" in messages[0]
+  assert "rtp_pi_rx_packets=7.00" in messages[0]
+  assert all(text not in messages[0] for text in ("9999", "gap_probe_id", "gap_packets", server._probe_token.hex()))
 
 
 @asyncio_test
@@ -922,6 +1037,57 @@ async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
   assert writes == ([1_125_000] if mode == "visible" else [])
 
 
+@pytest.mark.parametrize("mode", ["normal", "no_match", "lost", "guard", "stale", "spoof"])
+@asyncio_test
+async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(monkeypatch, mode):
+  settings = config()
+  changes = []
+  settings.params = SimpleNamespace(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: changes.append(value))
+  server = network.H264NetworkServer(settings, models())
+  server.degraded = mode == "guard"
+  messages = []
+  now = 10
+
+  def match(edges, *, end_at=None):
+    if mode in ("no_match", "spoof"):
+      return None
+    if end_at is not None:
+      assert end_at == now + 1000
+      return 3000 if mode == "stale" else 900
+    return 47
+
+  async def read(_reader):
+    nonlocal now
+    now += 1
+    if now > 13:
+      raise EOFError
+    payload = visible_camera_report(camera_stalls_500ms=0, camera_display_gap_max_ms=420, decoded_gap_max_ms=418,
+                                    park_page_visible=0, camera_view_hidden=0, loop_lag_max_ms=4, rtp_gap_max_ms=376,
+                                    rtp_gap_kernel_ms=371, rtp_gap_tcp_max_ms=356, rtp_gap_probe_sent=2, rtp_gap_probe_acks=0,
+                                    rtp_gap_socket_wait_ms=2, rtp_gap_dispatch_ms=4, rtp_gap_prev_wait_ms=1,
+                                    rtp_gap_seq_step=1, gap_packets=[65535, now, int(mode == "lost"), now + 4500], udp_drops_delta=0)
+    if mode == "spoof":
+      payload.update(rtp_gap_write_ms=1, rtp_gap_write_age_ms=500, rtp_shared_gaps=999)
+    return wire.KIND.feedback, now, payload
+
+  monkeypatch.setattr(network, "flog", messages.append)
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network.VIDEO, "probe_clock", lambda: now + 1000)
+  monkeypatch.setattr(server, "_read_feedback", read)
+  protect = Mock()
+  with pytest.raises(EOFError):
+    await server._feedback(None, SimpleNamespace(), SimpleNamespace(gap_packet_write_ms=match, protect_keyframes_until=protect))
+  assert protect.call_args_list == ([call(20), call(21)] if mode == "normal" else [])
+  server.bitrate.sample(13.25, None, 0, degraded=server.degraded)
+  assert changes == ([1_125_000] if mode == "normal" else [])
+  assert server._state_hz(13.25) == (5 if mode == "guard" else 10 if mode == "normal" else 20)
+  assert all("999" not in msg for msg in messages)
+  if mode == "normal":
+    assert "rtp_shared_gaps=1 | state_target_hz=20" in messages[0]
+    assert "rtp_shared_gaps=3 | state_target_hz=10" in messages[-1]
+    assert server._state_hz(17) == 20
+
+
 async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
   settings = config()
   writes = []
@@ -1101,7 +1267,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   telemetry = {"loop_lag_max_ms": 153.25, "loop_wall_ms": 1005, "loop_cpu_ms": 82.75, "loop_samples": 8,
-               "rtp_contiguous_gap_max_ms": 116.25, "yuv_recovery_dequeued": 1,
+               "rtp_contiguous_gap_max_ms": 116.25, "yuv_recovery_dequeued": 1, "rtp_gap_kernel_end_s": 3899.259,
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
                "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
@@ -1124,6 +1290,8 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
   assert len(messages) == 1
   assert "rtp_submit_gap_ms=49.58 | rtp_submit_call_max_ms=1.23" in messages[0]
   assert "gap_start_pts" not in messages[0] and "12345" not in messages[0]
+  assert "rtp_gap_kernel_end_s=3899.259" in messages[0]
+  telemetry.pop("rtp_gap_kernel_end_s")
   for key, value in telemetry.items():
     assert f"{key}={value:.2f}" in messages[0]
   track.request_recovery.assert_not_called()
@@ -1782,6 +1950,38 @@ async def test_optional_network_budget_failure_cannot_end_a_healthy_video_sessio
     with pytest.raises(asyncio.CancelledError):
       await monitor
   assert server.bitrate.reset_connection.call_count == 2
+
+
+@asyncio_test
+@pytest.mark.parametrize("connected", [True, False])
+async def test_startup_rate_precedes_first_sender_turn_only_after_success(monkeypatch, connected):
+  stream, track = factory()
+  cfg = config()
+  cfg.params = Mock()
+  cfg.params.get.return_value = 5_000_000
+  server = network.H264NetworkServer(cfg, models(), lambda _sdp: (stream, track))
+  messages, first_frame = [], []
+  monkeypatch.setattr(network, "flog", messages.append)
+  monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
+  monkeypatch.setattr(network, "read_control", AsyncMock(return_value=(wire.KIND.offer, 0, {"type": "offer", "sdp": "v=0\r\noffer"})))
+
+  async def connect():
+    cfg.params.put.assert_not_called()
+    if not connected:
+      raise ValueError("ICE failed")
+    asyncio.get_running_loop().call_soon(lambda: first_frame.append(cfg.params.put.call_args))
+
+  stream.wait_for_connection = connect
+  stream.disconnected.set()
+  writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), transport=Mock(), wait_closed=AsyncMock(),
+                           get_extra_info=lambda key: ("127.0.0.1", 1) if key == "peername" else None)
+  await server._client(None, writer)
+  if connected:
+    assert first_frame == [call("LivestreamEncoderBitrate", 1_500_000, block=False)]
+    assert any("bitrate_start_target_bps=1500000 | bitrate_ceiling_bps=5000000" in msg for msg in messages)
+  else:
+    cfg.params.put.assert_not_called()
+    assert not first_frame
 
 
 @asyncio_test

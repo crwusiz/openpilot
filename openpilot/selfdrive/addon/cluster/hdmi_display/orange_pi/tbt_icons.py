@@ -143,6 +143,46 @@ TBT_CODES_BY_IMAGE = {
 
 TBT_IMAGE_BY_CODE = {code: path for path, codes in TBT_CODES_BY_IMAGE.items() for code in codes}
 
+# TMAP 10.14.3 uses nTBTTurnType directly for both ic_tbt_1_st and ic_tbt_2_nd.
+# 117/118 finish pointing straight ahead. Only 18/17 end on a diagonal.
+TMAP_CODES_BY_IMAGE = {
+  "nav_tbt/direction_keep_right.png": (6, 43, 73, 74, 117),
+  "nav_tbt/direction_keep_left.png": (7, 44, 75, 76, 118),
+  "navigation/direction_turn_straight.png": (11, 51, 52, 53, 54, 55, 248, 249),
+  "navigation/direction_turn_left.png": (12,),
+  "navigation/direction_turn_right.png": (13,),
+  "navigation/direction_turn_uturn.png": (14,),
+  "navigation/direction_turn_sharp_left.png": (16,),
+  "navigation/direction_turn_slight_left.png": (17,),
+  "navigation/direction_turn_slight_right.png": (18,),
+  "navigation/direction_turn_sharp_right.png": (19,),
+  "nav_tbt/direction_highway_entrance_right.png": (101,),
+  "nav_tbt/direction_highway_entrance_left.png": (102,),
+  "nav_tbt/direction_highway_entrance_straight.png": (103,),
+  "nav_tbt/direction_highway_exit_right.png": (104,),
+  "nav_tbt/direction_highway_exit_left.png": (105,),
+  "nav_tbt/direction_highway_exit_straight.png": (106,),
+  "nav_tbt/direction_urban_expressway_entrance_right.png": (111,),
+  "nav_tbt/direction_urban_expressway_entrance_left.png": (112,),
+  "nav_tbt/direction_urban_expressway_entrance_straight.png": (113,),
+  "nav_tbt/direction_urban_expressway_exit_right.png": (114,),
+  "nav_tbt/direction_urban_expressway_exit_left.png": (115,),
+  "nav_tbt/direction_urban_expressway_exit_straight.png": (116,),
+  "nav_tbt/direction_underpass_entrance_straight.png": (119,),
+  "nav_tbt/direction_overpass_entrance_straight.png": (120,),
+  "nav_tbt/direction_tunnel_entrance.png": (121,),
+  "nav_tbt/direction_underpass_side_road_right.png": (123,),
+  "nav_tbt/direction_overpass_side_road_right.png": (124,),
+  **{f"nav_tbt/direction_roundabout_exit_{hour}_oclock.png": (130 + hour,) for hour in range(1, 13)},
+  "nav_tbt/direction_service_area_dining.png": (151, 152),
+  "nav_tbt/direction_tollgate.png": (153, 154),
+  "navigation/direction_depart_straight.png": (200,),
+  "nav_tbt/direction_destination_ko.png": (201,),
+}
+TMAP_IMAGE_BY_CODE = {code: path for path, codes in TMAP_CODES_BY_IMAGE.items() for code in codes}
+TMAP_TURN_LABELS = {15: "P턴", **{184 + i: f"경유{i}" for i in range(1, 6)}}
+TBT_TEXT_SYMBOLS = frozenset((*NAVER_TURN_LABELS.values(), *TMAP_TURN_LABELS.values()))
+
 
 def _guide_icon(guide: int) -> int:
   native = 1000 + guide
@@ -169,8 +209,10 @@ def _naver_display_code(turn: int) -> int | None:
   return NAVER_DISPLAY_CODES.get(turn)
 
 
-def tbt_symbol(turn: int, *, naver: bool) -> str | None:
-  if not naver:
+def tbt_symbol(turn: int, *, navi_type: int) -> str | None:
+  if navi_type == 0:
+    return TMAP_TURN_LABELS.get(turn) or TMAP_IMAGE_BY_CODE.get(turn)
+  if navi_type != 1:
     return TBT_IMAGE_BY_CODE.get(turn)
   # Accept both resolved HUD codes and older HUDs forwarding converted turns.
   # Unknown Naver turns must not borrow unrelated legacy symbols.
@@ -191,10 +233,12 @@ def _naver_icon(turn: int, unprotected_left: bool, guide_hint: int) -> int:
 def cluster_guidance(navi_type: int, turn: int, distance: int, next_turn: int, next_distance: int, *,
                      unprotected_left: bool = False, next_unprotected_left: bool = False,
                      guide_hint: int = 0, next_guide_hint: int = 0) -> tuple[int, int, int]:
-  if navi_type != 1:
+  if navi_type not in (0, 1):
     return turn, next_turn, next_distance
-  current_icon = _naver_icon(turn, unprotected_left, guide_hint)
-  # Both Naver guide points report distance from the vehicle.
+  if navi_type == 1:
+    turn = _naver_icon(turn, unprotected_left, guide_hint)
+    next_turn = _naver_icon(next_turn, next_unprotected_left, next_guide_hint)
+  # Both apps measure from the vehicle. Only the cluster shows the second leg.
   if next_turn <= 0 or distance < 0 or next_distance < distance:
-    return current_icon, 0, -1
-  return current_icon, _naver_icon(next_turn, next_unprotected_left, next_guide_hint), next_distance - distance
+    return turn, 0, -1
+  return turn, next_turn, next_distance - distance

@@ -841,7 +841,7 @@ class ClusterModels:
         navdy_arrival_time=navi_tbt.arrivalTime,
         navdy_route_points=navi_tbt.routePoints,
       )
-      if navi_tbt.naviType == 1 and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
+      if navi_tbt.naviType in (0, 1) and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
         hud["navdy_remaining_seconds"] = navi_tbt.remainingSeconds
     if self._atc_result is not None and self._atc is not None and 0 <= int(now * 1e9) - self._atc.last_ns < SAMPLE_TIMEOUT_NS:
       hud["atc"] = self._atc_result.hud()

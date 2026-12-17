@@ -14,6 +14,9 @@ BITRATE = SimpleNamespace(
   congested_minimum_bps=600_000,
   delivery_window_s=12.0,
   delivery_spacing_s=0.75,
+  shared_gap_ms=300,
+  shared_gap_window_s=8.0,
+  shared_gap_write_max_ms=100,
   pressure_history_s=5.0,
   floor_stall_window_s=15.0,
   default_bps=5_000_000,
@@ -59,6 +62,8 @@ class ClusterBitrateController:
     self.ceiling = self.current = default_bitrate()
     self.expected = self.pending = None
     self.pending_at = None
+    self.startup_deferred = False
+    self.delivery_freeze: SimpleNamespace | None = None
     self.changed = False
     self.last_change = None
     # Keep failed-probe history for this server's lifetime, like its reduced
@@ -77,22 +82,30 @@ class ClusterBitrateController:
         self._disable(type(error).__name__)
 
   def start_stream(self, now):
-    """Start the default stream at the normal adaptation floor until RTCP proves spare capacity."""
-    if self.disabled or self.changed or self.expected is not None or self.current <= BITRATE.minimum_bps:
+    """Cap each new transport at the normal floor without raising a reduced rate."""
+    if self.disabled:
       return
     try:
-      # A viewer may have selected a rate during ICE negotiation.
-      if self._owns_parameter(now):
+      # A persistent manager can still hold the previous drive's restored
+      # ceiling. Preserve that ceiling and yield to changes during negotiation.
+      owns = self._owns_parameter(now)
+      # A previous transport can still have a nonblocking increase in flight.
+      # Confirm it before writing again or yielding to an external change.
+      self.startup_deferred = not owns and not self.disabled and self.current > BITRATE.minimum_bps
+      if owns and self.current > BITRATE.minimum_bps:
         self._publish(BITRATE.minimum_bps, now, "initial_rate")
     except (OSError, RuntimeError, ValueError, TypeError) as error:
       self._disable(type(error).__name__)
 
   def reset_connection(self):
-    self.last_report = self.report_at = self.healthy_since = None
+    self.last_report: tuple[int, int] | None = None
+    self.report_at = self.healthy_since = None
     self.decoder_error_total = 0
     self.decoder_error_times = deque(maxlen=2)
     self.decode_stall_times = deque(maxlen=2)
     self.delivery_stalls = deque(maxlen=3)
+    self.shared_gaps: deque[float] = deque(maxlen=3)
+    self.last_gap_write_at: float | None = None
     self.slow_intervals = deque(maxlen=2)
     self.state_pressure_at = self.delivery_freeze = None
     self.floor_stall_at = None
@@ -126,16 +139,51 @@ class ClusterBitrateController:
 
   def _clear_delivery_evidence(self):
     self.delivery_stalls.clear()
+    self.shared_gaps.clear()
     self.slow_intervals.clear()
     self.state_pressure_at = self.delivery_freeze = None
 
   def note_state_pressure(self, now):
     self.state_pressure_at = now
 
-  def note_delivery_report(self, now, payload):
-    """Only independent reports from a visible camera can confirm a freeze."""
+  def _note_shared_gap(self, now, payload, writes, within):
+    # TCP drain can complete into a local buffer throughout a radio pause.
+    # Match an adjacent pair of native writes to that same Pi receive gap.
+    if writes is None:
+      return 0
+
+    if not (within("rtp_gap_max_ms", BITRATE.shared_gap_ms, 10_000) and within("rtp_gap_kernel_ms", BITRATE.shared_gap_ms, 10_000)
+            and within("rtp_gap_socket_wait_ms", 0, 100) and within("rtp_gap_dispatch_ms", 0, 100) and within("rtp_gap_prev_wait_ms", 0, 10_000)
+            and within("rtp_gap_probe_sent", 2, 3) and within("rtp_gap_probe_acks", 0, 0)
+            and within("rtp_gap_socket_drops" if "rtp_gap_socket_drops" in payload else "udp_drops_delta", 0, 0)
+            and within("loop_lag_max_ms", 0, 100) and within("decoded_gap_max_ms", 250, 60_000)
+            and within("camera_display_gap_max_ms", 250, 60_000) and within("camera_display_fps", 0.01, 100)):
+      return 0
+    gap = payload["rtp_gap_max_ms"]
+    measured = payload["rtp_gap_kernel_ms"] + payload["rtp_gap_socket_wait_ms"] + payload["rtp_gap_dispatch_ms"] - payload["rtp_gap_prev_wait_ms"]
+    if abs(gap - measured) > 1 or not within("rtp_gap_tcp_max_ms", max(250, gap * 0.75), gap + 1):
+      return 0
+
+    elapsed_ms, age_ms = writes
+    sent_at = now - age_ms / 1000
+    # Delayed feedback may arrive in a batch. Require spacing on both C4
+    # timelines and reject a replay even after the rate has changed.
+    if (not 0 <= elapsed_ms <= BITRATE.shared_gap_write_max_ms or not -100 <= age_ms - gap <= 2000
+        or (self.last_gap_write_at is not None and sent_at - self.last_gap_write_at < BITRATE.delivery_spacing_s)
+        or (self.shared_gaps and now - self.shared_gaps[-1] < BITRATE.delivery_spacing_s)):
+      return 0
+    while self.shared_gaps and now - self.shared_gaps[0] > BITRATE.shared_gap_window_s:
+      self.shared_gaps.popleft()
+    self.last_gap_write_at = sent_at
+    self.shared_gaps.append(now)
+    if len(self.shared_gaps) >= 2:
+      self.healthy_since = None
+    return len(self.shared_gaps)
+
+  def note_delivery_report(self, now, payload, *, writes: tuple[float, float] | None = None) -> int:
+    """Count independent shared path delays while the camera is visible."""
     if self.disabled or self.ceiling < BITRATE.minimum_bps:
-      return
+      return 0
 
     def within(key, low, high):
       value = payload.get(key)
@@ -144,25 +192,27 @@ class ClusterBitrateController:
     if (payload.get("screen_off") is not False or not within("hidden_camera_fps", 0, 0)
         or not within("park_page_visible", 0, 0) or not within("camera_view_hidden", 0, 0)):
       self._clear_delivery_evidence()
-      return
+      return 0
+    count = self._note_shared_gap(now, payload, writes, within)
     if (within("camera_intervals", 10, 120) and within("camera_gaps_100ms", 2, payload["camera_intervals"])
         and (not self.slow_intervals or now - self.slow_intervals[-1] >= BITRATE.delivery_spacing_s)):
       self.slow_intervals.append(now)
     # A stalled connection can be torn down before the next picture closes
     # the gap. Require the same outage to be advancing on both clocks. A
     # batch of delayed TCP feedback or a second copy cannot establish this.
-    previous, self.delivery_freeze = self.delivery_freeze, None
+    previous = self.delivery_freeze
+    self.delivery_freeze = None
     if (within("camera_display_fps", 0, 8) and within("decoded_fps", 0, 8)
         and within("video_age_ms", 500, 8000) and within("camera_display_age_ms", 500, 8000)
         and within("loop_lag_max_ms", 0, 100)):
-      age = min(payload["video_age_ms"], payload["camera_display_age_ms"])
+      age = min(float(payload["video_age_ms"]), float(payload["camera_display_age_ms"]))
       advancing = (previous is not None and BITRATE.delivery_spacing_s <= now - previous.at <= BITRATE.decoder_loss_overlap_s
                    and age - previous.age_ms >= 750 and age >= 1500 and payload["camera_display_fps"] == payload["decoded_fps"] == 0)
       shared = (within("state_age_ms", 450, 60_000) or within("state_gap_max_ms", 450, 60_000))
       self.delivery_freeze = SimpleNamespace(at=now, age_ms=age, advancing=advancing, shared=shared)
       self.healthy_since = None
       if payload["camera_display_fps"] == 0:
-        return
+        return count
     # An old client, a local display hitch or an IDR request alone is
     # insufficient. Feedback can arrive in a batch after a TCP pause.
     if (within("camera_display_fps", 0.01, 100) and within("camera_stalls_500ms", 1, 120)
@@ -172,6 +222,7 @@ class ClusterBitrateController:
         and (not self.delivery_stalls or now - self.delivery_stalls[-1] >= BITRATE.delivery_spacing_s)):
       self.delivery_stalls.append(now)
       self.healthy_since = None
+    return count
 
   def _delivery_pressure(self, now, severe_loss):
     # Require independent evidence at the sender even when the slow write
@@ -189,6 +240,9 @@ class ClusterBitrateController:
         and 0 <= now - self.delivery_stalls[0] <= BITRATE.delivery_window_s
         and 0 <= now - self.delivery_stalls[-1] <= BITRATE.decoder_loss_overlap_s):
       return "repeated_delivery_stall"
+    if (len(self.shared_gaps) == self.shared_gaps.maxlen and 0 <= now - self.shared_gaps[-1] <= 1.0
+        and now - self.shared_gaps[0] <= BITRATE.shared_gap_window_s):
+      return "repeated_shared_gap"
     return None
 
   def _clear_decoder_evidence(self):
@@ -254,13 +308,17 @@ class ClusterBitrateController:
     try:
       if not self._owns_parameter(now):
         return False
+      if self.startup_deferred:
+        self.startup_deferred = False
+        self._publish(BITRATE.minimum_bps, now, "initial_rate")
+        return False
       if degraded:
         self.clear_decode_stalls()
       # A 0.5s poll can hit a different short 20Hz write on every sample.
       # Only the age of this exact pending drain proves sustained pressure.
-      self.drain_age_s = drain_age_s if type(drain_age_s) in (int, float) and 0 <= drain_age_s <= 60 else 0.0
+      self.drain_age_s = drain_age_s if drain_age_s is not None and type(drain_age_s) in (int, float) and 0 <= drain_age_s <= 60 else 0.0
       tcp_pressure = queued_bytes > 0 and self.drain_age_s >= BITRATE.tcp_pressure_s
-      self.send_pressure_age_s = (send_pressure_age_s if type(send_pressure_age_s) in (int, float)
+      self.send_pressure_age_s = (send_pressure_age_s if send_pressure_age_s is not None and type(send_pressure_age_s) in (int, float)
                                   and 0 <= send_pressure_age_s <= 60 else 0.0)
       # The native bool alone can fail while the Pi still decodes video.
       # A sustained state write on the same session corroborates link pressure.
@@ -272,19 +330,18 @@ class ClusterBitrateController:
       # aiortc puts its 16-bit max_seq in the RR's 32-bit sequence field.
       # Accept its wrap as well as genuine extended 32-bit reports. Cached
       # and backwards reports still cannot establish freshness or recovery.
-      fresh, loss = False, None
+      fresh, loss = False, 0.0
       if report is not None:
         signature = (report.ssrc, report.highest_seq_no)
         fraction = report.fraction_lost
         if (type(signature[0]) is int and 0 <= signature[0] < 1 << 32
             and type(signature[1]) is int and 0 <= signature[1] < 1 << 32
             and type(fraction) is int and 0 <= fraction <= 255):
-          same_source = self.last_report is not None and signature[0] == self.last_report[0]
-          previous = self.last_report[1] if same_source else None
+          previous = self.last_report[1] if self.last_report is not None and signature[0] == self.last_report[0] else None
           bits = 16 if signature[1] <= 0xFFFF and (previous is None or previous <= 0xFFFF) else 32
           advancing = previous is None or 0 < (signature[1] - previous) % (1 << bits) < (1 << (bits - 1))
           if advancing:
-            if not same_source:
+            if previous is None:
               self._clear_decoder_evidence()
               self.healthy_since = None
               self.probe_at = None
