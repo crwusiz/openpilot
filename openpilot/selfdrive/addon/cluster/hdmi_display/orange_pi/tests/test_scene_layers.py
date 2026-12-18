@@ -400,6 +400,46 @@ def test_prepared_hud_keeps_cold_reference_pixels_and_first_live_state(live):
     cold.close()
 
 
+@pytest.mark.parametrize("height,mapped", [(480, True), (480, False), (720, True)])
+def test_top_row_update_matches_full_hud_and_does_not_modify_retained_layers(height, mapped):
+  scene = H264Scene(ASSETS, height=height, clock=lambda: 10)
+  reference = H264Scene(ASSETS, height=height, clock=lambda: 10)
+  try:
+    renderer = scene.renderer
+    renderer._shared_rgba = mapped
+    hud = dict(_changing_hud(), navdy_connected=True, navdy_active=True, navdy_guidance_valid=True,
+               navdy_turn_type=151, navdy_distance=420, navdy_navi_type=0, left_blindspot=True, right_blindspot=True)
+    scene.set_video(np.full((72, 128, 3), 50, np.uint8))
+    scene.update(_state(hud=hud))
+    previous = scene.render_layers()
+    assert previous.overlay_update is None
+    speed_rows = renderer.content_y + round(renderer.row_h)
+    for changes, rows in (({"ignore_limit_timer": 5}, renderer.border_size),
+                          ({"v_ego": 33., "accel": 1.25}, speed_rows),
+                          ({"v_ego": 1.8, "ignore_limit_timer": 2700}, speed_rows),
+                          ({"ignore_limit_timer": 0}, renderer.border_size),
+                          ({"navdy_distance": 87}, None), ({"brake_pressed": True}, None),
+                          ({"v_ego": 500.}, None), ({"v_ego": 30.}, None)):
+      retained = previous.overlay.tobytes()
+      hud.update(changes)
+      scene.update(_state(hud=hud))
+      current = scene.render_layers()
+      if rows:
+        assert current.overlay_update[0] is previous.overlay_token and current.overlay_update[1] == rows
+        assert current.overlay.tobytes()[rows * renderer.target_w * 4:] == retained[rows * renderer.target_w * 4:]
+      else:
+        assert current.overlay_update is None
+      reference.renderer._hud_cache_key = None
+      assert current.overlay.tobytes() == _hud_overlay(reference.renderer, hud).tobytes()
+      assert previous.overlay.tobytes() == retained
+      assert current.overlay_token is not previous.overlay_token
+      previous = current
+  finally:
+    reference.close()
+    scene.close()
+  assert renderer.overlay_update is None
+
+
 def test_unchanged_hud_reuses_pixels_while_camera_and_path_keep_updating(monkeypatch):
   scene = H264Scene(ASSETS, clock=lambda: 10)
   draw = Mock(wraps=scene.renderer._draw_hud)

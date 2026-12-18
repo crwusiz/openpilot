@@ -42,7 +42,29 @@ CONTROL = SimpleNamespace(
   header=struct.Struct("!4sBB2xII"),
   version=1,
   max_size=64 * 1024,
+  max_fields=96,
   kinds=frozenset(vars(KIND).values()),
+)
+# A Linux feedback tick can contain kernel timestamps, probe counters, a
+# completed display stall and a resource snapshot together. Older peers
+# accept nested metrics and still use the top-level health and IDR fields.
+FEEDBACK = SimpleNamespace(
+  details=frozenset((
+    "camera_gap_rtp_count", "camera_gap_rtp_total_ms", "camera_gap_rtp_max_ms", "camera_gap_rtp_to_decode_ms",
+    "camera_gap_decode_to_display_ms", "camera_delay_samples", "camera_extra_delay_sum_ms", "camera_extra_delay_max_ms",
+    "camera_extra_delay_250ms", "camera_extra_delay_500ms", "camera_yuv_frames", "camera_rgb_frames",
+    "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed", "jitter_idr_nacks",
+    "jitter_newer_idrs", "jitter_late_discards", "jitter_broken_references", "jitter_drained_frames", "jitter_deadline_releases",
+    "hud_prepare_jobs", "hud_prepared", "hud_reused", "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms",
+    "rgb_convert_avg_ms", "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
+    "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz", "pi_wifi_signal_dbm",
+  )),
+  essential=frozenset((
+    "screen_off", "state_stale", "video_stale", "state_age_ms", "video_age_ms", "decode_age_ms", "latest_rtp_age_ms",
+    "display_fps", "camera_display_fps", "camera_display_gap_max_ms", "camera_stalls_500ms", "camera_intervals",
+    "camera_interval_sum_ms", "camera_gaps_100ms", "camera_gaps_250ms", "camera_view_hidden", "hidden_camera_fps",
+    "park_page_visible", "decoded_fps", "decoder_errors", "keyframe_request", "recovery_reason",
+  )),
 )
 SCENE = SimpleNamespace(
   path_keys=(
@@ -105,7 +127,7 @@ def _check_value(value, depth=0):
         continue
       _check_value(item, depth + 1)
   elif isinstance(value, dict):
-    if len(value) > 96:
+    if len(value) > CONTROL.max_fields:
       raise ValueError("Cluster state object exceeds limit")
     for key, item in value.items():
       if not isinstance(key, str) or len(key) > 96:
@@ -115,7 +137,7 @@ def _check_value(value, depth=0):
     raise ValueError("Unsupported cluster control value")
 
 
-def decode_payload(data):
+def decode_payload(data, *, kind=None):
   if not 0 < len(data) <= CONTROL.max_size:
     raise ValueError("Invalid cluster control size")
   try:
@@ -125,6 +147,12 @@ def decode_payload(data):
     _check_value(payload)
   except (UnicodeError, RecursionError, OverflowError) as e:
     raise ValueError("Invalid cluster control JSON") from e
+  if kind == KIND.feedback:
+    details = payload.pop("diagnostics", None)
+    if isinstance(details, dict):
+      for key, value in details.items():
+        if key in FEEDBACK.details and (value is None or type(value) in (int, float)):
+          payload.setdefault(key, value)
   return payload
 
 
@@ -133,9 +161,14 @@ def pack_control(kind, payload, sequence=0):
     raise ValueError("Unknown cluster control kind")
   if kind == KIND.state_zlib:
     raise ValueError("Compressed cluster state must use pack_scene")
-  _check_value(payload)
   if not isinstance(payload, dict):
     raise ValueError("Cluster control must be an object")
+  if kind == KIND.feedback and len(payload) > CONTROL.max_fields and "diagnostics" not in payload:
+    details = {key: value for key, value in payload.items() if key in FEEDBACK.details}
+    if details:
+      payload = {key: value for key, value in payload.items() if key not in details}
+      payload["diagnostics"] = details
+  _check_value(payload)
   return _pack_validated_control(kind, payload, sequence)
 
 

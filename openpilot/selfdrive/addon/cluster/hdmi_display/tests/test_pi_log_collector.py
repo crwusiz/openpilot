@@ -390,6 +390,7 @@ def test_readonly_command_collects_journal_clock_renderer_and_filtered_wifi():
   assert "bluetoothctl show" in command and "Discoverable:" in command
   assert "journalctl --boot=0 -u cluster-navdy.service" in command
   assert r"--grep='\[NAVDY BT\]' -n 240" in command
+  assert r"\1 [NAVDY BRIDGE PERF] /p' | cut -c1-768" in command
   assert "bluetoothctl devices" not in command
   assert "^SDL_(VIDEODRIVER|RENDER_DRIVER)=" in command
   assert "iw dev wlan0 get power_save" in command

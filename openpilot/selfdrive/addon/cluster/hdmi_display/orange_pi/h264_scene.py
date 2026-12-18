@@ -123,8 +123,8 @@ class H264Scene:
     self.park_pairing_status = ""
     self._camera_executor = None
     self._gpu_camera = False
-    self._contrast = self._contrast_lut = None
-    self._update_contrast(IMAGE.camera_contrast)
+    self._contrast = IMAGE.camera_contrast
+    self._contrast_lut = camera_contrast_lut(self._contrast)
     self.last_frame_timings = {}
     self.last_status = {"state_fresh": False, "video_fresh": False, "camera_drawn": False, "model_valid": False}
 
@@ -283,6 +283,8 @@ class H264Scene:
   def _render(self, now, layered):
     now = _arrival_time(now, self.clock)
     with self._lock:
+      if self.renderer is None:
+        raise RuntimeError("Cannot render a closed H.264 scene")
       snapshot, state_at = self._snapshot, self._state_received_at
       rgb, video_at = self._video, self._video_received_at
       video_generation = self._video_generation
@@ -360,7 +362,8 @@ class H264Scene:
     if layered:
       return SceneLayers(image, pixels, (self.renderer.camera_x, self.renderer.camera_y,
                                         self.renderer.camera_w, self.renderer.camera_h), uv, self.config.rotate_180, path_pixels,
-                         overlay_token=image, camera_contrast=self._contrast, overlay_pixels=self.renderer.overlay_buffer(image))
+                         overlay_token=image, camera_contrast=self._contrast, overlay_pixels=self.renderer.overlay_buffer(image),
+                         overlay_update=self.renderer.overlay_update)
     return image.transpose(Image.Transpose.ROTATE_180) if self.config.rotate_180 else image
 
   def _render_park(self, hud, video_fresh, layered):

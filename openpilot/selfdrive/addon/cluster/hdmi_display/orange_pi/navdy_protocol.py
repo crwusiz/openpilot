@@ -257,12 +257,16 @@ def unpack_live_guidance(data: bytes) -> Guidance | None:
                   None if left == -1 else bool(left), None if next_left == -1 else bool(next_left), hint, next_hint)
 
 
+def live_body_fits(body: bytes) -> bool:
+  return LIVE.header.size + len(body) + LIVE.tag_size <= LIVE.max_packet_size
+
+
 def encode_live(key: bytes, control: int, sequence: int, elapsed_ms: int, command: int, payload: bytes) -> bytes:
   if command not in LIVE.commands:
     raise ValueError("control frames require TCP")
   # Resolve instruction hints before discarding text and unused phone fields.
   body = _pack_guidance(decode_guidance(payload)) if command == COMMAND.guidance else payload
-  if LIVE.header.size + len(body) + LIVE.tag_size > LIVE.max_packet_size:
+  if not live_body_fits(body):
     raise ValueError("live packet too large")
   data = LIVE.header.pack(LIVE.magic, control, sequence, elapsed_ms, command) + body
   return data + hmac.digest(key, data, "sha256")[:LIVE.tag_size]

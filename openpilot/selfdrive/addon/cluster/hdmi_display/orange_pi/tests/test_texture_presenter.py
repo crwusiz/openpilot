@@ -813,6 +813,52 @@ def test_failed_texture_setup_is_retried(raster_pygame, monkeypatch, setting):
 
 
 @pytest.mark.parametrize("rotation", [0, 90])
+def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(accelerated_pygame, monkeypatch, rotation):
+  import numpy as np
+  pygame, video = accelerated_pygame
+  size = (16, 32) if rotation else (32, 16)
+  presenter = TexturePresenter(pygame, size=size, rotation=rotation, fullscreen=False,
+                               accelerated=True, vsync=False, hidden=True, video_module=video)
+  overlay = pygame.Surface((32, 16), pygame.SRCALPHA)
+  overlay.fill((0, 0, 200, 255))
+  token = object()
+  try:
+    present = presenter.present_layers
+    full_bytes = present(overlay, overlay_token=token)["upload_bytes"]
+    assert full_bytes == 32 * 16 * 4
+    changed = overlay.copy()
+    changed.fill((200, 10, 5, 160), (0, 0, 32, 4))
+    result = present(changed, overlay_token=object(), overlay_update=(token, 4))
+    assert result["upload_bytes"] == full_bytes // 4 and result["overlay_upload_partial"] == 1
+    pixels = pygame.surfarray.array3d(presenter.renderer.to_surface())
+    current = object()
+    assert present(changed, overlay_token=current)["upload_bytes"] == full_bytes
+    np.testing.assert_array_equal(pygame.surfarray.array3d(presenter.renderer.to_surface()), pixels)
+
+    # The renderer skipped a HUD. Applying its successor's partial update
+    # here would retain the old rows at the bottom of the display.
+    replaced = overlay.copy()
+    replaced.fill((50, 200, 0, 255))
+    next_token = object()
+    assert present(replaced, overlay_token=next_token, overlay_update=(token, 4))["upload_bytes"] == full_bytes
+    assert not np.array_equal(pygame.surfarray.array3d(presenter.renderer.to_surface()), pixels)
+    native = presenter._layers.sdl
+    update, calls = native.SDL_UpdateTexture, []
+
+    def reject_partial(texture, rect, buffer, pitch):
+      calls.append(rect is None)
+      return -1 if rect is not None else update(texture, rect, buffer, pitch)
+
+    monkeypatch.setattr(native, "SDL_UpdateTexture", reject_partial)
+    result = present(changed, overlay_token=object(), overlay_update=(next_token, 4))
+    assert result["upload_bytes"] == full_bytes and result["overlay_upload_partial"] == 0
+    assert calls == [False, True]
+    np.testing.assert_array_equal(pygame.surfarray.array3d(presenter.renderer.to_surface()), pixels)
+  finally:
+    presenter.close()
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
 def test_immutable_overlay_cache_keeps_alpha_rotation_and_new_hud_pixels(accelerated_pygame, monkeypatch, rotation):
   import numpy as np
   pygame, video = accelerated_pygame

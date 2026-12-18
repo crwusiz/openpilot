@@ -317,9 +317,44 @@ def test_transport_outages_are_counted_separately_from_presentation_gaps():
     "[00:00:11] " + start,
   ]
   output = compare(lines, ("23:59:55", "00:00:12"))
+  assert "Transport session starts: 3" in output
   assert "Transport session ends: 2 (scene_state 1, video_transport 1)" in output
   assert "1 observed, total 6 s, max 6 s" in output
   assert "2744.31 ms -> 74.00 ms" in output
+
+
+def test_only_valid_sender_backlog_windows_contribute_to_hud_wait_total():
+  lines = [report("09:00:00", 20, 50)]
+  header = "[09:00:02] [CLUSTER_H264_PERF] video_fps=20"
+  assert "HUD waits" not in compare([*lines, header])
+  for waits, duration in ((0, 0), (1, 10.5), (2, 75), (3, "nan"), (-1, 1), (1.5, 3), (0, 50), (1, -1)):
+    lines.append(f"{header} | state_backlog_waits={waits} | state_backlog_wait_ms={duration}")
+  lines.append(lines[2].replace("H264_PERF", "H264_SEND_PERF"))
+  assert "C4 HUD waits for unsent TCP data: 3, 85.50 ms total (3 reports)" in compare(lines)
+
+
+def test_repeated_session_resets_do_not_hide_missing_drive_time():
+  feedback = DriveFeedback()
+  counts = " | camera_intervals=20 | camera_interval_sum_ms=1000 | camera_gaps_100ms=0 | camera_gaps_250ms=0"
+  first = report("09:00:01", 20, 52, extra=counts)
+  def drive():
+    yield first
+    yield "[09:00:02] [CLUSTER_H264_DISCONNECTED] codec=h264 | phase=receiver_feedback"
+    yield "[09:00:04] [CLUSTER_H264_CONNECTED] codec=h264"
+    yield report("09:00:05", 20, 57, extra=counts + " | feedback_reduced=1")
+    yield report("09:00:06", 20, 51, hidden=1, extra=counts)
+    feedback.drive_ns = 6_000_000_000  # Collected lazily while reading the drive.
+
+  result = compare(drive(), drive_reference=True, feedback=feedback)
+  assert "Camera FPS over completed intervals: 20.00" in result
+  assert "2.00 / 6.00 s (33.3%), 6.67 reported intervals per D second" in result
+  assert "Pi reports sent with optional diagnostics omitted: 1" in result
+  assert "2026-12-18 -> selected drive: reported interval coverage 71.2% -> 33.3%" in result
+  assert "intervals per D second 13.08 -> 6.67, observed session starts per D hour 326.43 -> 600.00" in result
+  for window, coverage in ((("09:00:00", "09:00:03"), feedback), (None, None), (None, DriveFeedback())):
+    assert "per D second" not in compare([first], window, feedback=coverage)
+  assert "per D second" not in compare([report("09:00:00", 19, 65)], feedback=feedback)
+  assert "per D second" not in compare([first, report("09:00:02", 18, 84)], drive_reference=True, feedback=feedback)
 
 
 def test_comparison_uses_new_camera_frames_per_report_even_if_feedback_arrives_together():

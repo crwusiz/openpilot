@@ -267,6 +267,12 @@ Pi는 GPU로 직접 표시하는 YUV 영상이 평소보다 빨리 도착했을 
 | 2026-12-16 | 136 | 95,082 | 16.37 | 1,436.01 ms | 1,456 | 15.04 |
 | 2026-12-17 | 274 | 227,547 | 17.98 | 2,070.56 ms | 1,003 | 4.76 |
 
+먼저 `Transport session starts`와 `Reported visible camera interval time / sampled D time`을 함께 확인합니다. 재접속하면 두 화면 사이의 시간 측정이 초기화됩니다. 12월 18일에는 D단에서 연결이 987번 시작됐고, 유효한 D단 10,885초 중 표시 간격이 기록된 시간은 7,746초(71.2%)였습니다. 나머지 시간에는 화면을 가린 구간과 보고가 끊긴 구간도 포함됩니다. 이때 기록된 18.38 FPS만으로 전날(99.1%)보다 개선됐다고 판단할 수 없습니다. `reported intervals per D second`는 기록한 표시 간격 수를 전체 D단 시간으로 나눈 참고값입니다.
+
+Pi는 커널 수신 시각, 무선 지연, 표시 공백이 같은 시점에 기록돼 보고 항목이 96개를 넘으면 일부 통계를 `diagnostics`에 나눠 담습니다. C4는 검증한 통계만 다시 읽습니다. 선택 통계를 인코딩할 수 없으면 Pi는 기본 상태와 복구 요청을 유지하고 `feedback_reduced=1`을 보냅니다. 이 경우 Pi 로그의 `CLUSTER_H264_FEEDBACK`에서 사유를 확인합니다. 이전 Pi의 `Cluster state object exceeds limit` 오류는 송신 전에 발생하므로 수신기까지 업데이트해야 합니다.
+
+- C4는 20 Hz로 HUD를 보낼 때 직전 패킷 한 장 분량 이상이 TCP 송신 대기열에 남아 있으면 최대 50 ms 동안 10 ms 간격으로 확인한 뒤 최신 상태를 읽습니다. 영상 전송은 계속합니다. `CLUSTER_H264_PERF`의 `state_backlog_waits`와 `state_backlog_wait_ms`는 10초마다 기록하는 HUD 추가 대기 횟수와 누적 시간입니다.
+- 속도 숫자·색이나 상단 타이머만 달라지면 Pi는 HUD 상단만 GPU에 올립니다. 현재 GPU에 있는 화면과 기준 화면이 다르거나 부분 갱신이 실패하면 전체를 다시 올립니다. Pi의 `CLUSTER_H264_RX_PERF`에서 `hdmi_overlay_partial`은 부분 갱신 횟수, `hdmi_overlay_reused`는 HUD를 그대로 쓴 횟수입니다. `hdmi_upload_kbps`는 카메라·경로·HUD를 합산한 GPU 업로드 대역폭입니다.
 - `yuv_recovery_dequeued`는 공백 직후 추가로 꺼낸 프레임 수입니다. 실제 표시는 `camera_yuv_frames`, 표시 지연은 `camera_decode_to_display_max_ms`로 확인합니다.
 - `rtp_contiguous_gap_max_ms`는 순번이 이어지고 영상 시각 차이가 75 ms 이내인 RTP 패킷 사이의 최대 수신 간격입니다. 100 ms 이상이면 Pi가 앞뒤 영상의 RTP 시각을 기존 피드백에 담아 보냅니다.
 - C4는 최근 256장에 대해 같은 영상의 전송 호출 시작 간격과 두 호출 중 긴 소요 시간을 `rtp_submit_gap_ms`, `rtp_submit_call_max_ms`로 기록합니다. 한 영상 안의 두 패킷이면 시작 간격은 0입니다. 기록이 없을 때는 두 항목을 생략합니다. `CLUSTER_H264_SEND_PERF`의 `send_gap_max_ms`, `send_call_max_ms`는 10초 동안의 최댓값입니다. 전송 호출 이후의 지연에는 네트워크와 Pi 수신 처리 시간이 모두 포함될 수 있습니다.
@@ -1522,6 +1528,8 @@ Pi와 콤마는 같은 주소에서 포트 3848을 두 가지 방식으로 사�
 네이버지도 6.14.0.12에서 송신 앱 빌드 505·506은 고속도로 시설 목록을 보고 휴게소를 안내에 포함할지 결정합니다. Pi는 폰이 선택한 현재·다음 안내와 각각의 거리를 받습니다. 시설 목록 전체는 전송되지 않습니다. 클러스터는 두 안내의 순서를 유지하고 다음 칸에는 두 지점 사이의 거리를 표시합니다. 휴게소가 빠진 경우에도 경로 좌표로 안내를 추가하지 않습니다.
 
 티맵(`navi_type=0`)도 수신한 두 거리가 모두 차량 기준입니다. 예를 들어 좌회전까지 508m, 다음 우회전까지 963m를 받으면 **다음 안내**에는 우회전 455m를 표시합니다. 거리가 역전되거나 다음 안내가 없으면 다음 칸을 비웁니다.
+
+Pi의 `NAVDY BRIDGE PERF`에서 `guidance_rx_total`은 휴대폰에서 읽은 안내 수, `guidance_status_zero_total`은 그중 안내 상태가 0인 수입니다. `guidance_tx_total`은 안내 해제도 포함한 송신 성공 수이고, C4 수신은 `naviTbt`의 `guidanceValid`와 `guidanceSeq`로 확인합니다. 전송 전 만료와 UDP 송신 오류는 각각 `guidance_expired_total`, `guidance_udp_errors_total`에 기록합니다. `progress_oversize_total`은 UDP 크기 제한을 넘긴 진행 정보(`0x18`)만 셉니다. 회전 안내(`0x10`)는 필요한 필드로 압축해 보냅니다. 이 누적값은 블루투스 세션이 바뀌면 초기화됩니다.
 
 티맵 10.14.3의 현재·다음 안내 각 66종은 `tbt_icons.py`의 `TMAP_CODES_BY_IMAGE`와 `TMAP_TURN_LABELS`에 따로 대응시킵니다. 117·118은 오른쪽·왼쪽으로 옮겨 직진하는 화살표이고 18·17은 대각선으로 회전하는 화살표입니다. 123·124는 티맵에서처럼 지하차도·고가도로 오른쪽 옆길로 표시합니다. 회전교차로는 131~142를 1시~12시 출구로 구분합니다. 15와 185~189는 P턴과 경유지 번호를 글자로 표시합니다.
 

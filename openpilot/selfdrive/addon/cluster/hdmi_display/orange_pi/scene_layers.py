@@ -10,6 +10,7 @@ import os
 import time
 from time import thread_time
 from types import SimpleNamespace
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -75,6 +76,8 @@ class SceneLayers:
   overlay_token: object | None = None
   camera_contrast: float = 1.0
   overlay_pixels: np.ndarray | None = None
+  # The top rows are the only changes relative to this exact previous HUD.
+  overlay_update: tuple[object, int] | None = None
 
   def to_image(self):
     """Same retained layers on a software-only or failed GPU backend."""
@@ -100,6 +103,16 @@ class SceneLayers:
     return image.transpose(Image.Transpose.ROTATE_180) if self.rotate_180 else image
 
 
+class _HudKey(NamedTuple):
+  has_camera: bool
+  metric: bool
+  panels: tuple
+  indicator_alphas: tuple
+  speed: int
+  speed_color: tuple
+  timer: float | None
+
+
 class _HudPrefetch:
   """One speculative CPU painting. Only the display thread can publish it."""
 
@@ -119,11 +132,13 @@ class _HudPrefetch:
     self.future = self.key = None
     self.submitted = 0
 
-  def _paint(self, hud, key):
+  def _paint(self, hud, key: _HudKey):
     painter = self.painter
-    painter.config.is_metric = key[1]
-    painter.config.speed_unit = "km/h" if key[1] else "mph"
-    painter._long_indicator_alphas = key[3]
+    if painter is None:
+      raise RuntimeError("Cannot prepare a closed HUD")
+    painter.config.is_metric = key.metric
+    painter.config.speed_unit = "km/h" if key.metric else "mph"
+    painter._long_indicator_alphas = key.indicator_alphas
     image = painter._new_overlay(True)
     painter._draw_hud(image, hud, True)
     storage, painter._overlay_storage = painter._overlay_storage, None
@@ -224,6 +239,7 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
+    self.overlay_update = None
     self._overlay_storage = None
     self._shared_rgba = self._can_share_rgba()
     self._panel_cache = {}
@@ -280,6 +296,7 @@ class LayeredRenderer(ClusterRenderer):
     self._path_lead_font = None
     self._sync_path = None
     self._hud_cache_key = self._hud_cache_image = None
+    self.overlay_update = None
     self._overlay_storage = None
     self._tbt_cache_key = self._tbt_cache_image = None
 
@@ -597,8 +614,11 @@ class LayeredRenderer(ClusterRenderer):
                  "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",
                  "navdy_next_distance", "navdy_arrival_time", "navdy_utc_offset_s", "navdy_remaining_seconds", "navdy_destination_distance"):
       values.pop(name, None)
-    values["v_ego"] = self._current_speed_text(hud), self._get_border_color(hud)
-    values["accel"] = self._current_speed_color(hud)
+    # A speed change can also change the entire border. Keep that in the
+    # full HUD comparison even when only the top instruments are updated.
+    values["v_ego"] = self._get_border_color(hud)
+    values.pop("accel", None)
+    values.pop("ignore_limit_timer", None)
     for name in ("steering_angle", "gps_bearing"):
       values[name] = self._icon_rotation_key(float(hud.get(name, 0.0) or 0.0))
     # Preserve the raw limit for cruise warning thresholds. Only the selected
@@ -623,10 +643,15 @@ class LayeredRenderer(ClusterRenderer):
     except (AttributeError, TypeError, ValueError):
       return False
 
-  def _new_overlay(self, has_camera):
+  def _new_overlay(self, has_camera, previous=None):
     # Allocate a private, contiguous RGBA canvas for each changed HUD. SDL can
     # read the same bytes after painting, even if it retains the previous HUD.
     base = self._overlay_camera_base if has_camera else self._overlay_base
+    if previous is not None:
+      base = self.overlay_buffer(previous)
+      if base is None:
+        self._overlay_storage = None
+        return previous.copy()
     self._overlay_storage = None
     if not self._shared_rgba:
       return Image.fromarray(base).copy()
@@ -647,7 +672,37 @@ class LayeredRenderer(ClusterRenderer):
   def _hud_key(self, hud, has_camera):
     if hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"):
       return None
-    return bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas
+    speed = self._current_speed_text(hud)
+    if not isinstance(speed, int):
+      return None
+    return _HudKey(bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas,
+                   speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"))
+
+  def _changed_top_rows(self, key):
+    old = self._hud_cache_key
+    if key is None or old is None or not key.has_camera or not old.has_camera:
+      return 0
+    if key.metric != old.metric or key.panels != old.panels or key.indicator_alphas != old.indicator_alphas:
+      return 0
+    if key.speed == old.speed and key.speed_color == old.speed_color:
+      return self.border_size
+    # The normal three-digit speed and unit occupy the transparent space
+    # reserved between the two blind-spot indicators, above the blinkers.
+    if self.row_h < 150 or self.camera_w / 2 <= self._tbt_width + self._bsd_speed_clearance or max(key.speed, old.speed) > 999:
+      return 0
+    return self.content_y + round(self.row_h)
+
+  def _draw_hud(self, image, data, has_camera, rows=0):
+    if not rows:
+      return super()._draw_hud(image, data, has_camera)
+    draw = ImageDraw.Draw(image)
+    if rows > self.border_size:
+      cx = self.camera_x + self.camera_w // 2
+      half = int(self._bsd_speed_clearance) - 2
+      image.paste((0, 0, 0, 0), (cx - half, self.content_y, cx + half, rows))
+      self._draw_camera_overlays(draw, data, Colors.WHITE)
+    draw.rectangle((0, 0, self.target_w - 1, self.border_size - 1), fill=self._get_border_color(data))
+    self._draw_ignore_limit_timer(image, data)
 
   def prepare_hud(self, hud):
     # Do not advance animations here. If the next real presentation changes
@@ -674,6 +729,8 @@ class LayeredRenderer(ClusterRenderer):
     hud_key = self._hud_key(hud, has_camera)
     cacheable = hud_key is not None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
+    rows = 0 if hud_reused else self._changed_top_rows(hud_key)
+    self.overlay_update = (self._hud_cache_image, rows) if rows else None
     prepared, jobs = None, 0
     if self._hud_prefetch is not None:
       jobs, self._hud_prefetch.submitted = self._hud_prefetch.submitted, 0
@@ -682,7 +739,7 @@ class LayeredRenderer(ClusterRenderer):
       image, self._overlay_storage = prepared
       self._blink_started_at = None
     else:
-      image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera)
+      image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera, self._hud_cache_image if rows else None)
     copied_at = time.monotonic()
     path_pixels = None
     path_future = None
@@ -739,7 +796,7 @@ class LayeredRenderer(ClusterRenderer):
     try:
       if not hud_reused:
         if prepared is None:
-          self._draw_hud(image, hud, has_camera)
+          self._draw_hud(image, hud, has_camera, rows)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None
     finally:

@@ -21,7 +21,7 @@ if TYPE_CHECKING or __package__:
   from .h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
-    CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
   from .rtp_arrival import GapProbe, MediaEventLoop
@@ -31,7 +31,7 @@ else:
   from h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from hdmi_profiles import PROFILE
   from h264_protocol import (
-    CONTROL, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
   )
   from receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
   from rtp_arrival import GapProbe, MediaEventLoop
@@ -373,6 +373,7 @@ class H264Receiver:
     self._resource_sample = None
     self._resource_worker = RESOURCE_SAMPLE_WORKER
     self._resource_error_logged = False
+    self._reduced_feedback_logged = False
     self.thread = threading.Thread(target=self._run_thread, name="cluster-webrtc-receiver", daemon=True)
 
   def start(self):
@@ -384,7 +385,7 @@ class H264Receiver:
             "camera_intervals", "camera_interval_sum", "camera_gaps_100ms", "camera_gaps_250ms", "camera_stalls", "decode_to_display", "state_gap",
             "delay_samples", "delay_sum", "delay_max", "delay_250ms", "delay_500ms",
             "rgb_worker_count", "rgb_dispatch_wait", "rgb_worker", "rgb_resume_wait", "camera_yuv_frames", "camera_rgb_frames", "camera_view_hidden",
-            "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused",
+            "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused", "hdmi_overlay_partial",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
             "decoded_intervals", "decoded_gap", "rgb_intervals", "rgb_gap", "rgb_burst_frames", "rgb_catchup_dequeued",
             "yuv_recovery_dequeued", "pending_replaced"]
@@ -557,6 +558,7 @@ class H264Receiver:
           self._stats["hdmi_camera_reused"] += display_timings.get("camera_upload_skipped") == 1
           self._stats["hdmi_path_reused"] += display_timings.get("path_upload_skipped") == 1
           self._stats["hdmi_overlay_reused"] += display_timings.get("overlay_upload_skipped") == 1
+          self._stats["hdmi_overlay_partial"] += display_timings.get("overlay_upload_partial") == 1
       if video_received_at is not None:
         self._stats["queue_count"] += 1
         self._stats["queue"] += max(0.0, render_started - video_received_at)
@@ -703,7 +705,18 @@ class H264Receiver:
       raise ConnectionError("H.264 control session is closed")
     async with lock:
       self._sequence = (self._sequence + 1) & 0xFFFFFFFF
-      packet = pack_control(kind, payload, self._sequence)
+      try:
+        packet = pack_control(kind, payload, self._sequence)
+      except ValueError as exc:
+        if kind != KIND.feedback:
+          raise
+        # Drop optional measurements before writing any bytes. An invalid
+        # essential field or an actual socket failure still propagates.
+        essential = {key: value for key, value in payload.items() if key in FEEDBACK.essential}
+        packet = pack_control(kind, dict(essential, feedback_reduced=1), self._sequence)
+        if not self._reduced_feedback_logged:
+          self._reduced_feedback_logged = True
+          LOG.warning("[CLUSTER_H264_FEEDBACK] reduced=1 | fields=%d | reason=%s", len(payload), exc)
       await _wait_for_io(loop.sock_sendall(self.sock, packet), STREAM.timeout_s, "H.264 control send")
 
   async def _read_control(self, budget_s=None):
@@ -1095,7 +1108,8 @@ class H264Receiver:
           stages += (f" | hdmi_upload_kbps={logged_stats['hdmi_upload_bytes'] * 8 / (1000 * elapsed):.1f}"
                      + f" | hdmi_camera_reused={int(logged_stats['hdmi_camera_reused'])}"
                      + f" | hdmi_path_reused={int(logged_stats['hdmi_path_reused'])}"
-                     + f" | hdmi_overlay_reused={int(logged_stats['hdmi_overlay_reused'])}")
+                     + f" | hdmi_overlay_reused={int(logged_stats['hdmi_overlay_reused'])}"
+                     + f" | hdmi_overlay_partial={int(logged_stats['hdmi_overlay_partial'])}")
         stages += "".join(f" | {name}={value:.2f}" if value is not None else f" | {name}=none"
                           for name, value in _loop_metrics(logged_stats).items())
         stages += "".join(f" | {name}={value:.2f}" if value is not None else f" | {name}=none"

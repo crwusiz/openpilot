@@ -128,6 +128,50 @@ def test_phone_session_distinguishes_stop_from_disconnect_and_counts_unsampled_g
   assert "secret" not in caplog.text
 
 
+def test_tmap_progress_over_udp_size_limit_does_not_mask_guidance_errors(monkeypatch, caplog):
+  monkeypatch.setattr(bridge, "monotonic", lambda: 10.)
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  link = bridge._RelayLink(Mock())
+  udp = Mock()
+  key = b"0123456789abcdef"
+  link.udp, link.key = udp, key
+  stats = session.stats
+  limit = LIVE.max_packet_size - LIVE.header.size - LIVE.tag_size
+  inactive = b'{"rgData":{"naviType":0,"eRgStatus":0}}'
+  point = {"nTBTTurnType": 124, "nTBTDist": 172}
+  valid = json.dumps({"rgData": {"naviType": 0, "eRgStatus": 1, "nGoPosDist": 2700, "stGuidePoint": point,
+                                "name": "private" * 200}}).encode()
+  assert len(valid) > LIVE.max_packet_size
+  with caplog.at_level("INFO", logger=bridge.LOG.name):
+    link.send(COMMAND.progress, bytes(limit + 1), 10., stats)
+    assert link.sequence == 0 and not udp.sendto.called
+    link.send(COMMAND.progress, bytes(limit), 10., stats)
+    assert len(udp.sendto.call_args.args[0]) == LIVE.max_packet_size
+    for data in (inactive, inactive, valid):
+      stats.relay_rx_bytes += len(data)
+      session.record_phone_frame(COMMAND.guidance, data, 10.)
+      link.send(COMMAND.guidance, data, 10., stats)
+    body = decode_live(key, udp.sendto.call_args.args[0])
+    assert body is not None and body[1] == 4 and navdy_protocol.unpack_live_guidance(body[-1]) == decode_guidance(valid)
+    for i in range(bridge.RELAY.read_history):
+      session.record_payload_read(COMMAND.guidance, 10. + i / 2, 10.25 + i / 2)
+    session.report_traffic(40.)
+    assert "guidance_rx_total=3 guidance_status_zero_total=2 guidance_tx_total=3" in caplog.messages[-1]
+    assert "progress_oversize_total=1" in caplog.messages[-1]
+    assert caplog.messages[-1].index("progress_oversize_total") < caplog.messages[-1].index("bt_reads_ms")
+    assert len("2026-12-18T03:35:23+00:00 " + caplog.messages[-1]) <= 768
+    assert "dropped live" not in caplog.text
+
+    # A sender can still hold the previous window when a send completes.
+    link.send(COMMAND.guidance, valid, 8., stats)
+    udp.sendto.side_effect = OSError
+    link.send(COMMAND.guidance, valid, 10., stats)
+    session.stats.relay_rx_bytes += len(valid)
+    session.report_traffic(70.)
+    assert "guidance_tx_total=3 guidance_expired_total=1 guidance_udp_errors_total=1" in caplog.messages[-1]
+    assert "dropped live update type=0x0010" in caplog.text and "private" not in caplog.text
+
+
 def test_live_packet_only_contains_validated_guidance_or_progress():
   key = b"k" * 16
   fields = {"eRgStatus": 1, "nGoPosDist": 8000, "nGoPosTime": None,

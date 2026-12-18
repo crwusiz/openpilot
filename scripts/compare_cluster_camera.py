@@ -28,6 +28,9 @@ DRIVE_REFERENCES = (
   SimpleNamespace(date="2026-12-16", intervals=95_082, interval_ms=5_806_849.63, stalls=1456, gap_ms=1436.01, rtp_rate=1175 / 5784),
   SimpleNamespace(date="2026-12-17", intervals=227_547, interval_ms=12_653_833.58, stalls=1003, gap_ms=2070.56, rtp_rate=287 / 12596),
 )
+# Repeated session resets on Dec 18 cut short the measured display intervals.
+# Compare complete collections against that day using the full D time.
+CONTINUITY_REFERENCE = SimpleNamespace(date="2026-12-18", drive_s=10_885.02, intervals=142_390, interval_ms=7_746_000.94, starts=987)
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
 REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
@@ -418,11 +421,13 @@ class RtpGapSummary:
 
 
 def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, *, drive_reference: bool = False,
-            gap_details: bool = False) -> str:
+            gap_details: bool = False, feedback: DriveFeedback | None = None) -> str:
   rates = []
   input_rates, submitted_rates, decoded_rates = [], [], []
   pacing, batches, spans, late_slots, source_gaps = [], [], [], [], []
   startup, peaks = Counter(), []
+  backlog_reports = backlog_waits = 0
+  backlog_ms = 0.0
   over4 = attempts = overdue = 0
   longest_gap = 0.0
   longest_clock = None
@@ -452,6 +457,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
            "pi_gpu_pct": ("GPU", 100, [])}
   frequencies, signals = set(), []
   disconnected = None
+  connections = reduced = 0
   endings, reconnect_s = Counter(), []
   for line in lines:
     if line is None:
@@ -470,6 +476,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     if match.re is CONNECTION:
       previous = {}
       if not match[2]:
+        connections += 1
         target = number(fields, "bitrate_start_target_bps")
         if target is not None and target.is_integer() and 0 < target <= 1e9:
           startup[f"{int(target)} bps"] += 1
@@ -491,6 +498,12 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
           input_rates.append(value)
         if (value := number(fields, "source_seq_gaps")) is not None and value.is_integer():
           source_gaps.append(int(value))
+        waits = counter(fields, "state_backlog_waits")
+        wait_ms = number(fields, "state_backlog_wait_ms")
+        if waits is not None and wait_ms is not None and wait_ms <= 1e9 and (waits or not wait_ms):
+          backlog_reports += 1
+          backlog_waits += waits
+          backlog_ms += wait_ms
       else:
         if (value := number(fields, "submitted_fps")) is not None:
           submitted_rates.append(value)
@@ -510,6 +523,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
               overdue += late
       continue
     disconnected = None
+    reduced += counter(fields, "feedback_reduced") == 1
     if "camera_display_fps" not in fields and "recovery_reason" in fields:
       continue  # Recovery events interleave with periodic performance reports.
     view_hidden = number(fields, "camera_view_hidden")
@@ -651,11 +665,29 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     f"Reports with a completed display gap >= 500 ms: {pauses}/{len(rates)} ({pauses/len(rates):.2%})",
     f"Reports with a completed display gap >= 1000 ms: {long_pauses}/{len(rates)} ({long_pauses/len(rates):.2%})",
   ]
+  if connections:
+    rows.append(f"Transport session starts: {connections}")
+  if reduced:
+    rows.append(f"Pi reports sent with optional diagnostics omitted: {reduced}")
+  # A reconnect resets the Pi's interval clock. A high rate over the remaining
+  # intervals can hide frequent outages. Boundaries follow C4 receipt time.
+  if feedback is not None and feedback.drive_ns and window is None and interval_reports == len(rates):
+    drive_s = feedback.drive_ns / 1e9
+    rows.append(f"Reported visible camera interval time / sampled D time: {interval_ms / 1000:.2f} / {drive_s:.2f} s "
+                + f"({interval_ms / 1000 / drive_s:.1%}), {intervals / drive_s:.2f} reported intervals per D second. "
+                + "D includes hidden views and unreported time. Report boundaries can cross gear changes.")
+    if drive_reference:
+      ref = CONTINUITY_REFERENCE
+      rows.append(f"{ref.date} -> selected drive: reported interval coverage {ref.interval_ms / 1000 / ref.drive_s:.1%} "
+                  + f"-> {interval_ms / 1000 / drive_s:.1%}, intervals per D second {ref.intervals / ref.drive_s:.2f} -> {intervals / drive_s:.2f}, "
+                  + f"observed session starts per D hour {ref.starts * 3600 / ref.drive_s:.2f} -> {connections * 3600 / drive_s:.2f}")
   for label, samples in (("C4 encoder input to cluster", input_rates), ("C4 submitted", submitted_rates), ("Pi decoded (visible)", decoded_rates)):
     if samples:
       rows.append(f"{label} FPS: mean {fmean(samples):.2f}, min {min(samples):.2f} ({len(samples)} reports)")
   if source_gaps:
     rows.append(f"C4 input sequence gaps: {sum(source_gaps)} ({len(source_gaps)} reports)")
+  if backlog_reports:
+    rows.append(f"C4 HUD waits for unsent TCP data: {backlog_waits}, {backlog_ms:.2f} ms total ({backlog_reports} reports)")
   if parameter_copies:
     rows.append(f"C4 extra SPS/PPS packets sent: {sum(parameter_copies)} ({len(parameter_copies)} reports)")
   if delay_samples:
@@ -752,7 +784,7 @@ def main():
   try:
     lines = camera_lines(args.log, drive_only=args.drive_only, feedback=feedback)
     window = (args.window[0], args.window[1]) if args.window else None
-    result = compare(lines, window, drive_reference=args.drive_only, gap_details=args.gap_details)
+    result = compare(lines, window, drive_reference=args.drive_only, gap_details=args.gap_details, feedback=feedback)
   except (ImportError, OSError, ValueError) as exc:
     if feedback is not None and feedback.drive_ns:
       print(feedback.summary(), file=sys.stderr)

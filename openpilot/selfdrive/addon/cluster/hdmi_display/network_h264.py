@@ -40,6 +40,7 @@ STATE = SimpleNamespace(
   send_buffer_bytes=16 * 1024,
   invalid_log_interval_s=5.0,
   congestion_hz=10,
+  backlog_poll_s=0.010,
   congestion_hold_s=4.0,
   # Keep fresh HUD snapshots every 200 ms when the link remains congested
   # even below the normal encoder floor. Step through 10 Hz on recovery.
@@ -92,7 +93,7 @@ def configure_state_transport(writer):
 
 
 def _state_tcp_info(writer) -> dict[str, int]:
-  """Read the scene socket on slow writes, periodic reports and authenticated gap probes."""
+  """Read the scene socket for snapshot pacing and delivery diagnostics."""
   if sys.platform != "linux" or not hasattr(socket, "TCP_INFO"):
     return {}
   try:
@@ -114,6 +115,21 @@ def _tcp_fields(info, prefix):
 
 def _state_tcp_fields(writer):
   return _tcp_fields(_state_tcp_info(writer), "state_tcp")
+
+
+async def wait_for_state_slot(writer, started, hz, packet_size):
+  await asyncio.sleep(max(0.0, started + 1.0 / max(hz, 1) - time.monotonic()))
+  if hz <= STATE.congestion_hz:
+    return 0.0
+  # drain() can finish with a complete snapshot still unsent in the kernel.
+  # Take a fresh snapshot once space opens, at latest at the next 10 Hz slot.
+  # Never discard an encoded update: the next one uses its zlib dictionary.
+  deadline = started + 1.0 / STATE.congestion_hz
+  now = ready = time.monotonic()
+  while deadline - now >= 0.001 and _state_tcp_info(writer).get("notsent_bytes", 0) >= packet_size:
+    await asyncio.sleep(min(STATE.backlog_poll_s, deadline - now))
+    now = time.monotonic()
+  return now - ready
 
 
 async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage):
@@ -294,7 +310,7 @@ def invalid_scene_fallback(scene):
 async def read_control(reader, budget_s=8.0):
   async def read():
     kind, sequence, size = unpack_control_header(await reader.readexactly(CONTROL.header.size))
-    return kind, sequence, decode_payload(await reader.readexactly(size))
+    return kind, sequence, decode_payload(await reader.readexactly(size), kind=kind)
   return await asyncio.wait_for(read(), budget_s)
 
 
@@ -977,7 +993,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                   "camera_delay_samples", "camera_extra_delay_sum_ms", "camera_extra_delay_max_ms", "camera_extra_delay_250ms", "camera_extra_delay_500ms",
                   "loop_lag_max_ms", "loop_wall_ms", "loop_cpu_ms", "loop_samples",
                   "udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes",
-                  "dropped_display", "pending_replaced_frames", "decoder_errors", "jitter_idr_resyncs"):
+                  "dropped_display", "pending_replaced_frames", "decoder_errors", "jitter_idr_resyncs", "feedback_reduced"):
         value = payload.get(key)
         if key in ("park_page_visible", "camera_view_hidden"):
           if type(value) is int and value in (0, 1):
@@ -1008,6 +1024,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     started = time.monotonic()
     last_frames = last_video_bytes = 0
     state_frames = 0
+    backlog_waits = 0
+    backlog_wait_s = 0.0
     state_cpu = state_wall = max_drain_s = 0.0
     invalid_total = invalid_streak = 0
     last_invalid_log = None
@@ -1090,6 +1108,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
              + f" | video_payload_kbps={(track.video_bytes - last_video_bytes) * 8 / (1000 * elapsed):.1f}"
              + f" | state_fps={state_frames / elapsed:.2f} | state_target_hz={hz} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
              + f" | state_avg={state_wall * 1000 / state_frames:.1f}ms | state_cpu_avg={state_cpu * 1000 / state_frames:.1f}ms"
+             + f" | state_backlog_waits={backlog_waits} | state_backlog_wait_ms={backlog_wait_s * 1000:.2f}"
              + f" | state_drain_max_ms={max_drain_s * 1000:.2f}" + _state_tcp_fields(writer)
              + f" | video_source_age_ms={video_age} | resyncs={track.resyncs} | guard={int(self.degraded)}"
              + f" | state_encoding={compression or 'json'}" + source_details
@@ -1097,8 +1116,12 @@ class H264NetworkServer(asyncio.DatagramProtocol):
              + " | encoder=existing_livestream | camera_rgb=0 | cluster_render=0")
         started, last_frames, last_video_bytes = now, track.video_frames, track.video_bytes
         total_bytes = state_frames = 0
+        backlog_waits = 0
+        backlog_wait_s = 0.0
         state_cpu = state_wall = max_drain_s = 0.0
-      await asyncio.sleep(max(0.0, 1.0 / max(hz, 1) - (time.monotonic() - before)))
+      extra = await wait_for_state_slot(writer, before, hz, len(packet))
+      backlog_waits += extra > 0
+      backlog_wait_s += extra
 
   async def _client(self, reader, writer):
     task = asyncio.current_task()

@@ -533,7 +533,7 @@ journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=s
 printf '\n--- Navdy bridge traffic and CPU (current boot, UTC, newest first) ---\n'
 timeout 2s journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=short-iso --reverse \
   --grep='\[NAVDY BRIDGE PERF\]' -n 120 \
-  | sed -nE 's/^([^ ]+) .*\[NAVDY BRIDGE PERF\] /\1 [NAVDY BRIDGE PERF] /p' | cut -c1-640
+  | sed -nE 's/^([^ ]+) .*\[NAVDY BRIDGE PERF\] /\1 [NAVDY BRIDGE PERF] /p' | cut -c1-768
 printf '\n--- Phone guidance received by Pi (current boot, UTC, newest first) ---\n'
 timeout 2s journalctl --boot=0 -u cluster-navdy.service --utc --no-pager --quiet --output=short-iso --reverse \
   --grep='\[NAVDY BT\]' -n 240 \

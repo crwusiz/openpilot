@@ -557,7 +557,8 @@ class HdmiDisplay:
       self.last_frame_timings = dict.fromkeys(("decode", "rgb_surface", "convert", "upload", "draw", "flip"), 0.0)
       return True
     try:
-      if not self.can_present_layers or (isinstance(layers.camera, YuvCameraFrame) and not self.can_present_yuv):
+      if (self._presenter is None or self._pygame is None or not self.can_present_layers
+          or (isinstance(layers.camera, YuvCameraFrame) and not self.can_present_yuv)):
         return self.send_rgb(layers.to_image())
       started = time.monotonic()
       overlay_token = getattr(layers, "overlay_token", None)
@@ -582,7 +583,8 @@ class HdmiDisplay:
       timings = self._presenter.present_layers(overlay, camera, layers.camera_rect, layers.camera_uv,
                                                self.controls, rotate_180=layers.rotate_180, path_surface=path,
                                                camera_token=layers.camera, path_token=layers.path, overlay_token=overlay_token,
-                                               camera_contrast=getattr(layers, "camera_contrast", 1.0))
+                                               camera_contrast=getattr(layers, "camera_contrast", 1.0),
+                                               overlay_update=getattr(layers, "overlay_update", None))
       timings["rgb_surface"] = converted_at - started
       timings["decode"] = 0.0
       self.last_frame_timings = timings

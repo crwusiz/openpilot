@@ -13,11 +13,12 @@ import stat
 from threading import Condition, Thread
 from time import monotonic, process_time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
-if __package__:
-  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, read_frame
+if TYPE_CHECKING or __package__:
+  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, live_body_fits, read_frame
 else:
-  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, read_frame
+  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, live_body_fits, read_frame
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
@@ -43,6 +44,18 @@ RELAY = SimpleNamespace(
 
 
 @dataclass
+class RelayTotals:
+  # Keep counts across reporting windows. A send may finish after the
+  # Bluetooth thread rotates its stats. Each field has a single writer.
+  guidance_rx: int = 0
+  guidance_status_zero: int = 0
+  guidance_tx: int = 0
+  guidance_expired: int = 0
+  guidance_udp_errors: int = 0
+  progress_oversize: int = 0
+
+
+@dataclass
 class RelayStats:
   started_at: float
   cpu_start: float
@@ -53,6 +66,7 @@ class RelayStats:
   queue_peak: int = 0
   coalesced: int = 0
   slow_reads: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=RELAY.read_history))
+  totals: RelayTotals = field(default_factory=RelayTotals)
 
 
 def send_frame(conn, command, payload):
@@ -128,11 +142,21 @@ class _RelayLink:
     if self.key is None:
       self._check_offer()
     if monotonic() - received_at >= LIVE.max_age_s:
+      if command == COMMAND.guidance:
+        stats.totals.guidance_expired += 1
       return
-    if self.udp is None:
+    if self.udp is None or self.key is None:
       small = compact_guidance(payload) if command == COMMAND.guidance else payload
       stats.guidance_saved_bytes += len(payload) - len(small)
       send_frame(self.tcp, command, small)
+      if command == COMMAND.guidance:
+        stats.totals.guidance_tx += 1
+      return
+
+    # Only progress is forwarded verbatim. Large phone guidance is compacted
+    # by encode_live and must always reach the guidance decoder.
+    if command == COMMAND.progress and not live_body_fits(payload):
+      stats.totals.progress_oversize += 1
       return
 
     self.sequence += 1
@@ -141,8 +165,11 @@ class _RelayLink:
       packet = encode_live(self.key, self.control, self.sequence, elapsed_ms, command, payload)
       self.udp.sendto(packet, self.endpoint)
       if command == COMMAND.guidance:
+        stats.totals.guidance_tx += 1
         stats.guidance_saved_bytes += max(0, len(payload) - len(packet))
     except (ValueError, OSError) as exc:
+      if command == COMMAND.guidance:
+        stats.totals.guidance_udp_errors += 1
       # Never retry an old fix, enqueue it on TCP, or tear down the route.
       now = monotonic()
       if now - self.last_error_at >= RELAY.stats_interval_s:
@@ -240,6 +267,8 @@ class NavdySession:
 
   def log_guidance(self, payload, now):
     fields = guidance_log_fields(payload)
+    self.stats.totals.guidance_rx += 1
+    self.stats.totals.guidance_status_zero += fields.get("eRgStatus") == 0
     # Changes in distance alone are covered by the periodic sample.
     key = {name: value for name, value in fields.items() if name not in ("m", "next_m")}
     if key == self.last_guidance_key and now - self.last_guidance_log < RELAY.stats_interval_s:
@@ -273,11 +302,17 @@ class NavdySession:
     if stats.slow_reads:
       spans = ",".join(f"{round((now - end) * 1000)}/{round(duration * 1000)}" for end, duration in stats.slow_reads)
       timing = f" bt_end_s={now:.3f} bt_reads_ms={spans}"
+    totals = stats.totals
+    guidance = ""
+    if totals.guidance_rx or totals.progress_oversize:
+      guidance = (f" guidance_rx_total={totals.guidance_rx} guidance_status_zero_total={totals.guidance_status_zero}"
+                  + f" guidance_tx_total={totals.guidance_tx} guidance_expired_total={totals.guidance_expired}"
+                  + f" guidance_udp_errors_total={totals.guidance_udp_errors} progress_oversize_total={totals.progress_oversize}")
     LOG.info("[NAVDY BRIDGE PERF] window_s=%.2f relay_rx_bytes=%d ignored_rx_bytes=%d image_rx_bytes=%d coalesced=%d queue_peak=%d cpu_pct=%.2f"
-             + " guidance_saved_bytes=%d%s",
+             + " guidance_saved_bytes=%d%s%s",
              elapsed, stats.relay_rx_bytes, stats.ignored_rx_bytes, stats.image_rx_bytes,
-             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed, stats.guidance_saved_bytes, timing)
-    self.stats = RelayStats(now, cpu_now)
+             stats.coalesced, stats.queue_peak, 100 * (cpu_now - stats.cpu_start) / elapsed, stats.guidance_saved_bytes, guidance, timing)
+    self.stats = RelayStats(now, cpu_now, totals=totals)
 
   def queue_frame(self, command, payload, now):
     with self.changed:
@@ -483,7 +518,7 @@ def run_bluez(endpoint, *, pair_on_first_boot=False):
     return 1
 
   if pair_on_first_boot:
-    if __package__:
+    if TYPE_CHECKING or __package__:
       from .navdy_pairing import start_navdy_pairing
     else:
       from navdy_pairing import start_navdy_pairing

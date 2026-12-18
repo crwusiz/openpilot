@@ -19,6 +19,7 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import cluster_receiver, h264_receiver
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import recv_exact
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import H264JitterRecovery
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
   CONTROL, KIND, SceneDictionary, decode_payload, pack_control, pack_scene, unpack_control_header,
 )
@@ -818,7 +819,7 @@ def test_camera_gap_and_gpu_upload_savings_are_logged_per_window(monkeypatch, ca
   def update(tick, now):
     receiver.record_display(now - 0.02, now - 0.01, now, video_received_at=now - 0.03 if tick % 3 == 0 else None,
                             display_timings={"upload_bytes": 1000, "path_upload_skipped": 1, "camera_upload_skipped": 0,
-                                             "overlay_upload_skipped": 1})
+                                             "overlay_upload_skipped": tick % 2, "overlay_upload_partial": 1 - tick % 2})
 
   with caplog.at_level(logging.INFO, logger="cluster_receiver"):
     feedbacks = run_feedback_ticks(monkeypatch, receiver, 20, update)
@@ -828,7 +829,7 @@ def test_camera_gap_and_gpu_upload_savings_are_logged_per_window(monkeypatch, ca
   assert all("camera_display_gap_max=3000.0ms" in message for message in messages)
   assert all("hdmi_upload_kbps=8.0" in message and "hdmi_path_reused=10" in message for message in messages)
   assert all("hdmi_camera_reused=0" in message for message in messages)
-  assert all("hdmi_overlay_reused=10" in message for message in messages)
+  assert all("hdmi_overlay_reused=5" in message and "hdmi_overlay_partial=5" in message for message in messages)
 
 
 def test_close_cancels_pending_answer_and_closes_peer_without_waiting_for_negotiation_timeout(fake_aiortc):
@@ -1486,6 +1487,71 @@ def run_feedback_ticks(monkeypatch, receiver, tick_count, update, resource_worke
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._feedback())
   return feedbacks
+
+
+def test_linux_feedback_with_stall_probes_and_resources_fits_old_and_new_peers(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  timing = RtpArrival()
+  receiver.loop = SimpleNamespace(rtp_arrival=timing)
+  recovery = H264JitterRecovery(SimpleNamespace(capacity=128))
+  receiver._jitter_recovery = recovery
+  recovery.arrival = timing
+
+  def update(tick, now):
+    receiver.last_video_at = receiver.last_state_at = now
+    timing.packet(SimpleNamespace(sequence_number=2 * tick, timestamp=tick, ssrc=1), now - 0.75)
+    timing.packet(SimpleNamespace(sequence_number=2 * tick + 1, timestamp=tick + 1, ssrc=1), now - 0.1)
+    receiver.record_display(now - 0.73, now - 0.72, now - 0.71, now - 0.74)
+    receiver.record_display(now - 0.07, now - 0.06, now - 0.05, now - 0.08)
+    recovery.gap_timestamps = (tick, tick + 1)
+    recovery.packet_gap = recovery.contiguous_gap = 0.65
+    # A network stall can make all optional Linux measurements present on
+    # the same tick. A desktop replay without ancillary data misses this.
+    timing._fields.update(rtp_gap_kernel_ms=650, rtp_gap_kernel_end_s=now - 0.1, rtp_gap_socket_wait_ms=1,
+                          rtp_gap_dispatch_ms=1, rtp_gap_prev_wait_ms=2, rtp_gap_socket_drops=0, rtp_gap_probe_sent=3,
+                          rtp_gap_probe_acks=2, gap_probe_id=9, gap_probe_delay_ms=130, rtp_probe_pi_span_ms=260,
+                          rtp_gap_probe_first_ms=120, rtp_gap_probe_min_ms=30, rtp_pi_rx_span_ms=259,
+                          rtp_pi_rx_packets=1, rtp_pi_rx_bytes=40, rtp_pi_rx_errors=0, rtp_pi_rx_dropped=0)
+    receiver._stats.update(delay_samples=2, delay_max=0.6, delay_sum=0.6, delay_500ms=1, delay_250ms=1, rgb_worker_count=2)
+    receiver._resource_sample = now - 0.1, {"system_cpu_pct": 30, "cpu_pct": 110, "gpu_pct": 12, "wifi_freq_mhz": 2457, "wifi_signal_dbm": -30}
+
+  for seq, report in enumerate(run_feedback_ticks(monkeypatch, receiver, 3, update), 1):
+    assert len(report) > CONTROL.max_fields and report["camera_gap_rtp_count"] == 1
+    packet = pack_control(KIND.feedback, report, seq)
+    data = packet[CONTROL.header.size:]
+    assert unpack_control_header(packet[:CONTROL.header.size]) == (KIND.feedback, seq, len(data))
+    legacy = decode_payload(data)
+    assert len(legacy) <= CONTROL.max_fields and len(legacy["diagnostics"]) <= CONTROL.max_fields
+    assert legacy["screen_off"] is False and legacy["keyframe_request"] is False
+    assert legacy["rtp_gap_kernel_ms"] == 650 and legacy["camera_stalls_500ms"] == 1
+    assert decode_payload(data, kind=KIND.feedback) == report
+
+
+def test_optional_feedback_error_does_not_end_the_control_session(caplog):
+  async def send():
+    receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+    receiver.loop = SimpleNamespace(sock_sendall=AsyncMock())
+    receiver._send_lock = asyncio.Lock()
+    core = {"screen_off": False, "state_stale": False, "decoded_fps": 0, "keyframe_request": True, "recovery_reason": "video_stale"}
+    for value in (dict.fromkeys(map(str, range(97)), 0), {"optional": float("nan")}, {"optional": "x" * CONTROL.max_size}):
+      await receiver._send_control(KIND.feedback, core | value)
+    await receiver._send_control(KIND.feedback, core)
+    writes = receiver.loop.sock_sendall.await_args_list
+    assert len(writes) == 4
+    for seq, item in enumerate(writes, 1):
+      wire = item.args[1]
+      assert unpack_control_header(wire[:CONTROL.header.size])[:2] == (KIND.feedback, seq)
+      payload = decode_payload(wire[CONTROL.header.size:], kind=KIND.feedback)
+      assert payload == (dict(core, feedback_reduced=1) if seq < 4 else core)
+    with pytest.raises(ValueError):
+      await receiver._send_control(KIND.feedback, {"decoded_fps": float("nan")})
+    with pytest.raises(ValueError):
+      await receiver._send_control(KIND.offer, {"invalid": float("nan")})
+    receiver.loop.sock_sendall.side_effect = ConnectionError
+    with pytest.raises(ConnectionError):
+      await receiver._send_control(KIND.feedback, core)
+  asyncio.run(send())
+  assert caplog.text.count("[CLUSTER_H264_FEEDBACK]") == 1
 
 
 def test_feedback_includes_per_tick_jitter_metrics_and_pi_logs_window_peaks(monkeypatch, caplog):

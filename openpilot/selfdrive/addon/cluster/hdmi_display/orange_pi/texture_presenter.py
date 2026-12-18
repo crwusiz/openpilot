@@ -131,7 +131,7 @@ class _LayerTextures:
       message = self.sdl.SDL_GetError()
       raise RuntimeError(message.decode("utf-8", errors="replace") if message else "SDL layer operation failed")
 
-  def upload(self, name, surface, alpha=False, premultiplied=False, source_token=None):
+  def upload(self, name, surface, alpha=False, premultiplied=False, source_token=None, update=None):
     size = tuple(surface.get_size())
     format_key = surface.get_bitsize(), *surface.get_masks()
     blend = self._premultiplied_blend if premultiplied else int(bool(alpha))
@@ -142,7 +142,8 @@ class _LayerTextures:
     # Retain the object itself so recycled Python ids cannot match old pixels.
     if source_token is not None and current is not None and current[0] == key and self.sources.get(name) is source_token:
       return 0
-    self.sources.pop(name, None)
+    previous = self.sources.pop(name, None)
+    rows = size[1]
     if current is None or current[0] != key:
       pixel_format = self.sdl.SDL_MasksToPixelFormatEnum(*format_key)
       if not pixel_format:
@@ -153,14 +154,24 @@ class _LayerTextures:
                  format_key[0], pixel_format, *size, int(format_key[0] == 32))
     else:
       texture = current[1]
+      # If the previous frame never reached this texture (e.g. screen off,
+      # fallback, dropped frame), the new full surface is authoritative.
+      if (update is not None and source_token is not None and previous is not None and update[0] is previous
+          and type(update[1]) is int and 0 < update[1] < rows):
+        rows = update[1]
     # Keep the exported pixel buffer alive through the synchronous texture
     # upload. This locks the Surface without copying its RGB/RGBA pixels.
     pixels = surface.get_buffer()
     buffer = (ctypes.c_uint8 * pixels.length).from_buffer(pixels)
-    self._check(self.sdl.SDL_UpdateTexture(texture, None, ctypes.addressof(buffer), surface.get_pitch()))
+    rect = (ctypes.c_int * 4)(0, 0, size[0], rows) if rows < size[1] else None
+    result = self.sdl.SDL_UpdateTexture(texture, rect, ctypes.addressof(buffer), surface.get_pitch())
+    if result < 0 and rect is not None:
+      rows = size[1]
+      result = self.sdl.SDL_UpdateTexture(texture, None, ctypes.addressof(buffer), surface.get_pitch())
+    self._check(result)
     if source_token is not None:
       self.sources[name] = source_token
-    return surface.get_pitch() * size[1]
+    return surface.get_pitch() * rows
 
   def _create_texture(self, name, key, pixel_format, size, blend):
     current = self.textures.pop(name, None)
@@ -430,7 +441,7 @@ class TexturePresenter:
 
   def present_layers(self, overlay_surface, camera_surface=None, camera_rect=None,
                      camera_uv=(0.0, 0.0, 1.0, 1.0), controls=None, rotate_180=False, *, path_surface=None,
-                     camera_token=None, path_token=None, overlay_token=None, camera_contrast=1.0):
+                     camera_token=None, path_token=None, overlay_token=None, camera_contrast=1.0, overlay_update=None):
     """Upload raw camera and RGBA HUD separately; let SDL's GPU compose them.
 
     UV bounds retain the original sensor's fractional crop in the scaled H264
@@ -440,10 +451,10 @@ class TexturePresenter:
     must have a new token. Untokened mutable Surfaces always upload normally.
     """
     self._check_thread()
-    if not self.can_present_layers:
+    if not self.can_present_layers or self._layers is None:
       raise RuntimeError("SDL GPU camera layers are unavailable")
     started = time.monotonic()
-    upload_bytes = camera_skipped = path_skipped = overlay_skipped = 0
+    upload_bytes = camera_skipped = path_skipped = overlay_skipped = overlay_partial = 0
     yuv = isinstance(camera_surface, YuvCameraFrame)
     if controls is None or not controls.screen_off:
       size = tuple(overlay_surface.get_size())
@@ -469,9 +480,10 @@ class TexturePresenter:
         path_skipped = int(size_bytes == 0)
       else:
         self._layers.forget_source("path")
-      size_bytes = self._layers.upload("overlay", overlay_surface, alpha=True, source_token=overlay_token)
+      size_bytes = self._layers.upload("overlay", overlay_surface, alpha=True, source_token=overlay_token, update=overlay_update)
       upload_bytes += size_bytes
       overlay_skipped = int(size_bytes == 0)
+      overlay_partial = int(0 < size_bytes < overlay_surface.get_pitch() * size[1])
       self._frame_size = size
       self._layered_frame = (camera_surface is not None, camera_rect, tuple(camera_uv), bool(rotate_180),
                              path_surface is not None, camera_contrast if yuv else None)
@@ -482,7 +494,8 @@ class TexturePresenter:
     result = self.redraw(controls)
     result.update(convert=0.0, upload=uploaded_at - started, draw=result["blit"])
     result.update(upload_bytes=upload_bytes, camera_upload_skipped=camera_skipped, path_upload_skipped=path_skipped,
-                  overlay_upload_skipped=overlay_skipped, camera_yuv=int(yuv and (controls is None or not controls.screen_off)))
+                  overlay_upload_skipped=overlay_skipped, overlay_upload_partial=overlay_partial,
+                  camera_yuv=int(yuv and (controls is None or not controls.screen_off)))
     result["blit"] += uploaded_at - started
     return result
 

@@ -95,6 +95,53 @@ def test_scene_tcp_info_is_optional(monkeypatch):
   assert network._state_tcp_fields(SimpleNamespace()) == ""
 
 
+@pytest.mark.parametrize("hz,queue,expect", [
+  (20, {}, .05),
+  (20, {"unacked": 12, "notsent_bytes": 1499}, .05),
+  (20, {"notsent_bytes": 1500}, .10),
+  (10, {"notsent_bytes": 3000}, .10),
+  (5, {"notsent_bytes": 3000}, .20),
+])
+@asyncio_test
+async def test_scene_slot_only_waits_for_a_whole_unsent_snapshot(monkeypatch, hz, queue, expect):
+  now = 0.012  # Includes snapshot/encoding time.
+  info = Mock(return_value=queue)
+
+  async def sleep(delay):
+    nonlocal now
+    assert delay > 0 and now < .201
+    now += delay
+
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "_state_tcp_info", info)
+  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep))
+  extra = await network.wait_for_state_slot(None, 0., hz, 1500)
+  assert now == pytest.approx(expect)
+  assert extra == pytest.approx(expect - 1 / hz)
+  assert info.called == (hz == 20)
+
+
+@asyncio_test
+async def test_scene_slot_resumes_when_kernel_queue_drains_and_propagates_cancellation(monkeypatch):
+  now = 0.
+
+  async def sleep(delay):
+    nonlocal now
+    now += delay
+
+  info = Mock(side_effect=[{"notsent_bytes": 2000}, {"notsent_bytes": 0}])
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "_state_tcp_info", info)
+  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep))
+  extra = await network.wait_for_state_slot(None, 0., 20, 1500)
+  assert extra == pytest.approx(.01) and now == pytest.approx(.06)
+  info.side_effect = None
+  info.return_value = {"notsent_bytes": 3000}
+  network.asyncio.sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+  with pytest.raises(asyncio.CancelledError):
+    await network.wait_for_state_slot(None, now, 20, 1500)
+
+
 def models():
   result = Mock()
   path = {"path_x": [1.0, 2.0], "path_y": [0.0, 0.0], "path_z": [0.0, 0.0],
@@ -178,6 +225,22 @@ async def test_only_connected_peer_can_check_udp_during_rtp_gap(monkeypatch):
   assert server._probe_token is server._last_probe is server._probe_writer is None
   assert not server._probe_receipts
   assert not server._probe_arrivals
+
+
+@asyncio_test
+async def test_feedback_details_are_scoped_to_metrics_and_do_not_override_control_fields():
+  reader = asyncio.StreamReader()
+  nested = {"camera_delay_samples": 55, "camera_extra_delay_500ms": 2, "keyframe_request": True, "screen_off": True, "unknown": 123}
+  fields = {"diagnostics": nested, "camera_delay_samples": 19, "screen_off": False}
+  reader.feed_data(wire.pack_control(wire.KIND.feedback, fields, 1) + wire.pack_control(wire.KIND.offer, fields, 2))
+  reader.feed_eof()
+  assert await network.read_control(reader) == (wire.KIND.feedback, 1, {"camera_delay_samples": 19, "camera_extra_delay_500ms": 2,
+                                                                    "screen_off": False})
+  assert await network.read_control(reader) == (wire.KIND.offer, 2, fields)
+  with pytest.raises(ValueError, match="object exceeds limit"):
+    wire.pack_control(wire.KIND.state, {**dict.fromkeys(wire.FEEDBACK.details, 1), **dict.fromkeys(map(str, range(96)), 1)})
+  with pytest.raises(ValueError, match="object exceeds limit"):
+    wire.decode_payload(b'{"diagnostics":{' + b','.join(f'"{i}":0'.encode() for i in range(97)) + b'}}', kind=wire.KIND.feedback)
 
 
 @asyncio_test
@@ -872,6 +935,39 @@ async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures
   # Alternating invalid/valid samples must not bypass the diagnostic limit
   # by logging a fresh recovery on every otherwise suppressed invalid sample.
   assert sum("[CLUSTER_H264_STATE_VALID]" in line for line in messages) == (1 if alternating else 0)
+
+
+@asyncio_test
+async def test_backlog_wait_preserves_zlib_history_and_takes_fresh_snapshots(monkeypatch):
+  now = 0.
+  stream, track = factory()
+  source = models()
+  server = network.H264NetworkServer(config(), source)
+  dictionary = wire.SceneDictionary()
+  received = []
+
+  async def sleep(delay):
+    nonlocal now
+    now += delay
+    track.video_frame_id = 10 + round(now * 100)
+
+  def write(packet):
+    offset = wire.CONTROL.header.size
+    kind, seq, size = wire.unpack_control_header(packet[:offset])
+    assert size == len(packet) - offset
+    payload = wire.decode_state_payload(kind, packet[offset:], dictionary=dictionary)
+    received.append((seq, payload["state_seq"], payload["video_frame_id"]))
+    if len(received) == 4:
+      raise ConnectionError("end of test")
+
+  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: round(1e9 * now), thread_time=lambda: 0))
+  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+  monkeypatch.setattr(network, "drain_state", AsyncMock(return_value=0.))
+  monkeypatch.setattr(network, "_state_tcp_info", lambda _: {"notsent_bytes": 8192 if now < .155 else 0})
+  with pytest.raises(ConnectionError, match="end of test"):
+    await server._states(SimpleNamespace(write=write), track, stream, compression="zlib-prev")
+  assert received == [(0, 0, 10), (1, 1, 20), (2, 2, 26), (3, 3, 31)]
+  assert source.get_render_data.call_count == 4
 
 
 @asyncio_test
