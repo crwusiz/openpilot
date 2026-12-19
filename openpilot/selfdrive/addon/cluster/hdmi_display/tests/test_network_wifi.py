@@ -1,6 +1,7 @@
 import asyncio
 from pathlib import Path
 import socket
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -20,6 +21,50 @@ def test_target_requires_local_ipv4_tcp_connection_on_device(monkeypatch):
   for address in [None, ("::1", 9200, 0, 0), ("invalid", 9200)]:
     writer.get_extra_info.return_value = address
     assert wifi.StreamWifiPower.for_connection(writer) is None
+
+
+def test_station_reads_only_signal_and_counters_and_handles_unsupported_driver(monkeypatch):
+  poll = Mock(side_effect=[{"RSSI": "-57", "FREQUENCY": "2427", "SSID": "private"}, {"TXGOOD": "902", "TXBAD": "3"},
+                           {"RSSI": "0", "FREQUENCY": "unknown"}, TimeoutError()])
+  monkeypatch.setitem(sys.modules, "openpilot.common.hardware.comma.hardware", SimpleNamespace(wpa_supplicant_cmd=poll))
+  assert wifi._station_sample()[1] == {"signal_dbm": -57, "freq_mhz": 2427, "tx_good": 902, "tx_bad": 3}
+  assert wifi._station_sample()[1] == {}
+  assert [call.args[0] for call in poll.call_args_list] == ["SIGNAL_POLL", "PKTCNT_POLL"] * 2
+
+
+def test_radio_poll_never_waits_or_counts_across_resets_and_channel_changes(monkeypatch):
+  async def exercise():
+    clock = 10.0
+    monkeypatch.setattr(wifi, "time", SimpleNamespace(monotonic=lambda: clock))
+    power = wifi.StreamWifiPower(socket.inet_aton("10.0.0.3"))
+    power.status = "disabled"
+    loop = asyncio.get_running_loop()
+    submit = Mock(side_effect=lambda *args: loop.create_future())
+    monkeypatch.setattr(loop, "run_in_executor", submit)
+    assert not power.radio_fields() and not submit.called
+    power.active = True
+    for i, (freq, good, bad) in enumerate(((2427, 10, 4), (2427, 30, 6), (2427, 5, 2), (2457, 90, 50))):
+      assert not power.radio_fields()
+      assert power._reading is not None and not power.radio_fields() and submit.call_count == i + 1
+      power._reading.set_result((clock, {"freq_mhz": freq, "tx_good": good, "tx_bad": bad}))
+      clock += 1
+      fields = set(power.radio_fields())
+      expected = {f"c4_wifi_freq_mhz={freq}", "c4_wifi_age_ms=1000"}
+      if i == 1:
+        expected.update({"c4_wifi_tx_good=20", "c4_wifi_tx_bad=2", "c4_wifi_span_ms=5000"})
+      assert fields == expected
+      assert not power.radio_fields()
+      clock += 4
+    assert not power.radio_fields()
+    power._reading.set_exception(OSError("optional"))
+    assert not power.radio_fields()
+    clock += 5
+    assert not power.radio_fields()
+    request = power._reading
+    await power.close()
+    assert request.cancelled() and not power.radio_fields()
+
+  asyncio.run(exercise())
 
 
 def process(reply, code):

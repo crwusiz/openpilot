@@ -121,6 +121,56 @@ def test_previous_scene_dictionary_roundtrips_with_plain_reset_and_no_shared_con
     assert tx.previous == rx.previous and isinstance(rx.previous, bytes)
 
 
+def test_differential_scene_preserves_paths_and_dictionary_across_resets_and_fallbacks():
+  tx, rx = wire.SceneDictionary(), wire.SceneDictionary()
+  legacy = wire.SceneDictionary()
+  size = previous_size = 0
+  for i in range(43):
+    original = realistic_scene()
+    original["path"]["path_y"] = [round(y - i * 0.001, 3) for y in original["path"]["path_y"]]
+    if i == 3:
+      original["path"]["road_edges"][1][0][2] = 0.000123
+    elif i == 17:
+      original["path"]["velocity_x"][5] = 1e8
+    elif i == 21:
+      original["path"] = {}
+    before = json.dumps(original)
+    packet = wire.pack_scene(original, i, compression=wire.SCENE.delta_encoding, dictionary=tx)
+    assert json.dumps(original) == before
+    kind, sequence, length = wire.unpack_control_header(packet[:wire.CONTROL.header.size])
+    assert (kind == wire.KIND.state_delta_zlib) == (i not in (3, 17, 21))
+    assert i == sequence and length == len(packet) - wire.CONTROL.header.size
+    data = packet[wire.CONTROL.header.size:]
+    restored = wire.decode_state_payload(kind, data, dictionary=rx, allow_deltas=True)
+    assert wire.validate_scene(restored) == original
+    assert tx.previous == rx.previous
+    size += len(packet)
+    previous_size += len(wire.pack_scene(original, i, compression=wire.SCENE.dictionary_encoding, dictionary=legacy))
+  assert size < previous_size
+
+
+def test_differential_scene_requires_negotiation_and_valid_bounded_integer_steps():
+  dictionary = wire.SceneDictionary()
+  with pytest.raises(ValueError, match="pack_scene"):
+    wire.pack_control(wire.KIND.state_delta_zlib, scene())
+  with pytest.raises(ValueError, match="negotiated"):
+    wire.decode_state_payload(wire.KIND.state_delta_zlib, b"", dictionary=dictionary)
+  with pytest.raises(ValueError, match="negotiated"):
+    wire.decode_state_payload(wire.KIND.state_delta_zlib, b"", allow_deltas=True)
+  for invalid in ([0, 0.5], [True, 0], [wire.SCENE.delta_limit, 0], {}, [1] * 65):
+    state = scene()
+    state["path"]["path_x"] = invalid
+    data = zlib.compress(json.dumps(state).encode())
+    with pytest.raises(ValueError):
+      wire.decode_state_payload(wire.KIND.state_delta_zlib, data, dictionary=dictionary, allow_deltas=True)
+    assert dictionary.previous == b""
+  with pytest.raises(ValueError, match="Oversized"):
+    wire.decode_state_payload(wire.KIND.state_delta_zlib, zlib.compress(b" " * 32769), dictionary=dictionary, allow_deltas=True)
+  with pytest.raises(ValueError, match="byte limit"):
+    wire.pack_scene({**scene(), "extra": "x" * 65535}, compression=wire.SCENE.delta_encoding, dictionary=dictionary)
+  assert dictionary.previous == b""
+
+
 def test_previous_scene_dictionary_is_bounded_and_requires_negotiated_encoding():
   tx = wire.SceneDictionary()
   state = {**scene(), "extra": "x" * 42000}

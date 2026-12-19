@@ -910,6 +910,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       writes = None
       if self.wifi_power is not None:
         fields.append(f"c4_wifi_ps={self.wifi_power.status}")
+        if "camera_display_fps" in payload:
+          fields.extend(self.wifi_power.radio_fields())
       fields.extend(self._probe_group_fields(payload))
       if "gap_packets" in payload and callable(match_writes):
         edges = payload["gap_packets"]
@@ -975,13 +977,14 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
                   "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
-                  "jitter_drained_frames", "jitter_deadline_releases", "jitter_idr_nacks", "jitter_newer_idrs",
+                  "jitter_drained_frames", "jitter_deadline_releases", "jitter_burst_releases", "jitter_idr_nacks", "jitter_newer_idrs",
                   "rtp_contiguous_gap_max_ms",
                   "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_kernel_end_s", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",
                   "rtp_gap_tcp_updates", "rtp_gap_tcp_max_ms", "udp_read_batch_max", "udp_rtp_timed", "udp_rtp_seen",
                   "rtp_gap_probe_sent", "rtp_gap_probe_acks", "rtp_gap_probe_min_ms", "rtp_gap_probe_first_ms", "rtp_gap_socket_drops",
                   "rtp_pi_rx_span_ms", "rtp_pi_rx_packets", "rtp_pi_rx_bytes", "rtp_pi_rx_errors", "rtp_pi_rx_dropped",
-                  "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued", "yuv_recovery_dequeued",
+                  "decoded_gap_max_ms", "rgb_gap_max_ms", "rgb_burst_frames", "rgb_intervals", "rgb_catchup_dequeued",
+                  "yuv_recovery_dequeued", "yuv_stale_skipped",
                   "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms", "video_age_ms", "state_age_ms", "display_gap_max_ms",
                   "camera_display_gap_max_ms", "camera_display_age_ms", "camera_yuv_frames", "camera_rgb_frames",
                   "hud_prepare_jobs", "hud_prepared", "hud_reused",
@@ -1019,7 +1022,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     return packet, time.thread_time() - cpu_before, rejected
 
   async def _states(self, writer, track, stream, compression=None):
-    dictionary = SceneDictionary() if compression == SCENE.dictionary_encoding else None
+    dictionary = SceneDictionary() if compression in (SCENE.dictionary_encoding, SCENE.delta_encoding) else None
     sequence, total_bytes = 0, 0
     started = time.monotonic()
     last_frames = last_video_bytes = 0
@@ -1146,7 +1149,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
                                         "state_hz": 20, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
-                                        "scene_prepare": True}, budget_s=2)
+                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True}, budget_s=2)
       phase = "offer"
       # The Pi prepares fonts/scene assets and imports its decoder before
       # sending the first offer. Keep this cold-start allowance separate
@@ -1157,7 +1160,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       if kind != KIND.offer or offer.get("type") != "offer" or not isinstance(offer.get("sdp"), str) or not offer["sdp"].startswith("v=0"):
         raise ValueError("Expected a WebRTC H.264 offer")
       compression = offer.get("state_compression")
-      if compression not in ("zlib", SCENE.dictionary_encoding):
+      if compression not in ("zlib", SCENE.dictionary_encoding, SCENE.delta_encoding):
         compression = None
       phase = "start_stream"
       stream, track = self.stream_factory(offer["sdp"])

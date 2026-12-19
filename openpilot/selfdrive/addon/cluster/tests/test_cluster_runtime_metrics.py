@@ -102,13 +102,13 @@ def test_health_latches_actual_comm_issue_and_alert_before_render_samples(cluste
   assert state.models.get_health_data()['diagnostic_events'] == ()
 
 
-def _panda_state(overflow, forward, transmit, *, panda_type=10, harness=1, uptime=60):
+def _panda_state(overflow, forward, transmit, *, panda_type=10, harness=1, uptime=60, sound=0):
   def controller(**fields):
     return SimpleNamespace(totalRxCnt=0, totalTxLostCnt=0, totalErrorCnt=0, canCoreResetCnt=0,
-                           busOff=False, **fields)
+                           busOff=False, irq1CallRate=0, **fields)
 
   return SimpleNamespace(pandaType=panda_type, harnessStatus=harness, uptime=uptime, txBufferOverflow=overflow, interruptLoad=0.93,
-                         canState0=controller(totalFwdCnt=forward, totalTxCnt=0),
+                         soundOutputLevel=sound, canState0=controller(totalFwdCnt=forward, totalTxCnt=0),
                          canState1=controller(totalFwdCnt=0, totalTxCnt=0),
                          canState2=controller(totalFwdCnt=0, totalTxCnt=transmit))
 
@@ -147,7 +147,9 @@ def test_health_logs_first_panda_tx_overflow_and_retains_throttled_deltas(cluste
 def test_panda_pressure_preserves_pre_overflow_fifo_rates_on_publisher_clock(cluster_models):
   def sample(step, overflow, tx):
     cluster_models.models.sm.logMonoTime['pandaStates'] = 90_000_000_000 + step * 100_000_000
-    return _observe_panda(cluster_models, _panda_state(overflow, step * 300, tx), 0.96 if step == 30 else 0.12)['diagnostic_events']
+    panda = _panda_state(overflow, step * 300, tx, sound=175 if step == 20 else 1)
+    panda.canState2.irq1CallRate = 958 if overflow else 2406
+    return _observe_panda(cluster_models, panda, 0.96 if step == 30 else 0.12)['diagnostic_events']
 
   for i in range(20):
     assert not sample(i, 0, i * 300)
@@ -159,6 +161,8 @@ def test_panda_pressure_preserves_pre_overflow_fifo_rates_on_publisher_clock(clu
   assert len(before) == 14
   assert before[-1]['boot_ns'] == 92_000_000_000 and before[-1]['interval_ms'] == 100
   assert before[-1]['fwd_attempts'] == [300, 0, 0] and before[-1]['tx_fifo'] == [0, 0, 220]
+  assert before[-1]['sound_output_level'] == 175 and event['sound_output_level'] == 1
+  assert event['irq1_hz'] == [0, 0, 958]
   assert before[-2]['tx_fifo'] == [0, 0, 300]
   assert not sample(22, 10, 6360)
   event, = sample(30, 40, 8000)

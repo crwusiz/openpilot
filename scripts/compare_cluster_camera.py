@@ -1,10 +1,10 @@
-"""Compare Pi camera presentation with the Dec 11 clip and the Dec 16 and 17 drives in D."""
+"""Compare Pi camera presentation with the Dec 11 clip and recorded drives in D."""
 
 import argparse
 from bisect import bisect_right
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import time
 from itertools import pairwise
 import json
@@ -23,14 +23,18 @@ BASELINE_WINDOW = "2026-12-11 15:59:31 to 16:00:27"
 BASELINE_REPORTS = 57
 BASELINE_FPS = 8.99
 BASELINE_GAP_MS = 2744.31
-# D-only, visible camera, all 136 and 274 segments respectively. Use completed interval time.
+# Visible camera in D across all segments. Use completed interval time.
 DRIVE_REFERENCES = (
   SimpleNamespace(date="2026-12-16", intervals=95_082, interval_ms=5_806_849.63, stalls=1456, gap_ms=1436.01, rtp_rate=1175 / 5784),
   SimpleNamespace(date="2026-12-17", intervals=227_547, interval_ms=12_653_833.58, stalls=1003, gap_ms=2070.56, rtp_rate=287 / 12596),
+  SimpleNamespace(date="2026-12-19", intervals=151_852, interval_ms=8_357_126.05, stalls=756, gap_ms=2762.74, rtp_rate=329 / 8324),
 )
 # Repeated session resets on Dec 18 cut short the measured display intervals.
 # Compare complete collections against that day using the full D time.
-CONTINUITY_REFERENCE = SimpleNamespace(date="2026-12-18", drive_s=10_885.02, intervals=142_390, interval_ms=7_746_000.94, starts=987)
+CONTINUITY_REFERENCES = (
+  SimpleNamespace(date="2026-12-18", drive_s=10_885.02, intervals=142_390, interval_ms=7_746_000.94, starts=987),
+  SimpleNamespace(date="2026-12-19", drive_s=8_542.91, intervals=151_852, interval_ms=8_357_126.05, starts=3),
+)
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
 REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
@@ -41,6 +45,48 @@ CONNECTION = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(?:CONNECTED\]|(?
 
 GEAR_AGE_NS = 250_000_000
 FEEDBACK_AGE_NS = 3_000_000_000
+NAVIGATION = SimpleNamespace(window_ns=5_000_000_000, max_age_ns=1_500_000_000, groups=("inactive", "no-guidance", "TMAP", "NAVER"))
+
+
+def navigation_group(nav):
+  if not nav.connected:
+    return None
+  if not nav.active:
+    return None if nav.guidanceValid else "inactive"
+  if not nav.guidanceValid:
+    return "no-guidance"
+  return {0: "TMAP", 1: "NAVER"}.get(nav.naviType)
+
+
+def stable_navigation(samples, stamp):
+  """Require five seconds of the same session and guidance state, using past samples only."""
+  i = bisect_right(samples, stamp, key=lambda row: row[0])
+  if not i:
+    return None
+  _, session, group = samples[i - 1]
+  end = stamp
+  for j in range(i - 1, -1, -1):
+    at, previous_session, previous_group = samples[j]
+    if end - at > NAVIGATION.max_age_ns or previous_session != session or previous_group != group:
+      break
+    if stamp - at >= NAVIGATION.window_ns:
+      return group
+    end = at
+  return None
+
+
+@dataclass
+class NavigationTiming:
+  intervals: int = 0
+  interval_ms: float = 0
+  stalls: int = 0
+  kernel_ms: list[float] = field(default_factory=list)
+
+  def summary(self, group):
+    seconds = self.interval_ms / 1000
+    kernel = f"{median(self.kernel_ms):.2f} ms (n={len(self.kernel_ms)})" if self.kernel_ms else "unknown"
+    return (f"  {group}: {seconds:.2f} s, {self.intervals / seconds:.2f} FPS, >=500 ms: {self.stalls} "
+            + f"({self.stalls * 60 / seconds:.2f}/min), median kernel gap at RTP peak: {kernel}")
 
 
 @dataclass
@@ -87,7 +133,7 @@ class DriveFeedback:
             + f"(longest {self.longest_ns / 1e9:.2f} s). Missing reports do not measure a camera freeze.")
 
 
-def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedback | None = None) -> Iterable[str | None]:
+def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedback | None = None, with_navigation: bool = False) -> Iterable[str | None]:
   """Read camera reports. None separates disjoint groups of driving samples."""
   if not path.is_dir() and path.suffix != ".zst":
     if drive_only:
@@ -110,6 +156,9 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
         kind = event.which()
         if drive_only and kind == "carState":
           gears.append((event.logMonoTime, event.valid and event.carState.gearShifter == "drive"))
+        if drive_only and with_navigation and kind == "naviTbt":
+          nav = event.naviTbt
+          navigation.append((event.logMonoTime, nav.sessionId, navigation_group(nav) if event.valid else None))
         if kind != "logMessage" or "[CLUSTER_H264_" not in event.logMessage:
           continue
         try:
@@ -122,11 +171,13 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
 
   previous_route, previous_index = None, -1
   gears = []
+  navigation = []
   segments = sorted(path.rglob("rlog.zst"), key=segment_key) if path.is_dir() else [path]
   for segment in segments:
     route, index = segment_key(segment)
     if route != previous_route or index != previous_index + 1:
       gears.clear()
+      navigation.clear()
       if feedback is not None:
         feedback.new_span()
       if previous_route is not None:
@@ -145,13 +196,19 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
       # Services can be interleaved out of timestamp order. Use only a
       # preceding valid drive sample, never a future or stale gear reading.
       gears.sort(key=lambda gear: gear[0])
+      navigation.sort(key=lambda row: row[0])
       if feedback is not None:
         feedback.observe(gears, messages)
       for stamp, message in sorted(messages, key=lambda item: item[0]):
         i = bisect_right(gears, stamp, key=lambda gear: gear[0]) - 1
         driving = i >= 0 and gears[i][1] and stamp - gears[i][0] <= GEAR_AGE_NS
+        if driving and navigation and REPORT.match(message) and (group := stable_navigation(navigation, stamp)):
+          message += f" | c4_navigation={group}"
         yield message if driving else None
       gears = gears[-1:]
+      if navigation:
+        cut = navigation[-1][0] - NAVIGATION.window_ns - NAVIGATION.max_age_ns
+        navigation = [row for row in navigation if row[0] >= cut]
 
 
 def clock_time(value: str) -> str:
@@ -243,20 +300,26 @@ def rtp_link_evidence(fields):
   return "echo delayed or absent, TCP progressed" if updates else "echo delayed or absent, TCP also quiet"
 
 
-def wifi_sample(fields):
-  """Return only recent Pi radio samples from this report, with their age."""
-  age = number(fields, "pi_resource_age_ms")
+def wifi_sample(fields, host="pi"):
+  """Return recent radio samples with ages measured by the local host."""
+  age_key = "pi_resource_age_ms" if host == "pi" else "c4_wifi_age_ms"
+  age = number(fields, age_key)
   if age is None or age > 5000:
     return {}
   sample = {}
-  freq = number(fields, "pi_wifi_freq_mhz")
-  signal = number(fields, "pi_wifi_signal_dbm", minimum=-150)
+  freq = number(fields, f"{host}_wifi_freq_mhz")
+  signal = number(fields, f"{host}_wifi_signal_dbm", minimum=-150)
   if freq is not None and 2000 <= freq <= 71000 and freq.is_integer():
-    sample["pi_wifi_freq_mhz"] = int(freq)
+    sample[f"{host}_wifi_freq_mhz"] = int(freq)
   if signal is not None and signal < 0:
-    sample["pi_wifi_signal_dbm"] = signal
+    sample[f"{host}_wifi_signal_dbm"] = signal
+  if host == "c4":
+    good, bad = counter(fields, "c4_wifi_tx_good"), counter(fields, "c4_wifi_tx_bad")
+    span = counter(fields, "c4_wifi_span_ms")
+    if good is not None and bad is not None and span is not None and 0 < span <= 12_000:
+      sample.update(c4_wifi_tx_good=good, c4_wifi_tx_bad=bad, c4_wifi_span_ms=span)
   if sample:
-    sample["pi_resource_age_ms"] = age
+    sample[age_key] = age
   return sample
 
 
@@ -293,6 +356,12 @@ class RtpGapSummary:
     stage = rtp_gap_stage(fields)
     self.stages[stage] += 1
     counts = self.counts
+    # Local receive counters remain useful when the two probe windows
+    # cannot be matched reliably across hosts.
+    span, packets = number(fields, "rtp_pi_rx_span_ms"), counter(fields, "rtp_pi_rx_packets")
+    if span is not None and span >= 100 and packets is not None and span <= (number(fields, "rtp_gap_max_ms") or 0):
+      counts["pi_samples"] += 1
+      counts["pi_quiet"] += packets == 0
     drops = counter(fields, "rtp_gap_socket_drops")
     if drops is not None:
       counts["drop_samples"] += 1
@@ -319,6 +388,7 @@ class RtpGapSummary:
           counts["groups"] += 1
           counts["all_seen"] += seen == sent
           counts["all_echoed"] += echoed == sent
+          counts["seen_no_reply"] += seen == sent and acks == 0
           if seen == sent and c4_ms is not None and c4_ms <= 10_000:
             counts["spans"] += 1
             counts["bunched"] += c4_ms <= 50
@@ -361,6 +431,7 @@ class RtpGapSummary:
       if (end := number(fields, "rtp_gap_kernel_end_s")) is not None:
         metrics.append(f"gap_kernel_end_s={end:.3f}")
       metrics.extend(f"{key}={value:g}" for key, value in wifi_sample(fields).items())
+      metrics.extend(f"{key}={value:g}" for key, value in wifi_sample(fields, "c4").items())
       if (ps := fields.get("c4_wifi_ps")) in ("already_off", "disabled", "unavailable", "restored"):
         metrics.append(f"c4_wifi_ps={ps}")
       self.details.append(" | ".join([clock, stage] + ([reason] if reason else []) + metrics))
@@ -389,6 +460,8 @@ class RtpGapSummary:
       yield "RTP gap stages (one peak per report): " + ", ".join(f"{k} {n}" for k, n in sorted(self.stages.items()))
     if c["tcp_observed"]:
       yield f"TCP state updates during measured RTP gaps: {c['tcp_progress']}/{c['tcp_observed']} reports"
+    if c["pi_samples"]:
+      yield f"Pi interface received no packets in the local probe window (all traffic, >= 100 ms): {c['pi_quiet']}/{c['pi_samples']} reports"
     if c["probes"]:
       yield (f"UDP round trip completed during RTP gap: {c['replies']}/{c['probes']} reports, "
              + f"within 100 ms: {c['quick']}/{c['probes']}")
@@ -398,6 +471,9 @@ class RtpGapSummary:
     if c["groups"]:
       yield (f"Three UDP queries sent over >= 200 ms on Pi: all seen by C4 at feedback {c['all_seen']}/{c['groups']}, "
              + f"all echoes submitted {c['all_echoed']}/{c['groups']}")
+    if c["all_seen"]:
+      # A query can reach C4 after the video resumes. This is not a loss count.
+      yield f"No reply before RTP resumed on Pi among groups fully seen by C4 at feedback: {c['seen_no_reply']}/{c['all_seen']}"
     if c["spans"]:
       yield f"All three queries arrived at the C4 event loop within 50 ms: {c['bunched']}/{c['spans']} measured groups"
     if c["drop_samples"]:
@@ -433,9 +509,11 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   longest_clock = None
   stage_peaks = {}
   stage_reports, stage_pauses = Counter(), Counter()
-  matched_display = []
+  matched_display: list[tuple[str, float, int, float, float, float | None, float]] = []
   shared_alerts = Counter()
   parameter_copies = []
+  state_sizes = {}
+  burst_releases = burst_intervals = 0
   delay_samples = delayed_250 = delayed_500 = 0
   delay_sum = delay_max = 0.0
   rtp_reports, rtp_pauses = Counter(), Counter()
@@ -453,9 +531,13 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   yuv_frames = rgb_frames = 0
   hud_jobs = hud_prepared = hud_reused = hud_reports = 0
   recovered = recovery_reports = matched_pauses = short_submissions = 0
+  stale_skips = stale_reports = 0
   usage = {"pi_system_cpu_pct": ("system CPU", 100, []), "pi_cpu_pct": ("receiver CPU (100% per core)", 10000, []),
            "pi_gpu_pct": ("GPU", 100, [])}
   frequencies, signals = set(), []
+  navigation_times: dict[str, NavigationTiming] = {}
+  c4_frequencies, c4_signals, failed_windows = set(), [], []
+  tx_windows = tx_good = tx_bad = 0
   disconnected = None
   connections = reduced = 0
   endings, reconnect_s = Counter(), []
@@ -494,6 +576,12 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     if match.re is SENDER:
       # C4 samples every 10 s, independently of the Pi's visible 1 s reports.
       if match[2] == "PERF":
+        encoding = fields.get("state_encoding")
+        state_kbps, state_fps = number(fields, "state_kbps"), number(fields, "state_fps")
+        if encoding in ("json", "zlib", "zlib-prev", "zlib-prev-d2") and state_kbps and state_fps:
+          size = 125 * state_kbps / state_fps
+          if 0 < size <= 65552:
+            state_sizes.setdefault(encoding, []).append(size)
         if (value := number(fields, "video_fps")) is not None:
           input_rates.append(value)
         if (value := number(fields, "source_seq_gaps")) is not None and value.is_integer():
@@ -541,6 +629,17 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       previous = {}
       continue
     rates.append(rate)
+    radio = wifi_sample(fields, "c4")
+    if "c4_wifi_freq_mhz" in radio:
+      c4_frequencies.add(radio["c4_wifi_freq_mhz"])
+    if "c4_wifi_signal_dbm" in radio:
+      c4_signals.append(radio["c4_wifi_signal_dbm"])
+    if "c4_wifi_tx_bad" in radio:
+      tx_windows += 1
+      tx_good += radio["c4_wifi_tx_good"]
+      tx_bad += radio["c4_wifi_tx_bad"]
+      if radio["c4_wifi_tx_bad"] and gap_details:
+        failed_windows.append(clock + " | " + " | ".join(f"{key}={value:g}" for key, value in radio.items()))
     samples = counter(fields, "camera_delay_samples")
     total = number(fields, "camera_extra_delay_sum_ms")
     peak = number(fields, "camera_extra_delay_max_ms")
@@ -592,6 +691,9 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       hud_prepared += int(prepared)
       hud_reused += int(reused)
       hud_reports += 1
+    if (skips := counter(fields, "yuv_stale_skipped")) is not None:
+      stale_skips += skips
+      stale_reports += 1
     dequeued = number(fields, "yuv_recovery_dequeued")
     if dequeued is not None and dequeued.is_integer():
       recovered += int(dequeued)
@@ -620,10 +722,26 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       gaps_100 += int(short)
       gaps_250 += int(medium)
       interval_reports += 1
+      group = fields.get("c4_navigation")
+      if (drive_reference and group is not None and group in NAVIGATION.groups and 0 < total_ms <= NAVIGATION.window_ns / 1e6
+          and stalls is not None and stalls.is_integer() and stalls <= medium):
+        nav_timing = navigation_times.setdefault(group, NavigationTiming())
+        nav_timing.intervals += int(count)
+        nav_timing.interval_ms += total_ms
+        nav_timing.stalls += int(stalls)
+        if (kernel := number(fields, "rtp_gap_kernel_ms")) is not None:
+          nav_timing.kernel_ms.append(kernel)
     delay = number(fields, "camera_decode_to_display_max_ms")
     if delay is not None and (display_delay is None or delay > display_delay):
       display_delay = delay
     current = {}
+    releases = counter(fields, "jitter_burst_releases")
+    if releases is not None:
+      current["jitter_burst_releases"] = releases
+      last = previous.get("jitter_burst_releases")
+      if last is not None and releases >= last:
+        burst_releases += releases - last
+        burst_intervals += 1
     for name, key in STAGES:
       value = number(fields, key)
       if value is None:
@@ -677,15 +795,19 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
                 + f"({interval_ms / 1000 / drive_s:.1%}), {intervals / drive_s:.2f} reported intervals per D second. "
                 + "D includes hidden views and unreported time. Report boundaries can cross gear changes.")
     if drive_reference:
-      ref = CONTINUITY_REFERENCE
-      rows.append(f"{ref.date} -> selected drive: reported interval coverage {ref.interval_ms / 1000 / ref.drive_s:.1%} "
-                  + f"-> {interval_ms / 1000 / drive_s:.1%}, intervals per D second {ref.intervals / ref.drive_s:.2f} -> {intervals / drive_s:.2f}, "
-                  + f"observed session starts per D hour {ref.starts * 3600 / ref.drive_s:.2f} -> {connections * 3600 / drive_s:.2f}")
+      for ref in CONTINUITY_REFERENCES:
+        rows.append(f"{ref.date} -> selected drive: reported interval coverage {ref.interval_ms / 1000 / ref.drive_s:.1%} "
+                    + f"-> {interval_ms / 1000 / drive_s:.1%}, intervals per D second {ref.intervals / ref.drive_s:.2f} -> {intervals / drive_s:.2f}, "
+                    + f"observed session starts per D hour {ref.starts * 3600 / ref.drive_s:.2f} -> {connections * 3600 / drive_s:.2f}")
   for label, samples in (("C4 encoder input to cluster", input_rates), ("C4 submitted", submitted_rates), ("Pi decoded (visible)", decoded_rates)):
     if samples:
       rows.append(f"{label} FPS: mean {fmean(samples):.2f}, min {min(samples):.2f} ({len(samples)} reports)")
   if source_gaps:
     rows.append(f"C4 input sequence gaps: {sum(source_gaps)} ({len(source_gaps)} reports)")
+  for encoding, sizes in sorted(state_sizes.items()):
+    rows.append(f"TCP scene {encoding}: median estimated {median(sizes):.0f} bytes per update ({len(sizes)} reports)")
+  if burst_intervals:
+    rows.append(f"Early keyframe releases after delayed pictures: {burst_releases} over {burst_intervals} observed report intervals")
   if backlog_reports:
     rows.append(f"C4 HUD waits for unsent TCP data: {backlog_waits}, {backlog_ms:.2f} ms total ({backlog_reports} reports)")
   if parameter_copies:
@@ -726,6 +848,16 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   if matched_display:
     rows.append(f"Display gap reports >= 500 ms with matching RTP history: {len(matched_display)}/{pauses}, "
                 + f"{sum(n > 1 for _, _, n, *_ in matched_display)} containing multiple RTP gaps")
+    # Each matched record covers only the longest completed stall in its report.
+    # A sum of clipped gaps must not include time before the previous presentation.
+    stalled_ms = sum(item[1] for item in matched_display)
+    quiet_ms = sum(min(item[1], item[3]) for item in matched_display)
+    rows.append(f"RTP silence within matched display stalls (one peak per report): {quiet_ms / 1000:.2f} / "
+                + f"{stalled_ms / 1000:.2f} s ({quiet_ms / stalled_ms:.1%})")
+    resumed = [(tail, display) for _, _, _, _, _, tail, display in matched_display if tail is not None]
+    if resumed:
+      rows.append(f"Median recovery after last RTP gap: resume to decode {median(t for t, _ in resumed):.2f} ms, "
+                  + f"decode to display {median(d for _, d in resumed):.2f} ms ({len(resumed)} reports)")
     if gap_details:
       for clock, gap_ms, count, total_ms, peak_ms, tail_ms, display_ms in matched_display:
         tail_value = "n/a" if tail_ms is None else f"{tail_ms:.2f}"
@@ -733,6 +865,8 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
                     + f" | last_rtp_resume_to_decode_ms={tail_value} | decode_to_display_ms={display_ms:.2f}")
   if recovery_reports:
     rows.append(f"YUV frames dequeued during burst recovery: {recovered} ({recovery_reports}/{len(rates)} reports with counts)")
+  if stale_reports:
+    rows.append(f"Stale YUV frames skipped before a newer picture: {stale_skips} ({stale_reports}/{len(rates)} reports with counts)")
   if matched_pauses:
     rows.append(f"Consecutive RTP gaps >= 450 ms with matched C4 submission gap and calls <= 75 ms: {short_submissions}/{matched_pauses}")
   if rtp_reports:
@@ -758,6 +892,9 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   if peak_display_age is not None and (not longest_gap or peak_display_age > longest_gap):
     rows.append(f"Sampled gap still in progress: at least {peak_display_age:.2f} ms since the last camera presentation.")
   rows.append(f"Presented camera frames by path: {mode}")
+  if navigation_times:
+    rows.append("C4 naviTbt stable for >=5 s (connected sessions only, no-guidance means active without valid directions):")
+    rows.extend(navigation_times[group].summary(group) for group in NAVIGATION.groups if group in navigation_times)
   if hud_reports:
     rows.append(f"HUD jobs started: {hud_jobs}, prepared frames used: {hud_prepared}, cached frames reused: {hud_reused} "
                 + f"({hud_reports}/{len(rates)} reports with counts)")
@@ -768,6 +905,15 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     rows.append("Pi Wi-Fi frequency (MHz): " + ", ".join(map(str, sorted(frequencies))))
   if signals:
     rows.append(f"Pi Wi-Fi signal: median {median(signals):.1f} dBm, minimum {min(signals):.1f} dBm (n={len(signals)})")
+  if c4_frequencies:
+    rows.append("C4 Wi-Fi frequency (MHz): " + ", ".join(map(str, sorted(c4_frequencies))))
+  if c4_signals:
+    rows.append(f"C4 Wi-Fi signal: median {median(c4_signals):.1f} dBm, minimum {min(c4_signals):.1f} dBm (n={len(c4_signals)})")
+  if tx_windows:
+    rows.append(f"C4 station TX counters (all traffic): TXGOOD +{tx_good}, TXBAD +{tx_bad} over {tx_windows} sampled intervals")
+  if failed_windows:
+    rows.append("C4 station TXBAD increases (interval ends age_ms before the report, all Wi-Fi traffic):")
+    rows.extend(failed_windows)
   rows.append("Time windows use C4 feedback receipt time. Completed gaps are recorded on the next camera presentation.")
   return "\n".join(rows)
 
@@ -782,7 +928,7 @@ def main():
   args = parser.parse_args()
   feedback = DriveFeedback() if args.drive_only and not args.window else None
   try:
-    lines = camera_lines(args.log, drive_only=args.drive_only, feedback=feedback)
+    lines = camera_lines(args.log, drive_only=args.drive_only, feedback=feedback, with_navigation=args.drive_only)
     window = (args.window[0], args.window[1]) if args.window else None
     result = compare(lines, window, drive_reference=args.drive_only, gap_details=args.gap_details, feedback=feedback)
   except (ImportError, OSError, ValueError) as exc:

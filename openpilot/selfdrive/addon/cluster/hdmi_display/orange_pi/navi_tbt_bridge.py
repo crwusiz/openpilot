@@ -22,6 +22,7 @@ else:
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
+NAVIGATION_APPS = {0: "TMAP", 1: "NAVER"}
 BLUEZ_PROFILE = SimpleNamespace(
   service="org.bluez",
   interface="org.bluez.Profile1",
@@ -38,6 +39,7 @@ RELAY = SimpleNamespace(
   max_pending_bytes=2 * WIRE.max_frame_size,
   send_chunk_bytes=65_536,
   stats_interval_s=30.0,
+  source_switch_s=2.0,
   slow_read_s=0.100,
   read_history=32,
 )
@@ -197,6 +199,8 @@ class NavdySession:
     self.last_guidance_log = float("-inf")
     self.phone_started_at = None
     self.phone_guidance_at = None
+    self.phone_source: tuple[int, int] | None = None
+    self.stopped_source: tuple[float, int, int, int] | None = None
     self.phone_guidance_count = 0
     self.phone_progress_count = 0
     self.phone_route_count = 0
@@ -258,26 +262,44 @@ class NavdySession:
       LOG.info("Navdy route frame points=%d bytes=%d", len(payload) // WIRE.route_point.size, len(payload))
 
   def log_phone_end(self, reason, now):
+    self.stopped_source = None
     if self.phone_started_at is not None:
+      duration = round((now - self.phone_started_at) * 1000)
       age = round((now - self.phone_guidance_at) * 1000) if self.phone_guidance_at is not None else -1
       LOG.info("[NAVDY BT] event=%s duration_ms=%d guidance_rx=%d progress_rx=%d route_rx=%d last_guidance_age_ms=%d",
-               reason, round((now - self.phone_started_at) * 1000), self.phone_guidance_count, self.phone_progress_count,
-               self.phone_route_count, age)
+               reason, duration, self.phone_guidance_count, self.phone_progress_count, self.phone_route_count, age)
+      if reason == "stop" and self.phone_source is not None:
+        self.stopped_source = (now, *self.phone_source, duration)
       self.phone_started_at = None
+    self.phone_source = None
 
   def log_guidance(self, payload, now):
     fields = guidance_log_fields(payload)
     self.stats.totals.guidance_rx += 1
-    self.stats.totals.guidance_status_zero += fields.get("eRgStatus") == 0
+    source, status = fields.get("naviType"), fields.get("eRgStatus")
+    self.stats.totals.guidance_status_zero += status == 0
+    # An idle app can start a new session immediately after the phone stops another one.
+    # Correlate only the adjacent samples on this socket, without retaining any directions.
+    stopped, self.stopped_source = self.stopped_source, None
+    self.phone_source = None
+    if self.phone_started_at is not None and source is not None and source in NAVIGATION_APPS and status is not None:
+      self.phone_source = (source, status)
+      if stopped is not None:
+        end, old_source, old_status, duration = stopped
+        if old_source != source and 0 <= now - end <= RELAY.source_switch_s:
+          LOG.info("[NAVDY BT] event=source_switch from_type=%d from_status=%d from_duration_ms=%d to_type=%d to_status=%d gap_ms=%d "
+                   + "from_app=%s to_app=%s", old_source, old_status, duration, source, status, round((now - end) * 1000),
+                   NAVIGATION_APPS[old_source], NAVIGATION_APPS[source])
     # Changes in distance alone are covered by the periodic sample.
     key = {name: value for name, value in fields.items() if name not in ("m", "next_m")}
     if key == self.last_guidance_key and now - self.last_guidance_log < RELAY.stats_interval_s:
       return
     self.last_guidance_key, self.last_guidance_log = key, now
     if fields:
-      fields["bytes"] = len(payload)
+      app = NAVIGATION_APPS.get(source, "unknown") if source is not None else "unknown"
       LOG.info("[NAVDY BT] navi_type=%(naviType)s status=%(eRgStatus)s highway=%(nShowHighway)s roadcate=%(roadcate)s "
-               + "count=%(nTBTListCount)s type=%(type)s distance_m=%(m)s next_type=%(next_type)s next_m=%(next_m)s bytes=%(bytes)s", fields)
+               + "count=%(nTBTListCount)s type=%(type)s distance_m=%(m)s next_type=%(next_type)s next_m=%(next_m)s bytes=%(bytes)s "
+               + "app=%(app)s", {**fields, "bytes": len(payload), "app": app})
     else:
       LOG.info("[NAVDY BT] unavailable bytes=%d", len(payload))
 

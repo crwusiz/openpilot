@@ -528,15 +528,17 @@ def test_camera_display_count_excludes_metadata_only_stale_and_unpresented_frame
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-@pytest.mark.parametrize("compression", ["zlib", "zlib-prev"])
+@pytest.mark.parametrize("compression", ["zlib", "zlib-prev", "zlib-prev-d2"])
 def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, acknowledged, compression):
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2)
   hello = {**HELLO_DATA, "state_compression": "zlib"}
   dictionary = None
-  if compression == "zlib-prev":
-    hello["state_dictionary"] = compression
+  if compression in ("zlib-prev", "zlib-prev-d2"):
+    hello["state_dictionary"] = "zlib-prev"
     dictionary = SceneDictionary()
+  if compression == "zlib-prev-d2":
+    hello["state_path_delta"] = compression
   receiver = h264_receiver.H264Receiver(pi_sock, hello)
   snapshot = {"model_valid": True, "source_size": [1344, 760], "hud": {"v_ego": 25},
               "path": {"path_x": [1.0, 2.0], "path_y": [0.0, 0.0], "path_z": [0.0, 0.0]}}
@@ -549,7 +551,8 @@ def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, ackn
       answer["state_compression"] = compression
     c4_sock.sendall(pack_control(KIND.answer, answer))
     packet = pack_scene(snapshot, compression=compression, dictionary=dictionary)
-    assert unpack_control_header(packet[:CONTROL.header.size])[0] == KIND.state_zlib
+    expected = KIND.state_delta_zlib if compression == "zlib-prev-d2" else KIND.state_zlib
+    assert unpack_control_header(packet[:CONTROL.header.size])[0] == expected
     c4_sock.sendall(packet)
     if acknowledged:
       wait_until(lambda: receiver.state_revision == 1)
@@ -1627,7 +1630,7 @@ def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_
   monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
   assert h264_receiver._arrival_metrics(receiver._stats) == {
     "decoded_gap_max_ms": None, "rgb_gap_max_ms": None, "rgb_burst_frames": 0, "rgb_intervals": 0, "rgb_catchup_dequeued": 0,
-    "yuv_recovery_dequeued": 0,
+    "yuv_recovery_dequeued": 0, "yuv_stale_skipped": 0,
   }
   receiver.publish_state({"state_seq": 7}, received_at=-1.0)
   receiver.screen_off = True  # Telemetry observes reception independently of presentation.
@@ -1637,7 +1640,7 @@ def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_
   metrics = h264_receiver._arrival_metrics(receiver._stats)
   assert metrics.pop("decoded_gap_max_ms") is None
   assert metrics == pytest.approx({"rgb_gap_max_ms": 451, "rgb_burst_frames": 2, "rgb_intervals": 4,
-                                  "rgb_catchup_dequeued": 0, "yuv_recovery_dequeued": 0})
+                                  "rgb_catchup_dequeued": 0, "yuv_recovery_dequeued": 0, "yuv_stale_skipped": 0})
   assert receiver.received_frames == 5 and receiver.dropped_frames == 4
   assert receiver.last_video_at == pytest.approx(0.4) and receiver.last_state_at == -1.0
   assert receiver.take_updates(timeout=0) == (("pixels", 0.4), ({"state_seq": 7}, -1.0))
@@ -2164,6 +2167,49 @@ def test_yuv_recovery_limits_backlog_and_reserves_a_slot_for_the_latest_picture(
   assert result == expected
   assert receiver.dropped_frames == 7 - len(result)
   assert receiver._stats["yuv_recovery_dequeued"] == len(result) - 1
+
+
+def test_yuv_following_batch_can_use_recovery_slots_without_another_long_gap(monkeypatch):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video(0)
+  assert receiver.take_updates(timeout=0)[0] == (0, 10.)
+  receiver.record_display(10., 10.003, 10.014, 10.)
+  for frame in range(1, 5):
+    now[0] = 10.05 + frame * 0.002
+    receiver._publish_video(frame)
+    if frame == 2:
+      assert receiver._catchup_age(now[0]) == h264_receiver.PRESENTATION.yuv_catchup_age_s
+  for frame in range(1, 5):
+    assert receiver.take_updates(timeout=0)[0][0] == frame
+    now[0] += 0.017
+  assert receiver.dropped_frames == 0 and receiver._stats["yuv_recovery_dequeued"] == 3
+  receiver._publish_video(5)
+  assert receiver._catchup_age(now[0]) == h264_receiver.PRESENTATION.yuv_catchup_age_s
+
+
+@pytest.mark.parametrize("pts,expected,skipped", [
+  (1.05, 3, 2), (1.48, 1, 0), (None, 1, 0), (0.0, 1, 0),
+])
+def test_yuv_burst_skips_only_proven_stale_predecessors_and_always_keeps_latest(monkeypatch, pts, expected, skipped):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._camera_delay.decoded.append((10., 1.0))
+  receiver.record_display(10., 10.003, 10.015, 10.)
+  receiver._last_rgb_published_at = 10.
+  for frame in range(1, 4):
+    now[0] = 10.75 + frame * 0.001
+    if pts is not None:
+      receiver._camera_delay.decoded.append((now[0], pts + (frame - 1) * 0.05))
+    receiver._publish_video(frame)
+  assert receiver.take_updates(timeout=0)[0][0] == expected
+  assert receiver.dropped_frames == receiver._stats["yuv_stale_skipped"] == skipped
+  if skipped:
+    assert receiver.take_updates(timeout=0)[0] is None
 
 
 def test_yuv_burst_budget_survives_a_single_slow_flip_but_never_retimes_old_video(monkeypatch):

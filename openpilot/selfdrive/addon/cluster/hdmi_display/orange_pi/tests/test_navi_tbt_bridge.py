@@ -85,6 +85,7 @@ def test_phone_guidance_log_tracks_step_changes_without_names(caplog):
   assert caplog.messages[0].startswith("[NAVDY BT] navi_type=1 status=1 highway=1 roadcate=0 count=2 "
                                        + "type=117 distance_m=53134 next_type=73 next_m=53363 bytes=")
   assert "distance_m=53100" in caplog.messages[1]
+  assert caplog.messages[1].endswith(" app=NAVER")
   assert "type=151 distance_m=9132 next_type=117 next_m=53100" in caplog.messages[2]
   assert "highway=0 roadcate=0 count=1" in caplog.messages[3] and "next_type=None" in caplog.messages[3]
   assert "비공개" not in caplog.text
@@ -101,6 +102,7 @@ def test_phone_guidance_log_handles_invalid_frames_and_resets_on_new_routes(capl
     session.log_guidance(data, 5)
   assert caplog.messages[0] == "[NAVDY BT] unavailable bytes=6"
   assert len(caplog.messages) == 3 and caplog.messages[1] == caplog.messages[2]
+  assert caplog.messages[1].endswith(" app=unknown")
   assert "type=151 distance_m=None" in caplog.messages[1] and "secret" not in caplog.text
 
 
@@ -125,6 +127,40 @@ def test_phone_session_distinguishes_stop_from_disconnect_and_counts_unsampled_g
     "[NAVDY BT] event=disconnect duration_ms=1000 guidance_rx=0 progress_rx=0 route_rx=0 last_guidance_age_ms=-1",
   ]
   assert caplog.text.count("[NAVDY BT] navi_type=1") == 1
+  assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize(("reason", "next_source", "gap", "switch"), [
+  ("stop", 0, 0.006, True), ("stop", 1, 0.006, False), ("disconnect", 0, 0.006, False),
+  ("stop", 0, bridge.RELAY.source_switch_s + 0.01, False), ("stop", None, 0.006, False),
+])
+def test_phone_source_switch_after_short_guidance(reason, next_source, gap, switch, caplog):
+  session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
+  data = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": 18001,
+          "stGuidePoint": {"nTBTTurnType": 12, "nTBTDist": 1960, "szTBTMainText": "secret"}}
+
+  def receive(command, payload, now):
+    session.queue_frame(command, payload, now)
+    session.record_phone_frame(command, payload, now)
+
+  with caplog.at_level("INFO", logger="navi_tbt_bridge"):
+    receive(COMMAND.active, b"\x01", 0.)
+    receive(COMMAND.guidance, json.dumps({"rgData": data}).encode(), 0.)
+    receive(COMMAND.route, WIRE.route_point.pack(37., 127.), .01)
+    if reason == "stop":
+      receive(COMMAND.active, b"\x00", .059)
+      assert session.active == b"\x00" and session.route is None and session.initial_guidance is None
+    else:
+      session.log_phone_end(reason, .059)
+    receive(COMMAND.active, b"\x01", .060)
+    data = {"naviType": next_source, "eRgStatus": 0}
+    receive(COMMAND.guidance, json.dumps({"rgData": data}).encode(), .059 + gap)
+    receive(COMMAND.guidance, b'{"rgData":{"naviType":0,"eRgStatus":0}}', .159 + gap)
+  events = [msg for msg in caplog.messages if "event=source_switch" in msg]
+  expected = ("[NAVDY BT] event=source_switch from_type=1 from_status=1 from_duration_ms=59 to_type=0 to_status=0 gap_ms=6 "
+              + "from_app=NAVER to_app=TMAP")
+  assert events == ([expected] if switch else [])
+  assert any("navi_type=0 status=0" in msg and msg.endswith(" app=TMAP") for msg in caplog.messages)
   assert "secret" not in caplog.text
 
 

@@ -576,6 +576,7 @@ class ClusterModels:
       'mono': now,
       'boot_ns': int(self.sm.logMonoTime['pandaStates']),
       'interrupt_load_pct': round(interrupt_load * 100, 1) if interrupt_load is not None else None,
+      'sound_output_level': int(panda.soundOutputLevel),
       'identity': (_enum_value(panda.pandaType), _enum_value(panda.harnessStatus)),
       'uptime': int(panda.uptime),
       'overflow': int(panda.txBufferOverflow),
@@ -613,6 +614,8 @@ class ClusterModels:
       'panda_type': panda_type, 'harness': harness, 'tx_buffer_overflow': current['overflow'],
       'tx_buffer_overflow_delta': current['overflow'] - start['overflow'], 'controllers': controllers,
       'interrupt_load_pct': current['interrupt_load_pct'], 'boot_ns': current['boot_ns'],
+      'sound_output_level': current['sound_output_level'],
+      'irq1_hz': [int(controller.irq1CallRate) for controller in can_states],
     }
     if now - self._panda_tx_reported_at >= 2 * DIAGNOSTICS.panda_tx_interval_s:
       # The FIFO rate can change well before the first overflow. Keep only
@@ -624,6 +627,7 @@ class ClusterModels:
         pairs = list(zip(before['controllers'], after['controllers'], strict=True))
         history.append({'boot_ns': after['boot_ns'], 'interval_ms': round((after['boot_ns'] - before['boot_ns']) / 1e6, 1),
                         'interrupt_load_pct': after['interrupt_load_pct'],
+                        'sound_output_level': after['sound_output_level'],
                         **{key: [end[key] - begin[key] for begin, end in pairs] for key in ('rx', 'fwd_attempts', 'tx_fifo')}})
       if history:
         event['before_overflow'] = history
@@ -766,7 +770,7 @@ class ClusterModels:
     parked = self._parked if self.sm.alive['carState'] and 0 <= car_state_age <= INPUT.car_state_fresh_s else None
     plan = self.sm['longitudinalPlan'] if self.sm.alive['longitudinalPlan'] and self.sm.valid['longitudinalPlan'] else None
     lead_present = bool(getattr(plan, 'hasLead', False))
-    lead_e2e = lead_present and plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e
+    lead_e2e = plan is not None and lead_present and plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e
     hud = {
       "v_ego": self.v_ego,
       "accel": self.accel,

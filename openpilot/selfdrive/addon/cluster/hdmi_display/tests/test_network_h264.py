@@ -1481,7 +1481,7 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
   assert display_readiness.call_args == call("network", False)
 
 
-@pytest.mark.parametrize("offered", [None, "zlib", "zlib-prev", "unsupported"])
+@pytest.mark.parametrize("offered", [None, "zlib", "zlib-prev", "zlib-prev-d2", "unsupported"])
 @asyncio_test
 async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(monkeypatch, offered):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
@@ -1493,19 +1493,22 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
     kind, _, hello = await network.read_control(reader)
     assert kind == wire.KIND.hello and hello["state_compression"] == "zlib"
     assert hello["state_dictionary"] == "zlib-prev"
+    assert hello["state_path_delta"] == "zlib-prev-d2"
     offer = {"type": "offer", "sdp": "v=0\r\noffer"}
     if offered is not None:
       offer["state_compression"] = offered
     await network.write_control(writer, wire.KIND.offer, offer)
     kind, _, answer = await network.read_control(reader)
     assert kind == wire.KIND.answer
-    compressed = offered in ("zlib", "zlib-prev")
-    dictionary = wire.SceneDictionary() if offered == "zlib-prev" else None
+    delta = offered == "zlib-prev-d2"
+    compressed = delta or offered in ("zlib", "zlib-prev")
+    dictionary = wire.SceneDictionary() if delta or offered == "zlib-prev" else None
     assert answer.get("state_compression") == (offered if compressed else None)
     for _ in range(2):
       kind, sequence, size = wire.unpack_control_header(await reader.readexactly(wire.CONTROL.header.size))
-      assert kind == (wire.KIND.state_zlib if compressed else wire.KIND.state)
-      scene = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary)
+      assert kind == (wire.KIND.state_delta_zlib if delta else wire.KIND.state_zlib if compressed else wire.KIND.state)
+      scene = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary, allow_deltas=delta)
+      assert scene["path"]["path_x"] == [1.0, 2.0]
       assert scene["state_seq"] == sequence and scene["hud"]["v_ego"] == 12.5
       assert wire.validate_scene(scene)
   finally:

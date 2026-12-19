@@ -226,6 +226,55 @@ def test_complete_idr_after_a_stall_does_not_wait_another_repair_interval(encode
   assert jitter.resyncs == 1
 
 
+@pytest.mark.parametrize("base", [0, 0xfffff000])
+@pytest.mark.parametrize("repair", [False, True])
+def test_stale_picture_in_resumed_burst_preserves_short_repair_without_restarting_stall(base, repair):
+  clock = [0.0]
+  jitter = adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  predicted = b"\x61\x01"
+  assert jitter.add(packet(65534, base, key))[1]
+  clock[0] = 0.6
+  assert jitter.add(packet(65535, base + 4500, predicted))[1]
+  assert not jitter.add(packet(1, base + 13500, key))[1]  # Missing sequence zero.
+  assert jitter._repair_deadline() == pytest.approx(0.70)
+  if repair:
+    clock[0] = 0.68
+    assert jitter.add(packet(0, base + 9000, predicted))[1]
+  clock[0] = 0.71
+  _, frames = jitter.add(packet(2, base + 18000, predicted))
+  assert frames
+  assert jitter.resyncs == int(not repair)
+  assert jitter.take_metrics()["jitter_burst_releases"] == int(not repair)
+
+
+@pytest.mark.parametrize("advance", [0, 54000, -4500])
+def test_source_pause_or_clock_reset_keeps_full_repair_grace(advance):
+  clock = [0.0]
+  jitter = adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  assert jitter.add(packet(1, 9000, key))[1]
+  clock[0] = 0.6
+  assert jitter.add(packet(2, 9000 + advance, key))[1]
+  assert not jitter.add(packet(4, 18000 + advance, key))[1]
+  assert jitter._repair_deadline() == pytest.approx(0.75)
+
+
+def test_repair_grace_recovers_at_normal_cadence_even_after_latency_step():
+  clock = [0.0]
+  jitter = adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  assert jitter.add(packet(0, 0, key))[1]
+  for i in range(1, 9):
+    clock[0] = 0.55 + i * 0.05
+    assert jitter.add(packet(i, i * 4500, key))[1]
+  assert not jitter.add(packet(10, 45000, key))[1]
+  assert jitter._repair_deadline() == pytest.approx(clock[0] + 0.15)
+  clock[0] += 0.12
+  assert jitter.add(packet(9, 40500, key))[1]
+  assert jitter.resyncs == 0
+
+
 @pytest.mark.parametrize("lost_packets", (128, 600))
 def test_native_overflow_cannot_deliver_a_picture_from_a_broken_reference_chain(encoded_video, lost_packets):
   clock = [0.0]

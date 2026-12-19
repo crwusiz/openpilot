@@ -12,6 +12,7 @@ JITTER = SimpleNamespace(
   contiguous_gap_s=0.1,
   timer_floor_s=0.001,
   repair_grace_s=0.15,
+  burst_repair_s=0.10,  # Allow a retry and two camera periods on a recovering link.
   stale_frame_s=0.25,  # One group of five pictures at 20 Hz.
   nack_retry_s=0.025,  # Retry halfway through the 20 Hz frame period.
   max_retry_packets=4,
@@ -208,7 +209,7 @@ class H264JitterRecovery:
     self.native = native
     self.clock = clock
     self.receiver = self.loop = self._timer = self.nack = None
-    self.drained_frames = self.deadline_releases = 0
+    self.drained_frames = self.deadline_releases = self.burst_releases = 0
     self.missing_seq = None
     self.missing_since = 0.0
     self.pending_marker = None
@@ -221,6 +222,9 @@ class H264JitterRecovery:
     self.resyncs = self.idr_nacks = self.newer_idrs = 0
     self.marker_frames = self.nack_retries = self.nack_suppressed = 0
     self.last_packet_at = self.last_picture_at = None
+    self._last_picture_pts = None
+    self._picture_due_at = 0.0
+    self._burst_until = 0.0
     self.last_packet_seq = self.last_packet_pts = None
     self.gap_timestamps = None
     self.arrival = None
@@ -239,6 +243,7 @@ class H264JitterRecovery:
               "jitter_idr_nacks": self.idr_nacks, "jitter_newer_idrs": self.newer_idrs,
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases,
+              "jitter_burst_releases": self.burst_releases,
               "rtp_contiguous_gap_max_ms": self.contiguous_gap * 1000}
     if self.gap_timestamps is not None:
       fields["gap_start_pts"], fields["gap_end_pts"] = self.gap_timestamps
@@ -291,13 +296,33 @@ class H264JitterRecovery:
       # references have been discarded. A decoder may conceal that loss
       # without reporting an error. C4 prefixes each IDR with SPS and PPS.
       self.waiting_for_idr = True
+      self._last_picture_pts = None
+      self._burst_until = 0.0
     if frames and self.waiting_for_idr:
       frames = self._resume_at_idr(frames)
     if frames:
-      if self.last_picture_at is not None:
-        self.picture_gap = max(self.picture_gap, now - self.last_picture_at)
-      self.last_picture_at = now
+      self._note_picture(now, frames[-1] if isinstance(frames, list) else frames)
     return frames
+
+  def _note_picture(self, now, frame):
+    if self.last_picture_at is not None:
+      self.picture_gap = max(self.picture_gap, now - self.last_picture_at)
+    # A queued picture can arrive hundreds of milliseconds late. Its RTP
+    # timestamp tells us how far the camera actually advanced during the gap.
+    # Only use relative time, before aiortc remaps timestamps for the decoder.
+    due = now
+    if self._last_picture_pts is not None and self.last_picture_at is not None:
+      ticks = (frame.timestamp - self._last_picture_pts) & 0xffffffff
+      # A lasting shift in network latency must not shorten repairs for the
+      # rest of the drive. Limit the estimate to one GOP after a real pause.
+      if now - self.last_picture_at >= JITTER.repair_grace_s:
+        self._burst_until = now + JITTER.stale_frame_s
+        self._picture_due_at = self.last_picture_at
+      if now < self._burst_until and 0 < ticks < 0x80000000:
+        due = min(now, self._picture_due_at + ticks / JITTER.rtp_clock_hz)
+    self._picture_due_at = max(due, now - JITTER.stale_frame_s)
+    self._last_picture_pts = frame.timestamp
+    self.last_picture_at = now
 
   def _cancel_timer(self):
     if self._timer is not None:
@@ -368,6 +393,7 @@ class H264JitterRecovery:
       frame = self._release_marker(marker, ((marker.sequence_number - first.sequence_number) & 0xffff) + 1)
       if frame is None:
         break
+      self._note_picture(self.clock(), frame)
       enqueue(frame)
       self.drained_frames += 1
 
@@ -432,7 +458,12 @@ class H264JitterRecovery:
     # A burst after radio silence can contain a whole new GOP. An intact
     # IDR can end an existing stall without another full repair timeout.
     due = self.missing_since + JITTER.repair_grace_s
-    return due if self.last_picture_at is None else min(due, self.last_picture_at + JITTER.stale_frame_s)
+    if self.last_picture_at is None:
+      return due
+    # A stale predecessor released in the same burst must not restart a
+    # full grace period for a complete IDR. Keep the existing silence cap.
+    burst_due = max(self.missing_since + JITTER.burst_repair_s, self._picture_due_at + JITTER.stale_frame_s)
+    return min(due, self.last_picture_at + JITTER.stale_frame_s, burst_due)
 
   def _wait_for_repair(self, packet, now):
     # Only bypass the grace for an already verified independent picture.
@@ -563,6 +594,9 @@ class H264JitterRecovery:
     self._remember_discard(now, origin, end + 1, marker, frames)
     self.native.remove(start)
     self.resyncs += 1
+    if (self.last_picture_at is not None and now < min(self.missing_since + JITTER.repair_grace_s, self.last_picture_at + JITTER.stale_frame_s)
+        and now >= self._repair_deadline()):
+      self.burst_releases += 1
     self.missing_seq = None
     self.pending_marker = None
     self.complete_marker = None

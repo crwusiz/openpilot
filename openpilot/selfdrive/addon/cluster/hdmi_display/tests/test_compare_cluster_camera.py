@@ -3,12 +3,45 @@ import sys
 
 import pytest
 
-from scripts.compare_cluster_camera import DriveFeedback, camera_lines, compare, main, rtp_gap_stage, rtp_link_evidence
+from scripts.compare_cluster_camera import DriveFeedback, camera_lines, compare, main, rtp_gap_stage, rtp_link_evidence, stable_navigation
 
 
 def report(clock, fps, gap, *, parked=0, off=0, hidden=0, extra=""):
   return (f"[{clock}] [CLUSTER_H264_PI_PERF] codec=h264 | display_fps=30.00 | camera_display_fps={fps} | "
           + f"camera_display_gap_max_ms={gap} | park_page_visible={parked} | hidden_camera_fps={hidden} | screen_off={off}{extra}")
+
+
+def test_c4_radio_windows_are_independent_of_pi_resources_and_reported_only_when_fresh():
+  tx = " | c4_wifi_freq_mhz=2457 | c4_wifi_signal_dbm=-58 | c4_wifi_tx_good=660 | c4_wifi_tx_bad=3"
+  rows = [report("13:20:10", 18, 680, extra=tx + " | c4_wifi_span_ms=5001 | c4_wifi_age_ms=950"),
+          report("13:20:11", 19, 100, extra=tx + " | c4_wifi_span_ms=5001 | c4_wifi_age_ms=5001"),
+          report("13:20:12", 19, 100, extra=tx + " | c4_wifi_span_ms=20000 | c4_wifi_age_ms=50"),
+          report("13:20:13", 19, 100, extra=tx + " | c4_wifi_span_ms=5001 | c4_wifi_age_ms=50", off=1)]
+  result = compare(rows)
+  assert "C4 Wi-Fi signal: median -58.0 dBm, minimum -58.0 dBm (n=2)" in result
+  assert "C4 Wi-Fi frequency (MHz): 2457" in result and "Pi Wi-Fi frequency" not in result
+  assert "TXGOOD +660, TXBAD +3 over 1 sampled intervals" in result
+  assert "c4_wifi_tx_bad=" not in result
+  details = compare(rows, gap_details=True)
+  assert "13:20:10 | c4_wifi_" in details and details.count("c4_wifi_tx_bad=3") == 1
+
+
+def test_compare_scene_traffic_and_burst_recovery_respects_new_connections():
+  peak = (" | rtp_gap_max_ms=501 | rtp_pi_rx_packets=0 | rtp_pi_rx_span_ms=260"
+          + " | camera_gap_rtp_count=1 | camera_gap_rtp_total_ms=501 | camera_gap_rtp_max_ms=501"
+          + " | camera_gap_rtp_to_decode_ms=22 | camera_gap_decode_to_display_ms=17")
+  sender = "[10:00:01] [CLUSTER_H264_PERF] codec=h264 | state_fps=10 | state_kbps=72 | state_encoding=zlib-prev-d2"
+  reports = [sender, report("10:00:01", 15, 560, extra=peak + " | jitter_burst_releases=9 | yuv_stale_skipped=4"),
+             report("10:00:02", 18, 150, extra=" | jitter_burst_releases=11"), None,
+             report("10:00:03", 20, 50, extra=" | jitter_burst_releases=100"),
+             report("10:00:04", 19, 52, extra=" | jitter_burst_releases=101")]
+  result = compare(reports, drive_reference=True)
+  assert "TCP scene zlib-prev-d2: median estimated 900 bytes per update" in result
+  assert "Early keyframe releases after delayed pictures: 3 over 2 observed report intervals" in result
+  assert "Stale YUV frames skipped before a newer picture: 4 (1/4 reports with counts)" in result
+  assert "resume to decode 22.00 ms, decode to display 17.00 ms (1 reports)" in result
+  assert "Pi interface received no packets in the local probe window (all traffic, >= 100 ms): 1/1" in result
+  assert "2026-12-19 D-only -> selected D-only: RTP gap reports 3.95%" in result
 
 
 @pytest.mark.parametrize("seq,kernel,read,dispatch,write,expected", [
@@ -112,12 +145,14 @@ def test_queries_are_counted_by_group_even_when_rtp_is_reordered():
           + " | rtp_probe_pi_span_ms=260 | rtp_probe_c4_seen=3 | rtp_probe_c4_echoes=1 | rtp_probe_c4_span_ms=20")
   result = compare([
     report("10:00:01", 10, 570, extra=peak),
-    report("10:00:02", 10, 570, extra=peak.replace("echoes=1", "echoes=3").replace("c4_span_ms=20", "c4_span_ms=280")),
+    report("10:00:02", 10, 570, extra=peak.replace("echoes=1", "echoes=3").replace("c4_span_ms=20", "c4_span_ms=280")
+           .replace("probe_acks=0", "probe_acks=1")),
     report("10:00:03", 10, 570, extra=peak.partition(" | rtp_probe_c4_span")[0].replace("seen=3", "seen=2")),
     report("10:00:04", 10, 570, extra=peak.replace("seen=3", "seen=0")),
     report("10:00:05", 10, 570, extra=peak, parked=1),
   ], gap_details=True)
   assert "all seen by C4 at feedback 2/3, all echoes submitted 1/3" in result
+  assert "No reply before RTP resumed on Pi among groups fully seen by C4 at feedback: 1/2" in result
   assert "C4 event loop within 50 ms: 1/2 measured groups" in result
   assert "probe_c4_span_ms=20" in result
 
@@ -145,6 +180,7 @@ def test_gap_details_match_the_completed_stall_even_after_rtp_metrics_rolled_ove
              report("15:53:04", 0, 1570, extra=extra, parked=1)]
   details = compare(reports, gap_details=True)
   assert "matching RTP history: 2/3, 1 containing multiple RTP gaps" in details
+  assert "RTP silence within matched display stalls (one peak per report): 1.41 / 2.67 s (52.8%)" in details
   assert "15:53:01 | display_gap_ms=2070.00 | rtp_gaps=2 | rtp_total_ms=1410.00 | rtp_max_ms=890.00" in details
   assert "last_rtp_resume_to_decode_ms=40.00 | decode_to_display_ms=9.00" in details
   assert "last_rtp_resume_to_decode_ms=n/a | decode_to_display_ms=560.00" in details
@@ -238,6 +274,51 @@ def test_drive_filter_matches_preceding_valid_gear_across_contiguous_segments_on
   assert "decode 0/1" in compare(lines)
   with pytest.raises(ValueError, match="carState"):
     list(camera_lines(tmp_path / "cluster_debug.log", drive_only=True))
+
+
+def test_navigation_comparison_uses_only_connected_stable_sessions_across_segments(tmp_path):
+  zstandard = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  def save(name, *records):
+    folder = tmp_path / name
+    folder.mkdir()
+    (folder / "rlog.zst").write_bytes(zstandard.ZstdCompressor().compress(b"".join(record.to_bytes() for record in records)))
+
+  def nav(t, source, *, valid=True):
+    return log.Event.new_message(logMonoTime=t * 10**9, valid=valid, naviTbt={
+      "sessionId": 8, "connected": source != -3, "active": source >= -1, "guidanceValid": source >= 0, "naviType": max(-1, source)})
+
+  def camera(t):
+    stamp = t * 10**9
+    msg = report(f"10:00:{t:02}", 20, 500, extra=" | camera_intervals=18 | camera_interval_sum_ms=1000 | camera_stalls_500ms=1"
+                 + " | camera_gaps_100ms=2 | camera_gaps_250ms=1 | rtp_gap_kernel_ms=378.5")
+    return (log.Event.new_message(logMonoTime=stamp, logMessage=json.dumps({"msg": msg})),
+            log.Event.new_message(logMonoTime=stamp, valid=True, carState={"gearShifter": "drive"}))
+
+  save("trip--0", *(nav(i, -2) for i in range(4)))
+  save("trip--1", *camera(5), nav(5, -2), nav(4, -2), *camera(6),
+       *(nav(i, -1) for i in range(6, 12)), *camera(11),
+       *(nav(i, 0) for i in range(12, 18)), *camera(17),
+       *(nav(i, 1) for i in range(18, 24)), *camera(23),
+       *(nav(i, 1, valid=i != 24) for i in range(24, 27)), *camera(26))
+  save("trip--3", *(nav(i, 1) for i in range(27, 31)), *camera(30),
+       *(nav(i, -3) for i in range(31, 37)), *camera(36), *(nav(i, 2) for i in range(37, 43)), *camera(42))
+  lines = list(camera_lines(tmp_path, drive_only=True, with_navigation=True))
+  result = compare(lines, drive_reference=True)
+  assert sum("c4_navigation=" in (line or "") for line in lines) == 4
+  for tag in ("inactive", "no-guidance", "TMAP", "NAVER"):
+    assert f"{tag}: 1.00 s, 18.00 FPS, >=500 ms: 1 (60.00/min), median kernel gap at RTP peak: 378.50 ms (n=1)" in result
+  assert "naviTbt stable" not in compare(camera_lines(tmp_path, drive_only=True), drive_reference=True)
+
+
+def test_stable_navigation_rejects_stale_samples_and_changed_connections():
+  samples = [(i * 10**9, 1, "TMAP") for i in range(6)]
+  assert stable_navigation(samples, 5 * 10**9) == "TMAP"
+  assert stable_navigation(samples, 7 * 10**9) is None
+  assert stable_navigation(samples[:2] + samples[3:], 5 * 10**9) is None
+  assert stable_navigation(samples + [(6 * 10**9, 2, "TMAP")], 6 * 10**9) is None
 
 
 def test_drive_feedback_separates_boot_and_outages_without_extending_visible_stalls():
@@ -409,6 +490,8 @@ def test_drive_reference_normalizes_by_camera_time_and_requires_complete_counts(
   assert "longest gap 1436.01 -> 550.00 ms, stalls >= 500 ms per minute 15.04 -> 30.00" in output
   assert "2026-12-17 D-only -> selected D-only: camera FPS 17.98 -> 15.00" in output
   assert "longest gap 2070.56 -> 550.00 ms, stalls >= 500 ms per minute 4.76 -> 30.00" in output
+  assert "2026-12-19 D-only -> selected D-only: camera FPS 18.17 -> 15.00" in output
+  assert "longest gap 2762.74 -> 550.00 ms, stalls >= 500 ms per minute 5.43 -> 30.00" in output
   assert "D-only" not in compare([sample])
   assert "D-only" not in compare([sample, report("11:02:02", 20, 60, extra=counts)], drive_reference=True)
   assert "D-only" not in compare([report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=2")], drive_reference=True)

@@ -120,7 +120,8 @@ def _arrival_metrics(stats):
           "rgb_gap_max_ms": stats["rgb_gap"] * 1000 if stats["rgb_intervals"] else None,
           "rgb_burst_frames": int(stats["rgb_burst_frames"]), "rgb_intervals": int(stats["rgb_intervals"]),
           "rgb_catchup_dequeued": int(stats["rgb_catchup_dequeued"]),
-          "yuv_recovery_dequeued": int(stats["yuv_recovery_dequeued"])}
+          "yuv_recovery_dequeued": int(stats["yuv_recovery_dequeued"]),
+          "yuv_stale_skipped": int(stats["yuv_stale_skipped"])}
 
 
 def _camera_interval_metrics(stats):
@@ -299,6 +300,18 @@ class _CameraDelay:
     self._minima: deque[tuple[float, float]] = deque(maxlen=DIAGNOSTICS.camera_delay_history)
     self._last_media_s = -math.inf
 
+  def stale(self, received_at: float, now: float) -> bool:
+    # Only skip an optional older picture with a known media timestamp.
+    # Decoding a late burst does not make those camera exposures recent.
+    if not self._minima or now - self._minima[0][0] > DIAGNOSTICS.camera_delay_window_s:
+      return False
+    for decoded_at, media_s in reversed(self.decoded):
+      if decoded_at == received_at:
+        return media_s > self._last_media_s and now - media_s - self._minima[0][1] >= PRESENTATION.video_stale_s
+      if decoded_at < received_at:
+        break
+    return False
+
   def displayed(self, received_at: float, displayed_at: float, *, reset: bool) -> float | None:
     if reset:
       self._minima.clear()
@@ -388,7 +401,7 @@ class H264Receiver:
             "hdmi_upload_count", "hdmi_upload_bytes", "hdmi_camera_reused", "hdmi_path_reused", "hdmi_overlay_reused", "hdmi_overlay_partial",
             "loop_samples", "loop_lag", "loop_wall", "loop_cpu",
             "decoded_intervals", "decoded_gap", "rgb_intervals", "rgb_gap", "rgb_burst_frames", "rgb_catchup_dequeued",
-            "yuv_recovery_dequeued", "pending_replaced"]
+            "yuv_recovery_dequeued", "yuv_stale_skipped", "pending_replaced"]
     keys.extend(("path_async_frames", *DIAGNOSTICS.path_counters, *DIAGNOSTICS.hud_counters))
     for prefix, names in DIAGNOSTICS.stages.items():
       for name in names:
@@ -465,9 +478,11 @@ class H264Receiver:
         self._yuv_due_at = -math.inf
       if self._last_rgb_published_at is not None:
         gap = published_at - self._last_rgb_published_at
-        # Resume immediately after a delivery pause. Only spend extra slots on
-        # planes that have already arrived. Exit once regular delivery catches up.
-        if direct and gap >= PRESENTATION.yuv_gap_s:
+        # The next batch can arrive after the first recovery window. Three
+        # queued planes also qualify once the driving camera is on screen.
+        burst = (self._last_camera_display_at is not None and self.latest_rgb is not None and len(self._burst_frames) > 0
+                 and gap < PRESENTATION.rgb_burst_interval_s)
+        if direct and (gap >= PRESENTATION.yuv_gap_s or burst):
           self._yuv_recovery_until = published_at + PRESENTATION.yuv_recovery_window_s
         elif gap >= PRESENTATION.rgb_burst_interval_s and self.latest_rgb is None:
           self._yuv_recovery_until = -math.inf
@@ -692,6 +707,10 @@ class H264Receiver:
                 or (self.gpu_yuv and self.latest_rgb is not None and now - self.latest_rgb[1] + remaining * slot_cost <= max_age))
         if (fits and self._can_catch_up() and (catchup_at is None or now >= catchup_at)
             and 0 <= now - previous[1] <= max_age):
+          if self.gpu_yuv and self._last_camera_display_at is not None and self._camera_delay.stale(previous[1], now):
+            self._stats["yuv_stale_skipped"] += 1
+            self.dropped_frames += 1
+            continue
           self._stats["rgb_catchup_dequeued"] += 1
           self._stats["yuv_recovery_dequeued"] += recovering
           return previous, state
@@ -736,10 +755,10 @@ class H264Receiver:
     async def read_packet():
       kind, _sequence, size = unpack_control_header(await read_exact(CONTROL.header.size))
       data = await read_exact(size)
-      if kind in (KIND.state, KIND.state_zlib):
-        if kind == KIND.state_zlib and self.state_compression not in ("zlib", SCENE.dictionary_encoding):
+      if kind in (KIND.state, KIND.state_zlib, KIND.state_delta_zlib):
+        if kind == KIND.state_zlib and self.state_compression not in ("zlib", SCENE.dictionary_encoding, SCENE.delta_encoding):
           raise ValueError("Compressed state was not negotiated")
-        return KIND.state, decode_state_payload(kind, data, dictionary=self._state_dictionary)
+        return KIND.state, decode_state_payload(kind, data, dictionary=self._state_dictionary, allow_deltas=self.state_compression == SCENE.delta_encoding)
       return kind, decode_payload(data)
 
     # After negotiation the watchdog owns the deadline for completed state
@@ -1243,7 +1262,9 @@ class H264Receiver:
         offer = {"type": "offer", "sdp": peer.localDescription.sdp}
         if getattr(self._jitter_recovery, "arrival", None) is not None:
           offer["rtp_gap_probe"] = True
-        if self.hello.get("state_dictionary") == SCENE.dictionary_encoding:
+        if self.hello.get("state_path_delta") == SCENE.delta_encoding:
+          offer["state_compression"] = SCENE.delta_encoding
+        elif self.hello.get("state_dictionary") == SCENE.dictionary_encoding:
           offer["state_compression"] = SCENE.dictionary_encoding
         elif self.hello.get("state_compression") == "zlib":
           offer["state_compression"] = "zlib"
@@ -1257,7 +1278,7 @@ class H264Receiver:
             if selected is not None and offer.get("state_compression") != selected:
               raise ValueError("C4 selected unoffered state compression")
             self.state_compression = selected
-            self._state_dictionary = SceneDictionary() if selected == SCENE.dictionary_encoding else None
+            self._state_dictionary = SceneDictionary() if selected in (SCENE.dictionary_encoding, SCENE.delta_encoding) else None
             await peer.setRemoteDescription(RTCSessionDescription(sdp=payload["sdp"], type="answer"))
             return payload.get("rtp_gap_probe") if offer.get("rtp_gap_probe") else None
           if kind == KIND.state:
