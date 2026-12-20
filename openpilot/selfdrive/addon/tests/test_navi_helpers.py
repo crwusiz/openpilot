@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.addon.navi_helpers import CameraDistanceTracker, camera_limit_active, camera_limit_distance, rear_camera_hold_active
+from openpilot.selfdrive.addon.navi_helpers import CAMERA_SOURCE, CameraDistanceTracker, camera_limit_active, camera_limit_distance, rear_camera_hold_active
 
 
 REAR_CAMERA_TYPES = (75, 76, 86, 87, 88, 89)
@@ -114,6 +114,14 @@ def update_tracker(tracker, *, raw_distance=100.0, cam_type=75, cam_speed=70, re
   return tracker.update(raw_distance, cam_type, cam_speed, rear_hold_dist, source_age, source_id, received_at, now, v_ego)
 
 
+def test_rear_camera_tracker_and_reader_share_source_timeout(monkeypatch):
+  monkeypatch.setattr(CAMERA_SOURCE, "timeout_s", 1.0)
+  tracker = CameraDistanceTracker()
+  for age, expected in ((0.99, True), (1.0, False)):
+    assert update_tracker(tracker, source_age=age)[2] is expected
+    assert camera_limit_active(make_camera(camDistanceAge=age)) is expected
+
+
 def test_tracker_compensates_source_age_and_local_receiving_delay_once():
   tracker = CameraDistanceTracker()
   distance, age, valid = update_tracker(tracker, source_age=0.25, received_at=99.25)
@@ -175,10 +183,10 @@ def test_tracker_hold_boundary_is_inclusive_and_cannot_revive_after_release():
   tracker = CameraDistanceTracker()
   assert update_tracker(tracker, raw_distance=-80.0, v_ego=10.0) == (-80.0, 0.0, True)
   assert update_tracker(tracker, raw_distance=-80.0, received_at=100.75, now=100.75, v_ego=10.0) == (-87.5, 0.75, True)
-  distance, age, valid = update_tracker(tracker, raw_distance=-80.0, received_at=100.7501, now=100.7501, v_ego=10.0)
+  distance, _, valid = update_tracker(tracker, raw_distance=-80.0, received_at=100.7501, now=100.7501, v_ego=10.0)
   assert distance == 0.0
   assert not valid
-  distance, age, valid = update_tracker(tracker, raw_distance=-10.0, received_at=100.8, now=100.8, v_ego=0.0)
+  distance, _, valid = update_tracker(tracker, raw_distance=-10.0, received_at=100.8, now=100.8, v_ego=0.0)
   assert distance == 0.0
   assert not valid
 
@@ -186,11 +194,11 @@ def test_tracker_hold_boundary_is_inclusive_and_cannot_revive_after_release():
 def test_tracker_missing_payload_cannot_revive_same_rear_source_id():
   tracker = CameraDistanceTracker()
   assert update_tracker(tracker, raw_distance=-10.0) == (-10.0, 0.0, True)
-  distance, age, valid = update_tracker(tracker, raw_distance=0.0, cam_type=0, cam_speed=0, rear_hold_dist=0.0,
-                                      source_id=0, now=100.5)
+  distance, _, valid = update_tracker(tracker, raw_distance=0.0, cam_type=0, cam_speed=0, rear_hold_dist=0.0,
+                                    source_id=0, now=100.5)
   assert distance == 0.0
   assert not valid
-  distance, age, valid = update_tracker(tracker, raw_distance=-10.0, received_at=101.0, now=101.0)
+  distance, _, valid = update_tracker(tracker, raw_distance=-10.0, received_at=101.0, now=101.0)
   assert distance == 0.0
   assert not valid
 
@@ -198,12 +206,12 @@ def test_tracker_missing_payload_cannot_revive_same_rear_source_id():
 def test_tracker_invalid_new_source_id_cannot_be_repaired_by_same_id():
   tracker = CameraDistanceTracker()
   assert update_tracker(tracker) == (100.0, 0.0, True)
-  distance, age, valid = update_tracker(tracker, source_id=1234567890123457, rear_hold_dist=0.0,
-                                      received_at=100.5, now=100.5)
+  distance, _, valid = update_tracker(tracker, source_id=1234567890123457, rear_hold_dist=0.0,
+                                    received_at=100.5, now=100.5)
   assert distance == 0.0
   assert not valid
-  distance, age, valid = update_tracker(tracker, source_id=1234567890123457, rear_hold_dist=87.5,
-                                      received_at=101.0, now=101.0)
+  distance, _, valid = update_tracker(tracker, source_id=1234567890123457, rear_hold_dist=87.5,
+                                    received_at=101.0, now=101.0)
   assert distance == 0.0
   assert not valid
   assert update_tracker(tracker, source_id=1234567890123458,

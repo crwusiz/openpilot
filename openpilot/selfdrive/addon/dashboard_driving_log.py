@@ -7,90 +7,109 @@ import json
 import os
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 
-MAX_SOURCE_BYTES = 2 * 1024**2
-MAX_SWAGLOG_FILES = 180
-MAX_SWAGLOG_BYTES = 12 * 1024**2
-MAX_ENTRIES = 3000
-MAX_PRIORITIZED_LAG_ENTRIES = 32
-MAX_PRIORITIZED_CAN_ENTRIES = 32
-MAX_PRIORITIZED_PANDA_ENTRIES = 32
-MAX_PRIORITIZED_SPI_LOCK_ENTRIES = 16
-MAX_PRIORITIZED_MISMATCH_ENTRIES = 8
-MAX_OUTPUT_BYTES = 1024**2
+EXPORT = SimpleNamespace(
+  max_source_bytes=2 * 1024**2,
+  max_swaglog_files=180,
+  max_swaglog_bytes=12 * 1024**2,
+  max_entries=3000,
+  max_output_bytes=1024**2,
+)
 
-_TEXT_SOURCES = {
-  'NAVI': ('navi_debug.log',),
-  'NAVI_TBT': ('navi_tbt_debug.log',),
-  'CRUISE': ('cruise_debug.log',),
-  'TRAFFIC': ('traffic_debug.log', 'traffic_debug.log.1', 'traffic_debug.log.2'),
-}
-_TEXT_LINE = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (\[[A-Z]+\] )(.*)$')
-_SWAGLOG_NAME = re.compile(r'swaglog\.([0-9]+)')
-_LAG_EVENT = 'selfdrived.lagging'
-_LAG_FIELDS = frozenset({
-  'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
-  'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
-  'card_lag_ms', 'card_lag_max_ms', 'car_state_publish_gap_max_ms', 'car_state_delivery_max_ms',
-  'brake_pressed_at_receive_max', 'gas_pressed_at_receive_max', 'longitudinal_accel_at_receive_max',
-  'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
-})
-_CAN_EVENT = 'card.can_fault'
-_MISMATCH_EVENT = 'selfdrived.controls_mismatch'
-_MISMATCH_FIELDS = frozenset({
-  'panda_index', 'car_flags', 'panda_state_mono_ns', 'enabled', 'config_mismatch', 'mismatch_counter',
-  'expected_model', 'expected_param', 'expected_alt', 'actual_model', 'actual_param', 'actual_alt',
-  'controls_allowed', 'rx_checks_invalid', 'tx_blocked', 'heartbeat_lost', 'panda_faults',
-})
-_CAN_FIELDS = frozenset({
-  'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
-  'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
-  'fault_start_boot_ns', 'steer_fault_temporary', 'steer_fault_boot_ns', 'motion_before_fault', 'motion_at_report',
-  'control_edges', 'motion_at_steer_fault', 'steer_clear_boot_ns',
-})
-_CONTROL_FIELDS = frozenset({'can_boot_ns', 'cruise_available', 'cruise_enabled', 'brake', 'steer_fault_temporary', 'button', 'pressed'})
-_MOTION_AT_REPORT_FIELDS = frozenset({
-  'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
-  'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
-  'mdps_bus', 'mdps_boot_ns', 'mdps_lka_toi_fail', 'mdps_adas_aci_fault_lv2',
-})
-_PANDA_EVENT = 'pandad.can_diagnostic'
-_SPI_LOCK_EVENT = 'pandad.spi_lock'
-_SPI_LOCK_SUMMARY = 'SPI: lock diagnostic'
-_BOOT_SECONDS = r'[0-9]{1,11}\.[0-9]{3}'
-_ELAPSED_MS = r'[0-9]{1,14}\.[0-9]'
-_COUNT = r'[0-9]{1,10}'
-_SPI_OP = r'(?:bulk_read|bulk_write|control_read|control_write)'
-_HEX_BYTE = r'0x[0-9a-f]{2}'
-_PANDA_SUMMARIES = {
-  ('spi.cc', _SPI_LOCK_SUMMARY): re.compile(
-    rf'{_SPI_LOCK_SUMMARY} \| mono={_BOOT_SECONDS} \| start_mono={_BOOT_SECONDS}'
-    + rf' \| op={_SPI_OP} \| endpoint={_HEX_BYTE} \| request={_HEX_BYTE}'
-    + rf' \| mutex_ms=(?P<mutex>{_ELAPSED_MS}) \| flock_ms=(?P<flock>{_ELAPSED_MS}) \| hold_ms=(?P<hold>{_ELAPSED_MS})'
-    + rf' \| observed=[01] \| owners={_COUNT} \| busy_ms={_ELAPSED_MS}'
-    + rf' \| longest_op=(?:none|{_SPI_OP}) \| longest_endpoint={_HEX_BYTE} \| longest_request={_HEX_BYTE} \| longest_ms={_ELAPSED_MS}'
-    + rf' \| bulk_read_ms={_ELAPSED_MS} \| bulk_write_ms={_ELAPSED_MS} \| control_read_ms={_ELAPSED_MS} \| control_write_ms={_ELAPSED_MS}'
+PRIORITY = SimpleNamespace(
+  lag=32,
+  can=32,
+  panda=32,
+  spi_lock=16,
+  mismatch=8,
+)
+
+LOG = SimpleNamespace(
+  text_sources={
+    'NAVI': ('navi_debug.log',),
+    'NAVI_TBT': ('navi_tbt_debug.log',),
+    'CRUISE': ('cruise_debug.log',),
+    'TRAFFIC': ('traffic_debug.log', 'traffic_debug.log.1', 'traffic_debug.log.2'),
+  },
+  text_line=re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (\[[A-Z]+\] )(.*)$'),
+  swaglog_name=re.compile(r'swaglog\.([0-9]+)'),
+)
+
+EVENT = SimpleNamespace(
+  lag='selfdrived.lagging',
+  can='card.can_fault',
+  panda='pandad.can_diagnostic',
+  spi_lock='pandad.spi_lock',
+  mismatch='selfdrived.controls_mismatch',
+)
+
+FIELDS = SimpleNamespace(
+  lag=frozenset({
+    'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
+    'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
+    'card_lag_ms', 'card_lag_max_ms', 'car_state_publish_gap_max_ms', 'car_state_delivery_max_ms',
+    'brake_pressed_at_receive_max', 'gas_pressed_at_receive_max', 'longitudinal_accel_at_receive_max',
+    'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
+  }),
+  mismatch=frozenset({
+    'panda_index', 'car_flags', 'panda_state_mono_ns', 'enabled', 'config_mismatch', 'mismatch_counter',
+    'expected_model', 'expected_param', 'expected_alt', 'actual_model', 'actual_param', 'actual_alt',
+    'controls_allowed', 'rx_checks_invalid', 'tx_blocked', 'heartbeat_lost', 'panda_faults',
+  }),
+  can=frozenset({
+    'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
+    'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
+    'fault_start_boot_ns', 'steer_fault_temporary', 'steer_fault_boot_ns', 'motion_before_fault', 'motion_at_report',
+    'control_edges', 'motion_at_steer_fault', 'steer_clear_boot_ns',
+  }),
+  control=frozenset({'can_boot_ns', 'cruise_available', 'cruise_enabled', 'brake', 'steer_fault_temporary', 'button', 'pressed'}),
+  motion=frozenset({
+    'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
+    'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
+    'mdps_bus', 'mdps_boot_ns', 'mdps_lka_toi_fail', 'mdps_adas_aci_fault_lv2',
+  }),
+)
+
+PANDA = SimpleNamespace(
+  spi_lock_summary='SPI: lock diagnostic',
+  boot_seconds=r'[0-9]{1,11}\.[0-9]{3}',
+  elapsed_ms=r'[0-9]{1,14}\.[0-9]',
+  count=r'[0-9]{1,10}',
+  spi_op=r'(?:bulk_read|bulk_write|control_read|control_write)',
+  hex_byte=r'0x[0-9a-f]{2}',
+)
+
+PANDA.summaries = {
+  ('spi.cc', PANDA.spi_lock_summary): re.compile(
+    rf'{PANDA.spi_lock_summary} \| mono={PANDA.boot_seconds} \| start_mono={PANDA.boot_seconds}'
+    + rf' \| op={PANDA.spi_op} \| endpoint={PANDA.hex_byte} \| request={PANDA.hex_byte}'
+    + rf' \| mutex_ms=(?P<mutex>{PANDA.elapsed_ms}) \| flock_ms=(?P<flock>{PANDA.elapsed_ms}) \| hold_ms=(?P<hold>{PANDA.elapsed_ms})'
+    + rf' \| observed=[01] \| owners={PANDA.count} \| busy_ms={PANDA.elapsed_ms}'
+    + rf' \| longest_op=(?:none|{PANDA.spi_op}) \| longest_endpoint={PANDA.hex_byte} \| longest_request={PANDA.hex_byte} \| longest_ms={PANDA.elapsed_ms}'
+    + rf' \| bulk_read_ms={PANDA.elapsed_ms} \| bulk_write_ms={PANDA.elapsed_ms} \| control_read_ms={PANDA.elapsed_ms} \| control_write_ms={PANDA.elapsed_ms}'
   ),
   ('spi.cc', 'SPI: CAN TX diagnostic'): re.compile(
-    rf'SPI: CAN TX diagnostic \| mono={_BOOT_SECONDS} \| first_mono={_BOOT_SECONDS} \| first_nack_mono={_BOOT_SECONDS}'
-    + rf' \| acknowledged={_COUNT} \| expired={_COUNT} \| failed={_COUNT} \| nacks={_COUNT} \| silent={_COUNT}'
-    + rf' \| uncertain={_COUNT} \| max_elapsed_ms={_ELAPSED_MS} \| max_lock_wait_ms={_ELAPSED_MS}'
+    rf'SPI: CAN TX diagnostic \| mono={PANDA.boot_seconds} \| first_mono={PANDA.boot_seconds} \| first_nack_mono={PANDA.boot_seconds}'
+    + rf' \| acknowledged={PANDA.count} \| expired={PANDA.count} \| failed={PANDA.count} \| nacks={PANDA.count} \| silent={PANDA.count}'
+    + rf' \| uncertain={PANDA.count} \| max_elapsed_ms={PANDA.elapsed_ms} \| max_lock_wait_ms={PANDA.elapsed_ms}'
   ),
   ('pandad.cc', 'sendcan queue diagnostic'): re.compile(
-    rf'sendcan queue diagnostic \| mono={_BOOT_SECONDS} \| stale={_COUNT} \| future={_COUNT}'
-    + rf' \| max_stale_age_ms={_ELAPSED_MS} \| max_future_ms={_ELAPSED_MS}'
+    rf'sendcan queue diagnostic \| mono={PANDA.boot_seconds} \| stale={PANDA.count} \| future={PANDA.count}'
+    + rf' \| max_stale_age_ms={PANDA.elapsed_ms} \| max_future_ms={PANDA.elapsed_ms}'
   ),
   ('pandad.cc', 'CAN RX publish gap'): re.compile(
-    rf'CAN RX publish gap \| mono={_BOOT_SECONDS} \| count={_COUNT} \| max_gap_ms={_ELAPSED_MS}'
-    + rf' \| rx_ms={_ELAPSED_MS} \| publish_ms={_ELAPSED_MS} \| work_ms={_ELAPSED_MS} \| wait_ms={_ELAPSED_MS}'
-    + rf' \| frames={_COUNT} \| valid=[01]'
+    rf'CAN RX publish gap \| mono={PANDA.boot_seconds} \| count={PANDA.count} \| max_gap_ms={PANDA.elapsed_ms}'
+    + rf' \| rx_ms={PANDA.elapsed_ms} \| publish_ms={PANDA.elapsed_ms} \| work_ms={PANDA.elapsed_ms} \| wait_ms={PANDA.elapsed_ms}'
+    + rf' \| frames={PANDA.count} \| valid=[01]'
   ),
 }
-_SWAGLOG_EVENTS = {
-  _LAG_EVENT: ('[SELFDRIVED] [INFO]', _LAG_FIELDS),
-  _CAN_EVENT: ('[CARD] [ERROR]', _CAN_FIELDS),
-  _MISMATCH_EVENT: ('[SELFDRIVED] [ERROR]', _MISMATCH_FIELDS),
+
+LOG.swaglog_events = {
+  EVENT.lag: ('[SELFDRIVED] [INFO]', FIELDS.lag),
+  EVENT.can: ('[CARD] [ERROR]', FIELDS.can),
+  EVENT.mismatch: ('[SELFDRIVED] [ERROR]', FIELDS.mismatch),
 }
 
 
@@ -140,7 +159,7 @@ def _text_entries(data: bytes, source: str) -> Iterator[tuple[str, str]]:
   lines: list[str] = []
   for raw in BytesIO(data):
     line = raw.decode('utf-8', errors='replace').rstrip('\r\n')
-    match = _TEXT_LINE.fullmatch(line)
+    match = LOG.text_line.fullmatch(line)
     if match is None:
       if line.startswith('===') and 'Session Started' in line:
         if lines:
@@ -169,11 +188,11 @@ def _text_entries(data: bytes, source: str) -> Iterator[tuple[str, str]]:
 
 def _swaglog_paths(path: Path) -> list[Path]:
   try:
-    indexed = [(int(match[1]), file) for file in path.iterdir() if (match := _SWAGLOG_NAME.fullmatch(file.name))]
+    indexed = [(int(match[1]), file) for file in path.iterdir() if (match := LOG.swaglog_name.fullmatch(file.name))]
   except OSError:
     return []
   indexed.sort(reverse=True)
-  return [file for _, file in indexed[:MAX_SWAGLOG_FILES]]
+  return [file for _, file in indexed[:EXPORT.max_swaglog_files]]
 
 
 def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
@@ -192,27 +211,27 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
     priority_ms = 0.0
     if isinstance(msg, dict):
       event = msg.get('event$s', msg.get('event'))
-      if not isinstance(event, str) or event not in _SWAGLOG_EVENTS:
+      if not isinstance(event, str) or event not in LOG.swaglog_events:
         continue
-      label, allowed_fields = _SWAGLOG_EVENTS[event]
+      label, allowed_fields = LOG.swaglog_events[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
       for field in ('motion_at_report', 'motion_at_steer_fault'):
         if isinstance(motion := fields.get(field), dict):
-          fields[field] = {name: value for key, value in motion.items() if (name := key.split('$', 1)[0]) in _MOTION_AT_REPORT_FIELDS}
+          fields[field] = {name: value for key, value in motion.items() if (name := key.split('$', 1)[0]) in FIELDS.motion}
       if isinstance(edges := fields.pop('control_edges', None), list):
-        fields['control_edges'] = [{name: value for key, value in edge.items() if (name := key.split('$', 1)[0]) in _CONTROL_FIELDS}
+        fields['control_edges'] = [{name: value for key, value in edge.items() if (name := key.split('$', 1)[0]) in FIELDS.control}
                                    for edge in edges if isinstance(edge, dict)]
       message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
     elif isinstance(msg, str) and record.get('levelnum') == 40:
       filename = record.get('filename')
       summary = msg.partition(' | ')[0]
-      pattern = _PANDA_SUMMARIES.get((Path(filename).name, summary)) if isinstance(filename, str) else None
+      pattern = PANDA.summaries.get((Path(filename).name, summary)) if isinstance(filename, str) else None
       # Match the complete native summary so raw CAN payloads and unrelated
       # errors from the same source files cannot pass into the driving export.
       if pattern is None or (match := pattern.fullmatch(msg)) is None:
         continue
-      event = _SPI_LOCK_EVENT if summary == _SPI_LOCK_SUMMARY else _PANDA_EVENT
-      if event == _SPI_LOCK_EVENT:
+      event = EVENT.spi_lock if summary == PANDA.spi_lock_summary else EVENT.panda
+      if event == EVENT.spi_lock:
         priority_ms = max(float(match[name]) for name in ('mutex', 'flock', 'hold'))
       label, message = '[PANDAD] [ERROR]', msg
     else:
@@ -231,17 +250,17 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
 def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
   notes = [
     '# Driving diagnostics timeline (device local time)',
-    f'# Text sources: latest {MAX_SOURCE_BYTES:,} bytes each across available files (traffic .log, .1 and .2).',
-    f'# Swaglog scan: newest {MAX_SWAGLOG_FILES} rotations, up to {MAX_SWAGLOG_BYTES:,} bytes.',
-    f'# Output: up to {MAX_ENTRIES:,} entries and {MAX_OUTPUT_BYTES:,} UTF-8 bytes.',
-    (f'# Priority limits: {MAX_PRIORITIZED_LAG_ENTRIES} lag, {MAX_PRIORITIZED_CAN_ENTRIES} CAN fault, '
-     + f'{MAX_PRIORITIZED_PANDA_ENTRIES} Panda RX/TX, {MAX_PRIORITIZED_SPI_LOCK_ENTRIES} SPI lock, '
-     + f'{MAX_PRIORITIZED_MISMATCH_ENTRIES} controls mismatch.'),
+    f'# Text sources: latest {EXPORT.max_source_bytes:,} bytes each across available files (traffic .log, .1 and .2).',
+    f'# Swaglog scan: newest {EXPORT.max_swaglog_files} rotations, up to {EXPORT.max_swaglog_bytes:,} bytes.',
+    f'# Output: up to {EXPORT.max_entries:,} entries and {EXPORT.max_output_bytes:,} UTF-8 bytes.',
+    (f'# Priority limits: {PRIORITY.lag} lag, {PRIORITY.can} CAN fault, '
+     + f'{PRIORITY.panda} Panda RX/TX, {PRIORITY.spi_lock} SPI lock, '
+     + f'{PRIORITY.mismatch} controls mismatch.'),
   ]
 
   def text_entries():
-    for source, filenames in _TEXT_SOURCES.items():
-      chunks = _read_chunks([log_dir / name for name in filenames], MAX_SOURCE_BYTES)
+    for source, filenames in LOG.text_sources.items():
+      chunks = _read_chunks([log_dir / name for name in filenames], EXPORT.max_source_bytes)
       found = False
       for data in reversed(chunks):
         for entry in _text_entries(data, source):
@@ -251,11 +270,11 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
         notes.append(f'# {source}: ' + ('no complete entries' if chunks else 'missing or unreadable'))
 
   def swaglog_entries():
-    chunks = _read_chunks(_swaglog_paths(swaglog_dir), MAX_SWAGLOG_BYTES)
+    chunks = _read_chunks(_swaglog_paths(swaglog_dir), EXPORT.max_swaglog_bytes)
     found_lag = False
     for data in reversed(chunks):
       for entry in _swaglog_entries(data):
-        found_lag |= entry[0] == _LAG_EVENT
+        found_lag |= entry[0] == EVENT.lag
         yield entry
     if not found_lag:
       notes.append('# SELFDRIVED: ' + ('no lag entries in scanned files' if chunks else 'swaglog missing or unreadable'))
@@ -267,11 +286,11 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
     # Preserve the longest SPI stalls even if brief contention continues later in the drive.
     # Each other event type retains its most recent entries.
     priority_limits = {
-      _LAG_EVENT: MAX_PRIORITIZED_LAG_ENTRIES,
-      _CAN_EVENT: MAX_PRIORITIZED_CAN_ENTRIES,
-      _PANDA_EVENT: MAX_PRIORITIZED_PANDA_ENTRIES,
-      _SPI_LOCK_EVENT: MAX_PRIORITIZED_SPI_LOCK_ENTRIES,
-      _MISMATCH_EVENT: MAX_PRIORITIZED_MISMATCH_ENTRIES,
+      EVENT.lag: PRIORITY.lag,
+      EVENT.can: PRIORITY.can,
+      EVENT.panda: PRIORITY.panda,
+      EVENT.spi_lock: PRIORITY.spi_lock,
+      EVENT.mismatch: PRIORITY.mismatch,
     }
     retained = {event: [] for event in priority_limits}
     for i, (event, stamp, text, priority_ms) in enumerate(swaglog_entries()):
@@ -286,9 +305,9 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
       for _, stamp, i, text in entries:
         yield True, stamp, True, i, text
 
-  newest = nlargest(MAX_ENTRIES, ranked_entries())
+  newest = nlargest(EXPORT.max_entries, ranked_entries())
   header = '\n'.join(notes) + '\n\n'
-  body_budget = MAX_OUTPUT_BYTES - len(header.encode('utf-8'))
+  body_budget = EXPORT.max_output_bytes - len(header.encode('utf-8'))
   available = body_budget
   selected = []
   for priority, stamp, from_swaglog, i, text in newest:

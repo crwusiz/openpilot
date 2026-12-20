@@ -9,7 +9,12 @@ from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-_HELPER = str(Path(__file__).resolve().with_name("cluster_wifi_power"))
+POWER = SimpleNamespace(
+  helper=str(Path(__file__).resolve().with_name("cluster_wifi_power")),
+  reply_timeout_s=3,
+  exit_timeout_s=2,
+)
+
 RADIO = SimpleNamespace(interval_s=5.0, timeout_s=0.1, max_age_s=5.0, max_span_s=12.0)
 
 
@@ -116,7 +121,7 @@ class StreamWifiPower:
   async def _hold(self, elevated):
     # Only retry the fixed helper on EPERM from an enabled station. No shell,
     # connection profile, peer-controlled argv or interactive authentication.
-    command = ["/usr/bin/sudo", "-n", "--", _HELPER] if elevated else [_HELPER]
+    command = ["/usr/bin/sudo", "-n", "--", POWER.helper] if elevated else [POWER.helper]
     proc = await asyncio.create_subprocess_exec(*command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                                                 stderr=asyncio.subprocess.DEVNULL)
     reader, writer = proc.stdout, proc.stdin
@@ -124,7 +129,7 @@ class StreamWifiPower:
       if writer is None or reader is None:
         raise RuntimeError("Wi-Fi helper pipes unavailable")
       writer.write(self.address)
-      reply = await asyncio.wait_for(reader.readline(), 3)
+      reply = await asyncio.wait_for(reader.readline(), POWER.reply_timeout_s)
       if reply == b"disabled\n":
         self._log("disabled")
         await self.changed.wait()
@@ -135,10 +140,10 @@ class StreamWifiPower:
       if writer is not None:
         writer.close()
       try:
-        await asyncio.wait_for(proc.wait(), 2)
+        await asyncio.wait_for(proc.wait(), POWER.exit_timeout_s)
       except TimeoutError:
         proc.terminate()
-        await asyncio.wait_for(proc.wait(), 2)
+        await asyncio.wait_for(proc.wait(), POWER.exit_timeout_s)
     if reply == b"disabled\n" and proc.returncode == 0:
       self._log("restored")
     return proc.returncode

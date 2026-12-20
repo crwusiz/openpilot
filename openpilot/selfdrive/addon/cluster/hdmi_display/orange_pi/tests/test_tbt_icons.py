@@ -1,9 +1,6 @@
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import (
-  NAVER_DISPLAY_CODES, NAVER_GUIDES_BY_TURN, NAVER_TURN_LABELS, TBT_IMAGE_BY_CODE, TMAP_CODES_BY_IMAGE,
-  TMAP_TURN_LABELS, cluster_guidance, tbt_symbol,
-)
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import NAVER, TBT, TMAP, cluster_guidance, tbt_symbol
 
 
 # Independent forward conversion from build 504. Each row starts at the
@@ -26,15 +23,15 @@ FORWARD_RANGES = {
 
 def test_all_naver_guides_resolve_in_both_wire_formats_and_both_slots():
   expected = {start + i: turn for start, turns in FORWARD_RANGES.items() for i, turn in enumerate(turns)}
-  actual = [(guide, turn) for turn, guides in NAVER_GUIDES_BY_TURN.items() for guide in guides]
+  actual = [(guide, turn) for turn, guides in NAVER.guides_by_turn.items() for guide in guides]
   assert len(actual) == len(expected) == 96 and dict(actual) == expected
-  assert set(NAVER_DISPLAY_CODES) == set(expected.values())
-  assert len(NAVER_DISPLAY_CODES) == 57
+  assert set(NAVER.display_codes) == set(expected.values())
+  assert len(NAVER.display_codes) == 57
   for guide, turn in expected.items():
     for code in (turn, 1000 + guide):
       current, following, leg = cluster_guidance(1, code, 250, code, 450)
       assert current == following and leg == 200
-      assert current in TBT_IMAGE_BY_CODE or current in NAVER_TURN_LABELS, (guide, code)
+      assert current in TBT.image_by_code or current in NAVER.turn_labels, (guide, code)
       assert tbt_symbol(code, navi_type=1) == tbt_symbol(current, navi_type=1) is not None
       assert cluster_guidance(-1, code, 250, code, 450) == (code, code, 450)
 
@@ -42,7 +39,7 @@ def test_all_naver_guides_resolve_in_both_wire_formats_and_both_slots():
 def test_legacy_only_codes_do_not_supply_an_unrelated_naver_symbol():
   for turn in (74, 76, 153, 154):
     assert tbt_symbol(turn, navi_type=1) is None
-    assert tbt_symbol(turn, navi_type=-1) == TBT_IMAGE_BY_CODE[turn]
+    assert tbt_symbol(turn, navi_type=-1) == TBT.image_by_code[turn]
 
 
 @pytest.mark.parametrize(("turn", "image"), [
@@ -70,7 +67,7 @@ def test_straight_ramps_in_current_and_next_guidance(turn, image):
   *((130 + hour, f"rotary_exit_{hour}_oclock") for hour in range(1, 13)),
 ])
 def test_naver_image_for_converted_turn(turn, image):
-  assert TBT_IMAGE_BY_CODE[NAVER_DISPLAY_CODES[turn]] == f"nav_tbt/direction_{image}.png"
+  assert TBT.image_by_code[NAVER.display_codes[turn]] == f"nav_tbt/direction_{image}.png"
 
 
 def test_incompatible_hints_do_not_change_turns_or_override_native_codes():
@@ -99,7 +96,7 @@ def test_tmap_turns_in_both_slots(turn, image):
 def test_tmap_first_and_second_icon_inventory():
   codes = [6, 7, *range(11, 20), 43, 44, *range(51, 56), *range(73, 77), *range(101, 107),
            *range(111, 122), 123, 124, *range(131, 143), *range(151, 155), *range(185, 190), 200, 201, 248, 249]
-  assert sorted([*TMAP_TURN_LABELS, *(code for group in TMAP_CODES_BY_IMAGE.values() for code in group)]) == codes
+  assert sorted([*TMAP.turn_labels, *(code for group in TMAP.codes_by_image.values() for code in group)]) == codes
   for turn in codes:
     current, following, _ = cluster_guidance(0, turn, 90, turn, 120)
     assert tbt_symbol(current, navi_type=0) == tbt_symbol(following, navi_type=0) is not None

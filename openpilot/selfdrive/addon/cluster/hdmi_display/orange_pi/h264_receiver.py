@@ -42,6 +42,8 @@ LOG = logging.getLogger("cluster_receiver")
 STREAM = SimpleNamespace(
   negotiation_timeout_s=15.0,
   timeout_s=8.0,
+  peer_close_timeout_s=3.0,
+  thread_join_timeout_s=4.0,
   metadata_grace_video_age_s=1.0,
   feedback_interval_s=1.0,
   rtp_source_max_age_s=10.0,
@@ -55,6 +57,7 @@ RECOVERY = SimpleNamespace(
   control_stale_s=2.0,
 )
 PRESENTATION = SimpleNamespace(
+  update_wait_s=0.02,
   rgb_burst_interval_s=0.025,
   rgb_catchup_age_s=0.030,
   yuv_catchup_age_s=0.040,  # Less than one 20 Hz camera interval.
@@ -669,7 +672,7 @@ class H264Receiver:
       with contextlib.suppress(RuntimeError):
         loop.call_soon_threadsafe(event.set)
 
-  def take_updates(self, timeout=0.02, *, catchup_at=None):
+  def take_updates(self, timeout=PRESENTATION.update_wait_s, *, catchup_at=None):
     with self.condition:
       if self.screen_off:
         self._reset_catchup_locked()
@@ -1316,7 +1319,7 @@ class H264Receiver:
         task.cancel()
       await asyncio.gather(*(tasks + video_tasks), return_exceptions=True)
       try:
-        await asyncio.wait_for(peer.close(), timeout=3.0)
+        await asyncio.wait_for(peer.close(), timeout=STREAM.peer_close_timeout_s)
       except asyncio.TimeoutError:
         LOG.warning("WebRTC peer did not close within three seconds")
 
@@ -1350,7 +1353,7 @@ class H264Receiver:
       pass
     if self.thread.ident is None:
       return
-    self.thread.join(timeout=4.0)
+    self.thread.join(timeout=STREAM.thread_join_timeout_s)
     if self.thread.is_alive():
       LOG.warning("WebRTC receiver thread did not stop within four seconds")
     else:
@@ -1488,7 +1491,7 @@ def receive_h264_session(sock, display, hello, frame_timeout=2.0, max_frames=Non
         if park_presented:
           pending_render = True
           park_presented = False
-      timeout = 0.02
+      timeout = PRESENTATION.update_wait_s
       if (pending_render or pending_state) and next_render_at is not None and not receiver.screen_off:
         due_at = next_render_at
         if not pending_render:

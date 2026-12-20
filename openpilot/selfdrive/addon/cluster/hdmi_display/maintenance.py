@@ -17,24 +17,48 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build imp
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
 LOG = logging.getLogger(__name__)
+
 ACTION = SimpleNamespace(
   path="/api/cluster/actions",
-  max_output_bytes=64 * 1024,
+  pi_update="pi_update",
+  commit_check="commit_check",
+  git_pull="git_pull",
   park_upload="park_upload_logs",
   segment_upload="upload_segments",
+  driving_upload="driving_upload",
+  max_jobs=8,
+  max_output_bytes=64 * 1024,
+  read_chunk_bytes=4096,
+  terminate_timeout_s=3.0,
+  git_head_timeout_s=10.0,
+  git_diff_timeout_s=30.0,
+  commit_check_timeout_s=20.0,
+  git_pull_timeout_s=900.0,
+  pi_update_timeout_s=900.0,
+  summary_upload_timeout_s=240.0,
+  segment_upload_timeout_s=3600.0,
 )
 ACTION.park_actions = (ACTION.park_upload, ACTION.segment_upload)
+
+STATE = SimpleNamespace(
+  car_timeout_ms=200,
+  car_max_age_s=0.5,
+  device_timeout_ms=1500,
+  device_max_age_s=1.5,
+  controls_timeout_ms=300,
+  controls_max_age_s=0.5,
+)
 
 
 def car_is_parked():
   from openpilot.cereal import messaging
   from opendbc.car import structs
 
-  socket = messaging.sub_sock("carState", timeout=200, conflate=True)
+  socket = messaging.sub_sock("carState", timeout=STATE.car_timeout_ms, conflate=True)
   event = messaging.recv_one(socket)
   return (
     event is not None and event.valid and event.which() == "carState"
-    and 0 <= time.monotonic() - event.logMonoTime / 1e9 <= 0.5
+    and 0 <= time.monotonic() - event.logMonoTime / 1e9 <= STATE.car_max_age_s
     and event.carState.gearShifter == structs.CarState.GearShifter.park
   )
 
@@ -63,11 +87,11 @@ def reboot_block_reason():
       return getattr(event, service)
     return None
 
-  device = fresh_state("deviceState", 1500, 1.5)
+  device = fresh_state("deviceState", STATE.device_timeout_ms, STATE.device_max_age_s)
   if device is not None:
     if not device.started:
       return None
-    controls = fresh_state("selfdriveState", 300, 0.5)
+    controls = fresh_state("selfdriveState", STATE.controls_timeout_ms, STATE.controls_max_age_s)
     if controls is not None:
       return "controls_engaged" if controls.enabled else None
   return "drive_state_unavailable"
@@ -82,7 +106,7 @@ async def run_command(command, budget_s, on_output=None):
   output = bytearray()
 
   async def read():
-    while chunk := await process.stdout.read(4096):
+    while chunk := await process.stdout.read(ACTION.read_chunk_bytes):
       output.extend(chunk)
       del output[:-ACTION.max_output_bytes]
       if on_output:
@@ -106,7 +130,7 @@ async def run_command(command, budget_s, on_output=None):
           pass
       stop(signal.SIGTERM)
       try:
-        await asyncio.wait_for(process.wait(), 3.0)
+        await asyncio.wait_for(process.wait(), ACTION.terminate_timeout_s)
       except TimeoutError:
         stop(signal.SIGKILL if hasattr(signal, "SIGKILL") else signal.SIGTERM)
         await process.wait()
@@ -149,7 +173,7 @@ class ClusterActions:
 
   def submit(self, action, owner, request_id, connected_peer):
     owner = str(ipaddress.IPv4Address(owner))
-    if action not in ("pi_update", "commit_check", "git_pull", *ACTION.park_actions):
+    if action not in (ACTION.pi_update, ACTION.commit_check, ACTION.git_pull, *ACTION.park_actions):
       raise ValueError("Unknown cluster action")
     if not isinstance(request_id, str) or re.fullmatch(r"[a-f0-9]{32}", request_id) is None:
       raise ValueError("Invalid action request ID")
@@ -164,18 +188,18 @@ class ClusterActions:
       raise PermissionError("Connected Orange Pi required")
     if self.active is not None:
       raise RuntimeError("A cluster maintenance job is already running")
-    if action == "git_pull" and not self.checks.get(owner, {}).get("update_available"):
+    if action == ACTION.git_pull and not self.checks.get(owner, {}).get("update_available"):
       raise ValueError("Check commits before requesting Git Pull")
-    if action in ("commit_check", "git_pull"):
+    if action in (ACTION.commit_check, ACTION.git_pull):
       self.checks[owner] = {**self.checks.get(owner, {}), "update_available": False, "commit_state": "checking"}
-    if action == "commit_check":
+    if action == ACTION.commit_check:
       self.checks[owner].pop("commit_compare", None)
     job = {"job_id": uuid.uuid4().hex, "request_id": request_id, "owner": owner,
            "action": action, "state": "running", "message": ""}
-    if action == "git_pull":
-      job["phase"] = "git_pull"
+    if action == ACTION.git_pull:
+      job["phase"] = ACTION.git_pull
     self.jobs[job["job_id"]] = job
-    while len(self.jobs) > 8:
+    while len(self.jobs) > ACTION.max_jobs:
       self.jobs.popitem(last=False)
     self._start(job)
     return self._public(job)
@@ -191,7 +215,7 @@ class ClusterActions:
     """The always-running C4 service owns both stages, even if the browser leaves."""
     if self.active is not None:
       raise RuntimeError("Another maintenance job is running")
-    job = {"job_id": uuid.uuid4().hex, "action": "driving_upload", "state": "running"}
+    job = {"job_id": uuid.uuid4().hex, "action": ACTION.driving_upload, "state": "running"}
     await asyncio.shield(self._start(job, (content, route)))
     return job
 
@@ -215,13 +239,13 @@ class ClusterActions:
     resume = False
     if pending == [boot, owner, target, "pi"]:
       git = ["git", "-C", str(self.scripts.parent)]
-      code, head = await self.runner([*git, "rev-parse", "--verify", "HEAD"], 10.0)
+      code, head = await self.runner([*git, "rev-parse", "--verify", "HEAD"], ACTION.git_head_timeout_s)
       if code == 0 and head.strip() == target:
-        code, _ = await self.runner([*git, "diff", "--quiet", "--ignore-submodules=none", "HEAD", "--"], 30.0)
+        code, _ = await self.runner([*git, "diff", "--quiet", "--ignore-submodules=none", "HEAD", "--"], ACTION.git_diff_timeout_s)
         resume = code == 0
     if not resume:
       self._save_pull_stage(boot, owner, target, "pull")
-      code, output = await self.runner(["bash", str(self.scripts / "gitpull.sh"), "--prepare-only"], 900.0)
+      code, output = await self.runner(["bash", str(self.scripts / "gitpull.sh"), "--prepare-only"], ACTION.git_pull_timeout_s)
       ready = re.search(r"^CLUSTER_GIT_READY=([0-9a-f]{40})\r?$", output, re.MULTILINE)
       if code or not ready:
         raise RuntimeError(f"Git checkout failed (exit {code}): {output[-2048:]}")
@@ -232,12 +256,12 @@ class ClusterActions:
 
     def pi_progress(output_tail):
       if b"CLUSTER_PI_SYNC=updating\n" in output_tail:
-        job["phase"] = "pi_update"
+        job["phase"] = ACTION.pi_update
 
     # Run the helper from the updated checkout. Its success marker means the
     # receiver was current or its update finished and the reboot was accepted.
     code, output = await self.runner(["bash", str(self.scripts / "pi_update.sh"), owner, "--sync-before-c4-reboot"],
-                                     900.0, pi_progress)
+                                     ACTION.pi_update_timeout_s, pi_progress)
     if code or "CLUSTER_PI_SYNC=ready" not in output.splitlines():
       raise RuntimeError(f"Pi synchronization failed (exit {code}): {output[-2048:]}")
 
@@ -261,7 +285,7 @@ class ClusterActions:
       if not script.is_file():
         raise FileNotFoundError(script)
       if snapshot is None:
-        code, output = await self.runner(["bash", str(script), str(self.log_file)], 240.0)
+        code, output = await self.runner(["bash", str(script), str(self.log_file)], ACTION.summary_upload_timeout_s)
       else:
         # A direct dashboard upload has no preview yet. Read it inside the
         # protected job and still run the segment stage on a read failure.
@@ -271,7 +295,7 @@ class ClusterActions:
         with TemporaryDirectory(prefix="driving-log-") as directory:
           path = Path(directory) / "driving_debug.log"
           await asyncio.to_thread(path.write_text, content, encoding="utf-8", newline="\n")
-          code, output = await self.runner(["bash", str(script), "--driving", str(path), str(self.log_file)], 240.0)
+          code, output = await self.runner(["bash", str(script), "--driving", str(path), str(self.log_file)], ACTION.summary_upload_timeout_s)
     except OSError:  # Includes a timed-out summary. Still try to preserve the original recordings.
       LOG.exception("Driving log upload did not finish")
       return "failed", "summary_failed"
@@ -313,7 +337,7 @@ class ClusterActions:
       try:
         if not script.is_file():
           raise FileNotFoundError(script)
-        code, _ = await self.runner(["bash", str(script), *args, *map(str, targets)], 3600.0)
+        code, _ = await self.runner(["bash", str(script), *args, *map(str, targets)], ACTION.segment_upload_timeout_s)
       except OSError:
         LOG.exception("Segment log upload did not finish")
       reason = "partial_upload" if code == 2 else "upload_failed" if code else None
@@ -341,19 +365,19 @@ class ClusterActions:
     action = job["action"]
     LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=running", action, job["job_id"])
     try:
-      if action in ACTION.park_actions or action == "driving_upload":
+      if action in ACTION.park_actions or action == ACTION.driving_upload:
         if action in ACTION.park_actions and not await asyncio.to_thread(self.park_check):
           job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
           return
         await self._upload_logs(job, snapshot)
         return
-      if action == "git_pull":
+      if action == ACTION.git_pull:
         await self._git_pull(job)
         return
-      script = self.scripts / {"pi_update": "pi_update.sh", "commit_check": "commit_compare.sh"}[action]
-      args = [job["owner"]] if action == "pi_update" else []
-      budget = 900.0 if action == "pi_update" else 20.0
-      if action == "commit_check":
+      script = self.scripts / {ACTION.pi_update: "pi_update.sh", ACTION.commit_check: "commit_compare.sh"}[action]
+      args = [job["owner"]] if action == ACTION.pi_update else []
+      budget = ACTION.pi_update_timeout_s if action == ACTION.pi_update else ACTION.commit_check_timeout_s
+      if action == ACTION.commit_check:
         try:
           digest = await asyncio.to_thread(self.package_reader)
           self.checks[job["owner"]]["c4_pi_sha256"] = digest
@@ -367,7 +391,7 @@ class ClusterActions:
       if code != 0:
         job.update(state="failed", message=f"Command failed (exit {code}); check C4 dashboard logs")
         LOG.warning("[CLUSTER_TOUCH_ACTION] action=%s job=%s exit=%s output_tail=%s", action, job["job_id"], code, output[-4096:])
-      elif action == "commit_check":
+      elif action == ACTION.commit_check:
         comparison = self.commit_file.read_text(encoding="ascii").strip()
         match = re.fullmatch(r'"([a-f0-9]{7,40})" (==|!=) "([a-f0-9]{7,40})"', comparison)
         if match is None or (match[1] == match[3]) != (match[2] == "=="):
@@ -401,12 +425,12 @@ class ClusterActions:
       LOG.exception("[CLUSTER_TOUCH_ACTION] action=%s job=%s", action, job["job_id"])
       job.update(state="failed", message="Operation could not be started")
     finally:
-      if action == "git_pull" and job["state"] != "succeeded":
+      if action == ACTION.git_pull and job["state"] != "succeeded":
         phase = job["phase"]
-        reason = {"git_pull": "git_pull_failed", "c4_reboot": "c4_reboot_failed"}.get(phase, "pi_sync_failed")
+        reason = {ACTION.git_pull: "git_pull_failed", "c4_reboot": "c4_reboot_failed"}.get(phase, "pi_sync_failed")
         job.setdefault("reason", reason)
         self.checks[job["owner"]].update(update_available=True, retry_pending=True, commit_state="available")
-      if action == "commit_check" and job["state"] != "succeeded":
+      if action == ACTION.commit_check and job["state"] != "succeeded":
         self.checks[job["owner"]].update(update_available=False, commit_state="failed")
       self.active = None
       LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=%s", action, job["job_id"], job["state"])

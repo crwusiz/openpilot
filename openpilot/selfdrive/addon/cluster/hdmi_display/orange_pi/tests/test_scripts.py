@@ -1084,7 +1084,7 @@ def test_fan_boot_preparation_keeps_current_receiver_running(update_sandbox):
 @pytest.mark.parametrize("has_h264", [True, False])
 def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox, has_h264):
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_dependencies as deps
-  for module in deps.MODULES.values():
+  for module in deps.PACKAGE.modules.values():
     pytest.importorskip(module)
   scripts, bin_dir = script_sandbox
   for name in ("receiver_dependencies.py", "h264_jitter.py"):

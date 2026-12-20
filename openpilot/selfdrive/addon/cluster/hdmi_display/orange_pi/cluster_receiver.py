@@ -24,11 +24,13 @@ try:
   from .control_socket import POLL, ReceiveStats, recv_exact
   from .h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from .h264_receiver import receive_h264_session, validate_hello
+  from .hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
   from .receiver_build import source_fingerprint
 except ImportError:
   from control_socket import POLL, ReceiveStats, recv_exact
   from h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from h264_receiver import receive_h264_session, validate_hello
+  from hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
   from receiver_build import source_fingerprint
 
 
@@ -529,16 +531,17 @@ def parse_args(argv=None):
   parser.add_argument("--reconnect-delay", type=_positive_float, default=NETWORK.reconnect_delay_s)
   parser.add_argument("--frame-timeout", type=_positive_float, default=NETWORK.frame_timeout_s,
                       help="Video freshness timeout and H.264 signaling handshake deadline in seconds")
-  parser.add_argument("--width", type=_positive_int, default=1920, help="Startup HDMI output width; C4 monitor profile overrides it")
-  parser.add_argument("--height", type=_positive_int, default=480, help="Startup HDMI output height; C4 monitor profile overrides it")
-  parser.add_argument("--rotation", type=int, choices=(0, 90, 180, 270), default=0,
+  parser.add_argument("--width", type=_positive_int, default=STARTUP.width, help="Startup HDMI output width; C4 monitor profile overrides it")
+  parser.add_argument("--height", type=_positive_int, default=STARTUP.height, help="Startup HDMI output height; C4 monitor profile overrides it")
+  parser.add_argument("--rotation", type=int, choices=PROFILE.rotations, default=STARTUP.rotation,
                       help="Startup clockwise display rotation; C4 monitor profile overrides it")
-  parser.add_argument("--touch-rotation", type=int, choices=(0, 90, 180, 270),
+  parser.add_argument("--touch-rotation", type=int, choices=PROFILE.rotations,
                       help="Clockwise correction from raw touch to cluster coordinates (default: inverse of --rotation)")
   parser.add_argument("--log-touch", action="store_true", help="Log raw and corrected SDL finger coordinates")
   parser.add_argument("--display-index", type=int, default=0)
-  parser.add_argument("--brightness", type=int, default=80,
-                      help="Initial brightness percent from 10 to 100, rounded to the nearest 10 percent")
+  parser.add_argument("--brightness", type=int, default=BRIGHTNESS.default,
+                      help=f"Initial brightness percent from {BRIGHTNESS.minimum} to {BRIGHTNESS.maximum}, "
+                           + f"rounded to the nearest {BRIGHTNESS.step} percent")
   parser.add_argument("--renderer", choices=("auto", "surface"), default="auto",
                       help="Try accelerated textures automatically or use the CPU surface renderer")
   parser.add_argument("--windowed", action="store_true", help="Run in a window instead of fullscreen")
@@ -548,8 +551,8 @@ def parse_args(argv=None):
     parser.error("--port must be between 1 and 65535")
   if args.display_index < 0:
     parser.error("--display-index must be zero or greater")
-  if not 10 <= args.brightness <= 100:
-    parser.error("--brightness must be between 10 and 100")
+  if not BRIGHTNESS.minimum <= args.brightness <= BRIGHTNESS.maximum:
+    parser.error(f"--brightness must be between {BRIGHTNESS.minimum} and {BRIGHTNESS.maximum}")
   return args
 
 

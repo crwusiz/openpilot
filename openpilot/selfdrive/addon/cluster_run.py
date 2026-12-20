@@ -3,16 +3,23 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
-BASEDIR = Path(__file__).resolve().parents[3]
-if str(BASEDIR) not in sys.path:
-  sys.path.insert(0, str(BASEDIR))
+
+BOOTSTRAP = SimpleNamespace(
+  base_dir=Path(__file__).resolve().parents[3],
+  thread_env=("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"),
+  min_nice=5,
+  cpu_cores=[0, 1, 2],
+)
+if str(BOOTSTRAP.base_dir) not in sys.path:
+  sys.path.insert(0, str(BOOTSTRAP.base_dir))
 
 
 def configure_cluster_runtime() -> None:
   # These libraries are loaded by cluster.main after this function. Limit only
   # this auxiliary process, before native worker pools are initialized.
-  for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+  for name in BOOTSTRAP.thread_env:
     os.environ[name] = "1"
   if sys.platform == "linux" and "numpy" in sys.modules and os.environ.get("CLUSTER_NATIVE_BOOTSTRAP") != "1":
     # manager forks after importing NumPy. Replace only its cluster child, with
@@ -41,7 +48,7 @@ def configure_cluster_runtime() -> None:
     try:
       drop_realtime()
       current = os.getpriority(os.PRIO_PROCESS, 0)
-      os.setpriority(os.PRIO_PROCESS, 0, max(current, 5))
+      os.setpriority(os.PRIO_PROCESS, 0, max(current, BOOTSTRAP.min_nice))
     except OSError as e:
       cloudlog.warning(f"Failed to lower cluster scheduling priority: {e}")
 
@@ -68,7 +75,7 @@ def main() -> None:
 
     setproctitle("openpilot.selfdrive.addon.cluster_run")
     cloudlog.bind(daemon="cluster")
-    set_core_affinity([0, 1, 2])
+    set_core_affinity(BOOTSTRAP.cpu_cores)
 
     cloudlog.info("Starting cluster display process...")
     stage = "cluster imports"

@@ -79,8 +79,8 @@ def test_native_panda_summaries_keep_independent_priority(tmp_path, monkeypatch)
     swag_record(created - 4, {'event': 'selfdrived.lagging', 'loop_avg_ms': 12.5}),
     native_record(created - 5, 'spi.cc', SPI_LOCK),
   )) + '\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_PANDA_ENTRIES', 1)
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 4)
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'panda', 1)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 4)
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 4
@@ -94,7 +94,7 @@ def test_mismatch_preserves_expected_and_actual_panda_config_when_driving_log_is
               'rx_checks_invalid': False, 'controls_allowed': False, 'mismatch_counter': 0, 'unrelated': 'private'}
   write_log(tmp_path, 'swaglog.1', swag_record(now, mismatch) + '\n')
   write_log(tmp_path, 'navi_debug.log', '2026-12-07 09:26:45.000 [INFO] latest traffic info\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 1)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 1)
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   marker = '[SELFDRIVED] [ERROR] selfdrived.controls_mismatch '
   assert snapshot.entry_count == 1
@@ -107,8 +107,8 @@ def test_long_spi_lock_is_retained_when_shorter_stalls_follow(tmp_path, monkeypa
   long_hold = SPI_LOCK.replace('hold_ms=63.0', 'hold_ms=1700.0')
   write_log(tmp_path, 'swaglog.1', '\n'.join(native_record(now + i, 'spi.cc', msg)
                                             for i, msg in enumerate((long_flock, long_hold, SPI_LOCK))) + '\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_SPI_LOCK_ENTRIES', 2)
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 2)
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'spi_lock', 2)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 2
   assert snapshot.text.index(long_flock) < snapshot.text.index(long_hold)
@@ -219,14 +219,14 @@ def test_driving_log_tail_and_entry_limits_keep_most_recent_records(tmp_path, mo
   ))
   write_log(tmp_path, 'navi_debug.log', older_entry + newest_entries)
   write_log(tmp_path, 'cruise_debug.log', '2026-11-25 15:17:25.300 [INFO] latest cruise record\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_SOURCE_BYTES', len(newest_entries.encode('utf-8')) + 5)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_source_bytes', len(newest_entries.encode('utf-8')) + 5)
 
   all_retained = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
   assert all_retained.entry_count == 3
   assert 'outside file tail' not in all_retained.text
 
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 2)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
   latest = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
   assert latest.entry_count == 2
@@ -235,7 +235,7 @@ def test_driving_log_tail_and_entry_limits_keep_most_recent_records(tmp_path, mo
 
 
 def test_large_priority_record_leaves_room_for_recent_driving_updates(tmp_path, monkeypatch):
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_OUTPUT_BYTES', 1024)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1024)
   timestamp = '2026-11-25 15:17:25'
   created = datetime.fromisoformat(timestamp).timestamp()
   write_log(tmp_path, 'swaglog.1', '\n'.join(
@@ -262,16 +262,16 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
     swag_record(created - offset, {'event': 'selfdrived.lagging', 'loop_avg_ms': loop_ms})
     for offset, loop_ms in ((4, 11.5), (2, 12.5))
   ) + '\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_LAG_ENTRIES', 1)
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'lag', 1)
   if limit == 'entries':
-    monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 2)
+    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
   else:
-    monkeypatch.setattr(dashboard_driving_log, 'MAX_OUTPUT_BYTES', 1000)
+    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1000)
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
   assert snapshot.entry_count == 2
-  assert len(snapshot.text.encode('utf-8')) <= dashboard_driving_log.MAX_OUTPUT_BYTES
+  assert len(snapshot.text.encode('utf-8')) <= dashboard_driving_log.EXPORT.max_output_bytes
   assert '11.5' not in snapshot.text
   assert 'sample 500' not in snapshot.text
   assert snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('sample 750')
@@ -333,16 +333,16 @@ def test_driving_log_keeps_latest_can_and_lag_entries_when_debug_records_fill_ex
       (5, {'event': 'card.can_fault', 'boot_ns': 305}),
     )
   ) + '\n')
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_LAG_ENTRIES', 1)
-  monkeypatch.setattr(dashboard_driving_log, 'MAX_PRIORITIZED_CAN_ENTRIES', 2)
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'lag', 1)
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'can', 2)
   if limit == 'entries':
-    monkeypatch.setattr(dashboard_driving_log, 'MAX_ENTRIES', 3)
+    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 3)
   else:
-    monkeypatch.setattr(dashboard_driving_log, 'MAX_OUTPUT_BYTES', 1000)
+    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1000)
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 3
-  assert len(snapshot.text.encode('utf-8')) <= dashboard_driving_log.MAX_OUTPUT_BYTES
+  assert len(snapshot.text.encode('utf-8')) <= dashboard_driving_log.EXPORT.max_output_bytes
   assert snapshot.text.index('"boot_ns":303') < snapshot.text.index('"loop_avg_ms":12.5') < snapshot.text.index('"boot_ns":301')
   assert '"boot_ns":305' not in snapshot.text
   assert '"loop_avg_ms":11.5' not in snapshot.text

@@ -3,7 +3,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON as R, STATUS, TITLE
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import LABEL, REASON as R
 
 SERVICES = ("naviTbt", "carState", "carControl", "modelV2", "radarState")
 # Diagnostic time/distance windows only. The 2 Hz status can repeat a fix already published on receipt.
@@ -45,11 +45,11 @@ class ATCResult:
 
   @property
   def title(self):
-    return TITLE[self.kind]
+    return LABEL.title[self.kind]
 
   @property
   def status(self):
-    return STATUS[self.state]
+    return LABEL.status[self.state]
 
   def hud(self):
     return {"state": self.state, "title": self.title, "status": self.status,

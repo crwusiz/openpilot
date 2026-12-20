@@ -18,7 +18,7 @@ from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairin
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT_CODES_BY_IMAGE, TBT_IMAGE_BY_CODE
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT
 
 
 ASSETS = Path(__file__).resolve().parents[5] / "assets"
@@ -82,31 +82,31 @@ def test_tbt_catalog_keeps_named_visual_and_language_variants():
 
 
 def test_cluster_selects_current_korean_icons_and_preserves_converted_codes():
-  assert sum(map(len, TBT_CODES_BY_IMAGE.values())) == len(TBT_IMAGE_BY_CODE)
+  assert sum(map(len, TBT.codes_by_image.values())) == len(TBT.image_by_code)
   expected = {p.relative_to(ASSETS).as_posix() for p in (ASSETS / "nav_tbt").glob("direction_*.png")
               if not p.stem.endswith(("_en", "_dark")) and p.stem != "direction_service_area_cafe"}
   packaged = {path for path in LayeredRenderer.icon_paths.values() if path.startswith("nav_tbt/")}
   assert len(expected) == 79
-  assert expected == packaged == {path for code, path in TBT_IMAGE_BY_CODE.items() if code >= 1000}
+  assert expected == packaged == {path for code, path in TBT.image_by_code.items() if code >= 1000}
   for converted, native in ((101, 1066), (104, 1067), (117, 1005), (119, 1056), (121, 1044), (151, 1085)):
-    assert TBT_IMAGE_BY_CODE[converted] == TBT_IMAGE_BY_CODE[native]
+    assert TBT.image_by_code[converted] == TBT.image_by_code[native]
 
 
 def test_carrot_legacy_groups_and_naver_guide_codes_stay_distinct():
-  assert [TBT_IMAGE_BY_CODE[code] for code in (13, 73, 114, 132)] == [
+  assert [TBT.image_by_code[code] for code in (13, 73, 114, 132)] == [
     "navigation/direction_turn_right.png", "navigation/direction_fork_right.png",
     "navigation/direction_off_ramp_slight_right.png", "navigation/direction_rotary_slight_right.png",
   ]
-  assert [TBT_IMAGE_BY_CODE[code] for code in (75, 105, 140)] == [
+  assert [TBT.image_by_code[code] for code in (75, 105, 140)] == [
     "navigation/direction_fork_left.png", "navigation/direction_off_ramp_slight_left.png", "navigation/direction_rotary_slight_left.png",
   ]
-  assert all(code not in TBT_IMAGE_BY_CODE for code in range(51, 56))
+  assert all(code not in TBT.image_by_code for code in range(51, 56))
   # The same numbers in Carrot's synthetic maneuver table have different meanings.
-  assert 1000 not in TBT_IMAGE_BY_CODE and 1007 not in TBT_IMAGE_BY_CODE
-  assert TBT_IMAGE_BY_CODE[1001] == "nav_tbt/direction_turn_straight.png"
-  assert TBT_IMAGE_BY_CODE[1002] == "nav_tbt/direction_turn_left.png"
-  assert TBT_IMAGE_BY_CODE[1003] == "nav_tbt/direction_turn_right.png"
-  assert TBT_IMAGE_BY_CODE[1006] == "nav_tbt/direction_turn_uturn.png"
+  assert 1000 not in TBT.image_by_code and 1007 not in TBT.image_by_code
+  assert TBT.image_by_code[1001] == "nav_tbt/direction_turn_straight.png"
+  assert TBT.image_by_code[1002] == "nav_tbt/direction_turn_left.png"
+  assert TBT.image_by_code[1003] == "nav_tbt/direction_turn_right.png"
+  assert TBT.image_by_code[1006] == "nav_tbt/direction_turn_uturn.png"
 
 
 @pytest.mark.parametrize("pedal_state, expected", [

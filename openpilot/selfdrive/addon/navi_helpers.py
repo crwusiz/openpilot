@@ -2,21 +2,24 @@ import math
 from types import SimpleNamespace
 
 
-NAVI_SERVICE_MESSAGE: bytes = b"EON:ROAD_LIMIT_SERVICE:v2"
 ROAD_EVENT = SimpleNamespace(school_zone_start=20, school_zone_end=21, speed_bump=22)
-CAMERA_SOURCE_TIMEOUT = 3.0
-REAR_CAMERA_TYPES = {
-  75: "후면 과속 단속",
-  76: "후면 신호·과속 단속",
-  86: "후면 구간단속 시작",
-  87: "후면 구간단속 종료",
-  88: "후면 신호·구간단속 시작",
-  89: "후면 신호·구간단속 종료",
-}
+
+CAMERA_SOURCE = SimpleNamespace(
+  timeout_s=3.0,
+  id_max=2**63 - 1,
+  rear_types={
+    75: "후면 과속 단속",
+    76: "후면 신호·과속 단속",
+    86: "후면 구간단속 시작",
+    87: "후면 구간단속 종료",
+    88: "후면 신호·구간단속 시작",
+    89: "후면 신호·구간단속 종료",
+  },
+)
 
 
 def _has_rear_metadata(navi_data):
-  return int(getattr(navi_data, "camType", 0)) in REAR_CAMERA_TYPES and any(
+  return int(getattr(navi_data, "camType", 0)) in CAMERA_SOURCE.rear_types and any(
     getattr(navi_data, key, 0) != 0 for key in ("camRearHoldDist", "camDistanceAge", "camDistanceId")
   )
 
@@ -39,8 +42,8 @@ def camera_limit_active(navi_data):
     hold = float(getattr(navi_data, "camRearHoldDist", 0))
     age = float(getattr(navi_data, "camDistanceAge", 0))
     sample_id = getattr(navi_data, "camDistanceId", 0)
-    return (math.isfinite(hold) and hold > 0 and math.isfinite(age) and 0 <= age < CAMERA_SOURCE_TIMEOUT
-            and isinstance(sample_id, int) and not isinstance(sample_id, bool) and 0 < sample_id <= 2**63 - 1 and distance >= -hold)
+    return (math.isfinite(hold) and hold > 0 and math.isfinite(age) and 0 <= age < CAMERA_SOURCE.timeout_s
+            and isinstance(sample_id, int) and not isinstance(sample_id, bool) and 0 < sample_id <= CAMERA_SOURCE.id_max and distance >= -hold)
   return distance > 0
 
 
@@ -86,7 +89,7 @@ class CameraDistanceTracker:
     self.last_time = now
     speed = max(float(v_ego), 0.0) if math.isfinite(v_ego) else 0.0
     since_received = max(now - received_at, 0.0)
-    rear_metadata = cam_type in REAR_CAMERA_TYPES and (rear_hold_dist != 0 or source_age != 0 or source_id != 0)
+    rear_metadata = cam_type in CAMERA_SOURCE.rear_types and (rear_hold_dist != 0 or source_age != 0 or source_id != 0)
     signature = (cam_type, cam_speed, rear_hold_dist)
 
     if raw_distance > 0 or rear_metadata:
@@ -115,12 +118,12 @@ class CameraDistanceTracker:
       else:
         self.legacy_distance = max(self.legacy_distance - speed * dt, 0.0)
       distance = self.legacy_distance
-      valid = cam_speed > 0 and distance > 0 and self.frozen_time <= CAMERA_SOURCE_TIMEOUT
+      valid = cam_speed > 0 and distance > 0 and self.frozen_time <= CAMERA_SOURCE.timeout_s
       return (distance if valid else 0.0), 0.0, valid
 
     self.legacy_sample = None
     packet_age = source_age + since_received
-    valid_source_id = isinstance(source_id, int) and not isinstance(source_id, bool) and 0 < source_id <= 2**63 - 1
+    valid_source_id = isinstance(source_id, int) and not isinstance(source_id, bool) and 0 < source_id <= CAMERA_SOURCE.id_max
     if not (math.isfinite(raw_distance) and math.isfinite(rear_hold_dist) and rear_hold_dist > 0
             and math.isfinite(source_age) and source_age >= 0 and valid_source_id and cam_speed > 0):
       if valid_source_id and source_id >= self.source_id:
@@ -149,6 +152,6 @@ class CameraDistanceTracker:
       self.effective_age = max(next_age, packet_age)
 
     distance = self.source_distance - self.travelled
-    self.expired = (self.expired or self.effective_age >= CAMERA_SOURCE_TIMEOUT or distance < -rear_hold_dist
-                    or self.frozen_time > CAMERA_SOURCE_TIMEOUT)
+    self.expired = (self.expired or self.effective_age >= CAMERA_SOURCE.timeout_s or distance < -rear_hold_dist
+                    or self.frozen_time > CAMERA_SOURCE.timeout_s)
     return (0.0 if self.expired else distance), self.effective_age, not self.expired

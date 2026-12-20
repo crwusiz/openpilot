@@ -145,23 +145,29 @@ def _maneuver(point) -> tuple[int, int] | None:
 
 
 # Only full instructions can resolve the different symbols sharing a turn.
-_NAVER_INSTRUCTIONS = {
-  11: {"분기도로진입": 54, "전방에분기도로진입": 54, "자동차전용도로진입": 75, "전방에자동차전용도로진입": 75},
-  117: {"고가도로진입": 71, "고가차도진입": 71, "고가차로진입": 71, "지하차도진입": 73},
-  118: {"왼쪽방향": 4, "좌측방향": 4, "고가도로진입": 62, "고가차도진입": 62, "고가차로진입": 62,
-        "고가도로옆길": 63, "고가차도옆길": 63, "지하차도진입": 64, "지하차도옆길": 65},
-  136: {"유턴": 22, "U턴": 22, "로터리에서유턴": 22, "로터리에서U턴": 22, "회전교차로에서유턴": 92, "회전교차로에서U턴": 92},
-  # Of the numbered exits, only the 11 o'clock rotary and roundabout PNGs differ.
-  141: {"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97},
-  142: {"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91},
-  151: {"휴게소": 85, "휴게소진입": 85, "졸음쉼터": 86, "졸음쉼터진입": 86},
-  249: {"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
-        "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123},
-}
+NAVER = SimpleNamespace(
+  source=1,
+  max_instruction_chars=64,
+  unprotected_left=("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전"),
+  direction_prefixes={117: ("오른쪽에", "오른쪽", "우측"), 118: ("왼쪽에", "왼쪽", "좌측")},
+  instructions={
+    11: {"분기도로진입": 54, "전방에분기도로진입": 54, "자동차전용도로진입": 75, "전방에자동차전용도로진입": 75},
+    117: {"고가도로진입": 71, "고가차도진입": 71, "고가차로진입": 71, "지하차도진입": 73},
+    118: {"왼쪽방향": 4, "좌측방향": 4, "고가도로진입": 62, "고가차도진입": 62, "고가차로진입": 62,
+          "고가도로옆길": 63, "고가차도옆길": 63, "지하차도진입": 64, "지하차도옆길": 65},
+    136: {"유턴": 22, "U턴": 22, "로터리에서유턴": 22, "로터리에서U턴": 22, "회전교차로에서유턴": 92, "회전교차로에서U턴": 92},
+    # Of the numbered exits, only the 11 o'clock rotary and roundabout PNGs differ.
+    141: {"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97},
+    142: {"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91},
+    151: {"휴게소": 85, "휴게소진입": 85, "졸음쉼터": 86, "졸음쉼터진입": 86},
+    249: {"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
+          "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123},
+  },
+)
 
 
 def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool | None, int]:
-  if source != 1 or (turn_type != 12 and turn_type not in _NAVER_INSTRUCTIONS) or not isinstance(point, dict):
+  if source != NAVER.source or (turn_type != 12 and turn_type not in NAVER.instructions) or not isinstance(point, dict):
     return None, 0
   text = point.get("szTBTMainText")
   if not isinstance(text, str) or not text.strip():
@@ -169,17 +175,16 @@ def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool 
   # When the instruction is blank, build 504 copies the same name into all three fields.
   if text == point.get("szCrossName") == point.get("szRoadName"):
     return None, 0
-  instruction = "".join(text.split()) if len(text) <= 64 else ""
+  instruction = "".join(text.split()) if len(text) <= NAVER.max_instruction_chars else ""
   if turn_type == 12:
-    return instruction in ("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전"), 0
-  choices = _NAVER_INSTRUCTIONS[turn_type]
+    return instruction in NAVER.unprotected_left, 0
+  choices = NAVER.instructions[turn_type]
   if turn_type == 151:
     # Builds 505 and 506 can send the facility name as the instruction.
     # Only disambiguate an existing stop, never promote an ordinary turn.
     return None, next((guide for suffix, guide in choices.items() if instruction.endswith(suffix)), 0)
-  if turn_type in (117, 118) and instruction not in choices:
-    prefixes = ("오른쪽에", "오른쪽", "우측") if turn_type == 117 else ("왼쪽에", "왼쪽", "좌측")
-    for prefix in prefixes:
+  if turn_type in NAVER.direction_prefixes and instruction not in choices:
+    for prefix in NAVER.direction_prefixes[turn_type]:
       if instruction.startswith(prefix):
         instruction = instruction[len(prefix):]
         break

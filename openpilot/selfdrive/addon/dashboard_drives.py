@@ -1,7 +1,11 @@
+from types import SimpleNamespace
+
 from nicegui import ui
 
 
-DRIVES_HTML = '''
+DRIVES = SimpleNamespace(
+  init_delay_s=0.1,
+  html='''
   <section id="dashboard-drives" class="w-full mt-4" aria-label="저장된 주행영상">
     <p class="text-blue-200 text-lg font-bold">저장된 주행영상</p>
     <p class="text-slate-300 mb-4">기기에 저장된 전방 주행영상(qcamera)을 재생합니다. 주행과 구간을 선택한 후 재생을 누르세요.
@@ -19,9 +23,8 @@ DRIVES_HTML = '''
     <p id="dashboard-drives-status" class="text-slate-300 my-3" role="status" aria-live="polite">주행영상 목록을 불러오는 중입니다.</p>
     <video id="dashboard-drives-video" controls playsinline preload="metadata" aria-label="주행영상 재생"></video>
   </section>
-'''
-
-DRIVES_STYLES = '''
+''',
+  styles='''
   <style>
     #dashboard-drives .drives-selectors { display: grid; grid-template-columns: minmax(0, 3fr) minmax(100px, 1fr); gap: 12px; }
     #dashboard-drives label { display: block; min-width: 0; color: #93C5FD; font-weight: 600; }
@@ -39,9 +42,8 @@ DRIVES_STYLES = '''
       #dashboard-drives .drives-selectors { grid-template-columns: minmax(0, 1fr); }
     }
   </style>
-'''
-
-DRIVES_INIT_JAVASCRIPT = r'''
+''',
+  init_javascript=r'''
   (async () => {
     const initGeneration = (window.dashboardDrivesInit || 0) + 1;
     window.dashboardDrivesInit = initGeneration;
@@ -207,23 +209,23 @@ DRIVES_INIT_JAVASCRIPT = r'''
     for (const name of ['pagehide', 'popstate', 'beforeunload']) listen(window, name, () => stop());
     await refresh();
   })();
-'''
-
-DRIVES_STOP_JAVASCRIPT = '''
+''',
+  stop_javascript='''
   window.dashboardDrivesInit = (window.dashboardDrivesInit || 0) + 1;
   window.dashboardDrives?.stop();
-'''
+''',
+)
 
 
 def render_tab_drives(tabs):
-  ui.add_head_html(DRIVES_STYLES)
-  ui.html(DRIVES_HTML).classes('w-full')
+  ui.add_head_html(DRIVES.styles)
+  ui.html(DRIVES.html).classes('w-full')
 
   def initialize():
     if tabs.value == 'DRIVES':
-      ui.run_javascript(DRIVES_INIT_JAVASCRIPT)
+      ui.run_javascript(DRIVES.init_javascript)
     else:
-      ui.run_javascript(DRIVES_STOP_JAVASCRIPT)
+      ui.run_javascript(DRIVES.stop_javascript)
 
   tabs.on_value_change(lambda _event: initialize())
-  ui.timer(0.1, initialize, once=True)
+  ui.timer(DRIVES.init_delay_s, initialize, once=True)

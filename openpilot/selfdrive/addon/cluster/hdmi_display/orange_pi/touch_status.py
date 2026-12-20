@@ -28,12 +28,16 @@ DASHBOARD = SimpleNamespace(
   park_upload_actions=("park_upload_logs", "upload_segments"),
   port=7000,
   max_response_bytes=4096,
+  request_timeout_s=1.0,
+  version_check_interval_s=60.0,
 )
 
 SENSOR = SimpleNamespace(
   max_bytes=4096,
   max_entries=32,
   cpu_sample_gap_s=3.0,
+  gpu_read_timeout_s=0.5,
+  gpu_setup_timeout_s=5,
   gpu_permission_retry_s=60,
   gpu_rule_marker="# Managed by cluster receiver GPU telemetry.\n",
 )
@@ -85,7 +89,7 @@ def _privileged_gpu_read():
   try:
     result = subprocess.run(["/usr/bin/sudo", "-n", "--", "/usr/bin/head", "-c", str(SENSOR.max_bytes + 1), "--",
                              "/sys/kernel/debug/pvr/status"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=0.5, check=False)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SENSOR.gpu_read_timeout_s, check=False)
     return result.stdout if result.returncode == 0 else None
   except (OSError, subprocess.SubprocessError):
     return None
@@ -191,7 +195,7 @@ class ActionHTTPError(RuntimeError):
 
 def request_action(host, payload=None):
   host = str(ipaddress.IPv4Address(host))
-  connection = http.client.HTTPConnection(host, DASHBOARD.port, timeout=1.0)
+  connection = http.client.HTTPConnection(host, DASHBOARD.port, timeout=DASHBOARD.request_timeout_s)
   try:
     body = None if payload is None else json.dumps(payload).encode("ascii")
     connection.request("GET" if body is None else "POST", DASHBOARD.action_path, body=body,
@@ -219,7 +223,7 @@ def request_action(host, payload=None):
 
 
 class TouchWorker:
-  def __init__(self, sampler=None, request=request_action, clock=time.monotonic, versions=None, check_interval=60.0):
+  def __init__(self, sampler=None, request=request_action, clock=time.monotonic, versions=None, check_interval=DASHBOARD.version_check_interval_s):
     self.sampler = sampler or PiStatus()
     self.request, self.clock = request, clock
     self.host = None
@@ -315,7 +319,7 @@ def install_gpu_access(account=None, directory=Path("/etc/sudoers.d"), run=subpr
     raise PermissionError("GPU reader setup requires root")
   if account is None:
     result = run(["/usr/bin/systemctl", "show", "--property=User", "--value", "cluster-hdmi.service"],
-                 capture_output=True, text=True, timeout=5, check=True)
+                 capture_output=True, text=True, timeout=SENSOR.gpu_setup_timeout_s, check=True)
     account = result.stdout.strip()
   if not account or account == "root":
     return
@@ -345,7 +349,7 @@ def install_gpu_access(account=None, directory=Path("/etc/sudoers.d"), run=subpr
     if os.name == "posix":
       os.chown(temporary, 0, 0)
       os.chmod(temporary, 0o440)
-    result = run(["/usr/sbin/visudo", "-c", "-f", str(temporary)], capture_output=True, text=True, timeout=5, check=False)
+    result = run(["/usr/sbin/visudo", "-c", "-f", str(temporary)], capture_output=True, text=True, timeout=SENSOR.gpu_setup_timeout_s, check=False)
     if result.returncode != 0:
       raise RuntimeError("visudo rejected the GPU reader rule")
     os.replace(temporary, target)

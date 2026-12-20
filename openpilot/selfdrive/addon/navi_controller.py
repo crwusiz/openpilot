@@ -22,7 +22,7 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.constants import UnitConverter
 from openpilot.common.logging_extra import queued_file_logging
 from openpilot.selfdrive.addon.navi_helpers import (
-  CAMERA_SOURCE_TIMEOUT, NAVI_SERVICE_MESSAGE, REAR_CAMERA_TYPES, ROAD_EVENT, CameraDistanceTracker,
+  CAMERA_SOURCE, ROAD_EVENT, CameraDistanceTracker,
   camera_limit_active, camera_limit_distance, rear_camera_hold_active,
 )
 
@@ -43,6 +43,7 @@ DEBUG = SimpleNamespace(
 )
 
 UDP = SimpleNamespace(
+  service_message=b"EON:ROAD_LIMIT_SERVICE:v2",
   broadcast_port=2899,
   receive_port=3843,
   car_state_port=3847,
@@ -68,7 +69,6 @@ PACKET = SimpleNamespace(
   traffic_int_fields=frozenset({"greenLightRemainTime", "leftLightRemainTime", "redLightRemainTime", "distance"}),
   int16_min=-32768,
   int16_max=32767,
-  source_id_max=2**63 - 1,
   float32_max=float(np.finfo(np.float32).max),
   cam_speed_factor_max=10.0,
 )
@@ -182,7 +182,7 @@ class NaviServer:
               for i in range(1, 255):
                 new_ip = subnet + bytes([i])
                 address = (socket.inet_ntoa(new_ip), UDP.broadcast_port)
-                sock.sendto(NAVI_SERVICE_MESSAGE, address)
+                sock.sendto(UDP.service_message, address)
           except Exception as e:
             log.debug(f"Error in broadcast loop: {e}")
 
@@ -196,7 +196,7 @@ class NaviServer:
       with self.lock:
         remote_addr = self.remote_addr
       if remote_addr:
-        sock.sendto(NAVI_SERVICE_MESSAGE, (remote_addr[0], UDP.broadcast_port))
+        sock.sendto(UDP.service_message, (remote_addr[0], UDP.broadcast_port))
     except Exception as e:
       log.debug(f"Failed to send SDP: {e}")
 
@@ -223,7 +223,7 @@ class NaviServer:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= maximum:
           return False
       elif key == "cam_distance_id":
-        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= PACKET.source_id_max:
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= CAMERA_SOURCE.id_max:
           return False
       elif key in PACKET.road_int_fields:
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not PACKET.int16_min <= value <= PACKET.int16_max:
@@ -516,7 +516,7 @@ def publish_thread(server):
     if not camera_valid:
       navi.camLimitSpeed = 0
       navi.camRearHoldDist = 0.0
-    source_expired = navi.camType in REAR_CAMERA_TYPES and navi.camDistanceId > 0 and camera_age >= CAMERA_SOURCE_TIMEOUT
+    source_expired = navi.camType in CAMERA_SOURCE.rear_types and navi.camDistanceId > 0 and camera_age >= CAMERA_SOURCE.timeout_s
     if source_expired:
       # This age belongs to the whole GuidanceData, including the section and road limits.
       navi.active = 0
@@ -737,11 +737,11 @@ class SpeedLimiter:
       if is_school_zone_start:
         self._log_throttled("school_zone_event", "school zone start event: cam_limit_speed=%s, dist=%s", cam_limit_speed, cam_limit_speed_left_dist)
 
-      if cam_type in REAR_CAMERA_TYPES:
+      if cam_type in CAMERA_SOURCE.rear_types:
         self._log_throttled(
           "rear_camera_event",
           "rear camera event: cam_type=%s (%s), cam_limit_speed=%s, dist=%s",
-          cam_type, REAR_CAMERA_TYPES[cam_type], cam_limit_speed, cam_limit_speed_left_dist,
+          cam_type, CAMERA_SOURCE.rear_types[cam_type], cam_limit_speed, cam_limit_speed_left_dist,
         )
 
       if has_camera_limit:

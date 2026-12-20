@@ -1551,7 +1551,7 @@ Pi의 `[NAVDY BT]` 로그는 티맵을 `navi_type=0`과 `app=TMAP`, 네이버지
 
 Pi의 `NAVDY BRIDGE PERF`에서 `guidance_rx_total`은 휴대폰에서 읽은 안내 수, `guidance_status_zero_total`은 그중 안내 상태가 0인 수입니다. `guidance_tx_total`은 안내 해제도 포함한 송신 성공 수이고, C4 수신은 `naviTbt`의 `guidanceValid`와 `guidanceSeq`로 확인합니다. 전송 전 만료와 UDP 송신 오류는 각각 `guidance_expired_total`, `guidance_udp_errors_total`에 기록합니다. `progress_oversize_total`은 UDP 크기 제한을 넘긴 진행 정보(`0x18`)만 셉니다. 회전 안내(`0x10`)는 필요한 필드로 압축해 보냅니다. 이 누적값은 블루투스 세션이 바뀌면 초기화됩니다.
 
-티맵 10.14.3의 현재·다음 안내 각 66종은 `tbt_icons.py`의 `TMAP_CODES_BY_IMAGE`와 `TMAP_TURN_LABELS`에 따로 대응시킵니다. 117·118은 오른쪽·왼쪽으로 옮겨 직진하는 화살표이고 18·17은 대각선으로 회전하는 화살표입니다. 123·124는 티맵에서처럼 지하차도·고가도로 오른쪽 옆길로 표시합니다. 회전교차로는 131~142를 1시~12시 출구로 구분합니다. 15와 185~189는 P턴과 경유지 번호를 글자로 표시합니다.
+티맵 10.14.3의 현재·다음 안내 각 66종은 `tbt_icons.py`의 `TMAP.codes_by_image`와 `TMAP.turn_labels`에 따로 대응시킵니다. 117·118은 오른쪽·왼쪽으로 옮겨 직진하는 화살표이고 18·17은 대각선으로 회전하는 화살표입니다. 123·124는 티맵에서처럼 지하차도·고가도로 오른쪽 옆길로 표시합니다. 회전교차로는 131~142를 1시~12시 출구로 구분합니다. 15와 185~189는 P턴과 경유지 번호를 글자로 표시합니다.
 
 폰에서 안내를 시작하면 Pi는 `[NAVDY BT] event=start`를 기록합니다. 명시적인 안내 종료는 `event=stop`, 안내 도중 블루투스 세션이 끝난 경우는 `event=disconnect`로 구분합니다. `guidance_rx`, `progress_rx`, `route_rx`는 중계 전 블루투스에서 받은 각 프레임 수입니다. `last_guidance_age_ms`는 종료 직전 마지막 안내 이후 경과 시간이며 한 건도 없으면 -1입니다. 안내가 한 번 들어오고 약 5초 뒤 종료되면 폰의 위치 갱신 기록과 C4의 `naviData.active`가 유지된 시간을 함께 확인합니다.
 

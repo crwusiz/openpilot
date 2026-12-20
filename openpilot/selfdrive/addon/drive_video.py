@@ -8,10 +8,20 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import quote
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
+
+
+PLAYBACK = SimpleNamespace(
+  api_prefix='/api/drives',
+  source_names=('qcamera.mp4', 'qcamera.ts'),
+  max_cache_bytes=256 * 1024 * 1024,
+  max_cache_files=8,
+  remux_timeout_s=90,
+)
 
 
 class DriveVideoError(Exception):
@@ -21,7 +31,7 @@ class DriveVideoError(Exception):
 
 
 class DriveVideoLibrary:
-  def __init__(self, root: Path, cache_root: Path, *, max_cache_bytes: int = 256 * 1024 * 1024, max_cache_files: int = 8):
+  def __init__(self, root: Path, cache_root: Path, *, max_cache_bytes: int = PLAYBACK.max_cache_bytes, max_cache_files: int = PLAYBACK.max_cache_files):
     self.root = root
     self.cache_root = cache_root
     self.max_cache_bytes = max_cache_bytes
@@ -43,7 +53,7 @@ class DriveVideoLibrary:
 
   @staticmethod
   def _source(directory: Path) -> Path | None:
-    for filename in ('qcamera.mp4', 'qcamera.ts'):
+    for filename in PLAYBACK.source_names:
       source = directory / filename
       try:
         if not source.is_symlink() and source.is_file() and source.stat().st_size > 0:
@@ -136,7 +146,7 @@ class DriveVideoLibrary:
           for audio in (['-map', '0:a?', '-c', 'copy'], ['-c:v', 'copy', '-an']):
             result = subprocess.run([*command, *audio, '-movflags', '+faststart', str(temporary)],
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                    timeout=90, check=False)
+                                    timeout=PLAYBACK.remux_timeout_s, check=False)
             if result.returncode == 0 and temporary.stat().st_size > 0:
               break
           else:
@@ -177,7 +187,7 @@ class DriveVideoLibrary:
 
 
 def create_drive_video_router(library: DriveVideoLibrary) -> APIRouter:
-  router = APIRouter(prefix='/api/drives')
+  router = APIRouter(prefix=PLAYBACK.api_prefix)
   # Await the worker before consuming a thread, even when many clients connect.
   worker = asyncio.Lock()
   cleanups: set[asyncio.Task] = set()
@@ -225,7 +235,7 @@ def create_drive_video_router(library: DriveVideoLibrary) -> APIRouter:
   async def prepare(segment: str):
     try:
       await run_worker(library.prepare, segment)
-      return {'url': f'/api/drives/video/{quote(segment, safe="")}'}
+      return {'url': f'{PLAYBACK.api_prefix}/video/{quote(segment, safe="")}'}
     except DriveVideoError as error:
       return JSONResponse({'error': str(error)}, status_code=error.status_code)
 

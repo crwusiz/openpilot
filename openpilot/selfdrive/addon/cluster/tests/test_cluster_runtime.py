@@ -1,4 +1,3 @@
-import ast
 import importlib.util
 import json
 from pathlib import Path
@@ -17,10 +16,16 @@ class InterpreterReplaced(BaseException):
 
 
 @pytest.fixture
-def runtime(monkeypatch):
+def launcher_module():
   path = Path(__file__).parents[2] / "cluster_run.py"
-  tree = ast.parse(path.read_text(encoding="utf-8"))
-  function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "configure_cluster_runtime")
+  spec = importlib.util.spec_from_file_location("cluster_launcher_under_test", path)
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
+
+
+@pytest.fixture
+def runtime(monkeypatch, launcher_module):
   process = SimpleNamespace(environ={}, PRIO_PROCESS=0, getpriority=Mock(return_value=0), setpriority=Mock(),
                             execve=Mock(side_effect=InterpreterReplaced))
   interpreter = SimpleNamespace(platform="linux", modules={}, executable="/configured/python")
@@ -29,10 +34,10 @@ def runtime(monkeypatch):
   logger.get_ctx.return_value = {"daemon": "cluster", "version": "test-version", "dirty": False}
   monkeypatch.setitem(sys.modules, "openpilot.common.realtime", SimpleNamespace(drop_realtime=drop))
   monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=logger))
-  namespace = {"os": process, "sys": interpreter, "Path": Path, "__file__": str(path), "json": json}
-  exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), "exec"), namespace)
-  return SimpleNamespace(configure=namespace["configure_cluster_runtime"], process=process, interpreter=interpreter,
-                         drop=drop, path=path, logger=logger)
+  monkeypatch.setattr(launcher_module, "os", process)
+  monkeypatch.setattr(launcher_module, "sys", interpreter)
+  return SimpleNamespace(configure=launcher_module.configure_cluster_runtime, process=process, interpreter=interpreter,
+                         drop=drop, path=Path(launcher_module.__file__), logger=logger)
 
 
 def test_manager_fork_replaces_only_cluster_child_before_loading_native_pools(runtime):
@@ -100,22 +105,18 @@ def test_invalid_inherited_context_is_removed_without_logging_contents(runtime, 
 
 
 @pytest.fixture
-def launcher(monkeypatch):
-  path = Path(__file__).parents[2] / "cluster_run.py"
-  spec = importlib.util.spec_from_file_location("cluster_launcher_under_test", path)
-  module = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(module)
+def launcher(monkeypatch, launcher_module):
   logger = Mock()
   diagnostics = SimpleNamespace(close_crash_log=Mock(), close_log=Mock(), initialize_crash_log=Mock(), record_crash=Mock(),
                                 record_shutdown_stage=Mock())
   runner = Mock()
-  monkeypatch.setattr(module, "configure_cluster_runtime", Mock())
+  monkeypatch.setattr(launcher_module, "configure_cluster_runtime", Mock())
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_logging", diagnostics)
   monkeypatch.setitem(sys.modules, "openpilot.common.realtime", SimpleNamespace(set_core_affinity=Mock()))
   monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=logger))
   monkeypatch.setitem(sys.modules, "setproctitle", SimpleNamespace(setproctitle=Mock()))
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.main", SimpleNamespace(cluster_main=runner))
-  return SimpleNamespace(module=module, diagnostics=diagnostics, logger=logger, runner=runner)
+  return SimpleNamespace(module=launcher_module, diagnostics=diagnostics, logger=logger, runner=runner)
 
 
 def test_launcher_captures_bootstrap_failure_before_cloudlog_is_available(launcher):

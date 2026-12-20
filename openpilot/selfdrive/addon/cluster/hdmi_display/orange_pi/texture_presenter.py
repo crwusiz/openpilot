@@ -8,8 +8,10 @@ from types import SimpleNamespace
 
 try:
   from .camera_frame import YuvCameraFrame
+  from .hdmi_profiles import PROFILE, STARTUP
 except ImportError:
   from camera_frame import YuvCameraFrame
+  from hdmi_profiles import PROFILE, STARTUP
 
 
 SDL = SimpleNamespace(
@@ -280,11 +282,11 @@ class TexturePresenter:
   accelerated backend is unavailable, allowing a caller's Surface fallback.
   """
 
-  def __init__(self, pygame_module, size=(1920, 480), display_index=0, fullscreen=True,
-               rotation=0, video_module=None, accelerated=True, vsync=True, hidden=False):
+  def __init__(self, pygame_module, size=STARTUP.size, display_index=0, fullscreen=True,
+               rotation=STARTUP.rotation, video_module=None, accelerated=True, vsync=True, hidden=False):
     self.pygame = pygame_module
     self.rotation = int(rotation)
-    if self.rotation not in (0, 90, 180, 270):
+    if self.rotation not in PROFILE.rotations:
       raise ValueError("Texture rotation must be 0, 90, 180, or 270 degrees")
     self._owner_thread = threading.get_ident()
     self._video = video_module

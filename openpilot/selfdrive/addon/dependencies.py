@@ -18,6 +18,7 @@ import sys
 import sysconfig
 import tempfile
 import time
+from types import SimpleNamespace
 
 
 class DependencyError(RuntimeError):
@@ -28,17 +29,44 @@ class DependencyInstallCancelled(DependencyError):
   pass
 
 
-REQUIREMENTS_DIR = Path(__file__).resolve().parent
-GROUP_MODULES = {
-  "dashboard": ("nicegui", "ansi2html"),
-  "cluster-render": ("cv2", "PIL"),
-  "cluster-usb": ("usb.core", "usb.util", "Crypto.Cipher.DES"),
-  "cluster-h264": ("libdatachannel",),
-}
-INSTALL_TIMEOUT = 180
-PROBE_TIMEOUT = 20
-LOCK_TIMEOUT = INSTALL_TIMEOUT + PROBE_TIMEOUT + 10
-MARKER = ".requirements_installed"
+REQUIREMENTS = SimpleNamespace(
+  directory=Path(__file__).resolve().parent,
+  group_modules={
+    "dashboard": ("nicegui", "ansi2html"),
+    "cluster-render": ("cv2", "PIL"),
+    "cluster-usb": ("usb.core", "usb.util", "Crypto.Cipher.DES"),
+    "cluster-h264": ("libdatachannel",),
+  },
+  marker=".requirements_installed",
+)
+
+PROBE = SimpleNamespace(
+  timeout_s=20,
+  script="""
+import importlib, importlib.metadata, json, os, sys
+pins, modules, root, overlay = json.loads(sys.argv[1])
+root = os.path.realpath(root)
+sys.path[:] = [p for p in sys.path if not (os.path.realpath(p) == root or os.path.realpath(p).startswith(root + os.sep))]
+if overlay:
+  sys.path.insert(0, overlay)
+for name, version in pins:
+  if importlib.metadata.version(name) != version:
+    raise RuntimeError(name + ': pinned version unavailable')
+for name in modules:
+  importlib.import_module(name)
+""",
+)
+
+INSTALLER = SimpleNamespace(
+  timeout_s=180,
+  lock_poll_s=0.05,
+  poll_s=1,
+  stop_timeout_s=3,
+  pip_check_timeout_s=10,
+  http_timeout_s=15,
+  http_retries=1,
+)
+INSTALLER.lock_timeout_s = INSTALLER.timeout_s + PROBE.timeout_s + 10
 
 
 def default_deps_root():
@@ -83,14 +111,14 @@ def select_groups(params_root="/data/params/d", blocked=None):
 
 def _groups(groups):
   result = tuple(dict.fromkeys(groups))
-  unknown = set(result) - GROUP_MODULES.keys()
+  unknown = set(result) - REQUIREMENTS.group_modules.keys()
   if unknown:
     raise DependencyError(f"Unknown addon dependency groups: {', '.join(sorted(unknown))}")
   return result
 
 
 def _requirements(group):
-  path = REQUIREMENTS_DIR / f"requirements-{group}.txt"
+  path = REQUIREMENTS.directory / f"requirements-{group}.txt"
   try:
     content = path.read_bytes()
   except OSError as error:
@@ -118,26 +146,11 @@ def _fingerprint(content):
   return hashlib.sha256(content + b"\0" + _python_abi().encode()).hexdigest()
 
 
-_PROBE = """
-import importlib, importlib.metadata, json, os, sys
-pins, modules, root, overlay = json.loads(sys.argv[1])
-root = os.path.realpath(root)
-sys.path[:] = [p for p in sys.path if not (os.path.realpath(p) == root or os.path.realpath(p).startswith(root + os.sep))]
-if overlay:
-  sys.path.insert(0, overlay)
-for name, version in pins:
-  if importlib.metadata.version(name) != version:
-    raise RuntimeError(name + ': pinned version unavailable')
-for name in modules:
-  importlib.import_module(name)
-"""
-
-
 def _probe(group, pins, root, overlay=None):
-  payload = json.dumps((pins, GROUP_MODULES[group], str(root.resolve()), str(overlay.resolve()) if overlay is not None else None))
+  payload = json.dumps((pins, REQUIREMENTS.group_modules[group], str(root.resolve()), str(overlay.resolve()) if overlay is not None else None))
   try:
-    result = subprocess.run([sys.executable, "-c", _PROBE, payload], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=PROBE_TIMEOUT, check=False)
+    result = subprocess.run([sys.executable, "-c", PROBE.script, payload], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=PROBE.timeout_s, check=False)
     return result.returncode == 0
   except (OSError, subprocess.TimeoutExpired):
     return False
@@ -149,7 +162,7 @@ def _ready_location(group, root):
     return True, None
   target = root / group
   try:
-    valid_marker = (target / MARKER).read_text(encoding="ascii") == _fingerprint(content)
+    valid_marker = (target / REQUIREMENTS.marker).read_text(encoding="ascii") == _fingerprint(content)
   except (OSError, UnicodeError):
     valid_marker = False
   if valid_marker and _probe(group, pins, root, target):
@@ -170,7 +183,7 @@ def _group_lock(root, group, cancel_check=None):
     if lock.seek(0, os.SEEK_END) == 0:
       lock.write(b"\0")
       lock.flush()
-    deadline = time.monotonic() + LOCK_TIMEOUT
+    deadline = time.monotonic() + INSTALLER.lock_timeout_s
     while True:
       if cancel_check is not None and cancel_check():
         raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
@@ -186,7 +199,7 @@ def _group_lock(root, group, cancel_check=None):
       except OSError as error:
         if time.monotonic() >= deadline:
           raise DependencyError(f"Timed out waiting for addon dependency group {group}") from error
-        time.sleep(0.05)
+        time.sleep(INSTALLER.lock_poll_s)
     try:
       yield
     finally:
@@ -208,24 +221,24 @@ def _stop_installer(process):
   except ProcessLookupError:
     return
   try:
-    process.wait(timeout=3)
+    process.wait(timeout=INSTALLER.stop_timeout_s)
   except subprocess.TimeoutExpired:
     if os.name == "posix":
       os.killpg(process.pid, signal.SIGKILL)
     else:
       process.kill()
-    process.wait(timeout=3)
+    process.wait(timeout=INSTALLER.stop_timeout_s)
 
 
 def _installer_command(requirements, stage):
   try:
     pip_available = subprocess.run([sys.executable, "-m", "pip", "--version"], stdout=subprocess.DEVNULL,
-                                   stderr=subprocess.DEVNULL, timeout=10, check=False).returncode == 0
+                                   stderr=subprocess.DEVNULL, timeout=INSTALLER.pip_check_timeout_s, check=False).returncode == 0
   except (OSError, subprocess.TimeoutExpired):
     pip_available = False
   flags = ["--no-cache-dir", "--only-binary=:all:", "--target", str(stage), "-r", str(requirements)]
   if pip_available:
-    return [sys.executable, "-m", "pip", "install", "--timeout", "15", "--retries", "1", *flags]
+    return [sys.executable, "-m", "pip", "install", "--timeout", str(INSTALLER.http_timeout_s), "--retries", str(INSTALLER.http_retries), *flags]
   uv = shutil.which("uv")
   if uv is not None:
     return [uv, "pip", "install", "--python", sys.executable, *flags]
@@ -237,7 +250,7 @@ def _run_installer(requirements, stage, cancel_check=None):
     raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
   command = _installer_command(requirements, stage)
   environment = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1", TMPDIR=str(stage.parent),
-                     UV_HTTP_TIMEOUT="15", UV_HTTP_RETRIES="1")
+                     UV_HTTP_TIMEOUT=str(INSTALLER.http_timeout_s), UV_HTTP_RETRIES=str(INSTALLER.http_retries))
   process = None
   previous_handler = None
 
@@ -252,15 +265,15 @@ def _run_installer(requirements, stage, cancel_check=None):
     if cancel_check is not None and cancel_check():
       raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
     process = subprocess.Popen(command, env=environment, start_new_session=os.name == "posix")
-    deadline = time.monotonic() + INSTALL_TIMEOUT
+    deadline = time.monotonic() + INSTALLER.timeout_s
     while True:
       if cancel_check is not None and cancel_check():
         raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
       remaining = deadline - time.monotonic()
       if remaining <= 0:
-        raise DependencyError(f"Addon dependency installation exceeded {INSTALL_TIMEOUT}s")
+        raise DependencyError(f"Addon dependency installation exceeded {INSTALLER.timeout_s}s")
       try:
-        code = process.wait(timeout=min(1, remaining))
+        code = process.wait(timeout=min(INSTALLER.poll_s, remaining))
         break
       except subprocess.TimeoutExpired:
         continue
@@ -317,7 +330,7 @@ def prepare_groups(groups, *, allow_install=True, deps_root=None, cancel_check=N
             raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
           if not _probe(group, pins, root, stage):
             raise DependencyError(f"Installed addon dependency group {group} failed its version/import check")
-          (stage / MARKER).write_text(_fingerprint(content), encoding="ascii")
+          (stage / REQUIREMENTS.marker).write_text(_fingerprint(content), encoding="ascii")
           _publish(stage, root / group)
         finally:
           if stage.exists():
@@ -337,7 +350,7 @@ def activate_groups(groups, *, deps_root=None):
       raise DependencyError(f"Addon dependency group {group} is unavailable")
     if location is not None:
       locations.append(str(location))
-  group_paths = {str(root / group) for group in GROUP_MODULES}
+  group_paths = {str(root / group) for group in REQUIREMENTS.group_modules}
   sys.path[:] = [path for path in sys.path if path not in group_paths]
   sys.path[:0] = locations
 

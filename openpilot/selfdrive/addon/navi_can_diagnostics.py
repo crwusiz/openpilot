@@ -1,15 +1,19 @@
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 from opendbc.car.can_definitions import CanData
 
 
 # Hyundai navigation status, ADASIS route data, and adjacent observed frames.
-NAVI_CAN_ADDRESSES = frozenset({
-  0x093, 0x094, 0x098, 0x099, 0x09A, 0x161, 0x162, 0x1FA, 0x364, 0x380,
-  0x4A3, 0x4AD, 0x4B0, 0x4B4, 0x4B8, 0x4B9, 0x4BA, 0x4BE, 0x4BF, 0x4C1, 0x4DE,
-})
-REPORT_INTERVAL_NS = 5_000_000_000
-CCNC_FAULT_NAMES = ('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS')
+NAVI_CAN = SimpleNamespace(
+  addresses=frozenset({
+    0x093, 0x094, 0x098, 0x099, 0x09A, 0x161, 0x162, 0x1FA, 0x364, 0x380,
+    0x4A3, 0x4AD, 0x4B0, 0x4B4, 0x4B8, 0x4B9, 0x4BA, 0x4BE, 0x4BF, 0x4C1, 0x4DE,
+  }),
+  display_addresses=(0x161, 0x162),
+  report_interval_ns=5_000_000_000,
+  ccnc_fault_names=('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS'),
+)
 
 
 @dataclass
@@ -45,9 +49,9 @@ class DisplayFrameStats:
     self.hdp_changes += self.hdp is not None and hdp != self.hdp
     self.hdp = hdp
     # Thirteen adjacent three-bit fault fields start at bit 213.
-    faults = (int.from_bytes(data[26:], 'little') >> 5) & ((1 << (3 * len(CCNC_FAULT_NAMES))) - 1)
+    faults = (int.from_bytes(data[26:], 'little') >> 5) & ((1 << (3 * len(NAVI_CAN.ccnc_fault_names))) - 1)
     if faults:
-      for idx, name in enumerate(CCNC_FAULT_NAMES):
+      for idx, name in enumerate(NAVI_CAN.ccnc_fault_names):
         value = (faults >> (3 * idx)) & 7
         if value:
           self.faults.setdefault(name, set()).add(value)
@@ -83,10 +87,12 @@ class NaviCanDiagnostics:
     self.report_ns = None
 
   def observe(self, frames: list[CanData], now_ns: int, *, outgoing: bool = False):
+    addresses = NAVI_CAN.addresses
     for address, data, src in frames:
-      if address not in NAVI_CAN_ADDRESSES:
+      if address not in addresses:
         continue
-      if address in (0x161, 0x162) and len(data) != 32:
+      is_display = address in NAVI_CAN.display_addresses
+      if is_display and len(data) != 32:
         continue
       if outgoing:
         source, bus = 'tx', src
@@ -107,7 +113,7 @@ class NaviCanDiagnostics:
       stats.last_ns = now_ns
       stats.last_data = data
 
-      if address in (0x161, 0x162):
+      if is_display:
         if stats.display is None:
           stats.display = DisplayFrameStats()
         stats.display.observe(address, data)
@@ -124,7 +130,7 @@ class NaviCanDiagnostics:
       self.report_ns = now_ns
 
   def report(self, now_ns: int) -> dict | None:
-    if self.report_ns is None or now_ns - self.report_ns < REPORT_INTERVAL_NS:
+    if self.report_ns is None or now_ns - self.report_ns < NAVI_CAN.report_interval_ns:
       return None
 
     summary = {}

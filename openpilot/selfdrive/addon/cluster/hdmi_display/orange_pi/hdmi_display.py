@@ -9,14 +9,14 @@ import time
 from types import SimpleNamespace
 
 try:
-  from .hdmi_profiles import PROFILE
-  from .display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
+  from .hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
+  from .display_controls import DisplayControls, cluster_font_path
   from .navdy_confirmation import read_pairing_prompt
   from .texture_presenter import TexturePresenter, YuvCameraFrame, YuvPresentationError
   from .touch_status import TouchWorker
 except ImportError:
-  from hdmi_profiles import PROFILE
-  from display_controls import BRIGHTNESS, DisplayControls, cluster_font_path
+  from hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
+  from display_controls import DisplayControls, cluster_font_path
   from navdy_confirmation import read_pairing_prompt
   from texture_presenter import TexturePresenter, YuvCameraFrame, YuvPresentationError
   from touch_status import TouchWorker
@@ -94,9 +94,9 @@ class HdmiDisplay:
   events remain usable without coupling touch behavior to the frame protocol.
   """
 
-  def __init__(self, width=1920, height=480, display_index=0, fullscreen=True,
+  def __init__(self, width=STARTUP.width, height=STARTUP.height, display_index=0, fullscreen=True,
                show_cursor=False, touch_handler=None, pygame_module=None,
-               rotation=0, touch_rotation=None, log_touch=False, network_interface="wlan0",
+               rotation=STARTUP.rotation, touch_rotation=None, log_touch=False, network_interface="wlan0",
                brightness=BRIGHTNESS.default, renderer_mode="auto", c4_host=None):
     self.size = (max(1, int(width)), max(1, int(height)))
     self.rotation = int(rotation)
@@ -104,7 +104,7 @@ class HdmiDisplay:
     # Touch coordinates are reported in panel orientation unless overridden for
     # a controller/desktop that has already rotated its input to landscape.
     self.touch_rotation = (-self.rotation) % 360 if touch_rotation is None else int(touch_rotation)
-    if self.rotation not in (0, 90, 180, 270) or self.touch_rotation not in (0, 90, 180, 270):
+    if self.rotation not in PROFILE.rotations or self.touch_rotation not in PROFILE.rotations:
       raise ValueError("Display and touch rotations must be 0, 90, 180, or 270 degrees")
     self.log_touch = bool(log_touch)
     self.display_index = max(0, int(display_index))

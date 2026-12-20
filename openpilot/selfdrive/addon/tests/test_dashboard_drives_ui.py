@@ -2,7 +2,7 @@ import shutil
 import subprocess
 import unittest
 
-from openpilot.selfdrive.addon.dashboard_drives import DRIVES_INIT_JAVASCRIPT, DRIVES_STOP_JAVASCRIPT
+from openpilot.selfdrive.addon.dashboard_drives import DRIVES
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node is needed for the browser lifecycle tests')
@@ -160,7 +160,7 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
         }
       })().catch(error => { console.error(error); process.exitCode = 1; });
     '''
-    result = subprocess.run([shutil.which('node'), '-e', harness, DRIVES_INIT_JAVASCRIPT, scenario, DRIVES_STOP_JAVASCRIPT],
+    result = subprocess.run([shutil.which('node'), '-e', harness, DRIVES.init_javascript, scenario, DRIVES.stop_javascript],
                             capture_output=True, text=True, encoding='utf-8', timeout=15)
     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

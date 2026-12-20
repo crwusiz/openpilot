@@ -10,37 +10,41 @@ import re
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 
-PACKAGE = Path(__file__).resolve().parent
-ROOT = Path("/opt/cluster-receiver-deps")
-MODULES = {"aiortc": "aiortc", "av": "av", "numpy": "numpy", "pillow": "PIL", "opencv-python-headless": "cv2", "pygame": "pygame"}
+PACKAGE = SimpleNamespace(
+  directory=Path(__file__).resolve().parent,
+  installed_dir=Path("/opt/cluster-receiver"),
+  deps_root=Path("/opt/cluster-receiver-deps"),
+  modules={"aiortc": "aiortc", "av": "av", "numpy": "numpy", "pillow": "PIL", "opencv-python-headless": "cv2", "pygame": "pygame"},
+)
 
 
 def requirements():
   pins = {}
-  for raw in (PACKAGE / "requirements.txt").read_text(encoding="utf-8").splitlines():
+  for raw in (PACKAGE.directory / "requirements.txt").read_text(encoding="utf-8").splitlines():
     line = raw.partition("#")[0].strip()
     if not line:
       continue
     match = re.fullmatch(r"([\w-]+)\s*==\s*(\d+(?:\.\d+)+)", line.lower())
-    if not match or match[1] not in MODULES or match[1] in pins:
+    if not match or match[1] not in PACKAGE.modules or match[1] in pins:
       raise ValueError(f"Invalid or duplicate receiver requirement: {line}")
     pins[match[1]] = match[2]
-  if pins.keys() != MODULES.keys():
-    raise ValueError(f"Missing receiver requirements: {sorted(MODULES.keys() - pins.keys())}")
+  if pins.keys() != PACKAGE.modules.keys():
+    raise ValueError(f"Missing receiver requirements: {sorted(PACKAGE.modules.keys() - pins.keys())}")
   return pins
 
 
 def package_dir(pins):
   # Restoring the previous requirements selects its previous packages too.
   data = "\n".join(f"{key}=={pins[key]}" for key in sorted(pins))
-  return ROOT / f"{sys.implementation.cache_tag}-{hashlib.sha256(data.encode()).hexdigest()[:24]}"
+  return PACKAGE.deps_root / f"{sys.implementation.cache_tag}-{hashlib.sha256(data.encode()).hexdigest()[:24]}"
 
 
 def activate(path=None):
   if path is None:
-    if not ROOT.is_dir():
+    if not PACKAGE.deps_root.is_dir():
       return
     path = package_dir(requirements())
   if path.is_dir() and not path.is_symlink():
@@ -49,7 +53,7 @@ def activate(path=None):
 
 def versions():
   result = {}
-  for name, module in MODULES.items():
+  for name, module in PACKAGE.modules.items():
     version = import_module(module).__version__
     if module == "cv2":
       # cv2 omits the wheel build revision in __version__.
@@ -75,7 +79,7 @@ def check_versions():
 def repair_needed():
   # Sample the running Pi process once on the status worker. A successful
   # update restarts the service and therefore invalidates the result.
-  if PACKAGE != Path("/opt/cluster-receiver"):
+  if PACKAGE.directory != PACKAGE.installed_dir:
     return False
   log = logging.getLogger("cluster_receiver")
   try:
@@ -118,10 +122,10 @@ def install():
   pins = requirements()
   check_system(pins)
   target = package_dir(pins)
-  ROOT.mkdir(mode=0o755, exist_ok=True)
-  if ROOT.is_symlink() or target.is_symlink():
+  PACKAGE.deps_root.mkdir(mode=0o755, exist_ok=True)
+  if PACKAGE.deps_root.is_symlink() or target.is_symlink():
     raise RuntimeError("Unsafe receiver dependency path")
-  with tempfile.TemporaryDirectory(prefix=".prepare-", dir=ROOT) as tmp:
+  with tempfile.TemporaryDirectory(prefix=".prepare-", dir=PACKAGE.deps_root) as tmp:
     prepared = Path(tmp) / "packages"
     wheels = [f"{name}=={version}" for name, version in pins.items() if name != "pygame"]
     subprocess.run([sys.executable, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--no-input",
@@ -140,7 +144,7 @@ def install():
 
 
 if __name__ == "__main__":
-  sys.path.insert(0, str(PACKAGE))
+  sys.path.insert(0, str(PACKAGE.directory))
   try:
     if sys.argv[1:] == ["install"]:
       os.umask(0o022)

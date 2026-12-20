@@ -30,11 +30,11 @@ except ImportError:
 try:
   from .camera_frame import YuvCameraFrame
   from .path_worker import LatestPathWorker, PathRequest
-  from .tbt_icons import TBT_CODES_BY_IMAGE, TBT_TEXT_SYMBOLS, TMAP_CODES_BY_IMAGE, tbt_symbol
+  from .tbt_icons import TBT, TMAP, tbt_symbol
 except ImportError:
   from camera_frame import YuvCameraFrame
   from path_worker import LatestPathWorker, PathRequest
-  from tbt_icons import TBT_CODES_BY_IMAGE, TBT_TEXT_SYMBOLS, TMAP_CODES_BY_IMAGE, tbt_symbol
+  from tbt_icons import TBT, TMAP, tbt_symbol
 
 
 LAYER = SimpleNamespace(
@@ -212,8 +212,8 @@ class LayeredRenderer(ClusterRenderer):
 
   icon_paths = {
     **ClusterRenderer.icon_paths,
-    **{path: path for path in TBT_CODES_BY_IMAGE},
-    **{path: path for path in TMAP_CODES_BY_IMAGE},
+    **{path: path for path in TBT.codes_by_image},
+    **{path: path for path in TMAP.codes_by_image},
   }
 
   def __init__(self, config):
@@ -585,7 +585,7 @@ class LayeredRenderer(ClusterRenderer):
         draw.polygon(((cx - r, cy), (cx + r, cy), (cx, cy + 1.5 * r)), fill=muted)
         draw.ellipse((cx - r, cy - 1.5 * r, cx + r, cy + 0.5 * r), fill=muted)
         draw.ellipse((cx - 0.4 * r, cy - 0.9 * r, cx + 0.4 * r, cy - 0.1 * r), fill=background)
-      elif icon in TBT_TEXT_SYMBOLS:
+      elif icon in TBT.text_symbols:
         self._tbt_text(draw, cx, cy, icon, text_size, w * 0.36, Colors.WHITE)
       elif icon:
         self._icon(image, icon, cx, cy, size)

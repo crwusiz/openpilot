@@ -6,26 +6,10 @@ import struct
 import zlib
 from types import SimpleNamespace
 
-MAX_VALUE_DEPTH = 7
-MAX_NUMBER = 1e30
-
 # Pi asks on the Wi-Fi broadcast address. The C4 replies only to the sender.
 # Each search has its own token so replies from a previous attempt are ignored.
-DISCOVERY_QUERY = b"OPCH-D1?"
-DISCOVERY_REPLY = b"OPCH-D1!"
-DISCOVERY_TOKEN_BYTES = 12
+DISCOVERY = SimpleNamespace(query=b"OPCH-D1?", reply=b"OPCH-D1!", token_bytes=12)
 GAP_PROBE = SimpleNamespace(query=b"OPCH-P1?", reply=b"OPCH-P1!", token_bytes=12, serial_bytes=4, min_interval_s=0.09)
-
-
-def discovery_query() -> bytes:
-  return DISCOVERY_QUERY + secrets.token_bytes(DISCOVERY_TOKEN_BYTES)
-
-
-def discovery_reply(query: bytes) -> bytes | None:
-  if len(query) != len(DISCOVERY_QUERY) + DISCOVERY_TOKEN_BYTES or not query.startswith(DISCOVERY_QUERY):
-    return None
-  return DISCOVERY_REPLY + query[len(DISCOVERY_QUERY):]
-
 
 KIND = SimpleNamespace(
   hello=1,
@@ -44,6 +28,10 @@ CONTROL = SimpleNamespace(
   version=1,
   max_size=64 * 1024,
   max_fields=96,
+  max_key_chars=96,
+  max_array_items=128,
+  max_value_depth=7,
+  max_number=1e30,
   kinds=frozenset(vars(KIND).values()),
 )
 # A Linux feedback tick can contain kernel timestamps, probe counters, a
@@ -90,6 +78,16 @@ VIDEO = SimpleNamespace(
 )
 
 
+def discovery_query() -> bytes:
+  return DISCOVERY.query + secrets.token_bytes(DISCOVERY.token_bytes)
+
+
+def discovery_reply(query: bytes) -> bytes | None:
+  if len(query) != len(DISCOVERY.query) + DISCOVERY.token_bytes or not query.startswith(DISCOVERY.query):
+    return None
+  return DISCOVERY.reply + query[len(DISCOVERY.query):]
+
+
 def source_input_deadline(state, field, received_at):
   health = state.get("health", {})
   if field in state:
@@ -112,30 +110,32 @@ def park_state_deadline(state, received_at, timeout=SCENE.state_freshness_s, *, 
 
 
 def _check_value(value, depth=0):
-  if depth > MAX_VALUE_DEPTH:
+  if depth > CONTROL.max_value_depth:
     raise ValueError("Cluster state nesting exceeds limit")
   if value is None or isinstance(value, bool):
     return
   if isinstance(value, (int, float)):
-    if abs(value) > MAX_NUMBER or not math.isfinite(value):
+    if abs(value) > CONTROL.max_number or not math.isfinite(value):
       raise ValueError("Cluster state has invalid numeric data")
   elif isinstance(value, str):
     if len(value) > CONTROL.max_size:
       raise ValueError("Cluster control string exceeds limit")
   elif isinstance(value, list):
-    if len(value) > 128:
+    if len(value) > CONTROL.max_array_items:
       raise ValueError("Cluster state array exceeds limit")
+    can_inline = depth < CONTROL.max_value_depth
+    max_number = CONTROL.max_number
     for item in value:
       # Model geometry consists mostly of flat numeric arrays. Check common
       # coordinates inline with the same depth, finite and magnitude limits.
-      if depth < MAX_VALUE_DEPTH and (type(item) is float or type(item) is int) and -MAX_NUMBER <= item <= MAX_NUMBER:
+      if can_inline and (type(item) is float or type(item) is int) and -max_number <= item <= max_number:
         continue
       _check_value(item, depth + 1)
   elif isinstance(value, dict):
     if len(value) > CONTROL.max_fields:
       raise ValueError("Cluster state object exceeds limit")
     for key, item in value.items():
-      if not isinstance(key, str) or len(key) > 96:
+      if not isinstance(key, str) or len(key) > CONTROL.max_key_chars:
         raise ValueError("Invalid cluster state field")
       _check_value(item, depth + 1)
   else:

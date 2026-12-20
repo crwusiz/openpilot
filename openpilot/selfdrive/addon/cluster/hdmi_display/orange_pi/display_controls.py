@@ -12,18 +12,15 @@ except ImportError:
   from cluster_render_support import park_pairing_button_bounds, park_upload_button_bounds
 
 if __package__:
+  from .hdmi_profiles import BRIGHTNESS, STARTUP
   from .navdy_confirmation import answer_pairing_prompt, read_pairing_window_status, request_pairing_window
   from .touch_status import DASHBOARD
 else:
+  from hdmi_profiles import BRIGHTNESS, STARTUP
   from navdy_confirmation import answer_pairing_prompt, read_pairing_window_status, request_pairing_window
   from touch_status import DASHBOARD
 
 
-BRIGHTNESS = SimpleNamespace(
-  default=80,
-  minimum=10,
-  step=10,
-)
 TOUCH = SimpleNamespace(
   menu_timeout_s=8.0,
   swipe_width_fraction=0.08,
@@ -63,7 +60,7 @@ def cluster_font_path():
 
 def _quantize_brightness(value):
   value = BRIGHTNESS.step * math.floor(float(value) / BRIGHTNESS.step + 0.5)
-  return max(BRIGHTNESS.minimum, min(100, value))
+  return max(BRIGHTNESS.minimum, min(BRIGHTNESS.maximum, value))
 
 
 class DisplayControls:
@@ -74,7 +71,7 @@ class DisplayControls:
   in place. This controls image brightness, not an HDMI panel's backlight.
   """
 
-  def __init__(self, pygame_module, logical_size=(1920, 480), brightness=BRIGHTNESS.default,
+  def __init__(self, pygame_module, logical_size=STARTUP.size, brightness=BRIGHTNESS.default,
                clock=time.monotonic, menu_timeout=TOUCH.menu_timeout_s):
     self.pygame = pygame_module
     self.clock = clock
@@ -110,7 +107,7 @@ class DisplayControls:
 
   @property
   def brightness_factor(self):
-    return 0.0 if self.screen_off else self.brightness / 100.0
+    return 0.0 if self.screen_off else self.brightness / BRIGHTNESS.maximum
 
   @property
   def tint_color(self):
@@ -455,7 +452,7 @@ class DisplayControls:
     """Dim a fresh destination once; retain raw frames for subsequent redraws."""
     if self.screen_off:
       surface.fill((0, 0, 0))
-    elif self.brightness < 100:
+    elif self.brightness < BRIGHTNESS.maximum:
       surface.fill(self.tint_color, special_flags=self.pygame.BLEND_RGB_MULT)
 
   def _font(self, size):
@@ -515,7 +512,7 @@ class DisplayControls:
     self._draw_ring(surface, center, -44, 224, self.brightness, PALETTE.brightness, reverse=True)
     self._label(surface, f"{self.brightness}%", 46 * scale, (center[0], center[1] - round(16 * scale)), PALETTE.text)
     self._draw_icon_button(surface, "brightness_down", PALETTE.brightness, enabled=self.brightness > BRIGHTNESS.minimum)
-    self._draw_icon_button(surface, "brightness_up", PALETTE.brightness, enabled=self.brightness < 100)
+    self._draw_icon_button(surface, "brightness_up", PALETTE.brightness, enabled=self.brightness < BRIGHTNESS.maximum)
 
     self._draw_action_button(surface, "pull", "GIT PULL", self._current_commit(), self.action_label("pull", korean))
     self._draw_action_button(surface, "update", "PI UPDATE", self.action_status.get("pi_version") or "--",

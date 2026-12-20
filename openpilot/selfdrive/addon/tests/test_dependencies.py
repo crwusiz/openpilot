@@ -45,7 +45,7 @@ class TestDependencySelection(unittest.TestCase):
       deps.groups_ready(("typo",))
 
   def test_usb_group_checks_the_vendor_des_cipher_from_the_base_environment(self):
-    self.assertIn("Crypto.Cipher.DES", deps.GROUP_MODULES["cluster-usb"])
+    self.assertIn("Crypto.Cipher.DES", deps.REQUIREMENTS.group_modules["cluster-usb"])
     _path, _content, pins = deps._requirements("cluster-usb")
     packages = {name for name, _version in pins}
     self.assertIn("pyusb", packages)
@@ -65,16 +65,16 @@ class TestDependencyPreparation(unittest.TestCase):
     self.requirements.mkdir()
     self.overlay = self.root / "packages"
     self.content = b"fake-package==1.2.3\n"
-    for group in deps.GROUP_MODULES:
+    for group in deps.REQUIREMENTS.group_modules:
       (self.requirements / f"requirements-{group}.txt").write_bytes(self.content)
-    self.patcher = patch.object(deps, "REQUIREMENTS_DIR", self.requirements)
+    self.patcher = patch.object(deps.REQUIREMENTS, "directory", self.requirements)
     self.patcher.start()
     self.addCleanup(self.patcher.stop)
 
   def installed(self, group, content=None):
     target = self.overlay / group
     target.mkdir(parents=True, exist_ok=True)
-    (target / deps.MARKER).write_text(deps._fingerprint(self.content if content is None else content))
+    (target / deps.REQUIREMENTS.marker).write_text(deps._fingerprint(self.content if content is None else content))
     (target / "payload").write_text("old")
     return target
 
@@ -186,7 +186,7 @@ class TestDependencyPreparation(unittest.TestCase):
     metadata = package / "addon_probe_demo-1.2.3.dist-info"
     metadata.mkdir()
     (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: addon-probe-demo\nVersion: 1.2.3\n")
-    with patch.dict(deps.GROUP_MODULES, {"cluster-usb": ("addon_probe_demo",)}):
+    with patch.dict(deps.REQUIREMENTS.group_modules, {"cluster-usb": ("addon_probe_demo",)}):
       self.assertTrue(deps._probe("cluster-usb", [("addon-probe-demo", "1.2.3")], self.overlay, package))
       self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "9.9.9")], self.overlay, package))
       (package / "addon_probe_demo.py").write_text("raise ImportError('native dependency unavailable')\n")
@@ -245,7 +245,7 @@ class TestInstallerLifecycle(unittest.TestCase):
     process = Mock()
     with patch.object(deps, "_installer_command", return_value=["pip"]), patch.object(deps.subprocess, "Popen", return_value=process), \
          patch.object(deps, "_stop_installer") as stop, patch.object(deps.signal, "signal", return_value=deps.signal.SIG_DFL), \
-         patch.object(deps.time, "monotonic", side_effect=[0, deps.INSTALL_TIMEOUT + 1]):
+         patch.object(deps.time, "monotonic", side_effect=[0, deps.INSTALLER.timeout_s + 1]):
       with self.assertRaisesRegex(deps.DependencyError, "exceeded"):
         deps._run_installer(Path("requirements.txt"), Path("staging"))
     stop.assert_called_once_with(process)

@@ -22,7 +22,6 @@ else:
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
-NAVIGATION_APPS = {0: "TMAP", 1: "NAVER"}
 BLUEZ_PROFILE = SimpleNamespace(
   service="org.bluez",
   interface="org.bluez.Profile1",
@@ -30,6 +29,7 @@ BLUEZ_PROFILE = SimpleNamespace(
 )
 
 RELAY = SimpleNamespace(
+  navigation_apps={0: "TMAP", 1: "NAVER"},
   forwarded=LIVE.controls | LIVE.commands,
   offer_timeout_s=0.75,
   heartbeat_s=2.0,
@@ -282,21 +282,21 @@ class NavdySession:
     # Correlate only the adjacent samples on this socket, without retaining any directions.
     stopped, self.stopped_source = self.stopped_source, None
     self.phone_source = None
-    if self.phone_started_at is not None and source is not None and source in NAVIGATION_APPS and status is not None:
+    if self.phone_started_at is not None and source is not None and source in RELAY.navigation_apps and status is not None:
       self.phone_source = (source, status)
       if stopped is not None:
         end, old_source, old_status, duration = stopped
         if old_source != source and 0 <= now - end <= RELAY.source_switch_s:
           LOG.info("[NAVDY BT] event=source_switch from_type=%d from_status=%d from_duration_ms=%d to_type=%d to_status=%d gap_ms=%d "
                    + "from_app=%s to_app=%s", old_source, old_status, duration, source, status, round((now - end) * 1000),
-                   NAVIGATION_APPS[old_source], NAVIGATION_APPS[source])
+                   RELAY.navigation_apps[old_source], RELAY.navigation_apps[source])
     # Changes in distance alone are covered by the periodic sample.
     key = {name: value for name, value in fields.items() if name not in ("m", "next_m")}
     if key == self.last_guidance_key and now - self.last_guidance_log < RELAY.stats_interval_s:
       return
     self.last_guidance_key, self.last_guidance_log = key, now
     if fields:
-      app = NAVIGATION_APPS.get(source, "unknown") if source is not None else "unknown"
+      app = RELAY.navigation_apps.get(source, "unknown") if source is not None else "unknown"
       LOG.info("[NAVDY BT] navi_type=%(naviType)s status=%(eRgStatus)s highway=%(nShowHighway)s roadcate=%(roadcate)s "
                + "count=%(nTBTListCount)s type=%(type)s distance_m=%(m)s next_type=%(next_type)s next_m=%(next_m)s bytes=%(bytes)s "
                + "app=%(app)s", {**fields, "bytes": len(payload), "app": app})

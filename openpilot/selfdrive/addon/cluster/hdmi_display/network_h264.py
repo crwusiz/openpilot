@@ -62,11 +62,17 @@ VIDEO = SimpleNamespace(
 )
 
 SESSION = SimpleNamespace(
+  control_read_timeout_s=8.0,
+  control_write_timeout_s=0.25,
+  handshake_write_timeout_s=2,
   initial_offer_timeout_s=30.0,
   scene_preparation_timeout_s=90.0,
+  negotiation_timeout_s=15,
   feedback_timeout_s=8.0,
   feedback_grace_s=8.0,
   control_grace_windows=2,
+  stream_stop_timeout_s=3,
+  writer_close_timeout_s=1,
 )
 
 
@@ -307,7 +313,7 @@ def invalid_scene_fallback(scene):
   return fallback, dropped
 
 
-async def read_control(reader, budget_s=8.0):
+async def read_control(reader, budget_s=SESSION.control_read_timeout_s):
   async def read():
     kind, sequence, size = unpack_control_header(await reader.readexactly(CONTROL.header.size))
     return kind, sequence, decode_payload(await reader.readexactly(size), kind=kind)
@@ -333,7 +339,7 @@ async def read_initial_offer(reader):
   return message
 
 
-async def write_control(writer, kind, payload, sequence=0, budget_s=0.25):
+async def write_control(writer, kind, payload, sequence=0, budget_s=SESSION.control_write_timeout_s):
   writer.write(pack_control(kind, payload, sequence))
   await asyncio.wait_for(writer.drain(), budget_s)
 
@@ -1149,7 +1155,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
                                         "state_hz": 20, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
-                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True}, budget_s=2)
+                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True}, budget_s=SESSION.handshake_write_timeout_s)
       phase = "offer"
       # The Pi prepares fonts/scene assets and imports its decoder before
       # sending the first offer. Keep this cold-start allowance separate
@@ -1164,7 +1170,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         compression = None
       phase = "start_stream"
       stream, track = self.stream_factory(offer["sdp"])
-      answer = await asyncio.wait_for(stream.start(), 15)
+      answer = await asyncio.wait_for(stream.start(), SESSION.negotiation_timeout_s)
       phase = "answer"
       response = {"sdp": answer.sdp, "type": answer.type}
       if offer.get("rtp_gap_probe") is True and self.discovery is not None:
@@ -1173,11 +1179,11 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         response["rtp_gap_probe"] = self._probe_token.hex()
       if compression is not None:
         response["state_compression"] = compression
-      await write_control(writer, KIND.answer, response, budget_s=2)
+      await write_control(writer, KIND.answer, response, budget_s=SESSION.handshake_write_timeout_s)
       phase = "connect"
       # The connection coroutine schedules the sender. Stay on this task
       # through the rate request so a queued first IDR cannot run ahead of it.
-      async with asyncio.timeout(15):
+      async with asyncio.timeout(SESSION.negotiation_timeout_s):
         await stream.wait_for_connection()
       self.bitrate.start_stream(time.monotonic())
       self.wifi_power = StreamWifiPower.for_connection(writer)
@@ -1200,7 +1206,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     except Exception as e:
       flog(f"[CLUSTER_H264_ERROR] codec=h264 | phase={phase} | {type(e).__name__}: {e}")
       with contextlib.suppress(Exception):
-        await write_control(writer, KIND.error, {"error": type(e).__name__, "detail": str(e)[:512]}, budget_s=0.25)
+        await write_control(writer, KIND.error, {"error": type(e).__name__, "detail": str(e)[:512]})
     finally:
       for worker in workers:
         worker.cancel()
@@ -1222,7 +1228,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
           if stream is not None:
             record_shutdown_stage("native_stream_stop_begin")
             with contextlib.suppress(Exception, asyncio.CancelledError):
-              await asyncio.wait_for(stream.stop(), 3)
+              await asyncio.wait_for(stream.stop(), SESSION.stream_stop_timeout_s)
               record_shutdown_stage("native_stream_stop_end")
         finally:
           if track is not None:
@@ -1231,7 +1237,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         writer.close()
         try:
           try:
-            await asyncio.wait_for(writer.wait_closed(), 1)
+            await asyncio.wait_for(writer.wait_closed(), SESSION.writer_close_timeout_s)
           except (Exception, asyncio.CancelledError):
             # close() can keep a congested transport alive while it flushes.
             # Do not strand it (or Server.wait_closed) after our close budget.
