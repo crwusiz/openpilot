@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import time
 
 import numpy as np
 import requests
@@ -10,7 +11,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.route import along_path, local_meters
+from openpilot.selfdrive.navigation.route import RouteTracker, along_path, local_meters
+from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_maneuver, tbt_route_id
 
 REROUTE_DISTANCE = 25
 MANEUVER_TRANSITION_THRESHOLD = 10
@@ -46,6 +48,10 @@ class RouteEngine:
     self.step_idx = None
     self.route = None
     self.route_geometry = None  # an (n, 2) array of (longitude, latitude) per step
+    self.route_id = 0
+    self.route_tracker = None
+    self.maneuver_distances = None
+    self.external = False
 
     self.recompute_hold = 0
     self.reroute_counter = 0
@@ -57,6 +63,19 @@ class RouteEngine:
   def update(self):
     self.sm.update(0)
 
+    if 'naviTbt' in self.sm.valid:
+      nav = self.sm['naviTbt']
+      if nav.connected and nav.active:
+        if not self.external:
+          self.clear_route()
+          self.send_route()
+          self.recompute_hold = 0
+          self.external = True
+        # An active phone owns the route even if this particular instruction is unusable.
+        self.send_tbt(nav)
+        return
+      self.external = False
+
     source = latest_gps_source(self.sm)
     if source is not None:
       gps = self.sm[source]
@@ -64,12 +83,33 @@ class RouteEngine:
     route = self.route
     try:
       self.recompute_route(gps_ok=source is not None)
-      self.send_instruction()
+      if source is None or latest_gps_source(self.sm) is None:
+        self.pm.send('navInstruction', messaging.new_message('navInstruction'))
+      else:
+        self.send_instruction()
     except Exception:
       cloudlog.exception("navd.failed_to_compute")
     # mapsd dedupes repeats, so a periodic resend is how a restarted mapsd gets the route
     if self.route is not route or self.sm.frame % ROUTE_RESEND_PERIOD == 0:
       self.send_route()
+
+  def send_tbt(self, nav):
+    msg = messaging.new_message('navInstruction')
+    instruction = msg.navInstruction
+    instruction.external = True
+    age = guidance_age(nav, self.sm.logMonoTime['naviTbt'], time.monotonic_ns())
+    if self.sm.valid['naviTbt'] and age < 2 and nav.naviType in (0, 1):
+      msg.valid = True
+      instruction.routeId = tbt_route_id(nav)
+      instruction.distanceRemaining = nav.destinationDistance
+      instruction.timeRemaining = nav.remainingSeconds
+      # Unknown, ambiguous or unprotected turns can still display the map and ETA.
+      if (step := tbt_maneuver(nav)) is not None:
+        instruction.maneuverType = step.type
+        instruction.maneuverModifier = step.modifier
+        instruction.maneuverDistance = step.distance
+        instruction.allManeuvers = [{'type': step.type, 'modifier': step.modifier, 'distance': step.distance}]
+    self.pm.send('navInstruction', msg)
 
   def recompute_route(self, gps_ok: bool):
     if self.last_position is None:
@@ -81,9 +121,13 @@ class RouteEngine:
       self.recompute_hold = 0
       return
     new_destination = (destination['longitude'], destination['latitude'])
+    if self.nav_destination is not None and new_destination != self.nav_destination:
+      self.clear_route()
+      self.recompute_hold = 0
+      self.pm.send('navInstruction', messaging.new_message('navInstruction'))
 
     # Don't recompute when GPS drifts in tunnels
-    if not gps_ok and self.step_idx is not None:
+    if not gps_ok:
       return
 
     self.recompute_hold -= 1
@@ -127,14 +171,23 @@ class RouteEngine:
 
       r = resp.json()
       if len(r['routes']):
-        self.route = r['routes'][0]['legs'][0]['steps']
-        self.route_geometry = [np.array(step['geometry']['coordinates'], dtype=np.float64).reshape((-1, 2)) for step in self.route]
+        steps = r['routes'][0]['legs'][0]['steps']
+        paths = [np.asarray(step['geometry']['coordinates'], dtype=np.float64) for step in steps]
+        if (not paths or any(path.ndim != 2 or path.shape[1] != 2 or len(path) < 2 for path in paths)
+            or sum(map(len, paths)) > 10000 or not np.all(np.abs(coords := np.concatenate(paths)) <= [180., 85.])):
+          self.clear_route()
+          return
+        self.route, self.route_geometry = steps, paths
+        self.route_tracker = RouteTracker(coords)
+        # A step begins with its maneuver, whereas its banner describes the next one.
+        self.maneuver_distances = self.route_tracker.distance[np.cumsum([0] + [len(path) for path in self.route_geometry[:-1]])]
+        self.route_id = time.monotonic_ns()
         self.step_idx = 0
       else:
         cloudlog.warning("Got empty route response")
         self.clear_route()
 
-    except requests.exceptions.RequestException:
+    except (requests.exceptions.RequestException, ValueError, TypeError, KeyError, IndexError):
       cloudlog.exception("failed to get route")
       self.clear_route()
 
@@ -147,6 +200,7 @@ class RouteEngine:
       return
 
     assert self.route is not None and self.route_geometry is not None and self.last_position is not None
+    assert self.route_tracker is not None and self.maneuver_distances is not None
     step = self.route[self.step_idx]
     along_geometry, _ = along_path(self.route_geometry[self.step_idx], self.last_position)
     distance_to_maneuver_along_geometry = step['distance'] - along_geometry
@@ -159,6 +213,19 @@ class RouteEngine:
     # Current instruction
     msg.navInstruction.maneuverDistance = distance_to_maneuver_along_geometry
     set_banner(msg.navInstruction, banner_step['bannerInstructions'], distance_to_maneuver_along_geometry)
+
+    previous = self.route_tracker.progress
+    progress = self.route_tracker.project(*self.last_position)
+    if np.linalg.norm(local_meters(self.last_position, self.route_tracker.pose(progress)[:2])) <= REROUTE_DISTANCE:
+      msg.navInstruction.routeId = self.route_id
+      # Bound the serialized instruction for long routes and retain only upcoming maneuvers.
+      start = int(np.searchsorted(self.maneuver_distances, progress))
+      msg.navInstruction.allManeuvers = [
+        {'distance': float(distance - progress), 'type': s['maneuver']['type'][:32], 'modifier': s['maneuver'].get('modifier', '')[:32]}
+        for s, distance in zip(self.route[start:start+64], self.maneuver_distances[start:start+64], strict=True) if 'maneuver' in s]
+    else:
+      self.route_tracker.progress = previous
+      msg.valid = False
 
     # Total remaining distance and time: the rest of this step, then every step after it
     remaining = 1.0 - along_geometry / max(step['distance'], 1)
@@ -184,12 +251,16 @@ class RouteEngine:
   def send_route(self):
     coords = np.concatenate(self.route_geometry) if self.route_geometry is not None else np.empty((0, 2))
     msg = messaging.new_message('navRoute', valid=True)
+    msg.navRoute.routeId = self.route_id
     msg.navRoute.coordinates = [{'longitude': lon, 'latitude': lat} for lon, lat in coords.tolist()]
     self.pm.send('navRoute', msg)
 
   def clear_route(self):
     self.route = None
     self.route_geometry = None
+    self.route_tracker = None
+    self.maneuver_distances = None
+    self.route_id = 0
     self.step_idx = None
     self.nav_destination = None
 
@@ -212,7 +283,7 @@ class RouteEngine:
 
 def main():
   pm = messaging.PubMaster(['navInstruction', 'navRoute'])
-  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal'])
+  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'naviTbt'])
 
   rk = Ratekeeper(1.0)
   route_engine = RouteEngine(sm, pm)

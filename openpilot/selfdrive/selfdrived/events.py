@@ -395,10 +395,21 @@ def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messagin
   return NormalPermanentAlert("Invalid LKAS setting", text)
 
 
+def turning_indicator_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  meta = sm['modelV2'].meta
+  text = "Steer Unavailable while Turning"
+  if sm.valid['modelV2'] and sm.alive['modelV2'] and meta.navModel and meta.navMapValid:
+    if meta.atcDirection == log.LaneChangeDirection.left and meta.navCommand == 15:
+      text = "ATC left turn · Check traffic"
+    elif meta.atcDirection == log.LaneChangeDirection.right and meta.navCommand == 10:
+      text = "ATC right turn · Check traffic"
+  return Alert(text, "", AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.steerRequired, AudibleAlert.none, .2)
+
+
 def auto_lane_change_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   alc_timer = sm['modelV2'].meta.autoLaneChangeTimer
   return Alert(
-    "Autolane change will begin in %d sec" % alc_timer,
+    f"Autolane change will begin in {alc_timer:d} sec",
     "Check the vehicle in the next lane",
     AlertStatus.normal, AlertSize.mid,
     Priority.LOW, VisualAlert.none, AudibleAlert.promptRepeat, .75)
@@ -406,20 +417,20 @@ def auto_lane_change_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.Su
 
 def can_error_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   if os.path.isfile('/data/log/can_missing.log'):
-    with open('/data/log/can_missing.log', 'r') as f:
+    with open('/data/log/can_missing.log') as f:
       f.readline()
       line = f.readline().strip()
       return Alert(
-        "CAN Error : Missing\n%s" % line,
+        f"CAN Error : Missing\n{line}",
         "",
         AlertStatus.normal, AlertSize.small,
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .2, creation_delay=1.)
   elif os.path.isfile('/data/log/can_timeout.log'):
-    with open('/data/log/can_timeout.log', 'r') as f:
+    with open('/data/log/can_timeout.log') as f:
       f.readline()
       line = f.readline().strip()
       return Alert(
-        "CAN Error : Timeout\n%s" % line,
+        f"CAN Error : Timeout\n{line}",
         "",
         AlertStatus.normal, AlertSize.small,
         Priority.LOW, VisualAlert.none, AudibleAlert.none, .2, creation_delay=1.)
@@ -1082,11 +1093,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.turningIndicatorOn: {
-    ET.WARNING: Alert(
-      "Steer Unavailable while Turning",
-      "",
-      AlertStatus.userPrompt, AlertSize.small,
-      Priority.LOW, VisualAlert.steerRequired, AudibleAlert.none, .2),
+    ET.WARNING: turning_indicator_alert,
   },
 
   EventName.autoLaneChange: {

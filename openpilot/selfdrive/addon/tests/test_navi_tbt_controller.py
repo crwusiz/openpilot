@@ -158,6 +158,98 @@ def test_route_bytes_change_invalidates_receipt_even_if_point_count_is_unchanged
   assert receiver.status(4.2)["guidanceMonoTime"] == 0
 
 
+def test_route_publisher_pairs_coordinates_with_current_guidance_and_invalidates_immediately():
+  updates, routes = [], []
+  receiver = NaviTbtController(updates.append, routes.append)
+  receiver.connected, receiver.session_id = True, 13
+  route = struct.pack("!ffff", 37.5, 127., 37.51, 127.01)
+  receiver.receive(COMMAND.route, route, 1)
+  assert routes[-1]["points"] == b""  # received before navigation started
+  receiver.receive(COMMAND.active, b"\x01", 2)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 3)
+  assert routes[-1] == {"sessionId": 13, "routeEpoch": updates[-1]["routeEpoch"], "points": route}
+  assert "points" not in updates[-1]
+  receiver.receive(COMMAND.route, route, 4)
+  receiver.receive(COMMAND.guidance, guidance_payload(), 5)
+  assert len(routes) == 2
+
+  replacement = struct.pack("!ffff", 37.5, 127., 37.52, 127.02)
+  receiver.receive(COMMAND.route, replacement, 5.1)
+  assert updates[-1]["guidanceMonoTime"] == 0
+  assert routes[-1] == {"sessionId": 13, "routeEpoch": updates[-1]["routeEpoch"], "points": replacement}
+  receiver.receive(COMMAND.guidance, guidance_payload(), 5.2)
+  assert updates[-1]["guidanceMonoTime"] and updates[-1]["routeEpoch"] == routes[-1]["routeEpoch"]
+  with pytest.raises(ValueError):
+    receiver.receive(COMMAND.route, b"bad", 5.3)
+  assert updates[-1]["guidanceMonoTime"] == 0
+  assert routes[-1] == {"sessionId": 13, "routeEpoch": updates[-1]["routeEpoch"], "points": b""}
+  receiver.receive(COMMAND.route, route, 5.4)
+  receiver.receive(COMMAND.active, b"\x00", 5.5)
+  assert routes[-1]["points"] == b"" and routes[-1]["routeEpoch"] == updates[-1]["routeEpoch"]
+  receiver.reset_session()
+  receiver._publish(5.6)
+  assert routes[-1] == {"sessionId": 0, "routeEpoch": 0, "points": b""}
+
+
+@pytest.mark.parametrize("timeout", [False, True])
+def test_provider_switch_requires_new_coordinates_even_after_timeout(timeout):
+  routes = []
+  receiver = NaviTbtController(publish_route=routes.append)
+  receiver.connected, receiver.session_id = True, 13
+  route = struct.pack("!ffff", 37.5, 127., 37.51, 127.01)
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.route, route, 2)
+  data = json.loads(guidance_payload())
+  data["rgData"]["naviType"] = 1
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3)
+  now = 3.1
+  if timeout:
+    now += STATUS.guidance_timeout_s
+    receiver._publish(now)
+  assert routes[-1]["points"] == route
+  data["rgData"]["naviType"] = 0
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), now)
+  assert routes[-1]["points"] == b""
+  assert routes[-1]["routeEpoch"] == receiver.status(now)["routeEpoch"]
+  receiver.receive(COMMAND.route, route, now + .1)
+  data["rgData"]["naviType"] = 1
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), now + .2)
+  assert routes[-1]["points"] == route
+  assert receiver.status(now + .2)["guidanceMonoTime"]
+
+
+def test_route_resends_are_bounded_unlogged_and_preserve_wire_bytes():
+  from openpilot.cereal import log
+  from openpilot.cereal.services import SERVICE_LIST
+
+  routes = []
+  receiver = NaviTbtController(publish_route=routes.append)
+  receiver.connected, receiver.session_id = True, 2**64 - 1
+  receiver.receive(COMMAND.active, b"\x01", 0)
+  point = WIRE.route_point.pack(37.5, 127.)
+  receiver.receive(COMMAND.route, point, 1)
+  assert not routes[-1]["points"]
+  route = point * STATUS.max_route_points
+  receiver.receive(COMMAND.route, route, 2)
+  receiver._publish(2 + STATUS.route_resend_s - 0.01)
+  assert len(routes) == 3
+  receiver._publish(2 + STATUS.route_resend_s)
+  assert len(routes) == 4 and routes[-1] == routes[-2]
+
+  msg = log.Event.new_message(valid=True)
+  msg.init("naviTbtRoute")
+  msg.naviTbtRoute = routes[-1]
+  encoded = msg.to_bytes()
+  service = SERVICE_LIST["naviTbtRoute"]
+  assert not service.should_log and 3 * (len(encoded) + 8) <= service.queue_size  # msgq requires room for three messages
+  with log.Event.from_bytes(encoded) as event:
+    assert event.naviTbtRoute.sessionId == receiver.session_id
+    assert event.naviTbtRoute.points == route
+  receiver.receive(COMMAND.route, route + point, 13)
+  assert routes[-1]["points"] == b""
+  assert receiver.status(13)["routePoints"] == STATUS.max_route_points + 1
+
+
 @pytest.mark.parametrize(("command", "payload"), [
   (COMMAND.active, b"broken"), (COMMAND.guidance, b"\xff"), (COMMAND.route, b""), (COMMAND.route, b"broken"),
 ])
@@ -330,10 +422,12 @@ def test_naver_hint_is_specific_to_the_indicated_step(turn, text, hint, icon):
   rg["naviType"] = 1
   rg["stGuidePointNext"].update(nTBTTurnType=turn, szTBTMainText=text)
   entry = decode_guidance(json.dumps(data).encode())
+  assert entry is not None
   assert (entry.guide_hint, entry.next_guide_hint) == (0, hint)
   assert cluster_guidance(1, turn, 3, turn, 150, next_guide_hint=entry.next_guide_hint)[1] == icon
   rg["naviType"] = 0
-  assert decode_guidance(json.dumps(data).encode()).next_guide_hint == 0
+  entry = decode_guidance(json.dumps(data).encode())
+  assert entry is not None and entry.next_guide_hint == 0
 
 
 def test_guide_hints_expire_and_preserve_raw_turns_without_logging_names(caplog):
@@ -419,7 +513,7 @@ def test_relay_session_over_tcp(caplog, monkeypatch):
           await asyncio.wait_for(guidance_received.wait(), 2)
           assert receiver.connected
           assert receiver.route == route
-          assert receiver.guidance.distance == 3
+          assert receiver.guidance is not None and receiver.guidance.distance == 3
           status = receiver.status(time.monotonic())
           assert started_ns <= status["guidanceMonoTime"] <= time.monotonic_ns()
           first_session = status["sessionId"]

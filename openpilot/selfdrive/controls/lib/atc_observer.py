@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import LABEL, REASON as R
+from openpilot.selfdrive.navigation.tbt import MANEUVERS
 
 SERVICES = ("naviTbt", "carState", "carControl", "modelV2", "radarState")
 # Diagnostic time/distance windows only. The 2 Hz status can repeat a fix already published on receipt.
@@ -15,12 +16,6 @@ REVIEW_DISTANCE_M = 350
 PROGRESS_TOLERANCE_M = 15.
 POINT_TOLERANCE_M = 50.
 RIGHT_CANDIDATES = ("forkRight", "exitRight")
-# Naver wire codes (including the old 1000 + guide format), never resolved HUD icons.
-MANEUVERS = {
-  6: "forkRight", 1070: "forkRight", 104: "exitRight", 1067: "exitRight",
-  7: "forkLeft", 1061: "forkLeft", 105: "exitLeft", 1058: "exitLeft",
-  12: "turnLeft", 1002: "turnLeft", 1008: "unprotectedLeft", 13: "turnRight", 1003: "turnRight",
-}
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,6 +23,14 @@ class CommunityLayoutMici(NavScroller):
     is_hda2 = BigParamControl("CANFD Car HDA2", "IsHda2", toggle_callback=restart_needed_callback)
     camera_scc = BigParamControl("CameraSCC (LongControl)", "CameraSccEnable", toggle_callback=restart_needed_callback)
     canfd_blinkers = BigParamControl("CAN-FD SPAS Blinkers", "CanfdBlinkerControl", toggle_callback=restart_needed_callback)
+    navigation = BigParamControl("Navigation", "NavigationEnabled", description="Show Navdy guidance or a destination from comma connect.")
+    nav_model = BigParamControl("NOO · N16", "NavModelEnabled",
+                                description="Experimental route guidance for the driving model. Requires Navigation and a prepared Chestnut N16 model.")
+    atc = BigParamControl("Auto Turn Control", "AutoTurnControl",
+                          description="Experimental automatic turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. " +
+                                      "Monitor traffic and be ready to steer or brake.")
+    for toggle in (navigation, nav_model, atc):
+      toggle.set_enabled(ui_state.is_offroad)
     radar_track = BigParamControl("Radar Track", "RadarTrackEnable", toggle_callback=restart_needed_callback)
     driver_cam_missing = BigParamControl("Driver Camera Hardware Missing", "CabinCameraHardwareMissing", toggle_callback=restart_needed_callback)
     prebuilt_enable = BigParamControl("Prebuilt Enable", "PrebuiltEnable", toggle_callback=restart_needed_callback)
@@ -33,6 +41,9 @@ class CommunityLayoutMici(NavScroller):
       is_hda2,
       camera_scc,
       canfd_blinkers,
+      navigation,
+      nav_model,
+      atc,
       radar_track,
       driver_cam_missing,
       prebuilt_enable,
@@ -45,6 +56,9 @@ class CommunityLayoutMici(NavScroller):
       ("IsHda2", is_hda2),
       ("CameraSccEnable", camera_scc),
       ("CanfdBlinkerControl", canfd_blinkers),
+      ("NavigationEnabled", navigation),
+      ("NavModelEnabled", nav_model),
+      ("AutoTurnControl", atc),
       ("RadarTrackEnable", radar_track),
       ("CabinCameraHardwareMissing", driver_cam_missing),
       ("PrebuiltEnable", prebuilt_enable),

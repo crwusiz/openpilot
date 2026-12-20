@@ -1,4 +1,5 @@
 import gzip
+import json
 import re
 import struct
 import tempfile
@@ -16,11 +17,15 @@ import requests
 
 import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND
+from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
+from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, set_banner
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
 from openpilot.selfdrive.navigation.route import RouteTracker
+from openpilot.selfdrive.navigation.tbt import tbt_route_id
 from openpilot.selfdrive.navigation.tiles import RemoteTiles
 from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_roads
 
@@ -156,6 +161,67 @@ class TileServerCase(unittest.TestCase):
 
 
 class TestEndToEnd(TileServerCase):
+  def test_navdy_route_owns_the_map_until_guidance_stops(self):
+    response = mapbox_response([{'geometry': {'coordinates': [[0, 0], [0, 0.01]]},
+                                'distance': 1112, 'duration': 100, 'bannerInstructions': []}])
+    with OpenpilotPrefix(), patch('requests.get', return_value=response) as get, closing(MapsD()) as mapsd:
+      pm = messaging.PubMaster(['naviTbt', 'naviTbtRoute', 'navInstruction', 'navRoute', 'gpsLocationExternal'])
+      sm = messaging.SubMaster(['navInstruction', 'navRoute', 'naviTbtRoute', 'gpsLocation', 'gpsLocationExternal'])
+      navd = route_engine(messaging.SubMaster(['naviTbt', 'gpsLocation', 'gpsLocationExternal']), pm,
+                          {'NavDestination': {'longitude': 0., 'latitude': 0.01}})
+
+      def publish(name, data):
+        msg = messaging.new_message(name, valid=name == 'naviTbt' or bool(data['points']))
+        setattr(msg, name, data)
+        pm.send(name, msg)
+
+      def update():
+        gps = messaging.new_message('gpsLocationExternal', valid=True)
+        gps.gpsLocationExternal.hasFix = True
+        pm.send('gpsLocationExternal', gps)
+        navd.update()
+        sm.update(0)
+        return sm['navInstruction']
+
+      native_id = update().routeId
+      self.assertTrue(0 < native_id < 2**63)
+      phone = NaviTbtController(lambda data: publish('naviTbt', data), lambda data: publish('naviTbtRoute', data))
+      phone.connected, phone.session_id = True, 1234
+      guidance = json.dumps({'rgData': {'eRgStatus': 1, 'naviType': 1, 'nGoPosDist': 1000, 'nGoPosTime': 95,
+                                        'stGuidePoint': {'nTBTTurnType': 104, 'nTBTDist': 93}}}).encode()
+      phone.receive(COMMAND.active, b'\x01', time.monotonic())
+      phone.receive(COMMAND.route, struct.pack('!ffff', -0.01, 0., 0.01, 0.), time.monotonic())
+      phone.receive(COMMAND.guidance, guidance, time.monotonic())
+      instruction = update()
+      phone_id = instruction.routeId
+      self.assertTrue(sm.valid['navInstruction'] and instruction.external and phone_id >= 2**63)
+      self.assertEqual(phone_id, tbt_route_id(sm['naviTbtRoute']))
+      self.assertEqual(len(sm['navRoute'].coordinates), 0)  # no phone coordinates on the logged route
+      self.assertEqual((instruction.distanceRemaining, instruction.timeRemaining), (1000., 95.))
+      vector = navigation_input(instruction.allManeuvers, 0.)
+      self.assertEqual(vector[20], 1.)
+      self.assertAlmostEqual(vector[-1], .93)
+      image, stamp = mapsd.update(sm)
+      self.assertTrue(stamp and image[128, 128] == 128 and mapsd.route_id == phone_id)
+
+      # A different route with the same point count arrives before the next navd tick.
+      phone.receive(COMMAND.route, struct.pack('!ffff', -0.02, 0., 0.01, 0.), time.monotonic())
+      sm.update(0)
+      self.assertFalse(mapsd.update(sm)[1])
+      self.assertEqual(update().routeId, 0)
+      self.assertFalse(sm.valid['navInstruction'])
+      phone.receive(COMMAND.guidance, guidance, time.monotonic())
+      replacement_id = update().routeId
+      self.assertNotEqual(replacement_id, phone_id)
+      self.assertTrue(mapsd.update(sm)[1] and mapsd.route_id == replacement_id)
+      get.assert_called_once()
+      phone.receive(COMMAND.active, b'\x00', time.monotonic())
+      instruction = update()
+      self.assertFalse(instruction.external)
+      self.assertTrue(0 < instruction.routeId < 2**63 and instruction.routeId != native_id)
+      self.assertEqual(instruction.routeId, sm['navRoute'].routeId)
+      self.assertEqual(get.call_count, 2)
+
   def test_navd_to_map_frames(self):
     """navd routes a destination over messaging; mapsd fetches tiles over HTTP and renders map frames."""
     destination = {'latitude': 0.01, 'longitude': 0}
@@ -283,6 +349,46 @@ class TestRouteEngine(unittest.TestCase):
     self.engine.send_route()
     return get
 
+  def test_model_maneuvers_advance_at_step_starts(self):
+    steps = self.response.json.return_value['routes'][0]['legs'][0]['steps']
+    steps[0]['maneuver'] = {'type': 'depart'}
+    steps[1]['maneuver'] = {'type': 'turn', 'modifier': 'right'}
+    steps.append({'geometry': {'coordinates': [[0.002, 0], [0.002, 0]]}, 'distance': 0, 'duration': 0,
+                  'bannerInstructions': [], 'maneuver': {'type': 'arrive'}})
+    self.load_route()
+    self.engine.last_position = (0.0003, 0)
+    self.engine.send_instruction()
+    instruction = self.last_message('navInstruction').navInstruction
+    self.assertEqual(instruction.routeId, self.last_message('navRoute').navRoute.routeId)
+    self.assertEqual([(m.type, m.modifier) for m in instruction.allManeuvers], [('turn', 'right'), ('arrive', '')])
+    self.assertAlmostEqual(instruction.allManeuvers[0].distance, 77.84, delta=.02)
+    self.engine.last_position = (0.0012, 0)
+    self.engine.send_instruction()
+    remaining = self.last_message('navInstruction').navInstruction.allManeuvers
+    self.assertEqual([m.type for m in remaining], ['arrive'])
+    self.assertFalse(navigation_input(remaining, 0.).any())
+
+  def test_stale_phone_fix_never_falls_back_to_a_different_destination(self):
+    nav = messaging.new_message('naviTbt').naviTbt
+    nav.connected = nav.active = nav.guidanceValid = True
+    nav.sessionId = nav.routeEpoch = nav.guidanceSeq = nav.naviType = 1
+    nav.turnType, nav.distance, nav.destinationDistance = 12, 30, 900
+    self.sm.valid['naviTbt'] = True
+    self.sm.__getitem__.return_value = nav
+    with patch('requests.get') as get:
+      nav.guidanceAge = 0.
+      self.sm.logMonoTime['naviTbt'] = time.monotonic_ns()
+      nav.guidanceMonoTime = self.sm.logMonoTime['naviTbt'] - 3_000_000_000
+      self.engine.update()
+      self.assertFalse(self.last_message('navInstruction').valid)
+      nav.guidanceMonoTime = self.sm.logMonoTime['naviTbt']
+      nav.unprotectedLeft = True
+      self.engine.update()
+      msg = self.last_message('navInstruction')
+      self.assertTrue(msg.valid and msg.navInstruction.external)
+      self.assertEqual(len(msg.navInstruction.allManeuvers), 0)
+      get.assert_not_called()
+
   def test_request_and_instruction(self):
     get = self.load_route()
     self.assertEqual(get.call_args.args[0], 'https://api.commadotai.com/v1/nav/directions/v5/mapbox/driving-traffic/0,0;0.002,0')
@@ -354,6 +460,27 @@ class TestRouteEngine(unittest.TestCase):
     self.assertEqual(len(self.last_message('navRoute').navRoute.coordinates), 0)
     self.engine.send_instruction()
     self.assertFalse(self.last_message('navInstruction').valid)
+
+  def test_invalid_geometry_for_new_destination_cannot_retain_previous_route(self):
+    self.load_route()
+    self.engine.recompute_hold = 9
+    self.values['NavDestination'] = {'latitude': 0, 'longitude': 0.01}
+    self.response.json.return_value['routes'][0]['legs'][0]['steps'][0]['geometry']['coordinates'][0][0] = float('nan')
+    with patch('requests.get', return_value=self.response) as get:
+      self.engine.update()
+      get.assert_called_once()
+    self.assertFalse(self.last_message('navInstruction').valid)
+    self.assertEqual(self.last_message('navRoute').navRoute.routeId, 0)
+
+  def test_long_route_bounds_the_maneuver_list(self):
+    steps = self.response.json.return_value['routes'][0]['legs'][0]['steps']
+    steps[0]['maneuver'] = {'type': 'turn', 'modifier': 'left'}
+    steps[:] = [steps[0]] * 2000
+    self.load_route()
+    self.engine.send_instruction()
+    msg = self.last_message('navInstruction')
+    self.assertTrue(msg.valid)
+    self.assertEqual(len(msg.navInstruction.allManeuvers), 64)
 
   def test_gps_source(self):
     fixes = {'gpsLocation': SimpleNamespace(hasFix=True, latitude=1, longitude=1, bearingDeg=180),

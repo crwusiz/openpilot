@@ -1,0 +1,187 @@
+import pytest
+
+from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, Desire, Direction, TURN
+from openpilot.selfdrive.navigation.model_input import Guidance
+
+
+class Approach(dict):
+  def __init__(self, command=20):
+    super().__init__((key, log.Event.new_message().init(key)) for key in ('carState', 'carControl', 'atcSensors', 'radarState'))
+    self.valid = dict.fromkeys(self, True)
+    self.now = 100_000_000_000
+    self.command = command
+    self.atc = AutoTurn()
+    self.turn = command in (10, 15)
+    self.cs = self['carState']
+    self.cs.gearShifter = 'drive'
+    self.cs.canValid = True
+    self.cs.vEgo = 5. if self.turn else 20.
+    self.cs.rightLaneLine = 10
+    self['carControl'].latActive = self['carControl'].enabled = True
+    self.sensors = self['atcSensors']
+    self.sensors.laneValid = self.sensors.signalsValid = self.sensors.rearValid = True
+    self.model = log.ModelDataV2.new_message()
+    self.model.roadEdges = [{'x': [0., 10.], 'y': [y, y]} for y in (-2., 2.)]
+    self.model.roadEdgeStds = [.2, .2]
+    self.model.laneLineProbs = [.1, .9, .9, .1]
+    self.model.meta.laneChangeAvailableRight = True
+    self.model.meta.desireState = [0., 0., 0., 0., .9, 0., 0., 0.]
+    self.distance = 30. if self.turn else 190.
+    self.tail = 1500
+    self.route = 1
+
+  def step(self, frames=1, *, move=True, map_ok=True, stale='', fix=None):
+    for _ in range(frames):
+      self.now += 50_000_000
+      if move:
+        self.distance -= .05 * self.cs.vEgo
+      self.logMonoTime = dict.fromkeys(self, self.now)
+      if stale:
+        self.logMonoTime[stale] -= 200_000_000
+      cue = Guidance(self.route, self.command, self.distance, self.tail, fix or self.now)
+      self.atc.update(self, cue if map_ok else None, self.model, self.now, 50 / 3.6)
+    return self.atc.desire
+
+  def signal(self):
+    assert self.step(17) == Desire.none
+    assert self.atc.direction == (Direction.left if self.command == 15 else Direction.right)
+    self.sensors.signalActive = True
+    self.cs.blinkerLamp = self.atc.direction
+    self.cs.leftBlinker = self.atc.direction == Direction.left
+    self.cs.rightBlinker = not self.cs.leftBlinker
+
+
+@pytest.mark.parametrize('command,desire', [(10, Desire.turnRight), (15, Desire.turnLeft), (20, Desire.laneChangeRight),
+                                            (23, Desire.laneChangeRight)])
+def test_signal_then_execute_once_per_junction(command, desire):
+  a = Approach(command)
+  a.signal()
+  assert a.step(19) == Desire.none
+  assert a.step(6) == desire
+  a.cs.steeringPressed = True
+  a.cs.steeringTorque = -2 if command == 15 else 2
+  assert a.step() == Desire.none and not a.atc.direction
+  assert a.atc.owns_signal and a.atc.suppress_guidance(Guidance(a.route, command, a.distance, a.tail, a.now))
+  a.cs.steeringPressed = a.cs.leftBlinker = a.cs.rightBlinker = a.sensors.signalActive = False
+  a.cs.blinkerLamp = 0
+  assert a.step(20) == Desire.none and not a.atc.direction
+  assert not a.atc.owns_signal
+  a.route += 1
+  assert a.step(20) == Desire.none and not a.atc.direction
+  a.tail -= 150
+  a.distance = 30. if a.turn else 190.
+  a.signal()
+  assert a.step(25) == desire
+
+
+@pytest.mark.parametrize('reason', ['brake', 'gas', 'cancel', 'can', 'opposite', 'stalk', 'manual', 'rear', 'front', 'bsd',
+                                    'unknown', 'solid', 'hazards', 'steer', 'gear', 'speed', 'radar', 'signals'])
+def test_blocked_admission(reason):
+  a = Approach()
+  cs, sensors = a.cs, a.sensors
+  match reason:
+    case 'brake':
+      cs.brakePressed = True
+    case 'gas':
+      cs.gasPressed = True
+    case 'cancel':
+      a['carControl'].cruiseControl.cancel = True
+    case 'can':
+      cs.canValid = False
+    case 'opposite':
+      cs.leftBlinker = True
+    case 'stalk':
+      cs.blinkerLever = 1
+    case 'manual':
+      a.model.meta.laneChangeState = 'preLaneChange'
+    case 'rear':
+      sensors.rightBlocked = True
+    case 'front':
+      lead = a['radarState'].leadRight
+      lead.present, lead.dRel, lead.vRel = True, 12., -8.
+    case 'bsd':
+      cs.rightBlindspot = True
+    case 'unknown':
+      sensors.laneValid = False
+    case 'solid':
+      cs.rightLaneLine = 11
+    case 'hazards':
+      cs.blinkerLamp = 3
+    case 'steer':
+      cs.steerFaultPermanent = True
+    case 'gear':
+      cs.gearShifter = 'reverse'
+    case 'speed':
+      cs.vEgo = 13.
+    case 'radar':
+      a['radarState'].radarErrors.radarFault = True
+    case 'signals':
+      sensors.signalsValid = False
+  assert a.step(30) == Desire.none and not a.atc.direction
+
+
+@pytest.mark.parametrize('service', ['carState', 'carControl', 'atcSensors', 'radarState'])
+def test_sensor_loss_during_maneuver(service):
+  a = Approach()
+  a.signal()
+  assert a.step(25) == Desire.laneChangeRight
+  assert a.step(stale=service) == Desire.none and not a.atc.direction
+
+
+def test_feedback_requires_both_lamp_and_spas_and_times_out():
+  for lamp, active in ((0, True), (2, False)):
+    a = Approach()
+    a.signal()
+    a.cs.blinkerLamp, a.sensors.signalActive = lamp, active
+    for _ in range(60):
+      assert a.step() == Desire.none
+    assert not a.atc.direction
+
+
+def test_completed_change_and_cancel_during_signal():
+  a = Approach()
+  a.signal()
+  assert a.step(25) == Desire.laneChangeRight
+  a.model.meta.desireState[4] = 0.
+  assert a.step(12) == Desire.none and not a.atc.direction
+  assert not a.atc.suppress_guidance(Guidance(a.route, a.command, a.distance, a.tail, a.now))
+  for change in ('reroute', 'stalk', 'stop', 'map', 'new command', 'fix'):
+    a = Approach()
+    a.signal()
+    a.step(18)
+    match change:
+      case 'reroute':
+        a.route += 1
+      case 'stalk':
+        a.cs.rightBlinkerStalkCount += 1
+      case 'stop':
+        a['carControl'].latActive = False
+      case 'new command':
+        a.command = 10
+    assert a.step(map_ok=change != 'map', fix=a.now - 2_000_000_000 if change == 'fix' else None) == Desire.none
+    assert not a.atc.direction
+
+
+def test_junction_evidence_and_right_only_policy():
+  for code in (21, 24, 13, 8):
+    a = Approach(code)
+    assert a.step(40) == Desire.none and not a.atc.direction
+  a = Approach(15)
+  a.cs.vEgo = TURN.max_speed_mps + .1
+  assert a.step(20) == Desire.none and not a.atc.direction
+  a = Approach(10)
+  a.model.roadEdgeStds = []
+  assert a.step(24) == Desire.none and not a.atc.direction
+  a = Approach()
+  assert a.step(24, move=False) == Desire.none and not a.atc.direction
+  a = Approach()
+  assert a.step(20, fix=a.now) == Desire.none and not a.atc.direction
+  a = Approach()
+  a.cs.rightLaneLine = 11
+  a.step()
+  a.cs.rightLaneLine = 10
+  assert a.step(20) == Desire.none and not a.atc.direction
+  a.step(7)
+  assert a.atc.direction == Direction.right
+  assert a.step(14, move=False) == Desire.none and not a.atc.direction

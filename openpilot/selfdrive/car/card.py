@@ -23,6 +23,7 @@ from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.addon.cruise_controller import CruiseController, cruise_debug_logging
 from openpilot.selfdrive.addon.navi_can_diagnostics import NaviCanDiagnostics
 from openpilot.selfdrive.addon.navi_controller import log as navi_log, navi_debug_logging
+from openpilot.selfdrive.car.atc_sensors import AtcSensors
 from openpilot.selfdrive.car.can_diagnostics import CanFaultDiagnostics
 from openpilot.selfdrive.car.hyundai_spas import SpasSignals
 
@@ -70,9 +71,11 @@ class Car:
   CP: car.CarParams
 
   def __init__(self, CI=None, RI=None) -> None:
+    self.params = Params()
+    atc_enabled = not REPLAY and all(self.params.get_bool(k) for k in ("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'modelV2', 'radarState'])
-    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
+    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + (['atcSensors'] if atc_enabled else []))
 
     self.can_rcv_cum_timeout_counter = 0
     self.can_diagnostics = None if REPLAY else CanFaultDiagnostics()
@@ -82,8 +85,6 @@ class Car:
     self.initialized_prev = False
 
     self.last_actuators_output = structs.CarControl.Actuators()
-
-    self.params = Params()
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
@@ -162,6 +163,7 @@ class Car:
 
     self.cruise_controller = CruiseController(self.CP, self.CI)
     self.spas_signals = SpasSignals(self.CP, replay=REPLAY)
+    self.atc_sensors = AtcSensors(self.CI) if atc_enabled else None
     self.navi_can_diagnostics = None
     if not REPLAY and self.CP.brand == "hyundai" and self.CP.flags & HyundaiFlags.CANFD:
       self.navi_can_diagnostics = NaviCanDiagnostics()
@@ -171,6 +173,8 @@ class Car:
 
     can_strs = messaging.drain_sock_raw(self.can_sock, wait_for_one=True)
     can_list = can_capnp_to_list(can_strs)
+    if self.atc_sensors is not None:
+      self.atc_sensors.observe(can_list)
     if self.spas_signals.session is not None:
       # CAN messages use CLOCK_BOOTTIME; SubMaster uses monotonic time.
       now = time.monotonic()
@@ -260,7 +264,7 @@ class Car:
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       MD = self.sm['modelV2'] if self.sm.valid['modelV2'] else None
-      if self.spas_signals.owns_blinker:
+      if self.spas_signals.owns_blinker or (MD is not None and MD.meta.atcDirection != log.LaneChangeDirection.none):
         control = CC.as_builder()
         control.hudControl.suppressBlinkerHold = True
         CC = control.as_reader()
@@ -281,6 +285,13 @@ class Car:
                    self.sm.seen['onroadEvents'])
     ready = not self.CP.passive and initialized
     spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), ready and self.initialized_prev)
+    if self.atc_sensors is not None and self.sm.frame % 5 == 0:
+      now_ns = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else time.monotonic_ns()
+      sensors = messaging.new_message('atcSensors', valid=ready and CS.canValid and not CS.canTimeout)
+      sensors.atcSensors = self.atc_sensors.snapshot(CS, now_ns)
+      session = self.spas_signals.session
+      sensors.atcSensors.signalActive = session is not None and session.state == 'active'
+      self.pm.send('atcSensors', sensors)
     if ready:
       self.controls_update(CS, self.sm['carControl'], spas_sends)
     elif spas_sends:

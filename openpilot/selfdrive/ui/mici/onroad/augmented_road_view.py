@@ -235,7 +235,7 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     alert_to_render, animating_out = self._alert_renderer.will_render()
-    show_navigation = ui_state.navigation_enabled and ui_state.nav_destination_set and alert_to_render is None
+    show_navigation = ui_state.navigation_enabled and (ui_state.nav_destination_set or self._navigation.routing) and alert_to_render is None
 
     # Reserve space only for the navigation panel; the HUD overlays the full camera view.
     self._content_rect = rl.Rectangle(

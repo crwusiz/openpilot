@@ -1156,6 +1156,10 @@ struct ModelDataV2 {
     desire @12 :Desire;
     laneChangeAvailableLeft @13 :Bool;
     laneChangeAvailableRight @14 :Bool;
+    atcDirection @15 :LaneChangeDirection;  # Includes the signal confirmation phase before the desire pulse.
+    navModel @16 :Bool;
+    navCommand @17 :UInt8;
+    navMapValid @18 :Bool;
 
     deprecated :group {
       brakeDisengageProb @2 :Float32;
@@ -2486,6 +2490,8 @@ struct NavInstruction {
   speedLimitSign @11 :SpeedLimitSign;
 
   allManeuvers @12 :List(Maneuver);
+  routeId @13 :UInt64;  # Must match the map frame. Zero means no route.
+  external @14 :Bool;
 
   struct Lane {
     directions @0 :List(Direction);
@@ -2516,6 +2522,7 @@ struct NavInstruction {
 
 struct NavRoute {
   coordinates @0 :List(Coordinate);
+  routeId @1 :UInt64;
 
   struct Coordinate {
     latitude @0 :Float32;
@@ -2686,8 +2693,8 @@ struct Event {
     # DON'T change which struct it points to
     naviData @107 :Custom.NaviData;
     naviTbt @108 :Custom.NaviTbt;
-    customReserved2 @109 :Custom.CustomReserved2;
-    customReserved3 @110 :Custom.CustomReserved3;
+    naviTbtRoute @109 :Custom.NaviTbtRoute;
+    atcSensors @110 :Custom.AtcSensors;
     customReserved4 @111 :Custom.CustomReserved4;
     customReserved5 @112 :Custom.CustomReserved5;
     customReserved6 @113 :Custom.CustomReserved6;

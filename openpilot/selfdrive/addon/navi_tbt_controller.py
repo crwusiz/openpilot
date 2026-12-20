@@ -19,6 +19,8 @@ TCP = SimpleNamespace(
 STATUS = SimpleNamespace(
   publish_interval_s=0.5,
   guidance_timeout_s=5.0,
+  route_resend_s=10.0,
+  max_route_points=65536,
   unknown_guidance_age_s=-1.0,
   unknown_turn_type=0,
   unknown_distance_m=-1,
@@ -42,6 +44,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
   connected: bool
   active: bool
   route: bytes
+  route_source: int | None
   guidance: navdy_protocol.Guidance | None
   guidance_at: float | None
   pending_live: tuple[int, float, float, navdy_protocol.Guidance | None] | None
@@ -49,8 +52,11 @@ class NaviTbtController(asyncio.DatagramProtocol):
   guidance_log_at: float
   error_log_at: float
 
-  def __init__(self, publish=None):
+  def __init__(self, publish=None, publish_route=None):
     self.publish = publish
+    self.publish_route = publish_route
+    self.published_route = None
+    self.route_resend_at = 0.
     self.writer = None
     self.udp_ready = False
     self.seen_connection = False
@@ -70,6 +76,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
     self.guidance_mono_time = 0
     self.active = False
     self.route = b""
+    self.route_source = None
     self.guidance = None
     self.guidance_at = None
     self.arrival_time = 0
@@ -85,6 +92,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
   def receive(self, command: int, payload: bytes, now: float):
     # Count every TCP control, including repeats that leave routeEpoch unchanged.
     control = command in navdy_protocol.LIVE.controls
+    old_epoch = self.route_epoch
     if control:
       self.control_count += 1
     try:
@@ -95,8 +103,15 @@ class NaviTbtController(asyncio.DatagramProtocol):
         if command == navdy_protocol.COMMAND.route:
           self.route = b""
       self._advance_route_epoch()
+      self._publish(now)
       raise
     if control:
+      if old_epoch != self.route_epoch:
+        if self.guidance is not None:
+          # Invalidate the previous fix immediately, before applying any queued UDP guidance.
+          self._publish(now)
+        else:
+          self._publish_route(now)
       self._apply_pending(now)
 
   def _receive(self, command: int, payload: bytes, now: float):
@@ -127,6 +142,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
           self._advance_route_epoch()
         if route != self.route:
           self.route = route
+          self.route_source = None
           log.info("[NAVDY ROUTE] points=%d", len(route) // navdy_protocol.WIRE.route_point.size)
 
   def datagram_received(self, data: bytes, addr):
@@ -175,9 +191,15 @@ class NaviTbtController(asyncio.DatagramProtocol):
         self.guidance = None
         self._publish(now)
     elif self.active:
+      # A route frame has no provider field. Bind it to its first fix, even across guidance timeouts.
+      source = guidance.navi_type if guidance.navi_type is not None else -1
+      wrong_source = bool(self.route) and self.route_source is not None and self.route_source != source
+      if wrong_source:
+        self.route = b""
+      self.route_source = source if self.route else None
       # A gap can cross the timeout and recover before the next status tick.
       expired = self.guidance_at is not None and received_at - self.guidance_at >= STATUS.guidance_timeout_s
-      if self.guidance_mono_time and previous is not None and (expired or previous.navi_type != guidance.navi_type):
+      if wrong_source or (self.guidance_mono_time and previous is not None and (expired or previous.navi_type != guidance.navi_type)):
         self._advance_route_epoch()
       self.guidance_seq = _next_counter(self.guidance_seq)
       self.guidance_mono_time = int(received_at * 1e9)
@@ -201,6 +223,19 @@ class NaviTbtController(asyncio.DatagramProtocol):
   def _publish(self, now: float):
     if self.publish is not None:
       self.publish(self.status(now))
+    self._publish_route(now)
+
+  def _publish_route(self, now: float):
+    # Keep coordinates out of the logged status. A restarted consumer gets the
+    # current route on the next resend without waiting for another phone update.
+    key = self.session_id, self.route_epoch
+    if self.publish_route is None or (key == self.published_route and now < self.route_resend_at):
+      return
+    count = len(self.route) // navdy_protocol.WIRE.route_point.size
+    usable = self.connected and self.active and 2 <= count <= STATUS.max_route_points
+    self.publish_route({"sessionId": self.session_id, "routeEpoch": self.route_epoch, "points": self.route if usable else b""})
+    self.published_route = key
+    self.route_resend_at = now + STATUS.route_resend_s
 
   def status(self, now: float) -> dict:
     age = STATUS.unknown_guidance_age_s if self.guidance_at is None else max(now - self.guidance_at, 0.0)
@@ -313,8 +348,8 @@ async def serve_controller(receiver: NaviTbtController, host: str, port: int):
         receiver.writer.close()
 
 
-async def run_controller(publish, host: str, port: int):
-  receiver = NaviTbtController(publish)
+async def run_controller(publish, host: str, port: int, publish_route=None):
+  receiver = NaviTbtController(publish, publish_route)
   async with serve_controller(receiver, host, port):
     await receiver.publish_periodically()
 
@@ -330,16 +365,24 @@ def main():
 
   from openpilot.cereal import messaging
   from openpilot.common.logging_extra import queued_file_logging
+  from openpilot.common.params import Params
 
-  pm = messaging.PubMaster(["naviTbt"])
+  params = Params()
+  pm = messaging.PubMaster(["naviTbt", "naviTbtRoute"])
 
   def publish(status):
     msg = messaging.new_message("naviTbt", valid=True)
     msg.naviTbt = status
     pm.send("naviTbt", msg)
 
+  def publish_route(route):
+    if params.get_bool("NavigationEnabled"):
+      msg = messaging.new_message("naviTbtRoute", valid=bool(route["points"]))
+      msg.naviTbtRoute = route
+      pm.send("naviTbtRoute", msg)
+
   with queued_file_logging(log, args.log_file, mode="a", max_bytes=DEBUG.max_bytes, backup_count=DEBUG.backup_count), suppress(KeyboardInterrupt):
-    asyncio.run(run_controller(publish, args.listen, args.port))
+    asyncio.run(run_controller(publish, args.listen, args.port, publish_route))
 
 
 if __name__ == "__main__":

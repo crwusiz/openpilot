@@ -1,4 +1,5 @@
 import itertools
+import time
 import numpy as np
 import raylib_nb as rl
 
@@ -38,6 +39,7 @@ class NavigationPanel(Widget):
     self._client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
     self._last_connect = 0.0
     self._frame_time = 0.0
+    self._route_id = 0
     self._texture = None
     self._eta_label = UnifiedLabel('', 34, FontWeight.BOLD, rl.WHITE, scroll=True)
     self._accent = rl.Color(155, 230, 185, 255)
@@ -45,6 +47,8 @@ class NavigationPanel(Widget):
 
   def _update_state(self):
     if not self._client.is_connected():
+      self._route_id = 0
+      self._frame_time = 0.
       if rl.get_time() - self._last_connect < CONNECTION_RETRY_INTERVAL:
         return
       self._last_connect = rl.get_time()
@@ -54,18 +58,23 @@ class NavigationPanel(Widget):
       self._texture = rl.load_texture_from_image(rl.Image(None, SIZE, SIZE, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8))
     frame = self._client.recv(timeout_ms=0)
     if frame is not None and self._texture is not None:
+      if (frame.width, frame.height) != (SIZE, SIZE) or len(frame.data) < SIZE * SIZE:
+        self._route_id = 0
+        return
       gray = np.frombuffer(frame.data, dtype=np.uint8, count=SIZE * SIZE)
       rl.update_texture(self._texture, MAP_COLORS[gray])
       # Without a usable map, mapsd publishes black frames with a zero timestamp.
-      self._frame_time = rl.get_time() if self._client.timestamp_sof else 0.0
+      self._route_id = self._client.timestamp_sof
+      self._frame_time = self._client.timestamp_eof * 1e-9
 
   @property
   def routing(self):
-    return ui_state.sm.valid['navInstruction'] and ui_state.sm.alive['navInstruction']
+    return ui_state.sm.valid['navInstruction'] and 0 <= time.monotonic() - ui_state.sm.logMonoTime['navInstruction'] * 1e-9 < 2
 
   @property
   def map_ready(self):
-    return self._texture is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
+    return (self.routing and self._texture is not None and self._route_id and self._route_id == ui_state.sm['navInstruction'].routeId
+            and 0 <= time.monotonic() - self._frame_time < STALE_SECONDS)
 
   def _draw_status(self, rect):
     """What the map is waiting on, in place of the map."""
@@ -82,7 +91,10 @@ class NavigationPanel(Widget):
     x, y = rect.x, rect.y
     rl.draw_rectangle_rec(rect, rl.Color(7, 13, 18, 255))
     instruction = ui_state.sm['navInstruction']
-    if self.routing:
+    if self.routing and instruction.external and not instruction.maneuverType:
+      gui_label(rl.Rectangle(x+12, y+18, rect.width-24, 30), 'Navdy', 26, rl.WHITE, FontWeight.BOLD,
+                alignment_vertical=TextAlignmentVertical.TOP)
+    elif self.routing:
       direction = instruction.maneuverModifier
       flip = -1 if 'left' in direction else 1
       # The maneuver arrow on a 1.4x grid, centered in the header's icon box, with round joins for the thick stroke.
@@ -111,9 +123,13 @@ class NavigationPanel(Widget):
     else:
       self._draw_status(map_rect)
     if self.routing:
-      seconds = max(0, instruction.timeRemaining)
-      remaining = max(0, instruction.distanceRemaining)
-      self._eta_label.set_text(f'{max(1, round(seconds / 60))} min / {format_distance(remaining)}')
+      meta = ui_state.sm['modelV2'].meta
+      status = 'NOO off' if ui_state.nav_model_enabled else ''
+      if ui_state.sm.alive['modelV2'] and ui_state.sm.valid['modelV2'] and meta.navModel:
+        status = 'ATC' if meta.atcDirection.raw else 'NOO' if meta.navCommand or meta.navMapValid else 'N16'
+      eta = f'{max(1, round(instruction.timeRemaining / 60))} min' if instruction.timeRemaining >= 0 else ''
+      remaining = format_distance(instruction.distanceRemaining) if instruction.distanceRemaining >= 0 else ''
+      self._eta_label.set_text(' / '.join(filter(None, (status, eta, remaining))))
       self._eta_label.render(rl.Rectangle(x+9, y+rect.height-45, rect.width-18, 40))
 
   def _unload_texture(self):

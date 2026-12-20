@@ -106,7 +106,11 @@ class Controls:
     actuators = CC.actuators
 
     # Enable blinkers while lane changing
-    if model_v2.meta.laneChangeState != LaneChangeState.off:
+    if model_v2.meta.atcDirection != LaneChangeDirection.none:
+      if CC.latActive and self.sm.valid['modelV2'] and self.sm.alive['modelV2'] and model_v2.meta.navModel and model_v2.meta.navMapValid:
+        CC.leftBlinker = model_v2.meta.atcDirection == LaneChangeDirection.left
+        CC.rightBlinker = model_v2.meta.atcDirection == LaneChangeDirection.right
+    elif model_v2.meta.laneChangeState != LaneChangeState.off:
       CC.leftBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.left
       CC.rightBlinker = model_v2.meta.laneChangeDirection == LaneChangeDirection.right
 

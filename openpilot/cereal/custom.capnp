@@ -69,10 +69,20 @@ struct NaviTbt @0xaedffd8f31e7b55d {
   clusterServiceAreaDistance @21 :Int32 = -1;  # Deprecated. Reserved for reading older route estimates.
 }
 
-struct CustomReserved2 @0xf35cc4560bbf6ec2 {
+struct NaviTbtRoute @0xf35cc4560bbf6ec2 {
+  # Use only with a fresh NaviTbt from the same session and route epoch.
+  sessionId @0 :UInt64;
+  routeEpoch @1 :UInt32;
+  points @2 :Data;  # Up to 65536 big-endian (latitude, longitude) Float32 pairs. Empty clears the route.
 }
 
-struct CustomReserved3 @0xda96579883444c35 {
+struct AtcSensors @0xda96579883444c35 {
+  laneValid @0 :Bool;
+  rearValid @1 :Bool;
+  signalsValid @2 :Bool;
+  leftBlocked @3 :Bool;
+  rightBlocked @4 :Bool;
+  signalActive @5 :Bool;
 }
 
 struct CustomReserved4 @0x80ae746ee2596b11 {

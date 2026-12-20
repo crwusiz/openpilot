@@ -81,13 +81,22 @@ class SpasSignals:
 
     cc, model = sm["carControl"], sm["modelV2"]
     desire = 0
-    if cc.latActive and not cc.cruiseControl.cancel and model.meta.laneChangeState in LANE_CHANGING:
+    atc = model.meta.atcDirection != log.LaneChangeDirection.none
+    if not atc and cc.latActive and not cc.cruiseControl.cancel and model.meta.laneChangeState in LANE_CHANGING:
       if cc.leftBlinker != cc.rightBlinker:
         requested = 3 if cc.leftBlinker else 4
         if model.meta.desire.raw == requested:
           desire = requested
     hold = self.blinker_hold.update(model, desire)
     direction = {0: None, 3: "left", 4: "right"}[hold]
+    if (atc and model.meta.navModel and model.meta.navMapValid and cc.enabled and cc.latActive and not cc.cruiseControl.cancel
+        and cc.leftBlinker != cc.rightBlinker and not (cs.steeringPressed or cs.brakePressed or cs.gasPressed)
+        and 0 <= now - sm.recv_time["modelV2"] < .1 and 0 <= now - sm.recv_time["carControl"] < .1):
+      left = model.meta.atcDirection == log.LaneChangeDirection.left
+      opposite = cs.rightBlinker if left else cs.leftBlinker
+      if (not cs.canTimeout and not opposite and cs.blinkerLamp in (0, 1 if left else 2)
+          and cc.leftBlinker == left and model.meta.navCommand in ((15,) if left else (10, 20, 23))):
+        direction = "left" if left else "right"
 
     if direction is None and session.state == "idle" and not self.stalk_active:
       self.driver_override = False
@@ -97,4 +106,5 @@ class SpasSignals:
                sm.all_checks(["carControl", "modelV2", "pandaStates"]) and
                all(0 <= now - sm.recv_time[service] < 0.35 for service in ("carControl", "modelV2", "pandaStates")) and
                self._panda_ready(sm))
-    return session.update(now, healthy=healthy, request=direction, direction=direction, driver_override=override)
+    request = f"atc-{direction}" if atc and direction else direction
+    return session.update(now, healthy=healthy, request=request, direction=direction, driver_override=override)
