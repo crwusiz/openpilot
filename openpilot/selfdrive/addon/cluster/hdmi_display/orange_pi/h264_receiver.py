@@ -54,6 +54,7 @@ RECOVERY = SimpleNamespace(
   interval_s=0.5,
   poll_interval_s=0.1,
   decode_delay_s=0.35,
+  decode_grace_s=0.025,  # Half a 20 Hz period for a complete picture already sent to the decoder.
   control_stale_s=2.0,
 )
 PRESENTATION = SimpleNamespace(
@@ -378,6 +379,8 @@ class H264Receiver:
     self._recovery_event = None
     self._recovered_decoder_errors = 0
     self._last_recovery_at = None
+    self._decode_grace_until = -math.inf
+    self._idr_deferred = self._idr_avoided = 0
     self._sequence = 0
     self._stats = self._empty_stats()
     self._last_display_at = None
@@ -679,13 +682,18 @@ class H264Receiver:
       # A burst may reach the owner just before its next 60 Hz slot. Keep
       # those planes together until that slot, without delaying HUD or input.
       scheduled = self.gpu_yuv and self._can_catch_up() and catchup_at is not None and catchup_at < math.inf
-      slot = max(catchup_at, self._yuv_due_at) if scheduled else None
+      due_at = self._yuv_due_at
+      slot = max(catchup_at, due_at) if scheduled else None
       if slot is not None and time.monotonic() >= slot:
         slot = None
       if slot is not None:
         timeout = min(timeout, max(0.0, slot - time.monotonic()))
-      self.condition.wait_for(lambda: (self.latest_rgb is not None and (slot is None or time.monotonic() >= slot)) or self.latest_state is not None
-                              or self.error is not None or self.done, timeout=timeout)
+      # A second picture can cancel the early-frame delay. Wake on the
+      # notification and recheck the display slot below, even if it is
+      # still in the future, so the next wait uses the shorter deadline.
+      self.condition.wait_for(lambda: self.latest_state is not None or self.error is not None or self.done
+                              or (self.latest_rgb is not None and (slot is None or self._yuv_due_at < due_at or time.monotonic() >= slot)),
+                              timeout=timeout)
       if self.error is not None:
         raise self.error
       state, self.latest_state = self.latest_state, None
@@ -794,6 +802,9 @@ class H264Receiver:
           if isinstance(media_s, float) and math.isfinite(media_s):
             self._camera_delay.decoded.append((decoded_at, media_s))
           self.decoded_frames += 1
+          if self._decode_grace_until != -math.inf:
+            self._idr_avoided += 1
+            self._decode_grace_until = -math.inf
           self.skipped_rgb += pending is not None
           direct_enabled = self.gpu_yuv
           if self._last_decoded_at is not None:
@@ -916,11 +927,24 @@ class H264Receiver:
         # The opaque Park page can keep rendering from metadata alone.
         return None
       elif decode_stale:
+        # A delayed burst may have just released a complete picture while
+        # the decoder thread is still working. A packet alone is insufficient.
+        # Bound the wait from the original deadline, even with new arrivals.
+        picture_at = getattr(self._jitter_recovery, "last_picture_at", None)
+        if (picture_at is not None and decoded_at < picture_at <= now
+            and getattr(self._jitter_recovery, "waiting_for_idr", True) is False):
+          until = min(picture_at, decoded_at + RECOVERY.decode_delay_s) + RECOVERY.decode_grace_s
+          if now < until:
+            if self._decode_grace_until == -math.inf:
+              self._idr_deferred += 1
+            self._decode_grace_until = until
+            return None
         reason = "video_stale"
       elif decoded_at is None and started is not None and now >= started + PRESENTATION.video_stale_s:
         reason = "video_startup"
       else:
         return None
+      self._decode_grace_until = -math.inf
       self._last_recovery_at = now
       self._recovered_decoder_errors = self.decoder_errors
       video_age_ms = None if self.last_video_at is None else max(0.0, now - self.last_video_at) * 1000
@@ -960,7 +984,7 @@ class H264Receiver:
           # Keep checking for the first decoded frame during startup.
           due = min(started + PRESENTATION.video_stale_s, now + RECOVERY.poll_interval_s)
         else:
-          due = self._last_decoded_at + RECOVERY.decode_delay_s
+          due = max(self._last_decoded_at + RECOVERY.decode_delay_s, self._decode_grace_until)
         if self.decoder_errors > self._recovered_decoder_errors:
           due = now
         if self._last_recovery_at is not None:
@@ -1122,6 +1146,7 @@ class H264Receiver:
                    + f" | state_gap_max_ms={logged_stats['state_gap'] * 1000:.2f}")
         if self._jitter_recovery is not None:
           stages += f" | jitter_idr_resyncs={self._jitter_recovery.resyncs}"
+          stages += f" | idr_deferred_total={self._idr_deferred} | idr_avoided_total={self._idr_avoided}"
           stages += "".join(f" | {key}={value:.2f}" for key, value in logged_jitter.items())
         stages += f" | camera_yuv_frames={int(logged_stats['camera_yuv_frames'])} | camera_rgb_frames={int(logged_stats['camera_rgb_frames'])}"
         stages += f" | camera_view_hidden={int(logged_stats['camera_view_hidden'])}"

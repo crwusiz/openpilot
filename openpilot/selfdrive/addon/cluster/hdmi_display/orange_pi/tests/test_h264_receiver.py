@@ -1318,6 +1318,79 @@ def test_fast_recovery_checks_the_actual_decode_deadline_and_retry_interval(monk
   assert len(timeouts) == (3 if new_frame_at is not None else 2)
 
 
+@pytest.mark.parametrize("picture_at,waiting", [(None, False), (10.349, True), (10.320, False), (10.370, False)])
+def test_packet_without_a_recent_decodable_picture_does_not_defer_recovery(picture_at, waiting):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._last_decoded_at = receiver.last_video_at = 10.0
+  receiver._jitter_recovery = SimpleNamespace(last_packet_at=10.349, last_picture_at=picture_at, waiting_for_idr=waiting)
+  assert receiver._take_recovery_request(10.35)["recovery_reason"] == "video_stale"
+  assert receiver._idr_deferred == 0
+
+
+def test_decode_grace_uses_original_deadline_and_decoder_error_bypasses_it(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._recovery_event = asyncio.Event()
+  receiver._last_decoded_at = receiver.last_video_at = 10.0
+  jitter = receiver._jitter_recovery = SimpleNamespace(last_picture_at=10.345, waiting_for_idr=False)
+  now, waits = [10.350], []
+
+  async def wait_for(wait, **options):
+    wait.close()
+    timeout = options["timeout"]
+    waits.append(timeout)
+    assert len(waits) <= 2
+    now[0] += timeout
+    jitter.last_picture_at = now[0] - 0.001
+    raise asyncio.TimeoutError  # noqa: UP041 - Python 3.10
+
+  async def send(kind, payload):
+    assert kind == KIND.feedback and payload["recovery_reason"] == "video_stale"
+    assert now[0] == pytest.approx(10.375)
+    raise asyncio.CancelledError
+
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver.asyncio, "wait_for", wait_for)
+  monkeypatch.setattr(receiver, "_send_control", send)
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(receiver._recover_video())
+  assert waits == pytest.approx([.020, .005])
+  assert receiver._idr_deferred == 1 and receiver._idr_avoided == 0
+  receiver._last_decoded_at = receiver.last_video_at = 11.0
+  jitter.last_picture_at = 11.349
+  assert receiver._take_recovery_request(11.35) is None
+  receiver.decoder_errors += 1
+  assert receiver._take_recovery_request(11.351)["recovery_reason"] == "decoder_error"
+
+
+def test_decode_resuming_during_grace_does_not_consume_recovery_cooldown(monkeypatch):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver._last_decoded_at = receiver.last_video_at = 10.0
+  receiver._jitter_recovery = SimpleNamespace(last_picture_at=10.349, waiting_for_idr=False)
+  assert receiver._take_recovery_request(10.35) is None
+  assert receiver._take_recovery_request(10.355) is None
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: 10.360))
+
+  async def receive_one():
+    frames = asyncio.Queue()
+    frames.put_nowait(SimpleNamespace(width=2, height=2, to_ndarray=lambda **kwargs: 0))
+    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=frames.get)))
+    try:
+      for _ in range(10):
+        await asyncio.sleep(0)
+        if receiver.decoded_frames:
+          break
+      assert receiver.decoded_frames == 1
+    finally:
+      task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await task
+
+  asyncio.run(receive_one())
+  assert receiver._idr_deferred == receiver._idr_avoided == 1
+  assert receiver._take_recovery_request(10.375) is None
+  assert receiver._take_recovery_request(10.711)["recovery_reason"] == "video_stale"
+
+
 def test_fast_recovery_polls_past_due_deadline_while_control_is_stale(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver._recovery_event = asyncio.Event()
@@ -1570,6 +1643,7 @@ def test_feedback_includes_per_tick_jitter_metrics_and_pi_logs_window_peaks(monk
   messages = [r.getMessage() for r in caplog.records if "[CLUSTER_H264_RX_PERF]" in r.getMessage()]
   assert "rtp_gap_max_ms=450.00 | jitter_output_gap_max_ms=590.00 | jitter_marker_frames=100.00" in messages[0]
   assert "rtp_gap_max_ms=55.00 | jitter_output_gap_max_ms=60.00" in messages[1]
+  assert "idr_deferred_total=0 | idr_avoided_total=0" in messages[0]
 
 
 def test_keyframe_feedback_only_requests_new_decode_errors_or_existing_video_staleness(monkeypatch):
@@ -2111,6 +2185,36 @@ def test_yuv_bursts_use_only_slots_that_fit_before_the_next_source_picture(monke
   assert result == expected
   assert receiver.dropped_frames == 5 - len(expected)
   assert receiver._stats["rgb_catchup_dequeued"] == len(expected) - 1
+
+
+@pytest.mark.parametrize("slot,ready", [(10.020, True), (10.040, False)])
+def test_second_yuv_picture_wakes_early_wait_without_bypassing_display_slot(monkeypatch, slot, ready):
+  now = [10.0]
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.gpu_yuv = receiver.gpu_camera = True
+  receiver._publish_video("first")
+  assert receiver.take_updates(timeout=0)[0] == ("first", 10.0)
+  now[0] = 10.032
+  receiver._publish_video("early")
+
+  def deliver_during_wait(predicate, timeout):
+    assert not predicate() and timeout == pytest.approx(0.012)
+    now[0] = 10.035
+    receiver._publish_video("next")
+    assert predicate()
+    return True
+
+  with monkeypatch.context() as patch:
+    patch.setattr(receiver.condition, "wait_for", deliver_during_wait)
+    video, _ = receiver.take_updates(catchup_at=slot)
+  if not ready:
+    assert video is None
+    now[0] = slot
+    video, _ = receiver.take_updates(timeout=0, catchup_at=slot)
+  assert video == ("early", 10.032)
+  assert receiver.take_updates(timeout=0)[0] == ("next", 10.035)
+  assert receiver.dropped_frames == 0
 
 
 def test_visible_yuv_short_interval_is_smoothed_without_delaying_state_or_recovery(monkeypatch):

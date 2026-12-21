@@ -188,7 +188,7 @@ def test_cluster_uploads_c4_driving_and_pi_with_identical_prefix_and_cleans_priv
 
 
 @pytest.mark.parametrize("dashboard", [False, True])
-def test_upload_sends_cluster_driving_tbt_and_pi_logs_then_current_segments(sandbox, monkeypatch, dashboard):
+def test_driving_upload_includes_current_segments_only_from_park_button(sandbox, monkeypatch, dashboard):
   primary = sandbox.parent / "cluster_debug.log"
   tbt = sandbox.parent / "navi_tbt_debug.log"
   tbt.write_bytes(b"2026-12-06 12:00:00.000 [INFO] [TBT] type=13 distance_m=3\n")
@@ -204,18 +204,20 @@ def test_upload_sends_cluster_driving_tbt_and_pi_logs_then_current_segments(sand
   async def run_script(command, budget_s):
     cmd = [BASH, *(_bash_path(arg) if Path(arg).is_absolute() else arg for arg in command[1:])]
     if command[1].endswith("realdata_upload.sh"):
+      assert not dashboard
       assert command[2:] == ["--logs-only", "--wait-closed", str(segment)]
       (segment / "rlog.lock").unlink()
     return await run_command(cmd, min(90.0, budget_s))
 
   async def press_button():
     def targets(**kwargs):
+      assert not dashboard
       return current_route_log_targets(sandbox, **{"route": route, **kwargs})
 
     actions = ClusterActions(scripts=sandbox / "scripts", log_file=primary, park_check=lambda: True, runner=run_script,
                              segment_targets=targets)
     if dashboard:
-      return await actions.upload_driving_log(snapshot, route)
+      return await actions.upload_driving_log(snapshot)
     peer = "192.0.2.1"
     actions.submit(ACTION.park_upload, peer, "a" * 32, peer)
     await asyncio.gather(*actions.tasks)
@@ -224,8 +226,13 @@ def test_upload_sends_cluster_driving_tbt_and_pi_logs_then_current_segments(sand
   assert asyncio.run(press_button())["state"] == "succeeded"
   names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
   prefix = names[0].removesuffix("driving_debug.log" if dashboard else primary.name)
-  assert sorted(names[:-2]) == sorted(prefix + name for name in (primary.name, "driving_debug.log", tbt.name, "cluster_pi_debug.log"))
-  assert [name.split("/")[-2:] for name in names[-2:]] == [[segment.name, "rlog.zst"], [segment.name, "qlog.zst"]]
+  expected = sorted(prefix + name for name in (primary.name, "driving_debug.log", tbt.name, "cluster_pi_debug.log"))
+  if dashboard:
+    assert sorted(names) == expected
+    assert (segment / "rlog.lock").exists()
+  else:
+    assert sorted(names[:-2]) == expected
+    assert [name.split("/")[-2:] for name in names[-2:]] == [[segment.name, "rlog.zst"], [segment.name, "qlog.zst"]]
   uploaded = sandbox.parent / "uploaded"
   assert (uploaded / primary.name).read_bytes() == primary.read_bytes()
   assert (uploaded / tbt.name).read_bytes() == tbt.read_bytes()

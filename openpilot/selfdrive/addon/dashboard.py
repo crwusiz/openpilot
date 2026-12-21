@@ -1561,7 +1561,7 @@ def _read_log_preview(path: Path) -> tuple[str, bool]:
 def render_tab_logs(tabs):
   converter = Ansi2HTMLConverter(inline=True, dark_bg=True)
   log_read_lock = asyncio.Lock()
-  driving_snapshot: tuple[str, str] | None = None
+  driving_snapshot: str | None = None
   with ui.column().classes('w-full mt-2 gap-6'):
     with ui.column().classes('w-full gap-2'):
       ui.label('📂 Route Data Upload').classes('text-green-200 text-lg font-bold')
@@ -1638,10 +1638,9 @@ def render_tab_logs(tabs):
         sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value=LOGS.driving_debug, label="Select Log File").classes('col-span-2 min-w-0')
 
         async def view_log():
-          name = sel_log.value
-          await load_log(name, get_param_text('CurrentRoute') if name == LOGS.driving_debug else '')
+          await load_log(sel_log.value)
 
-        async def load_log(name, route):
+        async def load_log(name):
           nonlocal driving_snapshot
           async with log_read_lock:
             try:
@@ -1666,7 +1665,7 @@ def render_tab_logs(tabs):
             if viewer_container.is_deleted or name != sel_log.value:
               return content
             if name == LOGS.driving_debug:
-              driving_snapshot = content, route
+              driving_snapshot = content
               viewer_container.content = html_lib.escape(content)
             else:
               viewer_container.content = converter.convert(content, full=False)
@@ -1682,19 +1681,13 @@ def render_tab_logs(tabs):
             try:
               # Hand off before reading the files. Closing the page must not
               # drop an accepted upload while its first preview is loading.
-              request = driving_snapshot
-              if request is None:
-                route = get_param_text('CurrentRoute')
-                request = partial(load_log, LOGS.driving_debug, route), route
-              ui.notify('주행 로그를 전송한 뒤 같은 주행의 구간 로그를 전송합니다.', type='info', position='top')
-              result = await CLUSTER_ACTIONS.upload_driving_log(*request)
+              request = driving_snapshot if driving_snapshot is not None else partial(load_log, LOGS.driving_debug)
+              ui.notify('주행 로그를 전송합니다.', type='info', position='top')
+              result = await CLUSTER_ACTIONS.upload_driving_log(request)
               if not log_upload_button.is_deleted:
-                status = {'succeeded': '완료', 'warning': '일부 누락', 'failed': '실패'}
-                summary = status.get(result.get('summary_state'), '실패')
-                segments = {'no_current_route': '주행 정보 없음', 'no_closed_segments': '전송할 구간 없음'}.get(
-                  result.get('reason'), status.get(result.get('segment_state'), '실패'))
-                level = {'succeeded': 'positive', 'warning': 'warning', 'failed': 'negative'}[result['state']]
-                ui.notify(f'주행 로그 {summary} · 주행구간 로그 {segments}', type=level, position='top')
+                status, level = {'succeeded': ('완료', 'positive'), 'warning': ('일부 누락', 'warning'),
+                                 'failed': ('실패', 'negative')}[result['state']]
+                ui.notify(f'주행 로그 전송 {status}', type=level, position='top')
             except RuntimeError:
               if not log_upload_button.is_deleted:
                 ui.notify('다른 작업이 진행 중입니다. 완료 후 다시 시도해 주세요.', type='warning', position='top')

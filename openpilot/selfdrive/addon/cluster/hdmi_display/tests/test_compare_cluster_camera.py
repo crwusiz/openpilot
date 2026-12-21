@@ -276,6 +276,24 @@ def test_drive_filter_matches_preceding_valid_gear_across_contiguous_segments_on
     list(camera_lines(tmp_path / "cluster_debug.log", drive_only=True))
 
 
+def test_truncated_rlog_keeps_readable_prefix_but_breaks_gear_and_frame_counters(tmp_path):
+  zstandard = pytest.importorskip("zstandard")
+  pytest.importorskip("capnp")
+  from openpilot.cereal import log
+
+  gear = log.Event.new_message(logMonoTime=1, valid=True, carState={"gearShifter": "drive"}).to_bytes()
+  line = report("12:00:00", 20, 50)
+  msg = log.Event.new_message(logMonoTime=2, logMessage=json.dumps({"msg": line})).to_bytes()
+  for index, data in enumerate([gear + msg + msg[:12], msg]):
+    folder = tmp_path / f"route--{index}"
+    folder.mkdir()
+    (folder / "rlog.zst").write_bytes(zstandard.ZstdCompressor().compress(data))
+  feedback = DriveFeedback()
+  with pytest.warns(UserWarning, match="Incomplete camera data"):
+    assert list(camera_lines(tmp_path, drive_only=True, feedback=feedback)) == [line, None, None]
+  assert "Partial drive: 1/2 rlogs" in feedback.summary()
+
+
 def test_navigation_comparison_uses_only_connected_stable_sessions_across_segments(tmp_path):
   zstandard = pytest.importorskip("zstandard")
   pytest.importorskip("capnp")
@@ -469,6 +487,31 @@ def test_measured_stall_counts_are_not_inferred_from_legacy_maxima_or_hidden_cam
   assert "Completed camera stalls" not in compare([report("11:00:00", 5, 650)])
 
 
+def test_post_decode_drops_use_session_deltas_and_per_report_replacements_once():
+  def sample(clock, queued, skipped, replaced):
+    return report(clock, 17, 100, extra=f" | dropped_display={queued} | skipped_rgb={skipped} | pending_replaced_frames={replaced}"
+                  + " | camera_yuv_frames=15 | camera_rgb_frames=2 | yuv_stale_skipped=2")
+
+  lines = [sample("23:59:59", 90, 5, 9),
+           "[00:00:00] [CLUSTER_H264_PI_PERF] recovery_reason=video_stale",
+           sample("00:00:00", 92, 6, 2), sample("00:00:01", 95, 6, 0)]
+  assert ("Pi post-decode drops: 8/42 observed outcomes (19.05%), queue 5, RGB skipped 1, pending replaced 2, displayed 34 "
+          + "(2/3 visible reports with adjacent counters)") in compare(lines)
+
+
+def test_post_decode_drops_exclude_missing_counters_restarts_and_gaps():
+  def sample(second, queued, skipped=2, **kwargs):
+    return report(f"10:30:{second:02}", 20, 50, extra=f" | dropped_display={queued} | skipped_rgb={skipped}"
+                  + " | pending_replaced_frames=0 | camera_yuv_frames=20 | camera_rgb_frames=0", **kwargs)
+
+  lines = [sample(0, 1), None, sample(1, 20), sample(2, 25, hidden=1), sample(3, 30),
+           "[10:30:03] [CLUSTER_H264_CONNECTED] codec=h264", sample(4, 50), sample(5, 1), sample(6, 3, 1),
+           sample(9, 9), sample(10, "nan"), sample(11, 50), report("10:30:12", 20, 50), sample(13, 55)]
+  assert "Pi post-decode drops" not in compare(lines)
+  assert "Pi post-decode drops: 1/21" in compare([*lines, sample(14, 56)])
+  assert "Pi post-decode drops" not in compare([sample(1, 2), sample(2, 5)], ("10:30:02", "10:30:03"))
+
+
 def test_interval_rate_uses_elapsed_display_time_and_rejects_partial_or_invalid_counts():
   def sample(count, ms, short, medium, **kwargs):
     extra = f" | camera_intervals={count} | camera_interval_sum_ms={ms} | camera_gaps_100ms={short} | camera_gaps_250ms={medium}"
@@ -495,6 +538,9 @@ def test_drive_reference_normalizes_by_camera_time_and_requires_complete_counts(
   assert "D-only" not in compare([sample])
   assert "D-only" not in compare([sample, report("11:02:02", 20, 60, extra=counts)], drive_reference=True)
   assert "D-only" not in compare([report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=2")], drive_reference=True)
+  inconsistent = report("11:02:01", 16, 550, extra=counts + " | camera_stalls_500ms=2")
+  assert "D-only" not in compare([inconsistent, report("11:02:02", 16, 300, extra=counts + " | camera_stalls_500ms=0")],
+                                 drive_reference=True)
 
 
 def test_gap_is_unknown_until_presentation_resumes():

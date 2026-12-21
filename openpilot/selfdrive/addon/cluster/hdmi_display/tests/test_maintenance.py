@@ -205,8 +205,38 @@ def test_missing_drive_does_not_block_the_driving_summary(actions, missing):
   asyncio.run(run())
 
 
+@pytest.mark.parametrize("summary,state,reason", [
+  ((0, "uploaded"), "succeeded", None),
+  ((0, "CLUSTER_PI_LOG_WARNING: retry"), "warning", "pi_log_warning"),
+  ((0, "CLUSTER_LOG_WARNING: retry"), "warning", "partial_upload"),
+  ((1, "failed"), "failed", "summary_failed"),
+  (TimeoutError(), "failed", "summary_failed"),
+])
+def test_dashboard_upload_reports_only_the_driving_log_result(actions, summary, state, reason):
+  actions.runner.side_effect = [summary]
+  result = asyncio.run(actions.upload_driving_log("주행"))
+  assert (result["state"], result.get("reason")) == (state, reason)
+  assert "segment_state" not in result
+  actions.segment_targets.assert_not_called()
+  actions.runner.assert_awaited_once()
+  command, budget = actions.runner.await_args.args
+  assert command[:3] == ["bash", str(actions.scripts / "log_upload.sh"), "--driving"]
+  assert Path(command[3]).name == "driving_debug.log" and command[4:] == [str(actions.log_file)]
+  assert budget == maintenance.ACTION.summary_upload_timeout_s
+
+
+def test_dashboard_read_failure_does_not_start_any_upload(actions):
+  read = AsyncMock(return_value=None)
+  result = asyncio.run(actions.upload_driving_log(read))
+  read.assert_awaited_once_with()
+  assert (result["state"], result["reason"]) == ("failed", "summary_failed")
+  actions.segment_targets.assert_not_called()
+  actions.runner.assert_not_called()
+  assert actions.active is None
+
+
 @pytest.mark.parametrize("dashboard", [True, False])
-def test_accepted_job_survives_disconnect_and_keeps_the_original_route(actions, dashboard):
+def test_accepted_job_survives_disconnect_and_only_park_upload_pins_the_route(actions, dashboard):
   async def run():
     started, resume = asyncio.Event(), asyncio.Event()
     paths, _ = actions.segment_targets.return_value
@@ -224,7 +254,7 @@ def test_accepted_job_survives_disconnect_and_keeps_the_original_route(actions, 
 
     actions.runner = runner
     if dashboard:
-      browser = asyncio.create_task(actions.upload_driving_log("주행", "00000001--0123456789"))
+      browser = asyncio.create_task(actions.upload_driving_log("주행"))
     else:
       actions.submit(maintenance.ACTION.park_upload, PEER, "a" * 32, PEER)
     await asyncio.wait_for(started.wait(), timeout=3)
@@ -235,19 +265,21 @@ def test_accepted_job_survives_disconnect_and_keeps_the_original_route(actions, 
       with pytest.raises(asyncio.CancelledError):
         await browser
       actions.park_check.assert_not_called()
-      actions.segment_targets.assert_called_once_with(route="00000001--0123456789", include_recording=True)
     else:
       assert actions.status(PEER, None)["phase"] == "driving_logs"
     with pytest.raises(RuntimeError):
-      await actions.upload_driving_log("duplicate", "")
+      await actions.upload_driving_log("duplicate")
     with pytest.raises(RuntimeError):
       actions.submit(maintenance.ACTION.park_upload, PEER, "c" * 32, PEER)
     assert len(calls) == 1
     resume.set()
     await asyncio.gather(*actions.tasks)
-    assert len(calls) == 2 and calls[1][2:] == ["--logs-only", "--wait-closed", str(paths[0])]
     assert actions.active is None
-    if not dashboard:
+    if dashboard:
+      actions.segment_targets.assert_not_called()
+      assert len(calls) == 1
+    else:
+      assert len(calls) == 2 and calls[1][2:] == ["--logs-only", "--wait-closed", str(paths[0])]
       assert actions.status(PEER, None)["state"] == "succeeded"
   asyncio.run(run())
 

@@ -211,12 +211,12 @@ class ClusterActions:
     task.add_done_callback(self.tasks.discard)
     return task
 
-  async def upload_driving_log(self, content, route):
-    """The always-running C4 service owns both stages, even if the browser leaves."""
+  async def upload_driving_log(self, content):
+    """Send the dashboard's diagnostic logs even if the browser leaves."""
     if self.active is not None:
       raise RuntimeError("Another maintenance job is running")
     job = {"job_id": uuid.uuid4().hex, "action": ACTION.driving_upload, "state": "running"}
-    await asyncio.shield(self._start(job, (content, route)))
+    await asyncio.shield(self._start(job, content))
     return job
 
   def _save_pull_stage(self, boot, owner, target, stage):
@@ -284,19 +284,18 @@ class ClusterActions:
     try:
       if not script.is_file():
         raise FileNotFoundError(script)
-      if snapshot is None:
+      if job["action"] == ACTION.park_upload:
         code, output = await self.runner(["bash", str(script), str(self.log_file)], ACTION.summary_upload_timeout_s)
       else:
-        # A direct dashboard upload has no preview yet. Read it inside the
-        # protected job and still run the segment stage on a read failure.
-        content = await snapshot[0]() if callable(snapshot[0]) else snapshot[0]
+        # Read a direct dashboard upload inside the protected job if it wasn't previewed.
+        content = await snapshot() if callable(snapshot) else snapshot
         if content is None:
           return "failed", "summary_failed"
         with TemporaryDirectory(prefix="driving-log-") as directory:
           path = Path(directory) / "driving_debug.log"
           await asyncio.to_thread(path.write_text, content, encoding="utf-8", newline="\n")
           code, output = await self.runner(["bash", str(script), "--driving", str(path), str(self.log_file)], ACTION.summary_upload_timeout_s)
-    except OSError:  # Includes a timed-out summary. Still try to preserve the original recordings.
+    except OSError:  # Includes a timed-out summary.
       LOG.exception("Driving log upload did not finish")
       return "failed", "summary_failed"
     if code:
@@ -308,16 +307,14 @@ class ClusterActions:
       return "warning", "pi_log_warning"
     return "succeeded", None
 
-  async def _upload_logs(self, job, snapshot):
-    combined = job["action"] != ACTION.segment_upload  # Older receivers can still request just the closed segments.
+  async def _upload_park_logs(self, job):
+    combined = job["action"] == ACTION.park_upload  # Older receivers can still request just the closed segments.
     # Pin the drive before the first network operation. Ignition changes can
     # clear CurrentRoute or start another recording during a long transfer.
     targets, recording = (), 0
     reason = "no_closed_segments"
     try:
       options = {"include_recording": True} if combined else {}
-      if snapshot is not None:
-        options["route"] = snapshot[1] or ""
       targets, recording = await asyncio.to_thread(self.segment_targets, **options)
     except ValueError:
       reason = "no_current_route"
@@ -326,7 +323,7 @@ class ClusterActions:
       reason = "upload_failed"
 
     if combined:
-      job["summary_state"], summary_reason = await self._upload_summary(job, snapshot)
+      job["summary_state"], summary_reason = await self._upload_summary(job, None)
     job["phase"] = "segment_logs"
     code = 1
     if targets:
@@ -357,19 +354,23 @@ class ClusterActions:
       job["state"], reason = job["summary_state"], summary_reason
       if job["state"] == "failed":
         job["state"] = "warning"
-    if reason:
-      job["reason"] = reason
-    job["message"] = {"succeeded": "Log upload complete", "warning": "Some logs need retry", "failed": "Log upload failed"}[job["state"]]
+    return reason
 
   async def _run(self, job, snapshot=None):
     action = job["action"]
     LOG.info("[CLUSTER_TOUCH_ACTION] action=%s job=%s state=running", action, job["job_id"])
     try:
       if action in ACTION.park_actions or action == ACTION.driving_upload:
-        if action in ACTION.park_actions and not await asyncio.to_thread(self.park_check):
-          job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
-          return
-        await self._upload_logs(job, snapshot)
+        if action == ACTION.driving_upload:
+          job["state"], reason = await self._upload_summary(job, snapshot)
+        else:
+          if not await asyncio.to_thread(self.park_check):
+            job.update(state="failed", reason="park_required", message="Shift into Park to upload logs")
+            return
+          reason = await self._upload_park_logs(job)
+        if reason:
+          job["reason"] = reason
+        job["message"] = {"succeeded": "Log upload complete", "warning": "Some logs need retry", "failed": "Log upload failed"}[job["state"]]
         return
       if action == ACTION.git_pull:
         await self._git_pull(job)

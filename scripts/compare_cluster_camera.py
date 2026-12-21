@@ -96,6 +96,8 @@ class DriveFeedback:
   initial_ns: int = 0
   stale_ns: int = 0
   longest_ns: int = 0
+  segments: int = 0
+  incomplete_segments: int = 0
   _last_report: int | None = None
   _run: int = 0
 
@@ -128,7 +130,9 @@ class DriveFeedback:
       self._last_report = reports[-1]
 
   def summary(self):
-    return (f"D with continuous gear samples: {self.drive_ns / 1e9:.2f} s, before first Pi report in each log span: "
+    warning = (f"Partial drive: {self.incomplete_segments}/{self.segments} rlogs failed to parse completely. "
+               + "Metrics cover readable records only.\n") if self.incomplete_segments else ""
+    return (warning + f"D with continuous gear samples: {self.drive_ns / 1e9:.2f} s, before first Pi report in each log span: "
             + f"{self.initial_ns / 1e9:.2f} s, Pi report age > {FEEDBACK_AGE_NS / 1e9:g} s: {self.stale_ns / 1e9:.2f} s "
             + f"(longest {self.longest_ns / 1e9:.2f} s). Missing reports do not measure a camera freeze.")
 
@@ -170,12 +174,13 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
           yield event.logMonoTime, message
 
   previous_route, previous_index = None, -1
+  interrupted = False
   gears = []
   navigation = []
   segments = sorted(path.rglob("rlog.zst"), key=segment_key) if path.is_dir() else [path]
   for segment in segments:
     route, index = segment_key(segment)
-    if route != previous_route or index != previous_index + 1:
+    if interrupted or route != previous_route or index != previous_index + 1:
       gears.clear()
       navigation.clear()
       if feedback is not None:
@@ -183,6 +188,9 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
       if previous_route is not None:
         yield None
     previous_route, previous_index = route, index
+    interrupted = False
+    if feedback is not None:
+      feedback.segments += 1
     messages = []
     try:
       for stamp, message in reports(segment, gears):
@@ -191,6 +199,11 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
         else:
           yield message
     except (capnp.KjException, zstandard.ZstdError) as error:
+      # Keep decoded reports but never bridge the missing tail with
+      # counters, gear or navigation state from the next segment.
+      interrupted = True
+      if feedback is not None:
+        feedback.incomplete_segments += 1
       warnings.warn(f"Incomplete camera data in {segment}: {str(error).splitlines()[0]}", stacklevel=2)
     if drive_only:
       # Services can be interleaved out of timestamp order. Use only a
@@ -232,6 +245,51 @@ def number(fields: dict[str, str], key: str, *, minimum=0) -> float | None:
 def counter(fields: dict[str, str], key: str) -> int | None:
   value = number(fields, key)
   return int(value) if value is not None and value.is_integer() and value <= 1e9 else None
+
+
+@dataclass
+class DisplayDrops:
+  """Count observed Pi frame outcomes after decoding, independent of the target FPS."""
+  queued: int = 0
+  skipped: int = 0
+  replaced: int = 0
+  shown: int = 0
+  reports: int = 0
+
+  def observe(self, clock, fields, previous, current):
+    # Only these two counters are session totals. A hidden view, filter
+    # boundary or reconnect clears previous in the main report loop.
+    queued = counter(fields, "dropped_display")
+    skipped = counter(fields, "skipped_rgb")
+    if queued is None or skipped is None:
+      return
+    hour, minute, second = map(int, clock.split(":"))
+    now = hour * 3600 + minute * 60 + second
+    current["drops"] = now, queued, skipped
+    if "drops" not in previous:
+      return
+    last, old_queued, old_skipped = previous["drops"]
+    # Feedback is nominally 1 Hz, with whole-second C4 receipt times.
+    if (now - last) % 86400 > 2 or queued < old_queued or skipped < old_skipped:
+      return
+    replaced = counter(fields, "pending_replaced_frames")
+    yuv, rgb = counter(fields, "camera_yuv_frames"), counter(fields, "camera_rgb_frames")
+    if replaced is None or yuv is None or rgb is None:
+      return
+    # yuv_stale_skipped already contributes to dropped_display.
+    self.queued += queued - old_queued
+    self.skipped += skipped - old_skipped
+    self.replaced += replaced
+    self.shown += yuv + rgb
+    self.reports += 1
+
+  def summary(self, eligible):
+    dropped = self.queued + self.skipped + self.replaced
+    total = dropped + self.shown
+    share = f"{dropped / total:.2%}" if total else "n/a"
+    return (f"Pi post-decode drops: {dropped}/{total} observed outcomes ({share}), queue {self.queued}, "
+            + f"RGB skipped {self.skipped}, pending replaced {self.replaced}, displayed {self.shown} "
+            + f"({self.reports}/{eligible} visible reports with adjacent counters)")
 
 
 def rtp_gap_stage(fields):
@@ -514,6 +572,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   parameter_copies = []
   state_sizes = {}
   burst_releases = burst_intervals = 0
+  drops = DisplayDrops()
   delay_samples = delayed_250 = delayed_500 = 0
   delay_sum = delay_max = 0.0
   rtp_reports, rtp_pauses = Counter(), Counter()
@@ -708,12 +767,13 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       longest_gap, longest_clock = gap, match[1]
     pauses += gap >= 500
     long_pauses += gap >= 1000
-    stalls = number(fields, "camera_stalls_500ms")
-    if stalls is not None and stalls.is_integer():
-      counted_stalls += int(stalls)
-      counted_reports += 1
+    stalls = counter(fields, "camera_stalls_500ms")
     count, total_ms = number(fields, "camera_intervals"), number(fields, "camera_interval_sum_ms")
     short, medium = number(fields, "camera_gaps_100ms"), number(fields, "camera_gaps_250ms")
+    # A later report with many short gaps must not mask an impossible count.
+    if stalls is not None and (medium is None or stalls <= medium):
+      counted_stalls += stalls
+      counted_reports += 1
     if (count is not None and short is not None and medium is not None and total_ms is not None
         and count.is_integer() and short.is_integer() and medium.is_integer() and medium <= short <= count
         and (total_ms > 0) == (count > 0)):
@@ -724,7 +784,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       interval_reports += 1
       group = fields.get("c4_navigation")
       if (drive_reference and group is not None and group in NAVIGATION.groups and 0 < total_ms <= NAVIGATION.window_ns / 1e6
-          and stalls is not None and stalls.is_integer() and stalls <= medium):
+          and stalls is not None and stalls <= medium):
         nav_timing = navigation_times.setdefault(group, NavigationTiming())
         nav_timing.intervals += int(count)
         nav_timing.interval_ms += total_ms
@@ -735,6 +795,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     if delay is not None and (display_delay is None or delay > display_delay):
       display_delay = delay
     current = {}
+    drops.observe(clock, fields, previous, current)
     releases = counter(fields, "jitter_burst_releases")
     if releases is not None:
       current["jitter_burst_releases"] = releases
@@ -830,7 +891,9 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     rows.append(f"Camera intervals >= 100 ms: {gaps_100} ({gaps_100/intervals:.2%}), >= 250 ms: {gaps_250} ({gaps_250/intervals:.2%})")
   if counted_reports:
     rows.append(f"Completed camera stalls >= 500 ms: {counted_stalls} ({counted_reports}/{len(rates)} reports with counts)")
-  if drive_reference and intervals and longest_gap and counted_reports == interval_reports == len(rates) and counted_stalls <= gaps_250:
+  if drops.reports:
+    rows.append(drops.summary(len(rates)))
+  if drive_reference and intervals and longest_gap and counted_reports == interval_reports == len(rates):
     for ref in DRIVE_REFERENCES:
       rows.append(f"{ref.date} D-only -> selected D-only: camera FPS {1000 * ref.intervals / ref.interval_ms:.2f} -> {1000 * intervals / interval_ms:.2f}, "
                   + f"longest gap {ref.gap_ms:.2f} -> {longest_gap:.2f} ms, "
