@@ -5,6 +5,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from time import thread_time
 from types import SimpleNamespace
+from typing import NamedTuple
 import cv2
 import numpy as np
 
@@ -75,6 +76,7 @@ CACHE = SimpleNamespace(
 
 BLINKER = SimpleNamespace(
   draw_count=10,
+  spacing_ratio=0.6,
   sequence_ms=400.0,
   pause_ms=250.0,
 )
@@ -194,6 +196,24 @@ def _alpha_blend_lut(color, alpha):
   return table
 
 
+class BlinkerStep(NamedTuple):
+  name: str
+  size: tuple[int, int]
+  first_x: float
+  center_y: float
+  spacing: float
+  count: int
+  index: int
+
+  def bounds(self):
+    # Use the same integer rectangle as _icon, including odd-sized arrows.
+    w, h = self.size
+    first = int(self.first_x - w / 2)
+    last = int(self.first_x + (self.count - 1) * self.spacing - w / 2)
+    top = int(self.center_y - h / 2)
+    return min(first, last), top, max(first, last) + w, top + h
+
+
 class ColorBlendWorkspace:
   """Bounded constant-color strips and one output buffer, owned by a renderer."""
 
@@ -246,12 +266,12 @@ class TextGlyph:
     # Retain the font while its identity is used by the renderer cache.
     self.font = font
     probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
-    bbox = probe.textbbox((0, 0), text, font=font, anchor=anchor, stroke_width=stroke_width)
-    self.bbox = bbox
+    left, top, right, bottom = map(int, probe.textbbox((0, 0), text, font=font, anchor=anchor, stroke_width=stroke_width))
+    self.bbox = left, top, right, bottom
     padding = max(2, int(stroke_width) + 1)
-    width = max(1, bbox[2] - bbox[0] + padding * 2)
-    height = max(1, bbox[3] - bbox[1] + padding * 2)
-    self.anchor_x, self.anchor_y = padding - bbox[0], padding - bbox[1]
+    width = max(1, right - left + padding * 2)
+    height = max(1, bottom - top + padding * 2)
+    self.anchor_x, self.anchor_y = padding - left, padding - top
     position = (self.anchor_x, self.anchor_y)
     self.fill_mask = Image.new("L", (width, height))
     ImageDraw.Draw(self.fill_mask).text(position, text, font=font, fill=255, anchor=anchor)
@@ -270,6 +290,8 @@ class TextGlyph:
   def colored(self, fill, stroke):
     ink = self.draw._getink(fill)[0]
     stroke_ink = self.draw._getink(stroke)[0] if stroke is not None else ink
+    if ink is None or stroke_ink is None:
+      raise ValueError("Text glyphs require solid fill and stroke colors")
     inks = (ink, stroke_ink)
     if self._inks != inks:
       self.sprite.paste((0, 0, 0, 0), self.bounds)
@@ -854,7 +876,7 @@ class ClusterRenderer:
     local_polygon = polygon - np.array([x0, y0], dtype=np.int32)
     mask = np.zeros(roi.shape[:2], dtype=np.uint8)
     cv2.fillPoly(mask, [local_polygon], 255)
-    table = _alpha_blend_lut(tuple(color), alpha) if blender is None else None
+    table = None
     for strip_y in range(0, roi.shape[0], PATH_DRAW.blend_strip_height):
       strip_mask = mask[strip_y:strip_y + PATH_DRAW.blend_strip_height]
       strip_x, mask_y, strip_w, strip_h = cv2.boundingRect(strip_mask)
@@ -862,7 +884,12 @@ class ClusterRenderer:
         continue
       strip = roi[strip_y + mask_y:strip_y + mask_y + strip_h, strip_x:strip_x + strip_w]
       strip_mask = strip_mask[mask_y:mask_y + strip_h, strip_x:strip_x + strip_w]
-      blended = blender.blend(strip, color, alpha) if blender is not None else cv2.LUT(strip, table)
+      if blender is not None:
+        blended = blender.blend(strip, color, alpha)
+      else:
+        if table is None:
+          table = _alpha_blend_lut(tuple(color), alpha)
+        blended = cv2.LUT(strip, table)
       cv2.copyTo(blended, strip_mask, strip)
 
   @staticmethod
@@ -1125,7 +1152,7 @@ class ClusterRenderer:
     source = self.icons.get(name)
     if source is None:
       return None
-    dimensions = (int(size), int(size)) if isinstance(size, (int, float)) else tuple(map(int, size))
+    dimensions = (int(size), int(size)) if isinstance(size, (int, float)) else (int(size[0]), int(size[1]))
     opacity = max(0, min(255, int(opacity)))
     key = (name, dimensions, bool(active), opacity)
     image = self._icon_cache.get(key)
@@ -1236,7 +1263,7 @@ class ClusterRenderer:
       )
     return float(data.get("stock_road_limit_speed", 0.0) or 0.0), 0.0
 
-  def _draw_hud(self, image, data, has_camera):
+  def _draw_hud(self, image, data, has_camera, *, blinker_steps=None):
     draw = ImageDraw.Draw(image)
     # The camera copy overwrites its left divider from the cached base canvas.
     draw.line((self.camera_x, self.content_y, self.camera_x, self.content_y + self.content_h - 1),
@@ -1248,7 +1275,7 @@ class ClusterRenderer:
     if isinstance(data.get("atc"), dict) and not data.get("_state_stale"):
       self._draw_atc(image, draw, data["atc"])
     self._draw_camera_overlays(draw, data, Colors.WHITE)
-    self._draw_blinkers(image, data, navigation_width)
+    self._draw_blinkers(image, data, navigation_width, steps=blinker_steps)
     self._draw_blind_spot_detect(image, data, navigation_width)
     self._draw_right_panel(image, draw, data, Colors.RED)
 
@@ -1323,12 +1350,13 @@ class ClusterRenderer:
       fill=colors_alpha(Colors.ORANGE, 150),
     )
 
-  def _draw_blinkers(self, image, data, navigation_width=0):
+  def _blinker_steps(self, data, navigation_width):
+    """Sample the animation once, including the narrower sweep next to guidance."""
     left_blinker = bool(data.get("left_blinker"))
     right_blinker = bool(data.get("right_blinker"))
     if not (left_blinker or right_blinker):
       self._blink_started_at = None
-      return
+      return ()
 
     now_ms = time.monotonic() * 1000.0
     if self._blink_started_at is None:
@@ -1337,12 +1365,11 @@ class ClusterRenderer:
     cycle_ms = BLINKER.sequence_ms + BLINKER.pause_ms
     phase_ms = (now_ms - self._blink_started_at) % cycle_ms
     if phase_ms >= BLINKER.sequence_ms:
-      return
+      return ()
 
     center_x = self.camera_x + self.camera_w / 2
     center_y = self.camera_y + self.camera_h / 2
-    alpha_base = 0.8
-
+    steps = []
     for is_active, direction, name in (
       (left_blinker, -1, "turnsignal_l"),
       (right_blinker, 1, "turnsignal_r"),
@@ -1355,24 +1382,29 @@ class ClusterRenderer:
         # Keep the full sweep visible between the speed centreline and the
         # adjacent panel. Preserve the cycle duration even on a narrow side.
         span = self.camera_w / 2 - (navigation_width if direction < 0 else 0) - 4
-        count = min(count, max(3, 1 + int((span / icon_size[0] - 1) / 0.6)))
-        scale = span / (icon_size[0] * (1 + 0.6 * (count - 1)))
+        count = min(count, max(3, 1 + int((span / icon_size[0] - 1) / BLINKER.spacing_ratio)))
+        scale = span / (icon_size[0] * (1 + BLINKER.spacing_ratio * (count - 1)))
         if scale < 1:
           icon_size = self._icon_size_for_height(name, max(1, int(icon_size[1] * scale)))
       blink_index = min(count - 1, int(phase_ms * count / BLINKER.sequence_ms))
-      icon_w = icon_size[0]
-      first_center_x = center_x + direction * icon_w / 2
-      spacing = icon_w * 0.6
-      for index in range(count):
-        distance = abs(blink_index - index)
-        alpha = alpha_base if distance == 0 else alpha_base / (distance * 2)
-        if alpha <= 0.05:
-          continue
-        icon_x = first_center_x + direction * index * spacing
-        self._icon(
-          image, name, icon_x, center_y, icon_size, True,
-          opacity=int(alpha * 255),
-        )
+      steps.append(BlinkerStep(name, icon_size, center_x + direction * icon_size[0] / 2, center_y,
+                               direction * icon_size[0] * BLINKER.spacing_ratio, count, blink_index))
+    return tuple(steps)
+
+  def _draw_blinkers(self, image, data, navigation_width=0, *, steps=None):
+    if steps is None:
+      steps = self._blinker_steps(data, navigation_width)
+    for step in steps:
+      self._draw_blinker_step(image, step)
+
+  def _draw_blinker_step(self, image, step: BlinkerStep):
+    alpha_base = 0.8
+    for index in range(step.count):
+      distance = abs(step.index - index)
+      alpha = alpha_base if distance == 0 else alpha_base / (distance * 2)
+      if alpha <= 0.05:
+        continue
+      self._icon(image, step.name, step.first_x + index * step.spacing, step.center_y, step.size, True, opacity=int(alpha * 255))
 
   def _draw_blind_spot_detect(self, image, data, navigation_width=0):
     center_x = self.camera_x + self.camera_w / 2

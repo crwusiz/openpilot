@@ -107,7 +107,7 @@ def test_early_hud_matches_owner_including_navigation_and_storage(prefetch_scene
   worker.future.result(timeout=5)
   assert worker.painter.font_value is not renderer.font_value
   assert worker.painter._tbt_fonts[18] is not renderer._tbt_fonts[18]
-  for name in ("config", "_text_cache", "_icon_cache", "_rotated_icon_cache"):
+  for name in ("config", "_text_cache", "_icon_cache", "_rotated_icon_cache", "_blinker_cache"):
     assert getattr(worker.painter, name) is not getattr(renderer, name)
   scene.prepare_hud(1.02)
   renderer._blink_started_at = 123
@@ -158,7 +158,7 @@ def test_busy_or_failed_hud_worker_never_holds_current_picture(prefetch_scene, m
   worker = renderer._hud_prefetch
   started, release = threading.Event(), threading.Event()
 
-  def blocked(*_args):
+  def blocked(*_args, **_kwargs):
     started.set()
     assert release.wait(timeout=5)
     raise RuntimeError("painter failed")
@@ -550,6 +550,113 @@ def test_hud_cache_preserves_blinker_animation_and_resets_after_turn_off(monkeyp
     assert scene.render_layers().overlay.tobytes() == original
   finally:
     scene.close()
+
+
+@pytest.mark.parametrize("left,right,guidance", [(True, False, False), (False, True, True), (True, True, True)])
+def test_blinker_hud_reuses_only_matching_steps_and_matches_full_paint(monkeypatch, left, right, guidance):
+  from openpilot.selfdrive.addon.cluster import cluster_renderer
+  now = [10.0]
+  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  scene = H264Scene(ASSETS)
+  renderer = scene.renderer
+  assert renderer is not None
+  hud = dict(_changing_hud(), left_blinker=left, right_blinker=right, left_blindspot=True,
+             navdy_connected=guidance, navdy_active=guidance, navdy_guidance_valid=guidance, navdy_turn_type=117, navdy_distance=321)
+  try:
+    displayed = first = _hud_overlay(renderer, hud)
+    original = first.tobytes()
+    cycle = cluster_renderer.BLINKER.sequence_ms + cluster_renderer.BLINKER.pause_ms
+    for ms in (1, 19, 41, 80, 140, 239, 300, 399, 401, cycle - 1, cycle + 1):
+      now[0] = 10 + ms / 1000
+      displayed = _hud_overlay(renderer, hud)
+      if ms == 1:
+        assert displayed is first
+      if ms == cycle - 1:
+        assert renderer.last_frame_timings["hud_reused"] == 1
+      reference = Image.fromarray(renderer._overlay_camera_base).copy()
+      renderer._draw_hud(reference, hud, True)
+      assert displayed.tobytes() == reference.tobytes()
+    assert first.tobytes() == original
+    assert displayed.tobytes() == original
+    assert _hud_overlay(renderer, {**hud, "right_blindspot": True}) is not displayed
+  finally:
+    scene.close()
+
+
+@pytest.mark.parametrize("height", [480, 720])
+def test_blinker_strips_preserve_overlapping_pixels_and_follow_navigation(height, monkeypatch):
+  from openpilot.selfdrive.addon.cluster import cluster_renderer
+  now = [10.0]
+  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  scene = H264Scene(ASSETS, height=height)
+  renderer = scene.renderer
+  assert renderer is not None
+  hud = {"left_blinker": True, "right_blinker": True}
+  try:
+    for width in (renderer._tbt_width, 0, renderer._tbt_width):
+      for step in renderer._blinker_steps(hud, width):
+        blank = Image.fromarray(renderer._overlay_camera_base).copy()
+        expected = blank.copy()
+        ClusterRenderer._draw_blinker_step(renderer, expected, step)
+        renderer._draw_blinker_step(blank, step)
+        assert blank.tobytes() == expected.tobytes()
+        reload = Image.fromarray(renderer._overlay_camera_base).copy()
+        renderer._draw_blinker_step(reload, step)
+        assert reload.tobytes() == expected.tobytes()
+        if width:
+          assert renderer._blinker_cache[step.name, step.index][0] == step
+        left, top, right, bottom = step.bounds()
+        warning = Image.fromarray(renderer._overlay_camera_base).copy()
+        warning.paste((244, 15, 15, 127), (left, top, right, bottom))
+        expected = warning.copy()
+        ClusterRenderer._draw_blinker_step(renderer, expected, step)
+        renderer._draw_blinker_step(warning, step)
+        assert warning.tobytes() == expected.tobytes()
+    assert len(renderer._blinker_cache) == 2
+  finally:
+    scene.close()
+  assert not renderer._blinker_cache
+
+
+def test_blinker_snapshot_is_sampled_once_and_prefetch_cannot_reset_it(prefetch_scene, monkeypatch):
+  from openpilot.selfdrive.addon.cluster import cluster_renderer
+  renderer = prefetch_scene.renderer
+  clock = Mock(side_effect=[10.0, 10.01, 10.45])
+  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=clock))
+  active = dict(_changing_hud(), left_blinker=True)
+  first = _hud_overlay(renderer, active)
+  renderer.prepare_hud(_changing_hud())
+  renderer._hud_prefetch.future.result(timeout=5)
+  assert renderer._blink_started_at == 10000
+  assert _hud_overlay(renderer, active) is first
+  paused = _hud_overlay(renderer, active)
+  assert paused is not first and renderer.overlay_update is None
+  assert clock.call_count == 3
+  _hud_overlay(renderer, _changing_hud())
+  assert renderer._blink_started_at is None
+
+
+@pytest.mark.parametrize("elapsed,accepted", [(0.001, True), (0.2, False), (0.45, False)])
+def test_blinker_prefetch_requires_same_display_step(prefetch_scene, monkeypatch, elapsed, accepted):
+  from openpilot.selfdrive.addon.cluster import cluster_renderer
+  now = [10.0]
+  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  renderer = prefetch_scene.renderer
+  active = dict(_changing_hud(), left_blinker=True, right_blinker=True, navdy_connected=True, navdy_active=True,
+                navdy_guidance_valid=True, navdy_turn_type=117, navdy_distance=321)
+  renderer.prepare_hud(active)
+  assert renderer._blink_started_at is None and renderer._hud_prefetch.future is None
+  _hud_overlay(renderer, active)
+  now[0] += 0.1
+  renderer.prepare_hud(active)
+  renderer._hud_prefetch.future.result(timeout=5)
+  now[0] += elapsed
+  displayed = _hud_overlay(renderer, active)
+  assert renderer.last_frame_timings["hud_prepared"] == int(accepted)
+  assert renderer._blink_started_at == 10000 and renderer._hud_prefetch.painter._blink_started_at is None
+  reference = Image.fromarray(renderer._overlay_camera_base).copy()
+  renderer._draw_hud(reference, active, True)
+  assert displayed.tobytes() == reference.tobytes()
 
 
 def test_cached_hud_never_retains_expired_data_or_waiting_labels():

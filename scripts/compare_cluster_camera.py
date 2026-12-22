@@ -8,13 +8,17 @@ from dataclasses import dataclass, field
 from datetime import time
 from itertools import pairwise
 import json
-from math import isfinite
 from pathlib import Path
 import re
 from statistics import fmean, median
 import sys
 from types import SimpleNamespace
 import warnings
+
+if __name__ == "__main__" and not __package__:
+  sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from openpilot.selfdrive.addon.cluster.camera_metrics import CONNECTION, REPORT, CameraSessions, DisplayDrops, counter, interval_counts, number
 
 
 # Per-report median and longest completed camera-to-camera interval from the
@@ -37,10 +41,7 @@ CONTINUITY_REFERENCES = (
 )
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
-REPORT = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_PI_PERF\] ")
 SENDER = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(PERF|SEND_PERF)\] ")
-CONNECTION = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(?:CONNECTED\]|(?:DISCONNECTED|ERROR)\] codec=h264 \| "
-                        + r"phase=(scene_state|network_budget|receiver_feedback|video_transport)\b)")
 
 
 GEAR_AGE_NS = 250_000_000
@@ -232,64 +233,6 @@ def clock_time(value: str) -> str:
   if value != clock.strftime("%H:%M:%S"):
     raise argparse.ArgumentTypeError("use a 24-hour time as HH:MM:SS")
   return value
-
-
-def number(fields: dict[str, str], key: str, *, minimum=0) -> float | None:
-  try:
-    value = float(fields[key])
-  except (KeyError, ValueError, TypeError, OverflowError):
-    return None
-  return value if isfinite(value) and value >= minimum else None
-
-
-def counter(fields: dict[str, str], key: str) -> int | None:
-  value = number(fields, key)
-  return int(value) if value is not None and value.is_integer() and value <= 1e9 else None
-
-
-@dataclass
-class DisplayDrops:
-  """Count observed Pi frame outcomes after decoding, independent of the target FPS."""
-  queued: int = 0
-  skipped: int = 0
-  replaced: int = 0
-  shown: int = 0
-  reports: int = 0
-
-  def observe(self, clock, fields, previous, current):
-    # Only these two counters are session totals. A hidden view, filter
-    # boundary or reconnect clears previous in the main report loop.
-    queued = counter(fields, "dropped_display")
-    skipped = counter(fields, "skipped_rgb")
-    if queued is None or skipped is None:
-      return
-    hour, minute, second = map(int, clock.split(":"))
-    now = hour * 3600 + minute * 60 + second
-    current["drops"] = now, queued, skipped
-    if "drops" not in previous:
-      return
-    last, old_queued, old_skipped = previous["drops"]
-    # Feedback is nominally 1 Hz, with whole-second C4 receipt times.
-    if (now - last) % 86400 > 2 or queued < old_queued or skipped < old_skipped:
-      return
-    replaced = counter(fields, "pending_replaced_frames")
-    yuv, rgb = counter(fields, "camera_yuv_frames"), counter(fields, "camera_rgb_frames")
-    if replaced is None or yuv is None or rgb is None:
-      return
-    # yuv_stale_skipped already contributes to dropped_display.
-    self.queued += queued - old_queued
-    self.skipped += skipped - old_skipped
-    self.replaced += replaced
-    self.shown += yuv + rgb
-    self.reports += 1
-
-  def summary(self, eligible):
-    dropped = self.queued + self.skipped + self.replaced
-    total = dropped + self.shown
-    share = f"{dropped / total:.2%}" if total else "n/a"
-    return (f"Pi post-decode drops: {dropped}/{total} observed outcomes ({share}), queue {self.queued}, "
-            + f"RGB skipped {self.skipped}, pending replaced {self.replaced}, displayed {self.shown} "
-            + f"({self.reports}/{eligible} visible reports with adjacent counters)")
 
 
 def rtp_gap_stage(fields):
@@ -597,12 +540,12 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   navigation_times: dict[str, NavigationTiming] = {}
   c4_frequencies, c4_signals, failed_windows = set(), [], []
   tx_windows = tx_good = tx_bad = 0
-  disconnected = None
-  connections = reduced = 0
-  endings, reconnect_s = Counter(), []
+  sessions = CameraSessions()
+  reduced = 0
   for line in lines:
     if line is None:
-      previous, disconnected = {}, None
+      previous = {}
+      sessions.boundary()
       continue
     match = REPORT.match(line) or CONNECTION.match(line) or SENDER.match(line)
     if match is None:
@@ -611,26 +554,19 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     if window is not None:
       start, end = window
       if (start <= end and not start <= clock <= end) or (start > end and end < clock < start):
-        previous, disconnected = {}, None
+        previous = {}
+        sessions.boundary()
         continue
     fields = dict(field.split("=", 1) for field in line[match.end():].strip().split(" | ") if "=" in field)
     if match.re is CONNECTION:
       previous = {}
+      sessions.connection(clock, match[2])
       if not match[2]:
-        connections += 1
         target = number(fields, "bitrate_start_target_bps")
         if target is not None and target.is_integer() and 0 < target <= 1e9:
           startup[f"{int(target)} bps"] += 1
         elif fields.get("bitrate_start_target_bps") == "external":
           startup["external"] += 1
-      hour, minute, second = map(int, clock.split(":"))
-      seconds = hour * 3600 + minute * 60 + second
-      if match[2] and disconnected is None:
-        endings[match[2]] += 1
-        disconnected = seconds
-      elif not match[2] and disconnected is not None:
-        reconnect_s.append((seconds - disconnected) % 86400)
-        disconnected = None
       continue
     if match.re is SENDER:
       # C4 samples every 10 s, independently of the Pi's visible 1 s reports.
@@ -669,7 +605,6 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
               attempts += count
               overdue += late
       continue
-    disconnected = None
     reduced += counter(fields, "feedback_reduced") == 1
     if "camera_display_fps" not in fields and "recovery_reason" in fields:
       continue  # Recovery events interleave with periodic performance reports.
@@ -679,6 +614,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
         or legacy_hidden):
       hidden += 1
       previous = {}
+      sessions.boundary()
       continue
     rate = number(fields, "camera_display_fps")
     gap = number(fields, "camera_display_gap_max_ms")
@@ -686,7 +622,9 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
         or ("camera_view_hidden" in fields and view_hidden != 0)):
       invalid += 1
       previous = {}
+      sessions.boundary()
       continue
+    sessions.visible(clock)
     rates.append(rate)
     radio = wifi_sample(fields, "c4")
     if "c4_wifi_freq_mhz" in radio:
@@ -768,19 +706,17 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     pauses += gap >= 500
     long_pauses += gap >= 1000
     stalls = counter(fields, "camera_stalls_500ms")
-    count, total_ms = number(fields, "camera_intervals"), number(fields, "camera_interval_sum_ms")
-    short, medium = number(fields, "camera_gaps_100ms"), number(fields, "camera_gaps_250ms")
+    medium = number(fields, "camera_gaps_250ms")
     # A later report with many short gaps must not mask an impossible count.
     if stalls is not None and (medium is None or stalls <= medium):
       counted_stalls += stalls
       counted_reports += 1
-    if (count is not None and short is not None and medium is not None and total_ms is not None
-        and count.is_integer() and short.is_integer() and medium.is_integer() and medium <= short <= count
-        and (total_ms > 0) == (count > 0)):
-      intervals += int(count)
+    if (counts := interval_counts(fields)) is not None:
+      count, total_ms, short, medium = counts
+      intervals += count
       interval_ms += total_ms
-      gaps_100 += int(short)
-      gaps_250 += int(medium)
+      gaps_100 += short
+      gaps_250 += medium
       interval_reports += 1
       group = fields.get("c4_navigation")
       if (drive_reference and group is not None and group in NAVIGATION.groups and 0 < total_ms <= NAVIGATION.window_ns / 1e6
@@ -844,8 +780,8 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     f"Reports with a completed display gap >= 500 ms: {pauses}/{len(rates)} ({pauses/len(rates):.2%})",
     f"Reports with a completed display gap >= 1000 ms: {long_pauses}/{len(rates)} ({long_pauses/len(rates):.2%})",
   ]
-  if connections:
-    rows.append(f"Transport session starts: {connections}")
+  if sessions.starts:
+    rows.append(f"Transport session starts: {sessions.starts}")
   if reduced:
     rows.append(f"Pi reports sent with optional diagnostics omitted: {reduced}")
   # A reconnect resets the Pi's interval clock. A high rate over the remaining
@@ -859,7 +795,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       for ref in CONTINUITY_REFERENCES:
         rows.append(f"{ref.date} -> selected drive: reported interval coverage {ref.interval_ms / 1000 / ref.drive_s:.1%} "
                     + f"-> {interval_ms / 1000 / drive_s:.1%}, intervals per D second {ref.intervals / ref.drive_s:.2f} -> {intervals / drive_s:.2f}, "
-                    + f"observed session starts per D hour {ref.starts * 3600 / ref.drive_s:.2f} -> {connections * 3600 / drive_s:.2f}")
+                    + f"observed session starts per D hour {ref.starts * 3600 / ref.drive_s:.2f} -> {sessions.starts * 3600 / drive_s:.2f}")
   for label, samples in (("C4 encoder input to cluster", input_rates), ("C4 submitted", submitted_rates), ("Pi decoded (visible)", decoded_rates)):
     if samples:
       rows.append(f"{label} FPS: mean {fmean(samples):.2f}, min {min(samples):.2f} ({len(samples)} reports)")
@@ -891,6 +827,13 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     rows.append(f"Camera intervals >= 100 ms: {gaps_100} ({gaps_100/intervals:.2%}), >= 250 ms: {gaps_250} ({gaps_250/intervals:.2%})")
   if counted_reports:
     rows.append(f"Completed camera stalls >= 500 ms: {counted_stalls} ({counted_reports}/{len(rates)} reports with counts)")
+  if intervals and counted_reports == interval_reports == len(rates):
+    # The cumulative counters overlap. Report disjoint ranges as well so a
+    # drop in long stalls does not mask more frequent short interruptions.
+    rows.append(f"Camera intervals 100 to <250 ms: {gaps_100 - gaps_250} ({(gaps_100 - gaps_250) / intervals:.2%}), "
+                + f"250 to <500 ms: {gaps_250 - counted_stalls} ({(gaps_250 - counted_stalls) / intervals:.2%})")
+    rows.append(f"Completed visible camera interval time: {interval_ms / 1000:.2f} s, "
+                + f"stalls >= 500 ms per minute: {60_000 * counted_stalls / interval_ms:.2f}")
   if drops.reports:
     rows.append(drops.summary(len(rates)))
   if drive_reference and intervals and longest_gap and counted_reports == interval_reports == len(rates):
@@ -898,11 +841,15 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       rows.append(f"{ref.date} D-only -> selected D-only: camera FPS {1000 * ref.intervals / ref.interval_ms:.2f} -> {1000 * intervals / interval_ms:.2f}, "
                   + f"longest gap {ref.gap_ms:.2f} -> {longest_gap:.2f} ms, "
                   + f"stalls >= 500 ms per minute {60_000 * ref.stalls / ref.interval_ms:.2f} -> {60_000 * counted_stalls / interval_ms:.2f}")
+  endings, reconnect_s = sessions.endings, sessions.reconnect_s
   if endings:
     rows.append(f"Transport session ends: {sum(endings.values())} (" + ", ".join(f"{k} {v}" for k, v in sorted(endings.items())) + ")")
     if reconnect_s:
       rows.append(f"End to next connection (whole-second timestamps): {len(reconnect_s)} observed, "
                   + f"total {sum(reconnect_s)} s, max {max(reconnect_s)} s. Excluded from camera intervals.")
+    if gaps_s := sessions.report_gap_s:
+      rows.append(f"Visible Pi report gaps across reconnects (whole-second timestamps): {len(gaps_s)} observed, "
+                  + f"total {sum(gaps_s)} s, max {max(gaps_s)} s. Includes timeout and restart, not measured display gaps.")
   if display_delay is not None:
     rows.append(f"Longest decode-to-display time on Pi: {display_delay:.2f} ms")
   if shared_alerts:
@@ -1006,6 +953,4 @@ def main():
 
 
 if __name__ == "__main__":
-  if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
   main()

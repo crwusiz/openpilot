@@ -419,7 +419,20 @@ def test_transport_outages_are_counted_separately_from_presentation_gaps():
   assert "Transport session starts: 3" in output
   assert "Transport session ends: 2 (scene_state 1, video_transport 1)" in output
   assert "1 observed, total 6 s, max 6 s" in output
+  assert "Visible Pi report gaps across reconnects (whole-second timestamps): 1 observed, total 8 s, max 8 s" in output
   assert "2744.31 ms -> 74.00 ms" in output
+
+
+@pytest.mark.parametrize("boundary", [None, report("15:00:02", 20, 52, parked=1), report("15:00:02", 20, "nan")])
+def test_reconnect_report_gaps_need_visible_reports_on_both_sides(boundary):
+  end = "[15:00:01] [CLUSTER_H264_ERROR] codec=h264 | phase=receiver_feedback"
+  start = "[15:00:05] [CLUSTER_H264_CONNECTED] codec=h264"
+  recovery = "[15:00:05] [CLUSTER_H264_PI_PERF] recovery_reason=waiting_for_rtp"
+  before, after = report("15:00:00", 18, 91), report("15:00:06", 19, 56)
+  assert "Visible Pi report gaps" not in compare([before, boundary, end, start, after])
+  assert "Visible Pi report gaps" not in compare([before, end, start, boundary, after])
+  assert "Visible Pi report gaps" not in compare([before, start, after])
+  assert "total 6 s, max 6 s" in compare([before, end, start, recovery, after])
 
 
 def test_only_valid_sender_backlog_windows_contribute_to_hud_wait_total():
@@ -536,11 +549,20 @@ def test_drive_reference_normalizes_by_camera_time_and_requires_complete_counts(
   assert "2026-12-19 D-only -> selected D-only: camera FPS 18.17 -> 15.00" in output
   assert "longest gap 2762.74 -> 550.00 ms, stalls >= 500 ms per minute 5.43 -> 30.00" in output
   assert "D-only" not in compare([sample])
+  assert "Completed visible camera interval time: 2.00 s, stalls >= 500 ms per minute: 30.00" in compare([sample])
+  assert "Completed visible camera interval time" not in compare([sample, report("11:02:02", 20, 60, extra=counts)])
   assert "D-only" not in compare([sample, report("11:02:02", 20, 60, extra=counts)], drive_reference=True)
   assert "D-only" not in compare([report("11:02:00", 16, 550, extra=counts + " | camera_stalls_500ms=2")], drive_reference=True)
   inconsistent = report("11:02:01", 16, 550, extra=counts + " | camera_stalls_500ms=2")
   assert "D-only" not in compare([inconsistent, report("11:02:02", 16, 300, extra=counts + " | camera_stalls_500ms=0")],
                                  drive_reference=True)
+
+
+def test_short_interruptions_exclude_longer_stalls_and_require_matching_counts():
+  counts = " | camera_intervals=20 | camera_interval_sum_ms=2400 | camera_gaps_100ms=7 | camera_gaps_250ms=3"
+  sample = report("11:02:00", 10, 810, extra=counts + " | camera_stalls_500ms=1")
+  assert "Camera intervals 100 to <250 ms: 4 (20.00%), 250 to <500 ms: 2 (10.00%)" in compare([sample])
+  assert "100 to <250 ms" not in compare([sample, report("11:02:01", 12, 620, extra=counts)])
 
 
 def test_gap_is_unknown_until_presentation_resumes():

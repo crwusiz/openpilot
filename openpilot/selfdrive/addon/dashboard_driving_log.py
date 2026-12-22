@@ -9,6 +9,11 @@ from pathlib import Path
 import re
 from types import SimpleNamespace
 
+if __package__:
+  from .cluster.camera_metrics import CameraSummary
+else:  # scripts/log_upload.sh runs this file directly.
+  from cluster.camera_metrics import CameraSummary
+
 
 EXPORT = SimpleNamespace(
   max_source_bytes=2 * 1024**2,
@@ -195,17 +200,24 @@ def _swaglog_paths(path: Path) -> list[Path]:
   return [file for _, file in indexed[:EXPORT.max_swaglog_files]]
 
 
-def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
+def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, str, str, float]]:
   for raw in BytesIO(data):
     if not (b'selfdrived.lagging' in raw or b'selfdrived.controls_mismatch' in raw or b'card.can_fault' in raw
             or b'SPI: CAN TX diagnostic' in raw or b'SPI: lock diagnostic' in raw
-            or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw):
+            or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw or b'[CLUSTER_H264_' in raw):
       continue
     try:
       record = json.loads(raw)
     except (ValueError, RecursionError):
       continue
     if not isinstance(record, dict):
+      continue
+    created = record.get('created')
+    if type(created) not in (int, float):
+      continue
+    try:
+      timestamp = datetime.fromtimestamp(created).isoformat(sep=' ', timespec='milliseconds')
+    except (OverflowError, OSError, ValueError):
       continue
     msg = record.get('msg', record.get('msg$s'))
     priority_ms = 0.0
@@ -222,6 +234,11 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
         fields['control_edges'] = [{name: value for key, value in edge.items() if (name := key.split('$', 1)[0]) in FIELDS.control}
                                    for edge in edges if isinstance(edge, dict)]
       message = f'{event} {json.dumps(fields, separators=(",", ":"))}'
+    elif isinstance(msg, str) and record.get('levelnum') == 20:
+      filename = record.get('filename')
+      if isinstance(filename, str) and Path(filename).name == 'network_h264.py':
+        camera.observe(timestamp, msg)
+      continue
     elif isinstance(msg, str) and record.get('levelnum') == 40:
       filename = record.get('filename')
       summary = msg.partition(' | ')[0]
@@ -236,18 +253,11 @@ def _swaglog_entries(data: bytes) -> Iterator[tuple[str, str, str, float]]:
       label, message = '[PANDAD] [ERROR]', msg
     else:
       continue
-    created = record.get('created')
-    if type(created) not in (int, float):
-      continue
-    try:
-      timestamp = datetime.fromtimestamp(created).isoformat(sep=' ', timespec='milliseconds')
-    except (OverflowError, OSError, ValueError):
-      continue
-
     yield event, timestamp, f'{timestamp} {label} {message}', priority_ms
 
 
 def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
+  camera = CameraSummary()
   notes = [
     '# Driving diagnostics timeline (device local time)',
     f'# Text sources: latest {EXPORT.max_source_bytes:,} bytes each across available files (traffic .log, .1 and .2).',
@@ -273,7 +283,7 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
     chunks = _read_chunks(_swaglog_paths(swaglog_dir), EXPORT.max_swaglog_bytes)
     found_lag = False
     for data in reversed(chunks):
-      for entry in _swaglog_entries(data):
+      for entry in _swaglog_entries(data, camera):
         found_lag |= entry[0] == EVENT.lag
         yield entry
     if not found_lag:
@@ -306,8 +316,16 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
         yield True, stamp, True, i, text
 
   newest = nlargest(EXPORT.max_entries, ranked_entries())
-  header = '\n'.join(notes) + '\n\n'
-  body_budget = EXPORT.max_output_bytes - len(header.encode('utf-8'))
+  header = '\n'.join(notes) + '\n'
+  body_budget = EXPORT.max_output_bytes - len(header.encode('utf-8')) - 1
+  # A partial upload can lose the tail. Keep the summary near the start,
+  # without evicting a priority diagnostic or increasing the byte limit.
+  if summary := camera.header():
+    reserved = sum(len(text.encode('utf-8')) + 1 for priority, *_, text in newest if priority)
+    if (size := len(summary.encode('utf-8'))) <= body_budget - reserved:
+      header += summary
+      body_budget -= size
+  header += '\n'
   available = body_budget
   selected = []
   for priority, stamp, from_swaglog, i, text in newest:

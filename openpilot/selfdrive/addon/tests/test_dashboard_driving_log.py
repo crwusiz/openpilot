@@ -22,6 +22,79 @@ def native_record(created, filename, message, levelnum=40):
   }))
 
 
+def camera_report(clock, **changes):
+  fields = {
+    'codec': 'h264', 'transport': 'webrtc', 'camera_display_fps': 20, 'camera_display_gap_max_ms': 55,
+    'camera_view_hidden': 0, 'park_page_visible': 0, 'screen_off': 0, 'camera_intervals': 20, 'camera_interval_sum_ms': 1000,
+    'camera_gaps_100ms': 0, 'camera_gaps_250ms': 0, 'camera_stalls_500ms': 0, 'dropped_display': 10, 'skipped_rgb': 0,
+    'pending_replaced_frames': 0, 'camera_yuv_frames': 20, 'camera_rgb_frames': 0, 'rtp_gap_max_ms': 100,
+  }
+  fields.update(changes)
+  return f'[{clock}] [CLUSTER_H264_PI_PERF] ' + ' | '.join(f'{key}={value}' for key, value in fields.items())
+
+
+def test_camera_summary_uses_completed_intervals_and_adjacent_counters_across_rotations(tmp_path):
+  created = datetime.fromisoformat('2026-12-22 12:00:00').timestamp()
+  first = camera_report('12:00:00', extra='private metadata')
+  second = camera_report('12:00:01', camera_intervals=10, camera_interval_sum_ms=2000, camera_display_gap_max_ms=700,
+                         camera_gaps_100ms=3, camera_gaps_250ms=2, camera_stalls_500ms=1, rtp_gap_max_ms=600,
+                         dropped_display=11, camera_yuv_frames=10, pending_replaced_frames=1, yuv_stale_skipped=1)
+  write_log(tmp_path, 'swaglog.0001', native_record(created, 'network_h264.py', first, 20) + '\n')
+  write_log(tmp_path, 'swaglog.0002', '\n'.join((
+    json.dumps({'created': created + 1, 'filename': 'network_h264.py', 'levelnum': 20, 'msg': second}),
+    native_record(created + 2, 'network_h264.py', '[12:00:02] [CLUSTER_H264_ERROR] codec=h264 | phase=receiver_feedback', 20),
+    native_record(created + 9, 'network_h264.py', '[12:00:09] [CLUSTER_H264_CONNECTED] codec=h264', 20),
+    native_record(created + 10, 'network_h264.py', camera_report('12:00:10'), 20),
+    native_record(created + 11, 'network_h264.py', camera_report('12:00:11', camera_view_hidden=1), 20),
+    native_record(created + 12, 'network_h264.py', camera_report('12:00:12', dropped_display=99), 20),
+    native_record(created + 13, 'pandad.cc', RX_SUMMARY),
+  )) + '\n')
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 1 and snapshot.text.index('# CLUSTER') < snapshot.text.index('[PANDAD]')
+  assert '2026-12-22 12:00:00.000 to 2026-12-22 12:00:12.000 | reports=4 | incomplete=0' in snapshot.text
+  assert 'intervals=70 | interval_s=5.00 | fps=14.00 | gaps_100ms=3 | gaps_250ms=2 | stalls_500ms=1' in snapshot.text
+  assert 'stalls_500ms_per_min=12.00 | max_gap_ms=700.00' in snapshot.text
+  assert 'post_decode_drops=2/12 (16.67%) | adjacent_reports=1/4' in snapshot.text
+  assert 'rtp_gap_500ms_reports=1/4' in snapshot.text
+  assert 'session_ends=1 | reconnect_report_gaps=1 | total_s=9 | max_s=9' in snapshot.text
+  assert 'private metadata' not in snapshot.text and '[CLUSTER_H264' not in snapshot.text
+
+
+def test_camera_summary_rejects_hidden_incomplete_and_unrelated_messages(tmp_path):
+  created = datetime.fromisoformat('2026-12-22 12:00:00').timestamp()
+  good = camera_report('12:00:00')
+  rows = [native_record(created, 'other.py', good, 20), native_record(created, 'network_h264.py', good),
+          native_record(created, 'network_h264.py', '[12:00:00] [CLUSTER_H264_PI_PERF] recovery_reason=waiting_for_rtp', 20)]
+  for change in ({'screen_off': 1}, {'park_page_visible': 1}, {'camera_view_hidden': 1}, {'camera_intervals': 1.5},
+                 {'camera_display_gap_max_ms': 'nan'}, {'camera_interval_sum_ms': 'inf'}, {'camera_gaps_250ms': 3},
+                 {'camera_interval_sum_ms': '1e-322'}, {'camera_stalls_500ms': 1}, {'camera_intervals': 0}):
+    rows.append(native_record(created, 'network_h264.py', camera_report('12:00:00', **change), 20))
+  write_log(tmp_path, 'swaglog.0001', '\n'.join(rows) + '\n' + native_record(created, 'network_h264.py', good, 20))
+  assert '# CLUSTER' not in dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+
+
+def test_camera_summary_keeps_reports_during_an_unfinished_gap(tmp_path):
+  created = datetime.fromisoformat('2026-12-22 12:00:00').timestamp()
+  stalled = camera_report('12:00:00', camera_display_fps=0, camera_display_gap_max_ms=0, camera_yuv_frames=0,
+                          camera_intervals=0, camera_interval_sum_ms=0, rtp_gap_max_ms=850)
+  write_log(tmp_path, 'swaglog.0001', native_record(created, 'network_h264.py', stalled, 20) + '\n')
+  result = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert 'intervals=0 | interval_s=0.00 | fps=n/a' in result.text
+  assert 'stalls_500ms_per_min=n/a | max_gap_ms=n/a' in result.text
+  assert 'rtp_gap_500ms_reports=1/1' in result.text and 'post_decode_drops=' not in result.text
+
+
+def test_camera_summary_never_displaces_a_priority_entry(tmp_path, monkeypatch):
+  created = datetime.fromisoformat('2026-12-22 12:00:00').timestamp()
+  write_log(tmp_path, 'swaglog.0001', native_record(created, 'pandad.cc', RX_SUMMARY) + '\n')
+  baseline = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', len(baseline.text.encode('utf-8')))
+  write_log(tmp_path, 'swaglog.0002', native_record(created + 1, 'network_h264.py', camera_report('12:00:01'), 20) + '\n')
+  result = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert len(result.text.encode('utf-8')) <= dashboard_driving_log.EXPORT.max_output_bytes
+  assert result.entry_count == 1 and RX_SUMMARY in result.text and '# CLUSTER' not in result.text
+
+
 SPI_SUMMARY = ('SPI: CAN TX diagnostic | mono=805.513 | first_mono=804.500 | first_nack_mono=804.502'
                + ' | acknowledged=3 | expired=1 | failed=0 | nacks=20 | silent=0 | uncertain=0'
                + ' | max_elapsed_ms=120.0 | max_lock_wait_ms=5.1')

@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 try:
   from openpilot.selfdrive import hud_render_support, model_render_support
@@ -42,6 +42,7 @@ LAYER = SimpleNamespace(
   palette_cache_size=128,
   max_lead_text_bytes=2 * 1024 * 1024,
   max_lead_text_entries=64,
+  max_blinker_pixels=56 * 1024,
 )
 
 @lru_cache(maxsize=LAYER.palette_cache_size)
@@ -108,9 +109,16 @@ class _HudKey(NamedTuple):
   metric: bool
   panels: tuple
   indicator_alphas: tuple
+  blinker_steps: tuple
   speed: int
   speed_color: tuple
   timer: float | None
+
+
+def _private_font(font, **options):
+  if not isinstance(font, ImageFont.FreeTypeFont):
+    raise RuntimeError("The layered cluster renderer requires FreeType fonts")
+  return font.font_variant(**options)
 
 
 class _HudPrefetch:
@@ -123,10 +131,11 @@ class _HudPrefetch:
     painter.config = copy(renderer.config)
     for name, font in vars(renderer).items():
       if name.startswith("font_"):
-        setattr(painter, name, font.font_variant())
-    painter._tbt_fonts = {size: font.font_variant() for size, font in renderer._tbt_fonts.items()}
+        setattr(painter, name, _private_font(font))
+    painter._tbt_fonts = {size: _private_font(font) for size, font in renderer._tbt_fonts.items()}
     painter._text_cache, painter._icon_cache, painter._rotated_icon_cache = OrderedDict(), OrderedDict(), OrderedDict()
     painter._panel_cache = {}
+    painter._blinker_cache = {}
     painter._text_cache_bytes = 0
     self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cluster-hud")
     self.future = self.key = None
@@ -140,7 +149,7 @@ class _HudPrefetch:
     painter.config.speed_unit = "km/h" if key.metric else "mph"
     painter._long_indicator_alphas = key.indicator_alphas
     image = painter._new_overlay(True)
-    painter._draw_hud(image, hud, True)
+    painter._draw_hud(image, hud, True, blinker_steps=key.blinker_steps)
     storage, painter._overlay_storage = painter._overlay_storage, None
     return image, storage
 
@@ -243,17 +252,18 @@ class LayeredRenderer(ClusterRenderer):
     self._overlay_storage = None
     self._shared_rgba = self._can_share_rgba()
     self._panel_cache = {}
+    self._blinker_cache = {}
     self._tbt_cache_key = self._tbt_cache_image = None
     self.icons.update(_trip_icons())
     # Leave room for the speed readout and a blind spot warning on narrow screens.
     self._tbt_width = min(round(1.5 * self.panel_w), max(1, int(self.camera_w / 2 - self._bsd_speed_clearance - 40)))
     scale = self.panel_w / 152
-    self._tbt_fonts = {size: self.font_value.font_variant(size=max(1, round(size * scale)))
+    self._tbt_fonts = {size: _private_font(self.font_value, size=max(1, round(size * scale)))
                        for size in (10, 12, 15, 18, 21, 24, 28, 32)}
     self._prepare_hud()
     try:
-      cores = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
+      cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    except OSError:
       cores = os.cpu_count() or 1
     self._parallel_path = cores >= 4 and os.environ.get("CLUSTER_PARALLEL_PATH", "1") != "0"
     self._hud_prefetch = None
@@ -291,6 +301,7 @@ class LayeredRenderer(ClusterRenderer):
     self._path_frame = None
     self._lead_text_cache.clear()
     self._panel_cache.clear()
+    self._blinker_cache.clear()
     self._lead_text_bytes = 0
     self._lead_font = None
     self._path_lead_font = None
@@ -366,7 +377,7 @@ class LayeredRenderer(ClusterRenderer):
     return pixels, {"path": elapsed, "path_cpu": cpu_elapsed, "path_labels": self._lead_elapsed}
 
   def _prepare_lead_font(self):
-    font = self.font_unit.font_variant()
+    font = _private_font(self.font_unit)
     # Warm the numeric/unit glyphs without retaining a second sprite cache.
     TextGlyph("0123456789 km/h mph", font, 2, anchor="ms")
     return font
@@ -445,8 +456,11 @@ class LayeredRenderer(ClusterRenderer):
 
   def _poll_path(self, request, now):
     try:
-      result = self._path_worker.poll(request, now)
-      return result, self._path_worker.last_reason
+      worker = self._path_worker
+      if worker is None:
+        raise RuntimeError("Path worker is not running")
+      result = worker.poll(request, now)
+      return result, worker.last_reason
     except Exception:
       logging.getLogger("cluster_receiver").exception("[CLUSTER_PATH_PIPELINE] worker failed; fallback=synchronous")
       self._stop_path_pipeline()
@@ -466,6 +480,23 @@ class LayeredRenderer(ClusterRenderer):
     paint(image, *args)
     box = x, self.content_y, x + self.panel_w, self.content_y + self.content_h
     self._panel_cache[x] = key, image.crop(box)
+
+  def _draw_blinker_step(self, image, step):
+    # One strip per direction and step. A narrower navigation layout
+    # replaces the same slot. Never overwrite other instruments or alerts.
+    box = step.bounds()
+    left, top, right, bottom = box
+    if (image is None or image.mode != "RGBA" or (right - left) * (bottom - top) > LAYER.max_blinker_pixels
+        or left < self.camera_x or right > self.camera_x + self.camera_w or top < self.camera_y or bottom > self.camera_y + self.camera_h
+        or image.crop(box).getbbox(alpha_only=False) is not None):
+      return super()._draw_blinker_step(image, step)
+    slot = step.name, step.index
+    cached = self._blinker_cache.get(slot)
+    if cached is not None and cached[0] == step:
+      image.paste(cached[1], (left, top))
+      return
+    super()._draw_blinker_step(image, step)
+    self._blinker_cache[slot] = step, image.crop(box)
 
   def _draw_left_panel(self, image, draw, data, muted):
     cruise = data.get("cruise_speed")
@@ -598,7 +629,7 @@ class LayeredRenderer(ClusterRenderer):
       self._tbt_cache_key = guidance
     return w
 
-  def _hud_cache_values(self, hud):
+  def _hud_cache_values(self, hud, guidance):
     # Compare the exact display outputs for continuously changing values.
     # Keep every other field conservative, including future/unknown fields.
     # The path painter and vehicle inputs retain the original unrounded HUD.
@@ -628,7 +659,7 @@ class LayeredRenderer(ClusterRenderer):
     for name in ("stock_limit_speed_left_dist", "cam_limit_speed_left_dist", "section_left_dist"):
       values.pop(name, None)
     values["set_speed"] = self._value(hud.get("set_speed", hud.get("cruise_speed"))) if hud.get("is_cruise_set") else "--"
-    return values, self._tbt_display_value(hud), limit, label, self._sdi_icons(hud, limit)
+    return values, guidance, limit, label, self._sdi_icons(hud, limit)
 
   @staticmethod
   def _can_share_rgba():
@@ -669,20 +700,28 @@ class LayeredRenderer(ClusterRenderer):
       return self._overlay_storage[1]
     return None
 
-  def _hud_key(self, hud, has_camera):
-    if hud.get("left_blinker") or hud.get("right_blinker") or hud.get("_state_stale"):
+  def _hud_key(self, hud, has_camera, *, preparing=False):
+    if hud.get("_state_stale"):
       return None
     speed = self._current_speed_text(hud)
     if not isinstance(speed, int):
       return None
-    return _HudKey(bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud), self._long_indicator_alphas,
+    guidance = self._tbt_display_value(hud)
+    # A burst can span a blink step. Use the same sample for the cache and
+    # painting, and never start or reset the animation on speculative work.
+    steps = ()
+    if not preparing or hud.get("left_blinker") or hud.get("right_blinker"):
+      if preparing and self._blink_started_at is None:
+        return None
+      steps = self._blinker_steps(hud, self._tbt_width if guidance is not None else 0)
+    return _HudKey(bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud, guidance), self._long_indicator_alphas, steps,
                    speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"))
 
   def _changed_top_rows(self, key):
     old = self._hud_cache_key
     if key is None or old is None or not key.has_camera or not old.has_camera:
       return 0
-    if key.metric != old.metric or key.panels != old.panels or key.indicator_alphas != old.indicator_alphas:
+    if key.metric != old.metric or key.panels != old.panels or key.indicator_alphas != old.indicator_alphas or key.blinker_steps != old.blinker_steps:
       return 0
     if key.speed == old.speed and key.speed_color == old.speed_color:
       return self.border_size
@@ -692,9 +731,9 @@ class LayeredRenderer(ClusterRenderer):
       return 0
     return self.content_y + round(self.row_h)
 
-  def _draw_hud(self, image, data, has_camera, rows=0):
+  def _draw_hud(self, image, data, has_camera, rows=0, blinker_steps=None):
     if not rows:
-      return super()._draw_hud(image, data, has_camera)
+      return super()._draw_hud(image, data, has_camera, blinker_steps=blinker_steps)
     draw = ImageDraw.Draw(image)
     if rows > self.border_size:
       cx = self.camera_x + self.camera_w // 2
@@ -708,7 +747,7 @@ class LayeredRenderer(ClusterRenderer):
     # Do not advance animations here. If the next real presentation changes
     # an indicator, units, warning or navigation, its key will reject the work.
     if self._hud_prefetch is not None and self._parallel_path:
-      key = self._hud_key(hud, True)
+      key = self._hud_key(hud, True, preparing=True)
       if key is not None and key != self._hud_cache_key:
         self._hud_prefetch.submit(hud, key)
 
@@ -737,7 +776,6 @@ class LayeredRenderer(ClusterRenderer):
       prepared = self._hud_prefetch.take(hud_key if not hud_reused else None)
     if prepared is not None:
       image, self._overlay_storage = prepared
-      self._blink_started_at = None
     else:
       image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera, self._hud_cache_image if rows else None)
     copied_at = time.monotonic()
@@ -796,7 +834,7 @@ class LayeredRenderer(ClusterRenderer):
     try:
       if not hud_reused:
         if prepared is None:
-          self._draw_hud(image, hud, has_camera, rows)
+          self._draw_hud(image, hud, has_camera, rows, hud_key.blinker_steps if hud_key is not None else None)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None
     finally:
