@@ -4,7 +4,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+from urllib.error import URLError
 
 from openpilot.selfdrive.modeld import prepare_nav_model as nav
 
@@ -14,10 +15,12 @@ class TestPrepareNavModel(unittest.TestCase):
     self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
     self.source = self.root / "model.onnx"
     self.source.write_bytes(b"pinned model")
+    self.cache = self.root / "models" / "big_nav_driving_supercombo.onnx"
     self.output = self.root / "big_nav_driving_tinygrad.pkl"
     self.output.write_bytes(b"previous")
-    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, ONNX_SIZE=self.source.stat().st_size,
-                                     ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
+    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, ONNX_CACHE=self.cache,
+                                     ONNX_SIZE=self.source.stat().st_size, ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
+    self.download = self.enterContext(patch.object(nav.urllib.request, "urlopen", side_effect=AssertionError("Unexpected network request")))
     self.device = self.enterContext(patch.object(nav, "_check_device"))
     self.compiler = self.root / "examples/openpilot/compile_onnx.py"
     self.compiler.parent.mkdir(parents=True)
@@ -31,44 +34,94 @@ Path(sys.argv[2]).write_bytes(b"compiled" * 200)
 """)
 
   def test_local_build_and_invalidation(self):
-    with patch.object(nav.urllib.request, "urlopen", side_effect=AssertionError):
-      self.assertEqual(nav.prepare_nav_model(self.source), self.output)
+    self.assertEqual(nav.prepare_nav_model(self.source), self.output)
+    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
+    self.source.unlink()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
     self.output.write_bytes(b"tampered" * 200)
     with self.assertRaisesRegex(ValueError, "checksum"):
       nav.verified_nav_model_path()
     self.output.write_bytes(b"compiled" * 200)
-    self.compiler.write_text("# updated compiler")
+    self.compiler.write_text(self.compiler.read_text() + "\n# updated compiler\n")
     with self.assertRaisesRegex(ValueError, "tinygrad"):
       nav.verified_nav_model_path()
+    nav.prepare_nav_model()
+    self.assertEqual(nav.verified_nav_model_path(), self.output)
+    self.download.assert_not_called()
 
-  def test_download(self):
-    with patch.object(nav.urllib.request, "urlopen", return_value=io.BytesIO(self.source.read_bytes())) as download:
-      nav.prepare_nav_model()
-    download.assert_called_once_with(nav.ONNX_URL, timeout=60)
+  def test_download_once_and_rebuild_from_cache(self):
+    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
+    nav.prepare_nav_model()
+    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
+    self.output.unlink()
+    nav.prepare_nav_model()
+    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
     self.assertEqual(nav.verified_nav_model_path(), self.output)
 
+  def test_corrupt_cache_is_replaced_only_after_verification(self):
+    self.cache.parent.mkdir()
+    self.cache.write_bytes(b"wrong model!")  # Same size as the pinned file.
+    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
+    nav.prepare_nav_model()
+    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
+    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
+    self.assertEqual(nav.verified_nav_model_path(), self.output)
+
+  def test_release_failure_falls_back_to_pinned_hugging_face_model(self):
+    for failure in (URLError("unavailable"), io.BytesIO(b"wrong model!")):
+      with self.subTest(failure=failure):
+        self.cache.unlink(missing_ok=True)
+        self.download.reset_mock()
+        self.download.side_effect = [failure, io.BytesIO(self.source.read_bytes())]
+        nav.prepare_nav_model()
+        self.assertEqual(self.download.call_args_list, [call(nav.ONNX_URL, timeout=60), call(nav.HF_URL, timeout=60)])
+        self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
+        self.assertEqual(nav.verified_nav_model_path(), self.output)
+
+  def test_failed_downloads_leave_cache_and_build_untouched(self):
+    self.cache.parent.mkdir()
+    self.cache.write_bytes(b"older model")
+    self.download.side_effect = [io.BytesIO(b"partial"), io.BytesIO(b"wrong model!")]
+    with patch.object(nav, "_compile") as compile_model, self.assertRaises((RuntimeError, ValueError, OSError)):
+      nav.prepare_nav_model()
+    self.assertEqual(self.download.call_args_list, [call(nav.ONNX_URL, timeout=60), call(nav.HF_URL, timeout=60)])
+    compile_model.assert_not_called()
+    self.assertEqual(self.cache.read_bytes(), b"older model")
+    self.assertEqual(list(self.cache.parent.iterdir()), [self.cache])
+    self.assertEqual(self.output.read_bytes(), b"previous")
+    self.assertFalse(list(self.root.glob(".nav-*")))
+
   def test_bad_source_preserves_existing_build(self):
+    self.cache.parent.mkdir()
+    self.cache.write_bytes(self.source.read_bytes())
     for data in (b"bad", b"wrong model!", b"pinned model plus extra"):
       with self.subTest(data=data), patch.object(nav, "_compile") as compile_model:
         self.source.write_bytes(data)
         with self.assertRaises(ValueError):
           nav.prepare_nav_model(self.source)
         compile_model.assert_not_called()
+        self.assertEqual(self.cache.read_bytes(), b"pinned model")
         self.assertEqual(self.output.read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".nav-*")))
+    self.download.assert_not_called()
 
   def test_failed_compile_preserves_existing_build(self):
+    compiler = self.compiler.read_text()
     self.compiler.write_text("raise SystemExit(2)")
+    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
     with self.assertRaises(subprocess.CalledProcessError):
-      nav.prepare_nav_model(self.source)
+      nav.prepare_nav_model()
     self.assertEqual(self.output.read_bytes(), b"previous")
+    self.compiler.write_text(compiler)
+    nav.prepare_nav_model()
+    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
+    self.assertEqual(nav.verified_nav_model_path(), self.output)
 
   def test_no_download_onroad(self):
     self.device.side_effect = RuntimeError("onroad")
-    with patch.object(nav.urllib.request, "urlopen") as download, self.assertRaisesRegex(RuntimeError, "onroad"):
+    with self.assertRaisesRegex(RuntimeError, "onroad"):
       nav.prepare_nav_model()
-    download.assert_not_called()
+    self.download.assert_not_called()
 
   def test_onroad_stops_compiler(self):
     self.device.side_effect = [None, None, RuntimeError("onroad")]

@@ -5,7 +5,7 @@
 ## 기기 준비
 
 1. C4에 이 브랜치와 고정된 서브모듈을 설치한다. 메시지 스키마와 파라미터가 바뀌었으므로 기존 prebuilt를 그대로 사용하지 말고 새로 빌드한다. Git LFS로 기본 Chestnut 모델과 양쪽 해상도용 워프 파일을 받아 둔다.
-2. 주차 상태에서 기기를 오프로드 모드로 두고 Chestnut의 전원과 USB 연결을 확인한다. 네트워크와 모델을 빌드할 저장 공간이 필요하다.
+2. 주차 상태에서 기기를 오프로드 모드로 두고 Chestnut의 전원과 USB 연결을 확인한다. ONNX 원본과 컴파일 결과를 모두 저장할 공간이 필요하다. 최초 다운로드에는 Wi-Fi를 권장한다.
 3. C4 터미널에서 아래 명령을 실행한다. 빌드가 끝날 때까지 오프로드 상태와 전원을 유지한다.
 
 ```sh
@@ -13,7 +13,9 @@ cd /data/openpilot
 python3 -m openpilot.selfdrive.modeld.prepare_nav_model
 ```
 
-준비 도구는 [comma N16 ONNX](https://huggingface.co/commaai/openpilot_driving_models/tree/eed9e515dccd5aa9be969a2d6c57eb469174a97d/96244b1f-6c4e-4adc-848d-eccd0b44b182/12800) 약 815 MB를 내려받고 크기와 SHA-256을 검사한다. 이미 받은 같은 파일은 명령 끝에 `--onnx /경로/파일.onnx`를 붙여 쓸 수 있다.
+처음 실행하면 [GitHub Releases의 N16 모델](https://github.com/crwusiz/openpilot/releases/tag/nav-model-n16) 약 815 MB를 받아 크기와 SHA-256을 검사한 뒤 `/data/models/big_nav_driving_supercombo.onnx`에 저장한다. GitHub 다운로드나 검증이 실패하면 [comma의 동일한 원본](https://huggingface.co/commaai/openpilot_driving_models/tree/eed9e515dccd5aa9be969a2d6c57eb469174a97d/96244b1f-6c4e-4adc-848d-eccd0b44b182/12800)을 시도한다. 이미 파일이 있으면 명령에 `--onnx /경로/파일.onnx`를 붙여 네트워크 없이 검증하고 캐시에 저장할 수 있다.
+
+재컴파일할 때는 위 명령을 그대로 실행한다. 저장소 밖에 보관한 원본이 검증을 통과하면 다운로드 없이 사용한다. 컴파일에 실패해도 캐시는 남는다. 캐시가 없거나 파일 크기 또는 SHA-256이 달라진 경우에만 다시 내려받는다.
 
 [comma의 nav-model-integration](https://github.com/commaai/openpilot/tree/afbf2e547e9319e2eb9f515e1e4330af63705cec)과 이 브랜치의 tinygrad 버전이 달라 기기에서 다시 컴파일한다. 결과는 `openpilot/selfdrive/modeld/models/big_nav_driving_tinygrad.pkl`과 검증용 `.pkl.json` 파일이다. 기본 모델은 유지된다. tinygrad가 바뀌거나 두 파일이 없어지면 다시 준비한다.
 

@@ -2,17 +2,22 @@
 
 import argparse
 import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import BinaryIO
+from urllib.error import URLError
 import urllib.request
 
 # afbf2e547 changed only the precompiled model. The ONNX in that git tree is the previous checkpoint.
 HF_REVISION = "eed9e515dccd5aa9be969a2d6c57eb469174a97d"
-ONNX_URL = f"https://huggingface.co/commaai/openpilot_driving_models/resolve/{HF_REVISION}/96244b1f-6c4e-4adc-848d-eccd0b44b182/12800/big_driving_supercombo.onnx"
+HF_URL = f"https://huggingface.co/commaai/openpilot_driving_models/resolve/{HF_REVISION}/96244b1f-6c4e-4adc-848d-eccd0b44b182/12800/big_driving_supercombo.onnx"
+ONNX_CACHE = Path("/data/models/big_nav_driving_supercombo.onnx")
+ONNX_URL = f"https://github.com/crwusiz/openpilot/releases/download/nav-model-n16/{ONNX_CACHE.name}"
 ONNX_SIZE = 814591107
 ONNX_SHA256 = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a"
 CHECKPOINT = "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182"
@@ -65,10 +70,9 @@ def _check_device() -> None:
     raise RuntimeError("N16 preparation requires offroad mode and a connected, powered Chestnut")
 
 
-def _get_source(onnx: Path | None, target: Path) -> None:
+def _copy_verified(source: BinaryIO, target: Path) -> None:
   digest = hashlib.sha256()
-  source = onnx.open("rb") if onnx is not None else urllib.request.urlopen(ONNX_URL, timeout=60)
-  with source, target.open("wb") as dest:
+  with target.open("wb") as dest:
     while chunk := source.read(1024 * 1024):
       dest.write(chunk)
       digest.update(chunk)
@@ -76,6 +80,36 @@ def _get_source(onnx: Path | None, target: Path) -> None:
         raise ValueError("N16 ONNX exceeds expected size")
     if dest.tell() != ONNX_SIZE or digest.hexdigest() != ONNX_SHA256:
       raise ValueError("N16 ONNX size or SHA256 mismatch")
+
+
+def _download(url: str, target: Path) -> None:
+  with urllib.request.urlopen(url, timeout=60) as source:
+    _copy_verified(source, target)
+
+
+def _get_source(onnx: Path | None) -> Path:
+  cache = ONNX_CACHE
+  if onnx is None and cache.is_file() and cache.stat().st_size == ONNX_SIZE and _sha256(cache) == ONNX_SHA256:
+    print(f"Using verified N16 ONNX cache at {cache}", flush=True)
+    return cache
+
+  # Stage next to the cache so a failed transfer never replaces a verified model.
+  cache.parent.mkdir(parents=True, exist_ok=True)
+  with tempfile.TemporaryDirectory(dir=cache.parent, prefix=".nav-") as tmp:
+    staged = Path(tmp) / cache.name
+    if onnx is not None:
+      print("Verifying local N16 ONNX", flush=True)
+      with onnx.open("rb") as source:
+        _copy_verified(source, staged)
+    else:
+      print("Downloading and verifying N16 ONNX from GitHub Releases", flush=True)
+      try:
+        _download(ONNX_URL, staged)
+      except (URLError, ConnectionError, TimeoutError, HTTPException, ValueError) as error:
+        print(f"GitHub download failed ({error}), retrying from Hugging Face", flush=True)
+        _download(HF_URL, staged)
+    os.replace(staged, cache)
+  return cache
 
 
 def _compile(source: Path, output: Path) -> None:
@@ -100,11 +134,10 @@ def _compile(source: Path, output: Path) -> None:
 
 def prepare_nav_model(onnx: Path | None = None) -> Path:
   _check_device()
+  source = _get_source(onnx)
   path = DEFAULT_OUTPUT
   with tempfile.TemporaryDirectory(dir=path.parent, prefix=".nav-", suffix=".tmp") as tmp:
-    source, compiled = Path(tmp) / "n16.onnx", Path(tmp) / path.name
-    print("Verifying local N16 ONNX" if onnx else "Downloading and verifying N16 ONNX", flush=True)
-    _get_source(onnx, source)
+    compiled = Path(tmp) / path.name
     runtime = _runtime_digest()
     _check_device()
     print("Compiling N16 on Chestnut. Keep the device offroad and powered.", flush=True)
@@ -122,8 +155,8 @@ def prepare_nav_model(onnx: Path | None = None) -> Path:
 
 if __name__ == "__main__":
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--onnx", type=Path, help="Use a local copy of the pinned N16 ONNX instead of downloading")
+  parser.add_argument("--onnx", type=Path, help="Verify and cache a local copy of the pinned N16 ONNX without downloading")
   try:
     print(f"Prepared {prepare_nav_model(parser.parse_args().onnx)}")
-  except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
+  except (OSError, HTTPException, ValueError, RuntimeError, subprocess.CalledProcessError) as e:
     sys.exit(str(e))
