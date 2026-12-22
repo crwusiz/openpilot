@@ -13,6 +13,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from openpilot.system.tests.wifi_helpers import mock_networkd, publish_ip
+
 
 @pytest.fixture
 def home_module(monkeypatch):
@@ -65,18 +67,19 @@ def home_module(monkeypatch):
 
 
 def test_home_reads_current_ip_without_scanning(home_module, monkeypatch):
+  sock = mock_networkd(monkeypatch, home_module)
   for widget in ("IconWidget", "AlertsPill", "NetworkIcon", "HBoxLayout", "UnifiedLabel"):
     monkeypatch.setattr(home_module, widget, Mock())
   monkeypatch.setattr(home_module.MiciHomeLayout, "_get_version_text", lambda _: "test")
   home_module.rl.Rectangle = Mock()
-  home_module.rl.get_time = Mock(side_effect=[6, 6, 12, 12])
+  home_module.rl.get_time = Mock(side_effect=[6, 6, 12, 12, 18, 18])
   layout = home_module.MiciHomeLayout()
-  home_module.WifiManager.assert_called_once_with(active=False)
   layout._is_network_connected = lambda: False
-  for address in ("192.168.43.15", "172.20.10.5"):
-    layout.wifi_manager.ipv4_address = address
+  for address in ("192.168.43.15", "", "172.20.10.5"):
+    publish_ip(sock, address)
     layout._update_state()
-    assert layout._ip_address == address
+    assert layout._ip_address == (address or "Offline")
+  sock.send.assert_called_once_with(b'["active", false]')
 
 
 @pytest.fixture

@@ -83,26 +83,42 @@ def test_optional_dependency_failure_continues_to_manager(tmp_path, network_stat
   assert lines[-3:] == ["STOP", "BUILD", "MANAGER"]
 
 
-@pytest.mark.parametrize("agnos,available,status,timeout,expected,output", [
-  (True, True, 0, "7", 0, "--quiet --timeout 7\n"),
-  (True, True, 1, "", 1, "--quiet --timeout 20\n"),
-  (True, False, 0, "7", 0, ""),
-  (False, True, 0, "7", 0, ""),
+@pytest.mark.parametrize("agnos,route,dns,timeout,expected,calls", [
+  (False, "", "down", "7", 0, []),
+  (True, "", "ready", "1", 124, ["timeout 1", "route"]),
+  (True, "default via 192.0.2.1 dev wlan0", "ready", "", 0, ["timeout 20", "route", "dns"]),
+  (True, "default dev eth0", "retry", "7", 0, ["timeout 7", "route", "dns", "route", "dns"]),
+  (True, "default dev wlan0", "down", "1", 124, ["timeout 1", "route", "dns"]),
 ])
-def test_network_wait_uses_networkmanager_only_on_agnos(agnos, available, status, timeout, expected, output):
+def test_network_wait_checks_route_and_dns_only_on_agnos(agnos, route, dns, timeout, expected, calls):
   source = (REPO / "launch_chffrplus.sh").read_text(encoding="utf-8")
   function = "function wait_for_network {" + source.split("function wait_for_network {", 1)[1].split("function install_addon_dependencies", 1)[0]
   harness = function + '''
 function [ { [[ $* == "-f /AGNOS ]" && $AGNOS == 1 ]]; }
-command() { [[ $* == "-v nm-online" && $AVAILABLE == 1 ]]; }
-nm-online() { printf '%s\n' "$*"; return "$NETWORK_STATUS"; }
+timeout() { echo "timeout $1" >&2; command timeout "$@"; }
+ip() {
+  [[ $* == "-4 route show default" ]] || exit 2
+  echo route >&2
+  echo "$ROUTE"
+}
+getent() {
+  [[ $* == "ahostsv4 pypi.org" ]] || exit 2
+  echo dns >&2
+  if [[ $DNS == down ]]; then command sleep 10; fi
+  [[ $DNS == ready ]]
+}
+sleep() {
+  [[ $1 == 1 ]] || exit 2
+  if [[ $DNS == retry ]]; then DNS=ready; else command sleep 10; fi
+}
+export -f ip getent sleep
 wait_for_network "$@"
 '''
   result = subprocess.run([BASH, "-c", harness, "wait_test", *([timeout] if timeout else [])],
                           capture_output=True, text=True, timeout=15,
-                          env=dict(os.environ, AGNOS=str(int(agnos)), AVAILABLE=str(int(available)), NETWORK_STATUS=str(status)))
+                          env=dict(os.environ, AGNOS=str(int(agnos)), ROUTE=route, DNS=dns))
   assert result.returncode == expected, result.stderr
-  assert result.stdout == output
+  assert result.stderr.splitlines() == calls
 
 
 def test_launch_script_has_valid_bash_syntax():

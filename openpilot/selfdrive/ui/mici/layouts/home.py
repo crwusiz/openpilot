@@ -236,6 +236,7 @@ class MiciHomeLayout(Widget):
 
   def _update_state(self):
     self._process_commit_results()
+    self.wifi_manager.process_callbacks()
 
     if rl.get_time() - self._last_refresh > 5.0:
       self._version_text = self._get_version_text()

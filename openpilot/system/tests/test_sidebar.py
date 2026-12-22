@@ -10,6 +10,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from openpilot.system.tests.wifi_helpers import mock_networkd, publish_ip
+
 
 @pytest.fixture
 def sidebar_module(monkeypatch):
@@ -51,14 +53,16 @@ def sidebar_module(monkeypatch):
   return module
 
 
-def test_sidebar_reads_current_ip_without_scanning(sidebar_module):
+def test_sidebar_reads_current_ip_without_scanning(sidebar_module, monkeypatch):
+  sock = mock_networkd(monkeypatch, sidebar_module)
   layout = sidebar_module.Sidebar()
-  sidebar_module.WifiManager.assert_called_once_with(active=False)
   state = SimpleNamespace(networkType=SimpleNamespace(raw=1), networkStrength=SimpleNamespace(raw=3))
-  for address in ("192.168.43.15", "172.20.10.5"):
-    layout.wifi_manager.ipv4_address = address
+  for address in ("192.168.43.15", "", "172.20.10.5"):
+    publish_ip(sock, address)
     layout._update_network_status(state)
-    assert layout._net_type == address
+    assert layout._net_type == (address or "Wi-Fi")
+    assert layout._is_network_connected() == bool(address)
+  sock.send.assert_called_once_with(b'["active", false]')
 
 
 @pytest.fixture

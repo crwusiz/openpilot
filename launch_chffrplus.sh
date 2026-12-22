@@ -23,9 +23,16 @@ function enable_ssh {
 }
 
 function wait_for_network {
-  if [ -f /AGNOS ] && command -v nm-online >/dev/null 2>&1; then
-    nm-online --quiet --timeout "${1:-20}"
-  fi
+  [ -f /AGNOS ] || return 0
+  local limit="${1:-20}"
+  (( limit > 0 )) || return 1
+
+  # networkd stops NetworkManager. Bound the whole wait, including DNS for pip/uv.
+  timeout "$limit" bash -c '
+    until ip -4 route show default | grep -q "^default " && getent ahostsv4 pypi.org >/dev/null; do
+      sleep 1
+    done
+  '
 }
 
 function install_addon_dependencies {
@@ -141,6 +148,8 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
+    # after agnos_init, the AGNOS updater needs NetworkManager. systemd-cat: errors go to the journal
+    until setsid -w systemd-cat -t networkd python3 "$DIR/openpilot/system/networkd.py" < /dev/null; do sleep 1; done &
   fi
 
   # write tmux scrollback to a file

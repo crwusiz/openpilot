@@ -305,6 +305,7 @@ class Sidebar(Widget):
       self._start_commit_check()
 
   def _update_network_status(self, device_state):
+    self.wifi_manager.process_callbacks()
     ip_address = self.wifi_manager.ipv4_address
 
     self._net_type = NETWORK_TYPES.get(device_state.networkType.raw, tr_noop("Unknown"))
