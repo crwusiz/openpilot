@@ -71,23 +71,33 @@ SETTINGS = SimpleNamespace(
   no_selection="[ Not Selected ]",
   manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
   pi_status_interval_s=1.0,
-  toggles=(
-    ("PcmCruiseEnable", "PcmCruise", "Change the openpilot cruise engagement"),
-    ("CruiseStateControl", "Cruise State Controls", "Openpilot controls cruise on/off, set speed"),
-    ("IsHda2", "CANFD Car HDA2", "Highway Drive Assist 2, turn it on"),
-    ("CameraSccEnable", "CameraSCC", "HDA1 CameraSCC CAR, HDA2 type ADAS harness cable, turn it on"),
-    ("CanfdBlinkerControl", "CAN-FD SPAS Blinkers", "지원 차량에서 차선 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
-    ("NavigationEnabled", "Navigation", "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
-    ("NavModelEnabled", "NOO · N16",
-     "주행 모델에 경로를 전달하는 실험 기능입니다. Navigation과 N16 모델이 준비된 Chestnut이 필요합니다. 다음 주행부터 적용됩니다."),
-    ("AutoTurnControl", "Auto Turn Control",
-     "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CAN-FD SPAS Blinkers가 필요합니다. 다음 주행부터 적용됩니다."),
-    ("RadarTrackEnable", "Enable Radar Track use", "Enable Radar Track use (disable AEB)"),
-    ("AlphaLongitudinalEnabled", "AlphaLongitudinalEnabled use", "AlphaLongitudinalEnabled"),
-    ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing", "Drive without the Cabin camera"),
-    ("ClusterEnable", "Cluster Enable", "Enable Addon Cluster"),
-    ("LanguageSetting", "Language (en/ko)", "Switch language between English and Korean"),
-  ),
+  toggle_groups={
+    "기본": (
+      ("PcmCruiseEnable", "PcmCruise", "Change the openpilot cruise engagement"),
+      ("CruiseStateControl", "Cruise State Controls", "Openpilot controls cruise on/off, set speed"),
+      ("IsHda2", "CANFD Car HDA2", "Highway Drive Assist 2, turn it on"),
+      ("CameraSccEnable", "CameraSCC", "HDA1 CameraSCC CAR, HDA2 type ADAS harness cable, turn it on"),
+      ("RadarTrackEnable", "Radar Track", "Enable Radar Track (disables AEB)"),
+      ("AlphaLongitudinalEnabled", "Alpha Longitudinal", "Enable experimental openpilot acceleration and braking"),
+    ),
+    "하드웨어": (
+      ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing", "Drive without the cabin camera"),
+      ("LanguageSetting", "Language (en/ko)", "Switch language between English (off) and Korean (on)"),
+    ),
+    "클러스터": (
+      ("ClusterEnable", "Cluster", "Enable Addon Cluster"),
+      ("ClusterShowTbt", "TBT 길안내 표시", "Orange Pi HDMI 출력에서 현재 안내, 다음 안내와 남은 거리를 표시합니다."),
+      ("ClusterShowAtc", "ATC 판단 상태 표시", "네이버 길안내에 따른 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다."),
+    ),
+    "네비게이션": (
+      ("NavigationEnabled", "Navigation", "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
+      ("NavModelEnabled", "NOO · N16",
+       "Navigation과 N16 모델이 준비된 Chestnut이 필요합니다. 주행 중 경로 입력은 즉시 바뀌며, NOO를 꺼도 N16은 계속 실행됩니다."),
+      ("CanfdBlinkerControl", "CAN-FD SPAS Blinkers", "지원 차량에서 차선 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
+      ("AutoTurnControl", "Auto Turn Control",
+       "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CAN-FD SPAS Blinkers가 필요합니다. 주행 중에도 즉시 적용됩니다."),
+    ),
+  },
 )
 
 CAMERA = SimpleNamespace(
@@ -784,6 +794,8 @@ def apply_styles():
     .tabs-custom .q-tab__label { font-size: 0.7em !important; font-weight: 800 !important; letter-spacing: 0.05em; }
 
     /* ── 토글 스위치 ── */
+    .toggle-groups.q-btn-group { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+    .toggle-groups .q-btn { min-height: 46px; padding: 6px 4px; font-weight: 700; border-radius: 12px !important; }
     .custom-toggle { font-size: 1.2em; flex-shrink: 0; }
     .custom-toggle .q-toggle__inner {
         width: 70px !important; height: 32px !important; padding: 0 !important;
@@ -1002,6 +1014,7 @@ def apply_styles():
         .device-position-readings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 440px) {
+        .toggle-groups.q-btn-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .device-orientation-scene { height: 176px; }
         .device-position-readings { grid-template-columns: minmax(0, 1fr); }
     }
@@ -1465,23 +1478,30 @@ def render_tab_device(tabs):
 
 
 def render_tab_toggles(tabs=None):
-  @ui.refreshable
+  group = ui.toggle(list(SETTINGS.toggle_groups), value='기본').props(
+    'unelevated color=blue-grey-9 toggle-color=blue-8 aria-label="설정 분류"'
+  ).classes('toggle-groups w-full')
+  content = ui.column().classes('w-full gap-4 mt-4').style('word-break: keep-all')
+
   def toggles_content():
-    with ui.column().classes('w-full gap-4 mt-4'):
-      for key, toggle_label, description in SETTINGS.toggles:
+    content.clear()
+    with content:
+      for key, toggle_label, description in SETTINGS.toggle_groups[group.value]:
         if key == "LanguageSetting":
           init_val = get_param_text(key).removeprefix("main_") == "ko"
+        elif key == "ClusterShowTbt":
+          init_val = params.get(key) is not False
         else:
           init_val = params.get_bool(key)
 
-        def on_change(event, k=key):
+        def on_change(event, k=key, label=toggle_label):
           if k == "LanguageSetting":
-            params.put(k, "ko" if event.value else "en")
+            params.put(k, "ko" if event.value else "en", block=True)
           else:
-            params.put_bool(k, event.value, block=k in ("ClusterEnable", "CanfdBlinkerControl", "NavigationEnabled", "NavModelEnabled", "AutoTurnControl"))
-          ui.notify(f"{k} {'ON' if event.value else 'OFF'}", position='top')
+            params.put_bool(k, event.value, block=True)
+          ui.notify(f"{label} {'ON' if event.value else 'OFF'}", position='bottom', group='dashboard-toggle', timeout=1200)
           if k == "ClusterEnable":
-            _ = toggles_content.refresh()
+            toggles_content()
 
         with ui.row().classes('w-full flex-nowrap items-center border-b border-gray-800 pb-3'):
           ui.switch(value=init_val, on_change=on_change).props(f'aria-label="{toggle_label}"').classes('custom-toggle shrink-0')
@@ -1498,8 +1518,8 @@ def render_tab_toggles(tabs=None):
             if event.value not in ("network", "usb"):
               return
             params.put("ClusterDisplayTransport", event.value, block=True)
-            ui.notify(f"Cluster display transport: {event.value} (Cluster restarting)", position='top')
-            _ = toggles_content.refresh()
+            ui.notify(f"Cluster display transport: {event.value} (Cluster restarting)", position='bottom', group='cluster-restart')
+            toggles_content()
 
           ui.select(
             {"network": "Network (Orange Pi HDMI)", "usb": "USB (TURZX Display)"},
@@ -1520,8 +1540,8 @@ def render_tab_toggles(tabs=None):
               if event.value == normalize_hdmi_profile(get_param_text("ClusterHdmiProfile", PROFILE.default)):
                 return
               params.put("ClusterHdmiProfile", event.value, block=True)
-              ui.notify(f"HDMI monitor: {event.value} (Cluster restarting)", position='top')
-              _ = toggles_content.refresh()
+              ui.notify(f"HDMI monitor: {event.value} (Cluster restarting)", position='bottom', group='cluster-restart')
+              toggles_content()
 
             ui.select(
               {"1920x480": "8.8인치 · 1920×480", "1920x720": "10.3인치 · 1920×720"},
@@ -1532,20 +1552,6 @@ def render_tab_toggles(tabs=None):
             ui.label('모니터를 변경하면 Cluster가 재시작되고 새 해상도가 적용됩니다.').classes(
               'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
             )
-            ui.switch(
-              'TBT 길안내 표시',
-              value=params.get('ClusterShowTbt') is not False,
-              on_change=lambda event: params.put_bool('ClusterShowTbt', event.value, block=True),
-            ).classes('custom-toggle')
-
-          ui.switch(
-            'ATC 판단 상태 표시',
-            value=params.get_bool('ClusterShowAtc'),
-            on_change=lambda event: params.put_bool('ClusterShowAtc', event.value, block=True),
-          ).classes('custom-toggle')
-          ui.label('네이버 길안내에 따른 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다.').classes(
-            'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
-          )
 
         if key == "ClusterEnable":
           pi_status = ui.label(get_orange_pi_status_text()).classes('text-sm text-blue-200 break-words w-full')
@@ -1556,6 +1562,7 @@ def render_tab_toggles(tabs=None):
 
           ui.timer(SETTINGS.pi_status_interval_s, refresh_pi_status)
 
+  group.on_value_change(toggles_content)
   toggles_content()
 
 def _read_log_preview(path: Path) -> tuple[str, bool]:

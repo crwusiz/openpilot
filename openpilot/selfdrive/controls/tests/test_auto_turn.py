@@ -31,7 +31,7 @@ class Approach(dict):
     self.tail = 1500
     self.route = 1
 
-  def step(self, frames=1, *, move=True, map_ok=True, stale='', fix=None):
+  def step(self, frames=1, *, move=True, map_ok=True, stale='', fix=None, enabled=True):
     for _ in range(frames):
       self.now += 50_000_000
       if move:
@@ -40,7 +40,7 @@ class Approach(dict):
       if stale:
         self.logMonoTime[stale] -= 200_000_000
       cue = Guidance(self.route, self.command, self.distance, self.tail, fix or self.now)
-      self.atc.update(self, cue if map_ok else None, self.model, self.now, 50 / 3.6)
+      self.atc.update(self, cue if map_ok else None, self.model, self.now, 50 / 3.6, enabled=enabled)
     return self.atc.desire
 
   def signal(self):
@@ -73,6 +73,42 @@ def test_signal_then_execute_once_per_junction(command, desire):
   a.distance = 30. if a.turn else 190.
   a.signal()
   assert a.step(25) == desire
+
+
+def test_disable_drops_pending_approach_and_requires_new_fixes():
+  a = Approach()
+  a.step(5)
+  assert a.atc.approaching and not a.atc.direction
+  a.step(enabled=False)
+  assert not a.atc.approaching and a.atc.point is None and not a.atc.clear_since
+  assert not a.step(10, move=False, fix=a.now) and not a.atc.direction
+  a.signal()
+
+
+@pytest.mark.parametrize('command', [10, 15, 20, 23])
+def test_disable_does_not_rearm_used_junction(command):
+  a = Approach(command)
+  a.signal()
+  assert a.step(25) != Desire.none
+  a.step(enabled=False)
+  a.cs.leftBlinker = a.cs.rightBlinker = a.sensors.signalActive = False
+  a.cs.blinkerLamp = 0
+  assert not a.atc.direction and a.atc.owns_signal
+  assert a.step(24) == Desire.none and not a.atc.direction
+  assert not a.atc.owns_signal
+  a.tail -= 150
+  a.distance = 30. if a.turn else 190.
+  a.signal()
+
+
+def test_driver_stalk_releases_lamp_guard_with_atc_off():
+  a = Approach()
+  a.signal()
+  a.step(enabled=False)
+  assert a.atc.owns_signal
+  a.cs.rightBlinkerStalkCount += 1
+  a.step(enabled=False)
+  assert not a.atc.owns_signal and not a.atc.direction
 
 
 @pytest.mark.parametrize('reason', ['brake', 'gas', 'cancel', 'can', 'opposite', 'stalk', 'manual', 'rear', 'front', 'bsd',

@@ -29,6 +29,9 @@ class NavigationInput:
       from openpilot.cereal.visionipc import VisionStreamType
       client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
     self.client = client
+    self.reset()
+
+  def reset(self):
     self.retry_at = 0
     self.image = None
     self.route_id = 0

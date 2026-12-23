@@ -5,10 +5,10 @@ from openpilot.system.ui.lib.multilang import tr_noop
 NAVIGATION_TOGGLES = (
   ("NavigationEnabled", tr_noop("Navigation"), tr_noop("Use Navdy guidance or a destination from comma connect.")),
   ("NavModelEnabled", tr_noop("NOO · N16"), tr_noop(
-    "Experimental route guidance for the driving model. Requires Navigation and a prepared Chestnut N16 model. Applies on the next drive."
+    "Experimental route input for N16. Requires Navigation and a prepared Chestnut. Changes apply immediately. N16 keeps running when off."
   )),
   ("AutoTurnControl", tr_noop("Auto Turn Control"), tr_noop(
-    "Experimental turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. Applies next drive. Be ready to steer or brake."
+    "Experimental turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. Applies immediately. Be ready to steer or brake."
   )),
 )
 

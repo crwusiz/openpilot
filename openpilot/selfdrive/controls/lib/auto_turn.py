@@ -151,21 +151,33 @@ class AutoTurn:
       self.last_fix = cue.fix
     return self.approaching
 
-  def update(self, sm, cue: Guidance | None, model, now_ns: int, lane_change_min: float):
+  def update(self, sm, cue: Guidance | None, model, now_ns: int, lane_change_min: float, *, enabled=True):
     now = now_ns * 1e-9
     cs, cc, sensors = sm['carState'], sm['carControl'], sm['atcSensors']
     speed = cs.vEgo
     counts = (cs.leftBlinkerStalkCount, cs.rightBlinkerStalkCount)
     lever = cs.blinkerLever or (self.stalk is not None and counts != self.stalk)
-    if lever and not self.direction:
-      self.feedback_until = 0.
-    override = (lever or cs.steeringPressed
-                or cs.brakePressed or cs.gasPressed or cc.cruiseControl.cancel or
-                any(event.pressed and str(event.type) == 'cancel' for event in cs.buttonEvents))
     self.stalk = counts
     solid_line = cs.rightLaneLine % 10 == LANE_CHANGE.solid_line_type
     if solid_line:
       self.last_solid = now
+    if not enabled:
+      # Keep the one-request lockout and lamp feedback window across a quick off/on.
+      # A pending approach must be established again from new fixes.
+      self.last_time = now
+      self._stop()
+      if not self.used:
+        self.point = None
+      self.approaching = False
+      self.travel = 0.
+    if lever and not self.direction:
+      self.feedback_until = 0.
+    if not enabled:
+      return
+
+    override = (lever or cs.steeringPressed
+                or cs.brakePressed or cs.gasPressed or cc.cruiseControl.cancel or
+                any(event.pressed and str(event.type) == 'cancel' for event in cs.buttonEvents))
     continuous = 0 < now - self.last_time <= TIMING.max_frame_gap_s
     turn = cue is not None and cue.command in (TURN.right_command, TURN.left_command)
     tracked = (cue is not None and (turn or cue.command in LANE_CHANGE.right_exit_commands) and cue.tail >= 0 and cue.fix > 0

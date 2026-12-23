@@ -72,10 +72,9 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.params = Params()
-    atc_enabled = not REPLAY and all(self.params.get_bool(k) for k in ("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
     self.can_sock = messaging.sub_sock('can', timeout=20)
     self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'modelV2', 'radarState'])
-    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + (['atcSensors'] if atc_enabled else []))
+    self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'])
 
     self.can_rcv_cum_timeout_counter = 0
     self.can_diagnostics = None if REPLAY else CanFaultDiagnostics()
@@ -163,7 +162,15 @@ class Car:
 
     self.cruise_controller = CruiseController(self.CP, self.CI)
     self.spas_signals = SpasSignals(self.CP, replay=REPLAY)
-    self.atc_sensors = AtcSensors(self.CI) if atc_enabled else None
+    # Keep sensor freshness independent of the live navigation switches. Only
+    # cars with the original SPAS safety configuration can provide ATC feedback.
+    self.atc_allowed = False
+    self.atc_sensors = None
+    if self.spas_signals.session is not None:
+      sensors = AtcSensors(self.CI)
+      if sensors.frames:
+        self.atc_sensors = sensors
+        self.pm.sock['atcSensors'] = messaging.pub_sock('atcSensors')
     self.navi_can_diagnostics = None
     if not REPLAY and self.CP.brand == "hyundai" and self.CP.flags & HyundaiFlags.CANFD:
       self.navi_can_diagnostics = NaviCanDiagnostics()
@@ -284,7 +291,11 @@ class Car:
     initialized = (not any(e.name == EventName.selfdriveInitializing for e in self.sm['onroadEvents']) and
                    self.sm.seen['onroadEvents'])
     ready = not self.CP.passive and initialized
-    spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), ready and self.initialized_prev)
+    # Veto in-flight ATC requests once per requesting model frame, not per CAN tick.
+    if self.atc_sensors is not None and self.sm.updated['modelV2']:
+      requested = self.sm['modelV2'].meta.atcDirection != log.LaneChangeDirection.none
+      self.atc_allowed = requested and all(self.params.get_bool(k) for k in ("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
+    spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), ready and self.initialized_prev, atc_allowed=self.atc_allowed)
     if self.atc_sensors is not None and self.sm.frame % 5 == 0:
       now_ns = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else time.monotonic_ns()
       sensors = messaging.new_message('atcSensors', valid=ready and CS.canValid and not CS.canTimeout)

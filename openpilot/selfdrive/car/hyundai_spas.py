@@ -74,13 +74,14 @@ class SpasSignals:
             panda.safetyParam == self.safety_param and panda.controlsAllowed and
             not (tx_rejected or can.busOff or can.errorWarning or can.errorPassive))
 
-  def update(self, cs, sm, now, initialized):
+  def update(self, cs, sm, now, initialized, *, atc_allowed):
     session = self.session
     if session is None:
       return []
 
     cc, model = sm["carControl"], sm["modelV2"]
     desire = 0
+    # An ATC frame vetoed by a live toggle must never become a manual lane change.
     atc = model.meta.atcDirection != log.LaneChangeDirection.none
     if not atc and cc.latActive and not cc.cruiseControl.cancel and model.meta.laneChangeState in LANE_CHANGING:
       if cc.leftBlinker != cc.rightBlinker:
@@ -89,7 +90,7 @@ class SpasSignals:
           desire = requested
     hold = self.blinker_hold.update(model, desire)
     direction = {0: None, 3: "left", 4: "right"}[hold]
-    if (atc and model.meta.navModel and model.meta.navMapValid and cc.enabled and cc.latActive and not cc.cruiseControl.cancel
+    if (atc and atc_allowed and model.meta.navModel and model.meta.navMapValid and cc.enabled and cc.latActive and not cc.cruiseControl.cancel
         and cc.leftBlinker != cc.rightBlinker and not (cs.steeringPressed or cs.brakePressed or cs.gasPressed)
         and 0 <= now - sm.recv_time["modelV2"] < .1 and 0 <= now - sm.recv_time["carControl"] < .1):
       left = model.meta.atcDirection == log.LaneChangeDirection.left

@@ -20,6 +20,10 @@ from starlette.requests import Request
 from openpilot.selfdrive.addon import dashboard
 
 
+def select_toggle_group(client, name):
+  next(e for e in client.elements.values() if isinstance(e, ui.toggle)).set_value(name)
+
+
 class TestDashboardHelpers(unittest.TestCase):
   def test_script_arguments_and_environment(self):
     args = ['a path with spaces', 'literal;argument']
@@ -140,6 +144,55 @@ class TestDashboardHelpers(unittest.TestCase):
       self.assertIn('Cluster를 켜고', dashboard.get_orange_pi_status_text())
       peer.assert_not_called()
 
+  def test_toggle_groups_show_only_selected_switches_in_order(self):
+    client = Client(ui.page('/test-toggle-groups'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put_bool('ClusterEnable', True)
+    params.put('ClusterDisplayTransport', 'network')
+    expected = {
+      '기본': ['PcmCruise', 'Cruise State Controls', 'CANFD Car HDA2', 'CameraSCC', 'Radar Track', 'Alpha Longitudinal'],
+      '하드웨어': ['Cabin Camera Hardware Missing', 'Language (en/ko)'],
+      '클러스터': ['Cluster', 'TBT 길안내 표시', 'ATC 판단 상태 표시'],
+      '네비게이션': ['Navigation', 'NOO · N16', 'CAN-FD SPAS Blinkers', 'Auto Turn Control'],
+    }
+    with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
+      dashboard.render_tab_toggles()
+      group = next(e for e in client.elements.values() if isinstance(e, ui.toggle))
+      self.assertEqual(group.options, list(expected))
+      self.assertEqual(group.value, '기본')
+      for name, labels in expected.items():
+        group.set_value(name)
+        self.assertEqual([e.props.get('aria-label') for e in client.elements.values() if isinstance(e, ui.switch)], labels)
+        if name != '클러스터':
+          self.assertFalse(any(isinstance(e, ui.select) for e in client.elements.values()))
+
+  def test_hardware_language_and_cluster_selection_survive_redraw(self):
+    client = Client(ui.page('/test-toggle-redraw'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put('LanguageSetting', 'main_ko')
+    with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify') as notify:
+      dashboard.render_tab_toggles()
+      select_toggle_group(client, '하드웨어')
+      language = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props['aria-label'] == 'Language (en/ko)')
+      self.assertTrue(language.value)
+      language.set_value(False)
+      self.assertEqual(params.get('LanguageSetting'), 'en')
+      select_toggle_group(client, '클러스터')
+      cluster = next(e for e in client.elements.values() if isinstance(e, ui.switch))
+      cluster.set_value(True)
+      self.assertEqual(notify.call_args.args[0], 'Cluster ON')
+      self.assertEqual(notify.call_args.kwargs['position'], 'bottom')
+      self.assertTrue(params.get_bool('ClusterEnable'))
+      self.assertEqual(next(e for e in client.elements.values() if isinstance(e, ui.toggle)).value, '클러스터')
+      self.assertTrue(any(isinstance(e, ui.select) and e.label == 'Cluster display transport' for e in client.elements.values()))
+      select_toggle_group(client, '하드웨어')
+      language = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props['aria-label'] == 'Language (en/ko)')
+      self.assertFalse(language.value)
+      language.set_value(True)
+      self.assertEqual(params.get('LanguageSetting'), 'ko')
+
   def test_orange_pi_label_updates_after_reconnect_and_disconnect(self):
     client = Client(ui.page('/test-orange-pi-status'))
     self.addCleanup(client.delete)
@@ -148,6 +201,8 @@ class TestDashboardHelpers(unittest.TestCase):
          patch.object(dashboard, 'get_connected_pi_ip', return_value='192.168.0.84') as peer:
       tabs = SimpleNamespace(value='FUNCTIONS')
       dashboard.render_tab_toggles(tabs)
+      timer.assert_not_called()
+      select_toggle_group(client, '클러스터')
       label = next(element for element in client.elements.values() if isinstance(element, ui.label) and 'IP: 192.168.0.84' in element.text)
       interval, refresh = timer.call_args.args
       self.assertEqual(interval, 1.0)
@@ -173,16 +228,17 @@ class TestDashboardHelpers(unittest.TestCase):
         with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), \
              patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
           dashboard.render_tab_toggles()
+          select_toggle_group(client, '클러스터')
           selects = [element for element in client.elements.values() if isinstance(element, ui.select)]
           self.assertFalse(any('codec' in (element.label or '').lower() for element in selects))
           monitors = [element for element in selects if element.label == 'HDMI monitor']
           self.assertEqual(len(monitors), int(enabled and transport == 'network'))
-          tbt = [e for e in client.elements.values() if isinstance(e, ui.switch) and e.text == 'TBT 길안내 표시']
-          self.assertEqual(len(tbt), len(monitors))
-          atc = [e for e in client.elements.values() if isinstance(e, ui.switch) and e.text == 'ATC 판단 상태 표시']
-          self.assertEqual(len(atc), int(enabled))
+          switches = {e.props['aria-label']: e for e in client.elements.values() if isinstance(e, ui.switch)}
+          self.assertEqual(list(switches), ['Cluster', 'TBT 길안내 표시', 'ATC 판단 상태 표시'])
+          self.assertTrue(switches['TBT 길안내 표시'].value)
+          self.assertFalse(switches['ATC 판단 상태 표시'].value)
           if monitors:
-            self.assertGreater(tbt[0].id, monitors[0].id)
+            self.assertGreater(switches['TBT 길안내 표시'].id, monitors[0].id)
             self.assertEqual(monitors[0].value, '1920x480')
             self.assertEqual(monitors[0].options,
                              {'1920x480': '8.8인치 · 1920×480', '1920x720': '10.3인치 · 1920×720'})
@@ -201,18 +257,20 @@ class TestDashboardHelpers(unittest.TestCase):
     params.put('ClusterDisplayTransport', 'network')
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify'):
       dashboard.render_tab_toggles()
-      switches = [e for e in client.elements.values() if isinstance(e, ui.switch)]
-      blinker = next(e for e in switches if e.props.get('aria-label') == 'CAN-FD SPAS Blinkers')
-      tbt = next(e for e in switches if e.text == 'TBT 길안내 표시')
-      atc = next(e for e in switches if e.text == 'ATC 판단 상태 표시')
+      select_toggle_group(client, '클러스터')
+      switches = {e.props['aria-label']: e for e in client.elements.values() if isinstance(e, ui.switch)}
+      tbt = switches['TBT 길안내 표시']
+      atc = switches['ATC 판단 상태 표시']
       self.assertFalse(atc.value)
       atc.set_value(True)
       self.assertTrue(params.get_bool('ClusterShowAtc'))
       self.assertFalse(params.get_bool('CanfdBlinkerControl'))
-      self.assertFalse(blinker.value)
       self.assertTrue(tbt.value)
-      blinker.set_value(True)
       tbt.set_value(False)
+      select_toggle_group(client, '네비게이션')
+      blinker = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props.get('aria-label') == 'CAN-FD SPAS Blinkers')
+      self.assertFalse(blinker.value)
+      blinker.set_value(True)
       self.assertTrue(params.get_bool('CanfdBlinkerControl'))
       self.assertFalse(params.get_bool('ClusterShowTbt'))
       self.assertTrue(params.get_bool('ClusterShowAtc'))
@@ -226,6 +284,7 @@ class TestDashboardHelpers(unittest.TestCase):
       self.addCleanup(client.delete)
       with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify'):
         dashboard.render_tab_toggles()
+        select_toggle_group(client, '네비게이션')
         switches = {e.props.get('aria-label'): e for e in client.elements.values() if isinstance(e, ui.switch)}
         for label, key in toggles.items():
           switch = switches[label]
@@ -246,6 +305,7 @@ class TestDashboardHelpers(unittest.TestCase):
       with client, patch.object(core, 'loop', asyncio.get_running_loop()), patch.object(dashboard, 'params', params), \
            patch.object(ui, 'timer'), patch.object(ui, 'notify') as notify, patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
         dashboard.render_tab_toggles()
+        select_toggle_group(client, '클러스터')
         select = next(element for element in client.elements.values()
                       if isinstance(element, ui.select) and element.label == 'Cluster display transport')
         select.set_value('network')
@@ -266,6 +326,7 @@ class TestDashboardHelpers(unittest.TestCase):
         with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), \
              patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
           dashboard.render_tab_toggles()
+          select_toggle_group(client, '클러스터')
           select = next(element for element in client.elements.values()
                         if isinstance(element, ui.select) and element.label == 'HDMI monitor')
           self.assertEqual(select.value, expected)
@@ -281,6 +342,7 @@ class TestDashboardHelpers(unittest.TestCase):
       with client, patch.object(core, 'loop', asyncio.get_running_loop()), patch.object(dashboard, 'params', params), \
            patch.object(ui, 'timer'), patch.object(ui, 'notify') as notify, patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
         dashboard.render_tab_toggles()
+        select_toggle_group(client, '클러스터')
         select = next(element for element in client.elements.values()
                       if isinstance(element, ui.select) and element.label == 'HDMI monitor')
         select.set_value('1920x720')

@@ -104,11 +104,11 @@ Pi 로그 수집·NAS 업로드는 **Cluster 활성화 + Network 디스플레이
     └── USB: 모니터 터치 컨트롤러 입력
 ```
 
-대시보드에서 `Network (Orange Pi HDMI)`를 선택한 뒤 cluster를 켭니다. 저장된 `ClusterDisplayTransport`가 구성 기본값보다 우선합니다. `USB (TURZX Display)` 사용 중 Chestnut eGPU가 감지되면 `ClusterEnable`이 꺼지고 USB cluster가 중지됩니다. 부트로더 및 GPU 로딩 상태도 포함하며, eGPU를 분리해도 자동으로 다시 켜지지 않습니다. Network 모드는 eGPU 연결 여부와 관계없이 사용할 수 있습니다.
+대시보드의 **TOGGLES → 클러스터**에서 **Cluster**를 켜고 **Network (Orange Pi HDMI)**를 선택합니다. 저장된 `ClusterDisplayTransport`가 구성 기본값보다 우선합니다. `USB (TURZX Display)` 사용 중 Chestnut eGPU가 감지되면 `ClusterEnable`이 꺼지고 USB cluster가 중지됩니다. 부트로더 및 GPU 로딩 상태도 포함하며, eGPU를 분리해도 자동으로 다시 켜지지 않습니다. Network 모드는 eGPU 연결 여부와 관계없이 사용할 수 있습니다.
 
 ### HDMI 모니터 선택
 
-Dashboard의 **Toggles → Cluster Enable → Network (Orange Pi HDMI)**를 선택하면 **HDMI 모니터** 옵션이 나타납니다. 기본값은 **8.8인치 · 1920×480**이며 **10.3인치 · 1920×720**을 수동 선택할 수 있습니다. 선택값은 C4의 `ClusterHdmiProfile`에 저장됩니다. 변경하면 Cluster가 재시작하고 Pi가 재연결할 때 계기판 합성 크기와 실제 HDMI 출력·회전을 함께 적용합니다.
+**Network (Orange Pi HDMI)**를 선택하면 **HDMI monitor** 옵션이 나타납니다. 기본값은 **8.8인치 · 1920×480**이며 **10.3인치 · 1920×720**을 수동 선택할 수 있습니다. 선택값은 C4의 `ClusterHdmiProfile`에 저장됩니다. 변경하면 Cluster가 재시작하고 Pi가 재연결할 때 계기판 합성 크기와 실제 HDMI 출력·회전을 함께 적용합니다.
 
 | 선택 | Pi 합성 해상도 | HDMI 출력 | 영상 회전 / 기본 터치 보정 |
 | --- | --- | --- | --- |
@@ -366,7 +366,7 @@ RTP 패킷이 20개 이하면 2개씩, 더 많으면 4개씩 전송합니다. �
 
 ### H.264 전용 실행
 
-대시보드의 **Toggles → Cluster Enable → Network (Orange Pi HDMI)**를 선택합니다. USB와 Network 모두 H.264 전용이므로 코덱 선택은 없습니다. 출력 방식을 바꾸면 Cluster가 정리 후 재시작합니다. 제거된 코덱 파라미터 파일은 새 Params 빌드 이후 manager 시작 시 미등록 키 정리로 삭제됩니다.
+대시보드의 **TOGGLES → 클러스터**에서 **Cluster**를 켜고 **Network (Orange Pi HDMI)**를 선택합니다. USB와 Network 모두 H.264 전용이므로 코덱 선택은 없습니다. 출력 방식을 바꾸면 Cluster가 정리 후 재시작합니다. 제거된 코덱 파라미터 파일은 새 Params 빌드 이후 manager 시작 시 미등록 키 정리로 삭제됩니다.
 
 `cluster_run.py`가 스케줄링·스레드 제한·오류 로그를 준비하고 `cluster/main.py`가 선택한 출력만 불러옵니다. Network는 기존 C4 하드웨어 livestream 영상을 재사용하며 Pi가 카메라·HUD·경로를 합성합니다. USB는 C4에서 전체 화면을 합성해 별도 하드웨어 인코더로 보냅니다. Pi 디코더는 `aiortc_pyav_software`입니다. 카메라·모델 약20Hz에 맞춘 안정적인 표시가 목표이며 60FPS 영상 출력을 뜻하지 않습니다.
 
@@ -1521,7 +1521,7 @@ GPU devfreq가 제공하는 사용률도 지원합니다. root 전용 debugfs는
 
 ### 대시보드에서 Orange Pi IP 확인
 
-C4 대시보드의 **Toggles → Cluster Enable** 아래에 `Orange Pi 연결됨 · IP: ...`가 표시됩니다. 연결된 TCP 수신기의 실제 IPv4 주소를 1초마다 확인하므로 핫스팟에서 새 IP를 받아도 다시 연결되면 표시가 바뀝니다. 이 주소가 SSH 업데이트 대상이며 C4 주소와 다릅니다.
+C4 대시보드의 **TOGGLES → 클러스터**에서 **Cluster** 설정 아래에 `Orange Pi 연결됨 · IP: ...`가 표시됩니다. 연결된 TCP 수신기의 실제 IPv4 주소를 1초마다 확인하므로 핫스팟에서 새 IP를 받아도 다시 연결되면 표시가 바뀝니다. 이 주소가 SSH 업데이트 대상이며 C4 주소와 다릅니다.
 
 연결이 끊기면 `Orange Pi 연결 대기 중`으로 바뀝니다. C4 송신 프로세스가 비정상 종료해 상태를 지우지 못해도 마지막 갱신으로부터 10초가 지나면 연결된 것으로 표시하지 않습니다. Cluster가 꺼져 있거나 USB 모드이면 Network 모드를 켜라는 안내가 표시됩니다.
 

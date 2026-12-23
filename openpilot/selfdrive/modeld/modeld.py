@@ -38,9 +38,10 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
-from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LANE_CHANGE_SPEED_MIN
+from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
-from openpilot.selfdrive.modeld.prepare_nav_model import verified_nav_model_path, validate_nav_model
+from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT as NAV_MODEL_PATH, verified_nav_model_path, validate_nav_model
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -171,6 +172,7 @@ class ModelState:
     self.output_slices = pickle.loads(base64.b64decode(jits['metadata']['metadata']['output_slices']))
 
     self.prev_desire = np.zeros(ModelConstants.DESIRE_LEN, dtype=np.float32)
+    self.desire_history = DesireHistory(*self.input_shapes['state_desire_q']) if self.navigation else None
     self.chestnut = chestnut
 
     stride, y_height, uv_height, _ = get_nv12_info(cam_w, cam_h)
@@ -211,16 +213,22 @@ class ModelState:
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
+  def _clear_queue(self, key: str):
+    # Copy zeros directly so a route change never compiles a kernel during a drive.
+    buf = self.input_queues[key]._buffer()
+    buf.copy_from(Tensor(np.zeros(buf.nbytes, dtype=np.uint8), device='NPY')._buffer())
+
   def set_route(self, route_id: int):
     if self.route_id != route_id:
       # Discard history from a previous route without disturbing the vision or desire queues.
       for key in ('state_map_features_q', 'state_navigation_features_q'):
         if key in self.state_pairs:
-          self.input_queues[key].assign(0).realize()
+          self._clear_queue(key)
       self.route_id = route_id
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
-          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None) -> dict[str, np.ndarray]:
+          inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None, *,
+          automatic_desire=False, clear_atc=False) -> dict[str, np.ndarray]:
     for i, key in enumerate(self.vision_input_names):
       np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
       self.npy['tfm'][i] = transforms[key]
@@ -229,6 +237,10 @@ class ModelState:
     inputs['desire_pulse'][0] = 0
     self.npy['desire'][:] = np.where(inputs['desire_pulse'] - self.prev_desire > .99, inputs['desire_pulse'], 0)
     self.prev_desire[:] = inputs['desire_pulse']
+    if self.desire_history is not None:
+      restore = self.desire_history.update(self.npy['desire'], automatic_desire, clear_atc)
+      if restore is not None:
+        self.input_queues['state_desire_q']._buffer().copy_from(Tensor(restore, device='NPY')._buffer())
     self.npy['traffic_convention'][:] = inputs['traffic_convention']
     self.npy['action_t'][:] = inputs['action_t']
     for name in ('nav_map', 'navigation'):
@@ -260,9 +272,7 @@ class ModelState:
     self.run(dummy_frames, dict.fromkeys(self.vision_input_names, eye), {k: np.zeros(v, dtype=np.float32) for k, v in dims.items()})
     self.packed_input[:] = 0
     for key in self.state_pairs:
-      # assign(0) would compile a kernel
-      buf = self.input_queues[key]._buffer()
-      buf.copy_from(Tensor(np.zeros(buf.nbytes, dtype=np.uint8), device='NPY')._buffer())
+      self._clear_queue(key)
     self.prev_desire[:] = 0
 
 
@@ -275,7 +285,6 @@ def main(demo=False):
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
   params = Params()
-  nav_requested = params.get_bool("NavigationEnabled") and params.get_bool("NavModelEnabled")
   params.put_bool("ChestnutLoading", CHESTNUT)
   params.remove("ChestnutActive")
 
@@ -315,7 +324,8 @@ def main(demo=False):
       nonlocal big_model
       try:
         wait_for_chestnut()
-        if nav_requested:
+        # Keep one checkpoint for the whole drive. NOO gates route inputs per frame.
+        if NAV_MODEL_PATH.is_file():
           try:
             m = ModelState(cam_w, cam_h, True, navigation=True)
             m.warmup()
@@ -356,15 +366,11 @@ def main(demo=False):
   dcam_is_missing = params.get_bool("CabinCameraHardwareMissing")
   saved_is_rhd = params.get_bool("IsRhdDetected")
   dm_packets = [] if dcam_is_missing else ["driverMonitoringState"]
-  navigation = NavigationInput() if model.navigation else None
-  nav_packets = ["navInstruction", "naviTbt", "atcSensors"] if navigation else []
-  atc = None
-  last_model = None
+  nav_packets = ["navInstruction", "naviTbt", "atcSensors"] if model.navigation else []
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration",
                   "carControl", "controlsState", "lateralDelay", "radarState"] + dm_packets + nav_packets)
 
   publish_state = PublishState()
-  params = Params()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
 
   # setup filter to track dropped frames
@@ -385,10 +391,12 @@ def main(demo=False):
   else:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
   cloudlog.info("modeld got CarParams: %s", CP.brand)
-  if navigation and params.get_bool("AutoTurnControl") and CP.brand == 'hyundai' and not CP.passive:
+  atc = None
+  if model.navigation and CP.brand == 'hyundai' and not CP.passive:
     from opendbc.car.hyundai.values import HyundaiFlags
     if CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and not CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
       atc = AutoTurn()
+  nav = NavControl(params, NavigationInput(), atc) if model.navigation else None
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function
@@ -435,16 +443,9 @@ def main(demo=False):
     is_rhd = saved_is_rhd if dcam_is_missing else sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
-    nav_inputs, cue = {}, None
-    if navigation is not None:
-      now_ns = time.monotonic_ns()
-      nav_inputs, cue = navigation.update(sm, v_ego, now_ns)
-      if atc is not None:
-        atc.update(sm, cue if 'nav_map' in nav_inputs else None, last_model, now_ns, LANE_CHANGE_SPEED_MIN)
-        if atc.direction:
-          desire = atc.desire
-        elif atc.suppress_guidance(cue):
-          nav_inputs, cue = {}, None
+    nav_inputs = nav.update(sm, v_ego, time.monotonic_ns()) if nav is not None else {}
+    if atc is not None and atc.direction:
+      desire = atc.desire
     lat_delay = sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
@@ -488,11 +489,13 @@ def main(demo=False):
 
     mt1 = time.perf_counter()
     try:
-      if navigation is not None:
-        model.set_route(cue.route_id if cue else 0)
+      if nav is not None:
+        model.set_route(nav.cue.route_id if nav.cue else 0)
       send_chestnut = (chestnut_state is not None and
                        run_count % round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
-      model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
+      model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None,
+                               automatic_desire=atc is not None and bool(atc.desire),
+                               clear_atc=nav is not None and not nav.atc_enabled)
     except Exception:
       if not model.chestnut:
         raise
@@ -501,7 +504,7 @@ def main(demo=False):
       params.put_bool("ChestnutActive", False)
       model = small_model
       assert model is not None
-      navigation = atc = last_model = None
+      nav = atc = None
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
@@ -543,17 +546,8 @@ def main(demo=False):
       meta.laneChangeAvailableLeft = DH.lane_change_available_left
       meta.laneChangeAvailableRight = DH.lane_change_available_right
       meta.desire = DH.desire
-      meta.navModel = model.navigation
-      meta.navCommand = cue.command if cue else 0
-      meta.navMapValid = 'nav_map' in nav_inputs
-      if atc is not None:
-        if atc.direction:
-          meta.atcDirection = atc.direction
-          meta.desire = atc.desire
-          if atc.desire == log.Desire.laneChangeRight:
-            meta.laneChangeDirection = atc.direction
-            meta.laneChangeState = log.LaneChangeState.laneChangeStarting
-        last_model = modelv2_send.modelV2 if modelv2_send.valid else None
+      if nav is not None:
+        nav.fill_meta(modelv2_send.modelV2, modelv2_send.valid)
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)

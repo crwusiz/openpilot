@@ -6,7 +6,7 @@ import pytest
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.hyundai import interface
 from opendbc.car.hyundai.spas import APRK, DISABLE, ENABLE, EXTENDED, RESPONSE, SPAS, STALK, frame
-from opendbc.car.hyundai.values import CAR, HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.hyundai.values import CAR, HyundaiExFlags, HyundaiFlags, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.hyundai_spas import SpasSignals
 
@@ -61,19 +61,17 @@ class Inputs(dict):
     self.model.meta.navModel = self.model.meta.navMapValid = True
 
 
-@pytest.fixture
-def session():
-  signals = SpasSignals(car_params())
+def make_session(signals):
   sm = Inputs()
 
-  def step(now, *frames, initialized=True, stale=None):
+  def step(now, *frames, initialized=True, stale=None, atc_allowed=True):
     # Use distinct CLOCK_BOOTTIME and CLOCK_MONOTONIC values.
     stamp = round((now + 8) * 1e9)
     signals.observe([(stamp, frames)], now, stamp)
     sm.recv_time.update(dict.fromkeys(sm, now))
     if stale:
       sm.recv_time[stale] -= .15
-    return signals.update(sm.cs, sm, now, initialized)
+    return signals.update(sm.cs, sm, now, initialized, atc_allowed=atc_allowed)
 
   def ready():
     for i in range(11):
@@ -81,6 +79,11 @@ def session():
       step(1 + i * 0.02, *[frame(a, i, None, 0) for a in SPAS], *stalk)
 
   return SimpleNamespace(signals=signals, sm=sm, step=step, ready=ready)
+
+
+@pytest.fixture
+def session():
+  return make_session(SpasSignals(car_params()))
 
 
 @pytest.mark.parametrize("condition", ["passive", "replay", "missing_safety_flag", "legacy_blinkers"])
@@ -99,7 +102,7 @@ def test_confirmed_lane_change_and_two_ecu_acks_required(session):
   session.ready()
   assert not session.signals.owns_blinker
   session.sm.request()
-  assert session.step(1.22) == [(APRK, EXTENDED, 0)]
+  assert session.step(1.22, atc_allowed=False) == [(APRK, EXTENDED, 0)]
   assert session.signals.owns_blinker
   extended_ack = (RESPONSE, b"\x02\x50\x03" + bytes(5), 0)
   assert session.step(1.24, extended_ack) == [(APRK, DISABLE, 0)]
@@ -196,7 +199,7 @@ def test_atc_cancellation_precedes_ecu_ack_and_first_lamp_frame(session, phase):
 
 
 @pytest.mark.parametrize("condition", ["steeringPressed", "brakePressed", "gasPressed", "leftBlinker", "canTimeout",
-                                      "invalid_can", "stalk", "stalk_crc", "map_loss", "cancel", "modelV2", "carControl", "manual"])
+                                      "invalid_can", "stalk", "stalk_crc", "map_loss", "cancel", "modelV2", "carControl", "manual", "toggle"])
 def test_atc_cancels_active_spas_without_sending_another_indicator(session, condition):
   activate_atc(session)
   sm = session.sm
@@ -211,14 +214,98 @@ def test_atc_cancels_active_spas_without_sending_another_indicator(session, cond
     sm.model.meta.navMapValid = False
   elif condition == "cancel":
     sm.control.cruiseControl.cancel = True
-  elif condition == "manual":
+  elif condition in ("manual", "toggle"):
     # A manual request cannot inherit ATC ownership, even on the same side.
-    sm.model.meta.atcDirection = "none"
+    if condition == "manual":
+      sm.model.meta.atcDirection = "none"
     sm.model.meta.laneChangeState = "laneChangeStarting"
     sm.model.meta.desire = "laneChangeRight"
   stale = condition if condition in ("modelV2", "carControl") else None
-  assert session.step(1.42, *frames, stale=stale) == [(APRK, ENABLE, 0)]
+  assert session.step(1.42, *frames, stale=stale, atc_allowed=condition != "toggle") == [(APRK, ENABLE, 0)]
   assert session.signals.session.state == "restore_enable"
+
+
+@pytest.fixture
+def make_car(monkeypatch):
+  from opendbc.car.hyundai import carstate
+  from openpilot.selfdrive.car import card
+
+  enabled = {"OpenpilotEnabledToggle"}
+  params = Mock(get=lambda _: None, get_bool=Mock(side_effect=enabled.__contains__))
+  monkeypatch.setattr(carstate, "Params", lambda: SimpleNamespace(get=lambda _: str(gen_empty_fingerprint())))
+  monkeypatch.setattr(card, "Params", lambda: params)
+  for name in ("Ratekeeper", "CruiseController", "CanFaultDiagnostics", "NaviCanDiagnostics"):
+    monkeypatch.setattr(card, name, Mock(return_value=None))
+  for name in ("sub_sock", "pub_sock", "SubMaster"):
+    monkeypatch.setattr(card.messaging, name, Mock(), raising=False)
+  monkeypatch.setattr(card.messaging, "PubMaster", lambda services: Mock(sock=dict.fromkeys(services)), raising=False)
+
+  def create(condition=None):
+    cp = car_params()
+    cp.carFingerprint = CAR.HYUNDAI_IONIQ5_PE
+    cp.flags |= int(CAR.HYUNDAI_IONIQ5_PE.config.flags | HyundaiFlags.CANFD_CAMERA_SCC)
+    if condition != "no_ccnc":
+      cp.exFlags = HyundaiExFlags.CCNC.value
+    if condition == "no_safety":
+      cp.safetyConfigs[0].safetyParam = 0
+    monkeypatch.setattr(card, "REPLAY", condition == "replay")
+    return card.Car(interface.CarInterface(cp), Mock()), enabled
+
+  return create
+
+
+@pytest.mark.parametrize("condition", ["replay", "no_safety", "no_ccnc"])
+def test_card_omits_atc_sensors_for_unsupported_sessions(make_car, condition):
+  car, _ = make_car(condition)
+  assert car.atc_sensors is None
+  assert "atcSensors" not in car.pm.sock
+
+
+@pytest.mark.parametrize("key", ["AutoTurnControl", "NavModelEnabled", "NavigationEnabled"])
+def test_card_atc_live_switches_from_disabled_boot(make_car, key, monkeypatch):
+  from openpilot.selfdrive.car import card
+
+  car, enabled = make_car()
+  assert car.atc_sensors is not None and "atcSensors" in car.pm.sock
+  session = make_session(car.spas_signals)
+  session.ready()
+  car.sm = sm = session.sm
+  sm["onroadEvents"] = []
+  sm.seen = {"onroadEvents": True}
+  sm.updated = {"modelV2": True}
+  sm.frame = 0
+  car.initialized_prev = True
+  car.state_update = lambda: (sm.cs, None)
+  car.state_publish = Mock()
+  car.controls_update = Mock()
+  clock = Mock(monotonic=Mock(side_effect=[1.21, 1.22, 1.23, 1.24, 1.25]))
+  monkeypatch.setattr(card, "time", clock)
+  car.params.get_bool.reset_mock()
+
+  car.step()
+  assert car.pm.send.call_args.args[0] == "atcSensors"
+  car.params.get_bool.assert_not_called()
+  sm.request_atc()
+  # A late ATC lane-change frame must not fall through to a manual request.
+  sm.model.meta.laneChangeState = "laneChangeStarting"
+  sm.model.meta.desire = "laneChangeRight"
+  car.step()
+  assert car.controls_update.call_args.args[-1] == []
+  sm.model.meta.laneChangeState = "off"
+  sm.model.meta.desire = "none"
+  enabled.update(("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
+  car.step()
+  assert car.controls_update.call_args.args[-1] == [(APRK, EXTENDED, 0)]
+  sm.updated["modelV2"] = False
+  car.params.get_bool.reset_mock()
+  car.step()
+  car.params.get_bool.assert_not_called()
+  assert car.spas_signals.session.state == "extended"
+  sm.updated["modelV2"] = True
+  enabled.remove(key)
+  car.step()
+  assert car.controls_update.call_args.args[-1] == [(APRK, ENABLE, 0)]
+  assert car.spas_signals.session.state == "restore_enable"
 
 
 def test_card_passes_spas_hud_override_to_hyundai_controller_as_reader(session, monkeypatch):
