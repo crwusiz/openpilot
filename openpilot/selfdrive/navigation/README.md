@@ -4,7 +4,9 @@
 
 ## 기기 준비
 
-1. C4에 이 브랜치와 고정된 서브모듈을 설치한다. 메시지 스키마와 파라미터가 바뀌었으므로 기존 prebuilt를 그대로 사용하지 말고 새로 빌드한다. Git LFS로 기본 Chestnut 모델과 양쪽 해상도용 워프 파일을 받아 둔다.
+**기존 N16 사용자도 아래 명령으로 한 번 다시 컴파일해야 한다.** 이전 `.pkl`과 `.pkl.json`은 사용하지 않는다. 검증된 ONNX 캐시는 그대로 재사용한다.
+
+1. C4에 이 브랜치와 고정된 서브모듈을 설치한다. Git LFS로 기본 Chestnut 모델 `big_driving_tinygrad.safetensors`와 1344×760, 1928×1208 두 해상도의 `big_driving_warp_*_tinygrad.safetensors`를 받는다. 기존 prebuilt를 쓰는 기기도 새로 빌드한다.
 2. 주차 상태에서 기기를 오프로드 모드로 두고 Chestnut의 전원과 USB 연결을 확인한다. ONNX 원본과 컴파일 결과를 모두 저장할 공간이 필요하다. 최초 다운로드에는 Wi-Fi를 권장한다.
 3. C4 터미널에서 아래 명령을 실행한다. 빌드가 끝날 때까지 오프로드 상태와 전원을 유지한다.
 
@@ -17,7 +19,7 @@ python3 -m openpilot.selfdrive.modeld.prepare_nav_model
 
 재컴파일할 때는 위 명령을 그대로 실행한다. 저장소 밖에 보관한 원본이 검증을 통과하면 다운로드 없이 사용한다. 컴파일에 실패해도 캐시는 남는다. 캐시가 없거나 파일 크기 또는 SHA-256이 달라진 경우에만 다시 내려받는다.
 
-[comma의 nav-model-integration](https://github.com/commaai/openpilot/tree/afbf2e547e9319e2eb9f515e1e4330af63705cec)과 이 브랜치의 tinygrad 버전이 달라 기기에서 다시 컴파일한다. 결과는 `openpilot/selfdrive/modeld/models/big_nav_driving_tinygrad.pkl`과 검증용 `.pkl.json` 파일이다. 기본 모델은 유지된다. tinygrad가 바뀌거나 두 파일이 없어지면 다시 준비한다.
+[comma의 nav-model-integration](https://github.com/commaai/openpilot/tree/afbf2e547e9319e2eb9f515e1e4330af63705cec)과 이 브랜치의 tinygrad 버전이 달라 기기에서 다시 컴파일한다. 결과는 `openpilot/selfdrive/modeld/models/`에 `big_nav_driving_tinygrad.safetensors`와 검증용 `big_nav_driving_tinygrad.safetensors.json`으로 저장된다. 기본 모델은 유지된다. tinygrad가 바뀌거나 두 파일 중 하나가 없어지면 다시 준비한다.
 
 ## 설정과 확인
 
@@ -33,7 +35,7 @@ Chestnut에 검증된 N16이 설치되어 있으면 토글 상태와 관계없�
 
 길안내 패널의 `N16`은 NOO를 켜고 경로 입력을 기다리는 상태, `NOO`는 경로 입력 사용, `ATC`는 방향지시등 요청 또는 기동 요청 중을 뜻한다. `NOO off`가 보이면 모델 유효 상태, Chestnut 연결, 준비 파일과 modeld 로그를 확인한다. 모델 검증 또는 로드가 실패하면 기본 모델로 돌아간다. 지도 문제는 패널의 GPS fix, Route, Map frames 표시를 순서대로 확인한다.
 
-기본 모델로 복귀하려면 오프로드에서 `openpilot/selfdrive/modeld/models/big_nav_driving_tinygrad.pkl`을 다른 이름으로 옮긴 뒤 다음 주행을 시작한다. ONNX 캐시는 그대로 둔다. N16 컴파일은 오프로드에서만 가능하다.
+기본 모델로 복귀하려면 오프로드에서 `openpilot/selfdrive/modeld/models/big_nav_driving_tinygrad.safetensors`를 다른 이름으로 옮긴 뒤 다음 주행을 시작한다. ONNX 캐시는 그대로 둔다. N16 컴파일은 오프로드에서만 가능하다.
 
 ## ATC가 요청하는 동작
 

@@ -13,6 +13,8 @@ from typing import BinaryIO
 from urllib.error import URLError
 import urllib.request
 
+from openpilot.selfdrive.modeld.helpers import model_path
+
 # afbf2e547 changed only the precompiled model. The ONNX in that git tree is the previous checkpoint.
 HF_REVISION = "eed9e515dccd5aa9be969a2d6c57eb469174a97d"
 HF_URL = f"https://huggingface.co/commaai/openpilot_driving_models/resolve/{HF_REVISION}/96244b1f-6c4e-4adc-848d-eccd0b44b182/12800/big_driving_supercombo.onnx"
@@ -22,11 +24,11 @@ ONNX_SIZE = 814591107
 ONNX_SHA256 = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a"
 CHECKPOINT = "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182"
 TINYGRAD_DIR = Path(__file__).resolve().parents[3] / "tinygrad_repo"
-DEFAULT_OUTPUT = Path(__file__).resolve().parent / "models" / "big_nav_driving_tinygrad.pkl"
+DEFAULT_OUTPUT = model_path("nav_driving", chestnut=True)
 
 
 def _runtime_digest() -> str:
-  # CapturedJit is tied to its tinygrad sources. Release builds may have no submodule metadata.
+  # The serialized JIT is tied to its tinygrad sources. Release builds may have no submodule metadata.
   digest = hashlib.sha256()
   for directory in (TINYGRAD_DIR / "tinygrad", TINYGRAD_DIR / "examples/openpilot"):
     for path in sorted(directory.rglob("*.py")):
@@ -40,10 +42,14 @@ def _sha256(path: Path) -> str:
     return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def _manifest_path(path: Path) -> Path:
+  return path.with_suffix(path.suffix + ".json")
+
+
 def verified_nav_model_path() -> Path:
-  """Verify the local build before unpickling. Call once in the Chestnut loader thread."""
+  """Verify the local build once before loading it in the Chestnut loader thread."""
   path = DEFAULT_OUTPUT
-  manifest = json.loads(path.with_suffix(".pkl.json").read_text())
+  manifest = json.loads(_manifest_path(path).read_text())
   if not isinstance(manifest, dict) or manifest.get("onnx") != ONNX_SHA256 or manifest.get("tinygrad") != _runtime_digest():
     raise ValueError("N16 model or tinygrad changed, rerun prepare_nav_model")
   if manifest.get("size") != path.stat().st_size or manifest.get("sha256") != _sha256(path):
@@ -52,11 +58,13 @@ def verified_nav_model_path() -> Path:
 
 
 def validate_nav_model(jits: dict) -> None:
-  metadata = jits["metadata"]["metadata"]
-  specs = jits["input_specs"]
-  if (metadata["model_checkpoint"] != CHECKPOINT or specs.get("nav_map") != ((1, 1, 256, 256), "float32", "AMD")
-      or specs.get("navigation") != ((1, 47), "float32", "AMD")):
-    raise ValueError("Unexpected Chestnut N16 model or inputs")
+  # Sequence patterns accept both the compiler's tuples and the JSON arrays in safetensors.
+  match jits:
+    case {"metadata": {"metadata": {"model_checkpoint": checkpoint}},
+          "input_specs": {"nav_map": [[1, 1, 256, 256], "float32", "AMD"],
+                          "navigation": [[1, 47], "float32", "AMD"]}} if checkpoint == CHECKPOINT:
+      return
+  raise ValueError("Unexpected Chestnut N16 model or inputs")
 
 
 def _check_device() -> None:
@@ -117,7 +125,7 @@ def _compile(source: Path, output: Path) -> None:
   env.setdefault("AM_POWER_LIMIT", "100")
   compiler = TINYGRAD_DIR / "examples/openpilot/compile_onnx.py"
   # The bundled compiler runs changed-input, inference and serialize/reload checks before returning.
-  command = [sys.executable, str(compiler), str(source), str(output), "--out-of-band", "--retargetable", "--benchmark-runs", "1"]
+  command = [sys.executable, str(compiler), str(source), str(output), "--retargetable", "--benchmark-runs", "1"]
   with subprocess.Popen(command, cwd=output.parent, env=env) as process:
     try:
       while process.poll() is None:
@@ -144,12 +152,12 @@ def prepare_nav_model(onnx: Path | None = None) -> Path:
     _compile(source, compiled)
     if compiled.stat().st_size <= 1024 or runtime != _runtime_digest():
       raise ValueError("Incomplete N16 build or tinygrad changed during compilation")
-    manifest = compiled.with_suffix(".pkl.json")
+    manifest = _manifest_path(compiled)
     manifest.write_text(json.dumps({"onnx": ONNX_SHA256, "tinygrad": runtime, "size": compiled.stat().st_size, "sha256": _sha256(compiled)}))
     _check_device()
     # A reader between the two replacements will reject a mismatched checksum.
     os.replace(compiled, path)
-    os.replace(manifest, path.with_suffix(".pkl.json"))
+    os.replace(manifest, _manifest_path(path))
   return path
 
 

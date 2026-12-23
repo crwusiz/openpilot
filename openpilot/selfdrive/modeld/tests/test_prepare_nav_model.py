@@ -1,5 +1,6 @@
 import hashlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,7 +17,7 @@ class TestPrepareNavModel(unittest.TestCase):
     self.source = self.root / "model.onnx"
     self.source.write_bytes(b"pinned model")
     self.cache = self.root / "models" / "big_nav_driving_supercombo.onnx"
-    self.output = self.root / "big_nav_driving_tinygrad.pkl"
+    self.output = self.root / nav.DEFAULT_OUTPUT.name
     self.output.write_bytes(b"previous")
     self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, ONNX_CACHE=self.cache,
                                      ONNX_SIZE=self.source.stat().st_size, ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
@@ -28,7 +29,8 @@ class TestPrepareNavModel(unittest.TestCase):
 import os, sys
 from pathlib import Path
 assert os.environ["DEV"] == "USB+AMD:LLVM" and os.environ["GMMU"] == "0"
-assert sys.argv[3:] == ["--out-of-band", "--retargetable", "--benchmark-runs", "1"]
+assert Path(sys.argv[2]).name == "big_nav_driving_tinygrad.safetensors"
+assert sys.argv[3:] == ["--retargetable", "--benchmark-runs", "1"]
 assert Path(sys.argv[1]).read_bytes() == b"pinned model"
 Path(sys.argv[2]).write_bytes(b"compiled" * 200)
 """)
@@ -38,6 +40,7 @@ Path(sys.argv[2]).write_bytes(b"compiled" * 200)
     self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
     self.source.unlink()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
+    self.assertTrue(self.output.with_suffix(".safetensors.json").is_file())
     self.output.write_bytes(b"tampered" * 200)
     with self.assertRaisesRegex(ValueError, "checksum"):
       nav.verified_nav_model_path()
@@ -48,6 +51,12 @@ Path(sys.argv[2]).write_bytes(b"compiled" * 200)
     nav.prepare_nav_model()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
     self.download.assert_not_called()
+
+  def test_legacy_manifest_cannot_validate_new_build(self):
+    nav.prepare_nav_model(self.source)
+    self.output.with_suffix(".safetensors.json").rename(self.output.with_suffix(".pkl.json"))
+    with self.assertRaises(FileNotFoundError):
+      nav.verified_nav_model_path()
 
   def test_download_once_and_rebuild_from_cache(self):
     self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
@@ -139,7 +148,13 @@ Path(sys.argv[2]).write_bytes(b"compiled" * 200)
     metadata = {"model_checkpoint": nav.CHECKPOINT}
     jits = {"metadata": {"metadata": metadata}, "input_specs": specs}
     nav.validate_nav_model(jits)
-    with self.assertRaises(ValueError):
-      nav.validate_nav_model({**jits, "metadata": {"metadata": {"model_checkpoint": "old"}}})
-    with self.assertRaises(ValueError):
-      nav.validate_nav_model({**jits, "input_specs": {**specs, "navigation": ((1, 47), "float32", "QCOM")}})
+    # tinygrad stores the input specifications as JSON in the safetensors header.
+    loaded = json.loads(json.dumps(jits))
+    nav.validate_nav_model(loaded)
+    for name, spec in (("nav_map", [[1, 1, 128, 256], "float32", "AMD"]), ("nav_map", [[1, 1, 256, 256], "uint8", "AMD"]),
+                       ("navigation", [[1, 46], "float32", "AMD"]), ("navigation", [[1, 47], "float32", "QCOM"])):
+      with self.subTest(name=name, spec=spec), self.assertRaises(ValueError):
+        nav.validate_nav_model({**loaded, "input_specs": {**loaded["input_specs"], name: spec}})
+    for invalid in ({"metadata": {"metadata": {"model_checkpoint": "old"}}}, {"metadata": {}}, {"input_specs": {"nav_map": specs["nav_map"]}}):
+      with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+        nav.validate_nav_model({**loaded, **invalid})
