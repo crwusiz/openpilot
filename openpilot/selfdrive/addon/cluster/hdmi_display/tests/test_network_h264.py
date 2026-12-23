@@ -1367,7 +1367,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
                "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
-               "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "camera_stalls_500ms": 2,
+               "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "jitter_history_releases": 2, "camera_stalls_500ms": 2,
                "camera_intervals": 17, "camera_interval_sum_ms": 1445.2, "camera_gaps_100ms": 4, "camera_gaps_250ms": 3,
                "camera_decode_to_display_max_ms": 53.4, "state_gap_max_ms": 505.4,
                "decoded_gap_max_ms": 151.25, "rgb_gap_max_ms": 148.5, "rgb_burst_frames": 3, "rgb_intervals": 20,

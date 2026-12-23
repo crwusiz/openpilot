@@ -68,6 +68,11 @@ SETTINGS = SimpleNamespace(
     ("IsHda2", "CANFD Car HDA2", "Highway Drive Assist 2, turn it on"),
     ("CameraSccEnable", "CameraSCC", "HDA1 CameraSCC CAR, HDA2 type ADAS harness cable, turn it on"),
     ("CanfdBlinkerControl", "CAN-FD SPAS Blinkers", "지원 차량에서 차선 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
+    ("NavigationEnabled", "Navigation", "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
+    ("NavModelEnabled", "NOO · N16",
+     "주행 모델에 경로를 전달하는 실험 기능입니다. Navigation과 N16 모델이 준비된 Chestnut이 필요합니다. 다음 주행부터 적용됩니다."),
+    ("AutoTurnControl", "Auto Turn Control",
+     "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CAN-FD SPAS Blinkers가 필요합니다. 다음 주행부터 적용됩니다."),
     ("RadarTrackEnable", "Enable Radar Track use", "Enable Radar Track use (disable AEB)"),
     ("AlphaLongitudinalEnabled", "AlphaLongitudinalEnabled use", "AlphaLongitudinalEnabled"),
     ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing", "Drive without the Cabin camera"),
@@ -1464,7 +1469,7 @@ def render_tab_toggles(tabs=None):
           if k == "LanguageSetting":
             params.put(k, "ko" if event.value else "en")
           else:
-            params.put_bool(k, event.value, block=k in ("ClusterEnable", "CanfdBlinkerControl"))
+            params.put_bool(k, event.value, block=k in ("ClusterEnable", "CanfdBlinkerControl", "NavigationEnabled", "NavModelEnabled", "AutoTurnControl"))
           ui.notify(f"{k} {'ON' if event.value else 'OFF'}", position='top')
           if k == "ClusterEnable":
             _ = toggles_content.refresh()

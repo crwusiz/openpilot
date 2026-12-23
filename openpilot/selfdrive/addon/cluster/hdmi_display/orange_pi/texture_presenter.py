@@ -145,7 +145,8 @@ class _LayerTextures:
     if source_token is not None and current is not None and current[0] == key and self.sources.get(name) is source_token:
       return 0
     previous = self.sources.pop(name, None)
-    rows = size[1]
+    width, rows = size
+    left = 0
     if current is None or current[0] != key:
       pixel_format = self.sdl.SDL_MasksToPixelFormatEnum(*format_key)
       if not pixel_format:
@@ -161,19 +162,28 @@ class _LayerTextures:
       if (update is not None and source_token is not None and previous is not None and update[0] is previous
           and type(update[1]) is int and 0 < update[1] < rows):
         rows = update[1]
+        if len(update) == 3:
+          start, end = update[2]
+          if type(start) is int and type(end) is int and 0 <= start < end <= width:
+            left, width = start, end - start
     # Keep the exported pixel buffer alive through the synchronous texture
     # upload. This locks the Surface without copying its RGB/RGBA pixels.
     pixels = surface.get_buffer()
     buffer = (ctypes.c_uint8 * pixels.length).from_buffer(pixels)
-    rect = (ctypes.c_int * 4)(0, 0, size[0], rows) if rows < size[1] else None
-    result = self.sdl.SDL_UpdateTexture(texture, rect, ctypes.addressof(buffer), surface.get_pitch())
+    rect = (ctypes.c_int * 4)(left, 0, width, rows) if rows < size[1] else None
+    # SDL expects a pointer to the first changed pixel and the full source
+    # stride. The CPU surface retains a complete copy for fallback.
+    address = ctypes.addressof(buffer)
+    if left:
+      address += left * surface.get_bytesize()
+    result = self.sdl.SDL_UpdateTexture(texture, rect, address, surface.get_pitch())
     if result < 0 and rect is not None:
-      rows = size[1]
+      width, rows = size
       result = self.sdl.SDL_UpdateTexture(texture, None, ctypes.addressof(buffer), surface.get_pitch())
     self._check(result)
     if source_token is not None:
       self.sources[name] = source_token
-    return surface.get_pitch() * rows
+    return (surface.get_pitch() if width == size[0] else width * surface.get_bytesize()) * rows
 
   def _create_texture(self, name, key, pixel_format, size, blend):
     current = self.textures.pop(name, None)

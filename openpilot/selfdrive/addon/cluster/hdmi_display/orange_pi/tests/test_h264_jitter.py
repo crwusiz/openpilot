@@ -634,6 +634,86 @@ def test_single_large_idr_can_bridge_a_loss_older_than_the_sender_cache_without_
   asyncio.run(run())
 
 
+@pytest.mark.parametrize("lost, marker_ms", [(1, 80), (9, 10), (9, 80), (9, 175)])
+def test_verified_idr_counts_wait_from_first_evidence_of_a_gap(lost, marker_ms):
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    now = 0.
+    recovery.clock = lambda: now
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    base = 65531
+    await rtc._handle_rtp_packet(packet(base, 0, key), arrival_time_ms=0)
+    assert queue.get_nowait()[1].timestamp == 0
+    # Both sides of sequence wrap. The first fragment reveals the hole
+    # and starts the NACK grace even when the marker is delayed.
+    now = 0.01
+    await rtc._handle_rtp_packet(packet(base + lost + 1, 9000, key[:9], False), arrival_time_ms=10)
+    now = marker_ms / 1000
+    marker = packet(base + lost + 2, 9000, b"\x65\x02")
+    await rtc._handle_rtp_packet(marker, arrival_time_ms=marker_ms)
+    if marker_ms < 160:
+      assert recovery._repair_deadline() == pytest.approx(0.16)
+      for instant in (0.159, 0.161):
+        now = instant
+        assert recovery._timer is not None and queue.empty()
+        recovery._cancel_timer()
+        recovery._flush(marker)
+    assert recovery._timer is None and recovery.deadline_releases == int(marker_ms < 160)
+    assert queue.get_nowait()[1].timestamp == 9000 and queue.empty()
+    assert recovery.history_releases == recovery.burst_releases == 0
+    recovery.close()
+  asyncio.run(run())
+
+
+def test_large_reordered_run_can_still_repair_after_two_camera_periods():
+  clock = [0.]
+  recovery = adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  assert recovery.add(packet(0, 0, key))[1]
+  clock[0] = 0.01
+  assert not recovery.add(packet(10, 9000, key))[1]
+  clock[0] = 0.13
+  for i in range(1, 10):
+    _, frames = recovery.add(packet(i, 4500, b"\x61\x03", marker=i == 9))
+  first = frames[0] if isinstance(frames, list) else frames
+  assert first.timestamp == 4500 and recovery.resyncs == 0
+
+
+def test_later_packet_exhausts_sender_history_while_a_small_loss_is_pending():
+  clock = [0.]
+  recovery = adapter(clock, capacity=256)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  assert recovery.add(packet(65534, 0, key))[1]
+  assert not recovery.add(packet(0, 9000, key))[1]
+  clock[0] = 0.01
+  assert not recovery.add(packet(94, 13500, b"\x61\x03"))[1]
+  _, frames = recovery.add(packet(95, 18000, b"\x61\x03"))
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.timestamp == 9000
+  assert recovery.resyncs == 1 and recovery.take_metrics()["jitter_history_releases"] == 1
+  # A reordered original must not roll back the decoder after the jump.
+  assert not recovery.add(packet(65535, 4500, b"\x61\x03"))[1]
+  assert recovery.late_discards == 1
+
+
+@pytest.mark.parametrize("field", ["ssrc", "payload_type"])
+def test_other_stream_cannot_exhaust_repair_history(field):
+  clock = [0.]
+  recovery = adapter(clock, capacity=256)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  assert recovery.add(packet(65534, 0, key))[1]
+  assert not recovery.add(packet(0, 9000, key))[1]
+  clock[0] = 0.01
+  other = packet(95, 18000, b"\x61\x03")
+  setattr(other, field, getattr(other, field) + 1)
+  assert not recovery.add(other)[1]
+  clock[0] = 0.08
+  _, frames = recovery.add(packet(65535, 4500, b"\x61\x03"))
+  frame = frames[0] if isinstance(frames, list) else frames
+  assert frame.timestamp == 4500
+  assert recovery.resyncs == recovery.history_releases == 0
+
+
 @pytest.mark.parametrize("finish", ["deadline", "repaired", "closed"])
 def test_complete_keyframe_behind_loss_has_a_real_deadline_during_radio_silence(finish):
   async def run():

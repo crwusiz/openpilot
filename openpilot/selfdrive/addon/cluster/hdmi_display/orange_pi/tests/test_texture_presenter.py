@@ -314,7 +314,7 @@ def test_rgb_frames_reuse_argb_buffer_without_stale_pixels_or_source_mutation(ra
       image = Image.new("RGB", (8, 4), color)
       frame = pygame.image.frombuffer(image.tobytes(), image.size, image.mode)
       assert frame.get_bitsize() == 24
-      before = pygame.image.tostring(frame, "RGB")
+      before = pygame.image.tobytes(frame, "RGB")
       presenter.present(frame)
       current = presenter._upload_surface
       assert current.get_masks() == (0xFF0000, 0xFF00, 0xFF, 0xFF000000)
@@ -323,8 +323,8 @@ def test_rgb_frames_reuse_argb_buffer_without_stale_pixels_or_source_mutation(ra
         staging = current
       assert current is staging
       output = presenter.renderer.to_surface()
-      assert pygame.image.tostring(output, "RGB") == before
-      assert pygame.image.tostring(frame, "RGB") == before
+      assert pygame.image.tobytes(output, "RGB") == before
+      assert pygame.image.tobytes(frame, "RGB") == before
     presenter.redraw()
     assert presenter._upload_surface is staging
   finally:
@@ -813,7 +813,8 @@ def test_failed_texture_setup_is_retried(raster_pygame, monkeypatch, setting):
 
 
 @pytest.mark.parametrize("rotation", [0, 90])
-def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(accelerated_pygame, monkeypatch, rotation):
+@pytest.mark.parametrize("span", [None, (7, 24)])
+def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(accelerated_pygame, monkeypatch, rotation, span):
   import numpy as np
   pygame, video = accelerated_pygame
   size = (16, 32) if rotation else (32, 16)
@@ -827,9 +828,11 @@ def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(a
     full_bytes = present(overlay, overlay_token=token)["upload_bytes"]
     assert full_bytes == 32 * 16 * 4
     changed = overlay.copy()
-    changed.fill((200, 10, 5, 160), (0, 0, 32, 4))
-    result = present(changed, overlay_token=object(), overlay_update=(token, 4))
-    assert result["upload_bytes"] == full_bytes // 4 and result["overlay_upload_partial"] == 1
+    start, end = span or (0, 32)
+    region = (4, span) if span else (4,)
+    changed.fill((200, 10, 5, 160), (start, 0, end - start, 4))
+    result = present(changed, overlay_token=object(), overlay_update=(token, *region))
+    assert result["upload_bytes"] == 4 * (end - start) * 4 and result["overlay_upload_partial"] == 1
     pixels = pygame.surfarray.array3d(presenter.renderer.to_surface())
     current = object()
     assert present(changed, overlay_token=current)["upload_bytes"] == full_bytes
@@ -840,7 +843,7 @@ def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(a
     replaced = overlay.copy()
     replaced.fill((50, 200, 0, 255))
     next_token = object()
-    assert present(replaced, overlay_token=next_token, overlay_update=(token, 4))["upload_bytes"] == full_bytes
+    assert present(replaced, overlay_token=next_token, overlay_update=(token, *region))["upload_bytes"] == full_bytes
     assert not np.array_equal(pygame.surfarray.array3d(presenter.renderer.to_surface()), pixels)
     native = presenter._layers.sdl
     update, calls = native.SDL_UpdateTexture, []
@@ -850,7 +853,7 @@ def test_top_rows_require_the_exact_prior_texture_and_fall_back_to_full_upload(a
       return -1 if rect is not None else update(texture, rect, buffer, pitch)
 
     monkeypatch.setattr(native, "SDL_UpdateTexture", reject_partial)
-    result = present(changed, overlay_token=object(), overlay_update=(next_token, 4))
+    result = present(changed, overlay_token=object(), overlay_update=(next_token, *region))
     assert result["upload_bytes"] == full_bytes and result["overlay_upload_partial"] == 0
     assert calls == [False, True]
     np.testing.assert_array_equal(pygame.surfarray.array3d(presenter.renderer.to_surface()), pixels)

@@ -77,8 +77,8 @@ class SceneLayers:
   overlay_token: object | None = None
   camera_contrast: float = 1.0
   overlay_pixels: np.ndarray | None = None
-  # The top rows are the only changes relative to this exact previous HUD.
-  overlay_update: tuple[object, int] | None = None
+  # Exact previous HUD, changed top rows, optional horizontal pixel range.
+  overlay_update: tuple[object, int] | tuple[object, int, tuple[int, int]] | None = None
 
   def to_image(self):
     """Same retained layers on a software-only or failed GPU backend."""
@@ -141,39 +141,46 @@ class _HudPrefetch:
     self.future = self.key = None
     self.submitted = 0
 
-  def _paint(self, hud, key: _HudKey):
+  def _paint(self, hud, key: _HudKey, base, rows):
     painter = self.painter
     if painter is None:
       raise RuntimeError("Cannot prepare a closed HUD")
     painter.config.is_metric = key.metric
     painter.config.speed_unit = "km/h" if key.metric else "mph"
     painter._long_indicator_alphas = key.indicator_alphas
-    image = painter._new_overlay(True)
-    painter._draw_hud(image, hud, True, blinker_steps=key.blinker_steps)
+    image = painter._copy_overlay(base) if base is not None else painter._new_overlay(True)
+    painter._draw_hud(image, hud, True, rows if base is not None else 0, key.blinker_steps)
     storage, painter._overlay_storage = painter._overlay_storage, None
     return image, storage
 
-  def submit(self, hud, key):
+  def submit(self, hud, key, base, rows):
+    if self.painter is None:
+      return
     if self.future is not None:
-      if self.key == key or not self.future.done():
+      if self.key == key or not self.future.done() or self.painter._changed_top_rows(key, self.key):
         return
       self.take(None)  # Retire an obsolete result before reusing the worker.
     if self.executor is None:
       return
     snapshot, self.key = deepcopy((hud, key))
     try:
-      self.future = self.executor.submit(self._paint, snapshot, self.key)
+      self.future = self.executor.submit(self._paint, snapshot, self.key, base, rows)
       self.submitted += 1
     except RuntimeError as error:
       self._disable(error)
 
   def take(self, key):
-    if self.future is None or not self.future.done():
+    if self.future is None or not self.future.done() or self.painter is None:
       return None
     future, self.future = self.future, None
     try:
       result = future.result()
-      return result if key == self.key else None
+      if key == self.key:
+        return (*result, 0)
+      # The worker is finished and this image has never been published.
+      # Its new owner can refresh the speed and timer without copying again.
+      rows = self.painter._changed_top_rows(key, self.key)
+      return (*result, rows) if rows else None
     except Exception as error:
       self._disable(error)
       return None
@@ -683,6 +690,9 @@ class LayeredRenderer(ClusterRenderer):
       if base is None:
         self._overlay_storage = None
         return previous.copy()
+    return self._copy_overlay(base)
+
+  def _copy_overlay(self, base):
     self._overlay_storage = None
     if not self._shared_rgba:
       return Image.fromarray(base).copy()
@@ -717,8 +727,7 @@ class LayeredRenderer(ClusterRenderer):
     return _HudKey(bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud, guidance), self._long_indicator_alphas, steps,
                    speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"))
 
-  def _changed_top_rows(self, key):
-    old = self._hud_cache_key
+  def _changed_top_rows(self, key, old):
     if key is None or old is None or not key.has_camera or not old.has_camera:
       return 0
     if key.metric != old.metric or key.panels != old.panels or key.indicator_alphas != old.indicator_alphas or key.blinker_steps != old.blinker_steps:
@@ -731,14 +740,18 @@ class LayeredRenderer(ClusterRenderer):
       return 0
     return self.content_y + round(self.row_h)
 
+  def _speed_span(self):
+    cx = self.camera_x + self.camera_w // 2
+    half = int(self._bsd_speed_clearance) - 2
+    return cx - half, cx + half
+
   def _draw_hud(self, image, data, has_camera, rows=0, blinker_steps=None):
     if not rows:
       return super()._draw_hud(image, data, has_camera, blinker_steps=blinker_steps)
     draw = ImageDraw.Draw(image)
     if rows > self.border_size:
-      cx = self.camera_x + self.camera_w // 2
-      half = int(self._bsd_speed_clearance) - 2
-      image.paste((0, 0, 0, 0), (cx - half, self.content_y, cx + half, rows))
+      left, right = self._speed_span()
+      image.paste((0, 0, 0, 0), (left, self.content_y, right, rows))
       self._draw_camera_overlays(draw, data, Colors.WHITE)
     draw.rectangle((0, 0, self.target_w - 1, self.border_size - 1), fill=self._get_border_color(data))
     self._draw_ignore_limit_timer(image, data)
@@ -749,7 +762,11 @@ class LayeredRenderer(ClusterRenderer):
     if self._hud_prefetch is not None and self._parallel_path:
       key = self._hud_key(hud, True, preparing=True)
       if key is not None and key != self._hud_cache_key:
-        self._hud_prefetch.submit(hud, key)
+        # Only share the immutable pixels of a published HUD. The worker
+        # takes its own copy before drawing, with no shared PIL surface.
+        rows = self._changed_top_rows(key, self._hud_cache_key)
+        base = self.overlay_buffer(self._hud_cache_image) if rows else None
+        self._hud_prefetch.submit(hud, key, base, rows)
 
   def render_overlay(self, transform, models, has_camera):
     started = time.monotonic()
@@ -768,14 +785,21 @@ class LayeredRenderer(ClusterRenderer):
     hud_key = self._hud_key(hud, has_camera)
     cacheable = hud_key is not None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
-    rows = 0 if hud_reused else self._changed_top_rows(hud_key)
-    self.overlay_update = (self._hud_cache_image, rows) if rows else None
+    # SDL damage is relative to the last published image, even if the
+    # unpublished worker image only needs a small correction.
+    rows = 0 if hud_reused else self._changed_top_rows(hud_key, self._hud_cache_key)
+    self.overlay_update = None
+    if rows and hud_key is not None and self._hud_cache_key is not None:
+      if rows > self.border_size and hud_key.timer == self._hud_cache_key.timer:
+        self.overlay_update = self._hud_cache_image, rows, self._speed_span()
+      else:
+        self.overlay_update = self._hud_cache_image, rows
     prepared, jobs = None, 0
     if self._hud_prefetch is not None:
       jobs, self._hud_prefetch.submitted = self._hud_prefetch.submitted, 0
       prepared = self._hud_prefetch.take(hud_key if not hud_reused else None)
     if prepared is not None:
-      image, self._overlay_storage = prepared
+      image, self._overlay_storage, rows = prepared
     else:
       image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera, self._hud_cache_image if rows else None)
     copied_at = time.monotonic()
@@ -833,7 +857,7 @@ class LayeredRenderer(ClusterRenderer):
     hud_cpu_started = thread_time()
     try:
       if not hud_reused:
-        if prepared is None:
+        if prepared is None or rows:
           self._draw_hud(image, hud, has_camera, rows, hud_key.blinker_steps if hud_key is not None else None)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None

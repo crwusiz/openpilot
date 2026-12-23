@@ -96,6 +96,10 @@ msgstr "정말 보정을 재설정하시겠습니까?"
 msgid "Are you sure you want to uninstall?"
 msgstr "정말 제거하시겠습니까?"
 
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "Auto Turn Control"
+msgstr "자동 회전 제어 (ATC)"
+
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "BUSY"
 msgstr "동작중"
@@ -418,6 +422,14 @@ msgstr "실험 모드"
 msgid "Experimental mode is currently unavailable on this car since the car's stock ACC is used for longitudinal control."
 msgstr "이 차량은 롱컨 제어에 순정 ACC를 사용하므로 현재 실험 모드를 사용할 수 없습니다."
 
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "Experimental route guidance for the driving model. Requires Navigation and a prepared Chestnut N16 model. Applies on the next drive."
+msgstr "주행 모델에 경로를 전달하는 실험 기능입니다. 내비게이션과 N16 모델이 준비된 Chestnut이 필요합니다. 다음 주행부터 적용됩니다."
+
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "Experimental turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. Applies next drive. Be ready to steer or brake."
+msgstr "경로에 따라 좌·우회전과 우측 차로 변경을 요청하는 실험 기능입니다. NOO, Navdy, 지도와 CAN-FD SPAS Blinkers가 필요합니다. 다음 주행부터 적용됩니다. 언제든 직접 조향하거나 제동할 준비를 하세요."
+
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "FAILED TO START"
 msgstr "동작 실패"
@@ -583,6 +595,14 @@ msgstr "아니오"
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "NO NETWORK"
 msgstr "네트워크 없음"
+
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "NOO · N16"
+msgstr "NOO · N16"
+
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "Navigation"
+msgstr "내비게이션"
 
 #: openpilot/selfdrive/ui/layouts/settings/settings.py
 msgid "Network"
@@ -964,6 +984,10 @@ msgstr "업로드 실패"
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
 msgid "Use Metric System"
 msgstr "미터법 사용"
+
+#: openpilot/selfdrive/ui/layouts/settings/common.py
+msgid "Use Navdy guidance or a destination from comma connect."
+msgstr "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 사용합니다."
 
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "VEHICLE"

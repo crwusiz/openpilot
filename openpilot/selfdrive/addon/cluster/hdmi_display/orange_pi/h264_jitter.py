@@ -209,7 +209,7 @@ class H264JitterRecovery:
     self.native = native
     self.clock = clock
     self.receiver = self.loop = self._timer = self.nack = None
-    self.drained_frames = self.deadline_releases = self.burst_releases = 0
+    self.drained_frames = self.deadline_releases = self.burst_releases = self.history_releases = 0
     self.missing_seq = None
     self.missing_since = 0.0
     self.pending_marker = None
@@ -243,7 +243,7 @@ class H264JitterRecovery:
               "jitter_idr_nacks": self.idr_nacks, "jitter_newer_idrs": self.newer_idrs,
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases,
-              "jitter_burst_releases": self.burst_releases,
+              "jitter_burst_releases": self.burst_releases, "jitter_history_releases": self.history_releases,
               "rtp_contiguous_gap_max_ms": self.contiguous_gap * 1000}
     if self.gap_timestamps is not None:
       fields["gap_start_pts"], fields["gap_end_pts"] = self.gap_timestamps
@@ -465,10 +465,27 @@ class H264JitterRecovery:
     burst_due = max(self.missing_since + JITTER.burst_repair_s, self._picture_due_at + JITTER.stale_frame_s)
     return min(due, self.last_picture_at + JITTER.stale_frame_s, burst_due)
 
+  def _gap_started_at(self, marker, missing, end, now):
+    # NACK processing starts with the first packet beyond the hole. A
+    # paced or delayed IDR marker can arrive much later. Count the time
+    # already spent waiting, keeping the full grace for reordered packets.
+    ring, origin = self.native._packets, self.native._origin
+    for i in range(missing + 1, end + 1):
+      part = ring[(origin + i) % len(ring)]
+      if part is not None and part.ssrc == marker.ssrc and part.payload_type == marker.payload_type:
+        seen = self._received[part.sequence_number % JITTER.recent_packets]
+        if seen is not None and seen[0] == (part.ssrc, part.sequence_number, part.timestamp):
+          now = min(now, seen[1])
+    return now
+
   def _wait_for_repair(self, packet, now):
     # Only bypass the grace for an already verified independent picture.
-    # Earlier packets beyond C4's cache cannot be requested again.
-    if self.missing_seq is not None and JITTER.repair_history <= ((packet.sequence_number - self.missing_seq) & 0xffff) < 0x8000:
+    # A different stream cannot evict packets from this sender's cache.
+    marker = self.complete_marker
+    if (self.missing_seq is not None
+        and (marker is None or (packet.ssrc == marker.ssrc and packet.payload_type == marker.payload_type))
+        and JITTER.repair_history <= ((packet.sequence_number - self.missing_seq) & 0xffff) < 0x8000
+        and self.native._packets[self.missing_seq % self.native.capacity] is None):
       return False
     return now < self._repair_deadline()
 
@@ -563,16 +580,21 @@ class H264JitterRecovery:
       return pli, self._release_marker(marker, end + 1) if frames is None else frames
     sequence = (origin + missing) & 0xffff
     if not retained and sequence != self.missing_seq:
-      self.missing_seq, self.missing_since = sequence, now
+      self.missing_seq = sequence
+      self.missing_since = self._gap_started_at(marker, missing, end, now)
 
     start = self._independent_start(marker, missing, end)
     if start is None:
       return pli, frames
-    if self._wait_for_repair(marker, now):
+    # Retained markers have already reached a deadline or gone beyond
+    # sender history. Rechecking just the older marker would restart a wait.
+    if not retained and self._wait_for_repair(marker, now):
       self.complete_marker = marker
       self._arm_deadline(marker, now)
       return pli, frames
 
+    if now < self._repair_deadline():
+      self.history_releases += 1
     if retained:
       # During the grace period a burst can put another intact IDR beyond
       # a second hole. Native draining stops at that hole and the radio may

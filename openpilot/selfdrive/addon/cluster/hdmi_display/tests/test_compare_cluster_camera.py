@@ -33,11 +33,12 @@ def test_compare_scene_traffic_and_burst_recovery_respects_new_connections():
   sender = "[10:00:01] [CLUSTER_H264_PERF] codec=h264 | state_fps=10 | state_kbps=72 | state_encoding=zlib-prev-d2"
   reports = [sender, report("10:00:01", 15, 560, extra=peak + " | jitter_burst_releases=9 | yuv_stale_skipped=4"),
              report("10:00:02", 18, 150, extra=" | jitter_burst_releases=11"), None,
-             report("10:00:03", 20, 50, extra=" | jitter_burst_releases=100"),
-             report("10:00:04", 19, 52, extra=" | jitter_burst_releases=101")]
+             report("10:00:03", 20, 50, extra=" | jitter_burst_releases=100 | jitter_history_releases=13"),
+             report("10:00:04", 19, 52, extra=" | jitter_burst_releases=101 | jitter_history_releases=17")]
   result = compare(reports, drive_reference=True)
   assert "TCP scene zlib-prev-d2: median estimated 900 bytes per update" in result
   assert "Early keyframe releases after delayed pictures: 3 over 2 observed report intervals" in result
+  assert "Early keyframe releases after sender history expired: 4 over 1 observed report intervals" in result
   assert "Stale YUV frames skipped before a newer picture: 4 (1/4 reports with counts)" in result
   assert "resume to decode 22.00 ms, decode to display 17.00 ms (1 reports)" in result
   assert "Pi interface received no packets in the local probe window (all traffic, >= 100 ms): 1/1" in result

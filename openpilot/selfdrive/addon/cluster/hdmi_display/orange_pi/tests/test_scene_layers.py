@@ -124,7 +124,7 @@ def test_early_hud_matches_owner_including_navigation_and_storage(prefetch_scene
 
 
 @pytest.mark.parametrize("changes", [
-  {"v_ego": 0}, {"left_blinker": True}, {"_state_stale": True}, {"brake_pressed": True},
+  {"v_ego": 500}, {"left_blinker": True}, {"_state_stale": True}, {"brake_pressed": True},
   {"right_blindspot": True}, {"navdy_turn_type": 104}, {"navdy_distance": 488},
 ])
 def test_early_hud_discarded_on_newer_pixels(prefetch_scene, changes):
@@ -138,6 +138,50 @@ def test_early_hud_discarded_on_newer_pixels(prefetch_scene, changes):
   _hud_overlay(renderer, hud)
   assert renderer.last_frame_timings["hud_prepared"] == 0
   assert renderer._hud_prefetch.future is None
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("new_panel", [True, False])
+def test_prepared_hud_refreshes_latest_instruments_before_publication(prefetch_scene, monkeypatch, mapped, new_panel):
+  renderer = prefetch_scene.renderer
+  worker = renderer._hud_prefetch
+  renderer._shared_rgba = worker.painter._shared_rgba = mapped
+  paint = Mock(wraps=worker.painter._draw_hud)
+  monkeypatch.setattr(worker.painter, "_draw_hud", paint)
+  previous = _hud_overlay(renderer, _changing_hud())
+  retained = previous.tobytes()
+  hud = dict(_changing_hud(), v_ego=32., ignore_limit_timer=7)
+  if new_panel:
+    hud["right_blindspot"] = True
+  renderer.prepare_hud(hud)
+  worker.future.result(timeout=5)
+  speed_rows = renderer.content_y + round(renderer.row_h)
+  assert paint.call_args.args[3] == (speed_rows if mapped and not new_panel else 0)
+  hud.update(v_ego=0, accel=-1.5, ignore_limit_timer=0)
+  renderer.prepare_hud(hud)
+  current = _hud_overlay(renderer, hud)
+  assert renderer.last_frame_timings["hud_prepare_jobs"] == renderer.last_frame_timings["hud_prepared"] == 1
+  if new_panel:
+    assert renderer.overlay_update is None
+  else:
+    assert renderer.overlay_update == (previous, speed_rows)
+  if mapped:
+    assert renderer.overlay_buffer(current).tobytes() == current.tobytes()
+  renderer._hud_cache_key = None
+  assert current.tobytes() == _hud_overlay(renderer, hud).tobytes()
+  assert previous.tobytes() == retained
+
+
+def test_prepared_hud_never_reuses_a_speed_dependent_border(prefetch_scene):
+  renderer = prefetch_scene.renderer
+  hud = dict(_changing_hud(), enabled=False, lat_active=False, cruise_available=True)
+  renderer.prepare_hud(hud)
+  renderer._hud_prefetch.future.result(timeout=5)
+  stopped = dict(hud, v_ego=0.)
+  current = _hud_overlay(renderer, stopped)
+  assert renderer.last_frame_timings["hud_prepared"] == 0
+  renderer._hud_cache_key = None
+  assert current.tobytes() == _hud_overlay(renderer, stopped).tobytes()
 
 
 def test_early_hud_skips_invalid_states_and_clock_animation(prefetch_scene):
@@ -416,6 +460,8 @@ def test_top_row_update_matches_full_hud_and_does_not_modify_retained_layers(hei
     speed_rows = renderer.content_y + round(renderer.row_h)
     for changes, rows in (({"ignore_limit_timer": 5}, renderer.border_size),
                           ({"v_ego": 33., "accel": 1.25}, speed_rows),
+                          ({"accel": -1.5}, speed_rows),
+                          ({"v_ego": 277.5}, speed_rows),
                           ({"v_ego": 1.8, "ignore_limit_timer": 2700}, speed_rows),
                           ({"ignore_limit_timer": 0}, renderer.border_size),
                           ({"navdy_distance": 87}, None), ({"brake_pressed": True}, None),
@@ -427,6 +473,15 @@ def test_top_row_update_matches_full_hud_and_does_not_modify_retained_layers(hei
       if rows:
         assert current.overlay_update[0] is previous.overlay_token and current.overlay_update[1] == rows
         assert current.overlay.tobytes()[rows * renderer.target_w * 4:] == retained[rows * renderer.target_w * 4:]
+        if "ignore_limit_timer" in changes:
+          assert len(current.overlay_update) == 2
+        else:
+          left, right = current.overlay_update[2]
+          assert 0 < left < right < current.overlay.width
+          restored = previous.overlay.copy()
+          box = left, 0, right, rows
+          restored.paste(current.overlay.crop(box), box)
+          assert restored.tobytes() == current.overlay.tobytes()
       else:
         assert current.overlay_update is None
       reference.renderer._hud_cache_key = None

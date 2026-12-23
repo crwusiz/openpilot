@@ -217,6 +217,25 @@ class TestDashboardHelpers(unittest.TestCase):
       self.assertFalse(params.get_bool('ClusterShowTbt'))
       self.assertTrue(params.get_bool('ClusterShowAtc'))
 
+  def test_navigation_toggles_are_editable_onroad_and_reload_independent_settings(self):
+    params = dashboard.MockParams()
+    params.put_bool('IsOffroad', False)
+    toggles = {'Navigation': 'NavigationEnabled', 'NOO · N16': 'NavModelEnabled', 'Auto Turn Control': 'AutoTurnControl'}
+    for saved in (False, True):
+      client = Client(ui.page(f'/test-navigation-toggles-{saved}'))
+      self.addCleanup(client.delete)
+      with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify'):
+        dashboard.render_tab_toggles()
+        switches = {e.props.get('aria-label'): e for e in client.elements.values() if isinstance(e, ui.switch)}
+        for label, key in toggles.items():
+          switch = switches[label]
+          self.assertTrue(switch.enabled)
+          self.assertEqual(switch.value, saved)
+          switch.set_value(not saved)
+          self.assertEqual(params.get_bool(key), not saved)
+        self.assertFalse(params.get_bool('ClusterShowAtc'))
+        self.assertFalse(params.get_bool('CanfdBlinkerControl'))
+
   def test_transport_change_persists_and_reports_restart(self):
     async def exercise():
       client = Client(ui.page('/test-cluster-transport-change'))

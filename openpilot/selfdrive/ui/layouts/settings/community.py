@@ -20,6 +20,7 @@ from openpilot.system.ui.widgets.html_render import HtmlRenderer, ElementType
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
 from openpilot.system.ui.widgets.button import Button, ButtonStyle
 from openpilot.selfdrive.ui import Colors
+from openpilot.selfdrive.ui.layouts.settings.common import NAVIGATION_TOGGLES
 
 
 DESCRIPTIONS = {
@@ -354,6 +355,15 @@ class CommunityLayout(Widget):
             rect.y <= y <= rect.y + rect.height)
 
   def _build_toggle_items(self):
+    self._navigation_toggles = {
+      key: toggle_item(
+        lambda title=title: tr(title),
+        description=lambda description=description: tr(description),
+        initial_state=self._params.get_bool(key),
+        callback=lambda state, key=key: self._params.put_bool(key, state, block=True),
+      )
+      for key, title, description in NAVIGATION_TOGGLES
+    }
     self._toggle_items = [
       toggle_item(
         lambda: tr("PcmCruise"),
@@ -385,6 +395,7 @@ class CommunityLayout(Widget):
         initial_state=self._params.get_bool("CanfdBlinkerControl"),
         callback=lambda state: self._params.put_bool("CanfdBlinkerControl", state, block=True),
       ),
+      *self._navigation_toggles.values(),
       toggle_item(
         lambda: tr("Enable Radar Track"),
         description=lambda: DESCRIPTIONS["radar_track"],
@@ -604,12 +615,19 @@ class CommunityLayout(Widget):
 
   def show_event(self):
     super().show_event()
+    self._refresh_navigation_toggles()
     if self._content_scroller:
       self._content_scroller.show_event()
+
+  def _refresh_navigation_toggles(self):
+    for key, item in self._navigation_toggles.items():
+      item.action_item.set_state(self._params.get_bool(key))
 
   def _switch_tab(self, tab_index: int):
     if self._current_tab != tab_index:
       self._current_tab = tab_index
+      if tab_index == 0:
+        self._refresh_navigation_toggles()
       self._update_content_scroller()
 
   def _on_git_pull(self):

@@ -435,10 +435,8 @@ def test_clear_removes_stale_frame_without_closing_display():
 
 
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-def test_waiting_text_matches_landscape_orientation(raster_pygame, monkeypatch, rotation):
+def test_waiting_text_matches_landscape_orientation(raster_pygame, rotation):
   pygame = raster_pygame
-  monkeypatch.setattr(hdmi_display.os.path, "isfile", lambda path: False)
-  monkeypatch.setattr(pygame.font, "match_font", lambda name: None)
   logical_size = (384, 96)
   reference = HdmiDisplay(*logical_size, fullscreen=False, pygame_module=pygame)
   assert reference.open()
@@ -461,8 +459,6 @@ def test_waiting_text_matches_landscape_orientation(raster_pygame, monkeypatch, 
 
 def test_waiting_screen_is_replaced_by_live_frame_and_returns_on_disconnect(raster_pygame, monkeypatch):
   pygame = raster_pygame
-  monkeypatch.setattr(hdmi_display.os.path, "isfile", lambda path: False)
-  monkeypatch.setattr(pygame.font, "match_font", lambda name: None)
   display = HdmiDisplay(384, 96, pygame_module=pygame, fullscreen=False, brightness=100, renderer_mode="surface")
   flips = []
   monkeypatch.setattr(pygame.display, "flip", lambda: flips.append(True))
@@ -564,8 +560,6 @@ def test_wired_network_status_uses_the_selected_interface(monkeypatch):
 
 def test_waiting_screen_refreshes_network_without_blocking_or_redrawing_unchanged_status(raster_pygame, monkeypatch):
   pygame = raster_pygame
-  monkeypatch.setattr(hdmi_display.os.path, "isfile", lambda path: False)
-  monkeypatch.setattr(pygame.font, "match_font", lambda name: None)
   now = [0.0]
   monkeypatch.setattr(hdmi_display.time, "monotonic", lambda: now[0])
   network = [("Android", "192.168.43.27")]
@@ -688,8 +682,6 @@ def test_waiting_text_block_is_centered_in_the_mounted_screen(raster_pygame, mon
 
 def test_failed_live_frame_flip_restores_waiting_instead_of_skipping_redraw(raster_pygame, monkeypatch):
   pygame = raster_pygame
-  monkeypatch.setattr(hdmi_display.os.path, "isfile", lambda path: False)
-  monkeypatch.setattr(pygame.font, "match_font", lambda name: None)
   display = HdmiDisplay(384, 96, pygame_module=pygame, fullscreen=False)
   live_frame = pygame.Surface((384, 96))
   live_frame.fill((255, 0, 0))
