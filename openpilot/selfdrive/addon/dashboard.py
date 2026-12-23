@@ -72,30 +72,58 @@ SETTINGS = SimpleNamespace(
   manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
   pi_status_interval_s=1.0,
   toggle_groups={
-    "기본": (
-      ("PcmCruiseEnable", "PcmCruise", "Change the openpilot cruise engagement"),
-      ("CruiseStateControl", "Cruise State Controls", "Openpilot controls cruise on/off, set speed"),
-      ("IsHda2", "CANFD Car HDA2", "Highway Drive Assist 2, turn it on"),
-      ("CameraSccEnable", "CameraSCC", "HDA1 CameraSCC CAR, HDA2 type ADAS harness cable, turn it on"),
-      ("RadarTrackEnable", "Radar Track", "Enable Radar Track (disables AEB)"),
-      ("AlphaLongitudinalEnabled", "Alpha Longitudinal", "Enable experimental openpilot acceleration and braking"),
+    "Default": (
+      ("PcmCruiseEnable", "PcmCruise",
+       "Engage and disengage openpilot with the vehicle's cruise control.",
+       "차량의 순정 크루즈 컨트롤에 맞춰 openpilot 주행 보조를 시작하거나 해제합니다."),
+      ("CruiseStateControl", "Cruise State Controls",
+       "When openpilot controls acceleration and braking, it also turns cruise control on or off and adjusts the set speed.",
+       "openpilot이 가속과 제동을 제어할 때 크루즈를 켜거나 끄고 설정 속도도 조절합니다."),
+      ("IsHda2", "CANFD HDA2",
+       "Use HDA2 steering messages on CANFD vehicles and detect cut-ins with the corner radars.",
+       "CANFD 차량에서 HDA2 조향 메시지를 사용하고 코너 레이더로 끼어드는 차량을 감지합니다."),
+      ("CameraSccEnable", "CameraSCC",
+       "Let openpilot control acceleration and braking with the harness connected to the HDA1 camera or HDA2 ADAS module.",
+       "하네스를 HDA1 카메라 또는 HDA2 ADAS 모듈에 연결한 차량에서 openpilot이 가속과 제동을 제어합니다."),
+      ("RadarTrackEnable", "Radar Track",
+       "Use radar tracks to detect vehicles ahead. When openpilot controls acceleration and braking, this may disable automatic emergency braking (AEB).",
+       "레이더 추적 정보로 앞차를 감지합니다. openpilot이 가속과 제동을 제어할 때 자동 긴급 제동(AEB)이 비활성화될 수 있습니다."),
+      ("AlphaLongitudinalEnabled", "Alpha Longitudinal",
+       "Use experimental openpilot acceleration and braking on supported vehicles. This may disable automatic emergency braking (AEB).",
+       "지원 차량에서 openpilot의 실험적 가속·제동 제어를 사용합니다. 자동 긴급 제동(AEB)이 비활성화될 수 있습니다."),
     ),
-    "하드웨어": (
-      ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing", "Drive without the cabin camera"),
-      ("LanguageSetting", "Language (en/ko)", "Switch language between English (off) and Korean (on)"),
+    "Hardware": (
+      ("CabinCameraHardwareMissing", "Cabin Camera Hardware Missing",
+       "Use only if the cabin camera is missing or faulty. This turns off camera-based driver monitoring.",
+       "실내 카메라가 없거나 고장 난 경우에만 사용하세요. 카메라를 이용한 운전자 모니터링이 중단됩니다."),
+      ("LanguageSetting", "Language (en/ko)",
+       "Turn off for English descriptions or on for Korean. Toggle names stay in English.",
+       "끄면 설명이 영어로, 켜면 한국어로 표시됩니다. 토글 이름은 항상 영어입니다."),
     ),
-    "클러스터": (
-      ("ClusterEnable", "Cluster", "Enable Addon Cluster"),
-      ("ClusterShowTbt", "TBT 길안내 표시", "Orange Pi HDMI 출력에서 현재 안내, 다음 안내와 남은 거리를 표시합니다."),
-      ("ClusterShowAtc", "ATC 판단 상태 표시", "네이버 길안내에 따른 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다."),
+    "Cluster": (
+      ("ClusterEnable", "Cluster",
+       "Show the driving view on an external display via USB or Orange Pi HDMI.",
+       "USB 또는 Orange Pi HDMI를 통해 외부 디스플레이에 주행 화면을 표시합니다."),
+      ("ClusterShowTbt", "TBT Guidance Display",
+       "Show the current maneuver, next maneuver and remaining distance on the Orange Pi HDMI display.",
+       "Orange Pi HDMI 화면에 현재 안내, 다음 안내와 남은 거리를 표시합니다."),
+      ("ClusterShowAtc", "ATC Status Display",
+       "Show ATC decisions and reasons for blocked turns or exits along the Naver route. This does not control steering or turn signals.",
+       "네이버 경로에 따른 ATC의 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다."),
     ),
-    "네비게이션": (
-      ("NavigationEnabled", "Navigation", "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
+    "Navigation": (
+      ("NavigationEnabled", "Navigation",
+       "Show directions from Navdy or a route to the destination set in comma connect.",
+       "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
       ("NavModelEnabled", "NOO · N16",
-       "Navigation과 N16 모델이 준비된 Chestnut이 필요합니다. 주행 중 경로 입력은 즉시 바뀌며, NOO를 꺼도 N16은 계속 실행됩니다."),
-      ("CanfdBlinkerControl", "CAN-FD SPAS Blinkers", "지원 차량에서 차선 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
+       "Send the route to N16 on Chestnut. Requires Navigation. Changes apply immediately. Turning this off stops route input and ATC. N16 keeps running.",
+       "Chestnut에 설치된 N16에 경로를 전달합니다. Navigation이 필요합니다. 변경은 즉시 적용됩니다. 끄면 경로 입력과 ATC가 중단되고 N16은 계속 실행됩니다."),
+      ("CanfdBlinkerControl", "CANFD SPAS Blinkers",
+       "Control turn signals during lane changes on supported vehicles. Changes take effect the next time you start the vehicle.",
+       "지원 차량에서 차로 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
       ("AutoTurnControl", "Auto Turn Control",
-       "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CAN-FD SPAS Blinkers가 필요합니다. 주행 중에도 즉시 적용됩니다."),
+       "Request left or right turns and rightward lane changes along the route. Requires NOO, Navdy, a map and CANFD SPAS Blinkers. Applies immediately.",
+       "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CANFD SPAS Blinkers가 필요합니다. 변경은 즉시 적용됩니다."),
     ),
   },
 )
@@ -420,11 +448,14 @@ def _parse_commit_compare(output: str) -> tuple[str, str, str] | None:
   return local_commit, operator, remote_commit
 
 
-def get_orange_pi_status_text() -> str:
+def get_orange_pi_status_text(*, korean: bool) -> str:
   if not params.get_bool("ClusterEnable") or get_param_text("ClusterDisplayTransport", "usb") != "network":
-    return "Orange Pi: Cluster를 켜고 Network 모드를 선택하면 IP를 확인할 수 있습니다."
+    return ("Cluster를 켜고 Network 모드를 선택하면 Orange Pi의 IP 주소를 확인할 수 있습니다." if korean else
+            "Turn on Cluster and select Network to see the Orange Pi IP address.")
   ip = get_connected_pi_ip()
-  return f"Orange Pi 연결됨 · IP: {ip}" if ip else "Orange Pi 연결 대기 중"
+  if not ip:
+    return "Orange Pi 연결 대기 중" if korean else "Waiting for Orange Pi to connect"
+  return f"Orange Pi 연결됨 · IP: {ip}" if korean else f"Orange Pi connected · IP: {ip}"
 
 
 def _script_command(path: str, args: list[str] | None = None) -> list[str]:
@@ -1478,17 +1509,19 @@ def render_tab_device(tabs):
 
 
 def render_tab_toggles(tabs=None):
-  group = ui.toggle(list(SETTINGS.toggle_groups), value='기본').props(
-    'unelevated color=blue-grey-9 toggle-color=blue-8 aria-label="설정 분류"'
+  groups = list(SETTINGS.toggle_groups)
+  group = ui.toggle(groups, value=groups[0]).props(
+    'unelevated color=blue-grey-9 toggle-color=blue-8 aria-label="Toggle groups"'
   ).classes('toggle-groups w-full')
   content = ui.column().classes('w-full gap-4 mt-4').style('word-break: keep-all')
 
   def toggles_content():
+    korean = get_param_text("LanguageSetting", "en").removeprefix("main_") == "ko"
     content.clear()
     with content:
-      for key, toggle_label, description in SETTINGS.toggle_groups[group.value]:
+      for key, toggle_label, en, ko in SETTINGS.toggle_groups[group.value]:
         if key == "LanguageSetting":
-          init_val = get_param_text(key).removeprefix("main_") == "ko"
+          init_val = korean
         elif key == "ClusterShowTbt":
           init_val = params.get(key) is not False
         else:
@@ -1497,17 +1530,19 @@ def render_tab_toggles(tabs=None):
         def on_change(event, k=key, label=toggle_label):
           if k == "LanguageSetting":
             params.put(k, "ko" if event.value else "en", block=True)
+            message = "Language · 한국어" if event.value else "Language · English"
           else:
             params.put_bool(k, event.value, block=True)
-          ui.notify(f"{label} {'ON' if event.value else 'OFF'}", position='bottom', group='dashboard-toggle', timeout=1200)
-          if k == "ClusterEnable":
+            message = f"{label} {'ON' if event.value else 'OFF'}"
+          ui.notify(message, position='bottom', group='dashboard-toggle', timeout=1200)
+          if k in ("LanguageSetting", "ClusterEnable"):
             toggles_content()
 
         with ui.row().classes('w-full flex-nowrap items-center border-b border-gray-800 pb-3'):
           ui.switch(value=init_val, on_change=on_change).props(f'aria-label="{toggle_label}"').classes('custom-toggle shrink-0')
           with ui.column().classes('gap-1 ml-3 flex-1 min-w-0'):
             ui.label(toggle_label).classes('text-[0.95rem] md:text-lg font-bold text-white leading-tight break-words whitespace-normal')
-            ui.label(description).classes('text-[0.75rem] md:text-sm text-gray-400 leading-snug break-words whitespace-normal')
+            ui.label(ko if korean else en).classes('text-[0.75rem] md:text-sm text-gray-400 leading-snug break-words whitespace-normal')
 
         if key == "ClusterEnable" and init_val:
           transport = get_param_text("ClusterDisplayTransport", "usb")
@@ -1527,7 +1562,8 @@ def render_tab_toggles(tabs=None):
             label="Cluster display transport",
             on_change=on_transport_change,
           ).classes('w-full text-blue-200')
-          ui.label('H.264 video. Changing the display transport restarts Cluster; new dependencies are prepared while offroad.').classes(
+          ui.label('H.264 영상을 전송합니다. 출력 방식을 변경하면 Cluster가 재시작됩니다. 필요한 패키지는 오프로드 상태에서 준비됩니다.' if korean else
+                   'Streams H.264 video. Changing the output restarts Cluster. Required packages are prepared while offroad.').classes(
             'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
           )
 
@@ -1544,21 +1580,22 @@ def render_tab_toggles(tabs=None):
               toggles_content()
 
             ui.select(
-              {"1920x480": "8.8인치 · 1920×480", "1920x720": "10.3인치 · 1920×720"},
+              {"1920x480": "8.8″ · 1920×480", "1920x720": "10.3″ · 1920×720"},
               value=profile,
               label="HDMI monitor",
               on_change=on_hdmi_profile_change,
             ).classes('w-full text-blue-200')
-            ui.label('모니터를 변경하면 Cluster가 재시작되고 새 해상도가 적용됩니다.').classes(
+            ui.label('모니터를 변경하면 Cluster가 재시작되고 새 해상도가 적용됩니다.' if korean else
+                     'Changing the monitor restarts Cluster and applies the new resolution.').classes(
               'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
             )
 
         if key == "ClusterEnable":
-          pi_status = ui.label(get_orange_pi_status_text()).classes('text-sm text-blue-200 break-words w-full')
+          pi_status = ui.label(get_orange_pi_status_text(korean=korean)).classes('text-sm text-blue-200 break-words w-full')
 
           def refresh_pi_status(status_label=pi_status):
             if tabs is None or tabs.value == 'TOGGLES':
-              status_label.set_text(get_orange_pi_status_text())
+              status_label.set_text(get_orange_pi_status_text(korean=korean))
 
           ui.timer(SETTINGS.pi_status_interval_s, refresh_pi_status)
 

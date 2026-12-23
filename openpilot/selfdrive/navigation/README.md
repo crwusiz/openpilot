@@ -21,7 +21,7 @@ python3 -m openpilot.selfdrive.modeld.prepare_nav_model
 
 ## 설정과 확인
 
-C4의 **Settings → community**, 대화면의 **Community → Toggle**, 대시보드의 **TOGGLES → 네비게이션**에서 같은 설정을 변경할 수 있다. NOO와 ATC는 주행 중에도 다음 모델 프레임부터 변경을 반영한다. 설정을 켜도 경로와 센서 등 각 기능의 작동 조건이 충족되어야 요청이 시작된다.
+C4의 **Settings → community**, 대화면의 **Community → Toggle**, 대시보드의 **TOGGLES → Navigation**에서 같은 설정을 변경할 수 있다. NOO와 ATC는 주행 중에도 다음 모델 프레임부터 변경을 반영한다. 설정을 켜도 경로와 센서 등 각 기능의 작동 조건이 충족되어야 요청이 시작된다.
 
 Chestnut에 검증된 N16이 설치되어 있으면 토글 상태와 관계없이 주행 시작 시 N16을 한 번 로드한다. 주행 중에는 모델을 교체하지 않는다. NOO를 끄면 경로·지도 입력과 해당 이력을 지우고 ATC 요청도 중단한다. ATC만 끄면 경로 입력은 유지된다. 같은 지점에서 이미 시작한 ATC 요청은 다시 켜도 반복하지 않는다.
 
