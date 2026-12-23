@@ -50,8 +50,9 @@ sys.path[:] = [p for p in sys.path if not (os.path.realpath(p) == root or os.pat
 if overlay:
   sys.path.insert(0, overlay)
 for name, version in pins:
-  if importlib.metadata.version(name) != version:
-    raise RuntimeError(name + ': pinned version unavailable')
+  installed = importlib.metadata.version(name)
+  if installed != version:
+    raise RuntimeError(f'{name}=={version} required, found {installed}')
 for name in modules:
   importlib.import_module(name)
 """,
@@ -61,6 +62,8 @@ INSTALLER = SimpleNamespace(
   timeout_s=180,
   lock_poll_s=0.05,
   poll_s=1,
+  retry_initial_s=30,
+  retry_max_s=300,
   stop_timeout_s=3,
   pip_check_timeout_s=10,
   http_timeout_s=15,
@@ -146,26 +149,39 @@ def _fingerprint(content):
   return hashlib.sha256(content + b"\0" + _python_abi().encode()).hexdigest()
 
 
-def _probe(group, pins, root, overlay=None):
+def _probe(group, pins, root, overlay=None, *, errors=None):
   payload = json.dumps((pins, REQUIREMENTS.group_modules[group], str(root.resolve()), str(overlay.resolve()) if overlay is not None else None))
   try:
     result = subprocess.run([sys.executable, "-c", PROBE.script, payload], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, timeout=PROBE.timeout_s, check=False)
-    return result.returncode == 0
-  except (OSError, subprocess.TimeoutExpired):
-    return False
+                            stderr=subprocess.PIPE, timeout=PROBE.timeout_s, check=False)
+    if result.returncode == 0:
+      return True
+    lines = result.stderr.decode(errors="replace").strip().splitlines()
+    reason = lines[-1] if lines else f"probe exited with status {result.returncode}"
+  except subprocess.TimeoutExpired:
+    reason = f"probe exceeded {PROBE.timeout_s}s"
+  except OSError as error:
+    reason = str(error)
+  if errors is not None:
+    errors.append(f"{overlay or 'system'}: {reason}")
+  return False
 
 
-def _ready_location(group, root):
+def _ready_location(group, root, *, errors=None):
   _path, content, pins = _requirements(group)
-  if _probe(group, pins, root):
+  if _probe(group, pins, root, errors=errors):
     return True, None
   target = root / group
   try:
     valid_marker = (target / REQUIREMENTS.marker).read_text(encoding="ascii") == _fingerprint(content)
-  except (OSError, UnicodeError):
-    valid_marker = False
-  if valid_marker and _probe(group, pins, root, target):
+  except (OSError, UnicodeError) as error:
+    if errors is not None:
+      errors.append(f"cannot read cache marker: {error}")
+    return False, None
+  if not valid_marker:
+    if errors is not None:
+      errors.append(f"{target}: requirements or Python ABI changed")
+  elif _probe(group, pins, root, target, errors=errors):
     return True, target
   return False, None
 
@@ -173,6 +189,11 @@ def _ready_location(group, root):
 def groups_ready(groups, *, deps_root=None):
   root = Path(deps_root) if deps_root is not None else default_deps_root()
   return all(_ready_location(group, root)[0] for group in _groups(groups))
+
+
+def _check_cancelled(cancel_check):
+  if cancel_check is not None and cancel_check():
+    raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
 
 
 @contextmanager
@@ -185,8 +206,7 @@ def _group_lock(root, group, cancel_check=None):
       lock.flush()
     deadline = time.monotonic() + INSTALLER.lock_timeout_s
     while True:
-      if cancel_check is not None and cancel_check():
-        raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
+      _check_cancelled(cancel_check)
       try:
         if os.name == "nt":
           import msvcrt
@@ -246,8 +266,7 @@ def _installer_command(requirements, stage):
 
 
 def _run_installer(requirements, stage, cancel_check=None):
-  if cancel_check is not None and cancel_check():
-    raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
+  _check_cancelled(cancel_check)
   command = _installer_command(requirements, stage)
   environment = dict(os.environ, PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_INPUT="1", TMPDIR=str(stage.parent),
                      UV_HTTP_TIMEOUT=str(INSTALLER.http_timeout_s), UV_HTTP_RETRIES=str(INSTALLER.http_retries))
@@ -262,13 +281,11 @@ def _run_installer(requirements, stage, cancel_check=None):
       previous_handler = signal.signal(signal.SIGTERM, interrupted)
     except ValueError:  # Runtime preparation can run in a dashboard worker.
       pass
-    if cancel_check is not None and cancel_check():
-      raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
+    _check_cancelled(cancel_check)
     process = subprocess.Popen(command, env=environment, start_new_session=os.name == "posix")
     deadline = time.monotonic() + INSTALLER.timeout_s
     while True:
-      if cancel_check is not None and cancel_check():
-        raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
+      _check_cancelled(cancel_check)
       remaining = deadline - time.monotonic()
       if remaining <= 0:
         raise DependencyError(f"Addon dependency installation exceeded {INSTALLER.timeout_s}s")
@@ -326,10 +343,11 @@ def prepare_groups(groups, *, allow_install=True, deps_root=None, cancel_check=N
         stage = Path(tempfile.mkdtemp(prefix=f".{group}.staging-", dir=root))
         try:
           _run_installer(requirements, stage, cancel_check)
-          if cancel_check is not None and cancel_check():
-            raise DependencyInstallCancelled("Addon dependency installation postponed until offroad")
-          if not _probe(group, pins, root, stage):
-            raise DependencyError(f"Installed addon dependency group {group} failed its version/import check")
+          _check_cancelled(cancel_check)
+          errors = []
+          if not _probe(group, pins, root, stage, errors=errors):
+            raise DependencyError(f"Installed addon dependency group {group} failed its version/import check ({', '.join(errors)})")
+          _check_cancelled(cancel_check)
           (stage / REQUIREMENTS.marker).write_text(_fingerprint(content), encoding="ascii")
           _publish(stage, root / group)
         finally:
@@ -345,14 +363,37 @@ def activate_groups(groups, *, deps_root=None):
   root = Path(deps_root) if deps_root is not None else default_deps_root()
   locations = []
   for group in _groups(groups):
-    ready, location = _ready_location(group, root)
+    errors = []
+    ready, location = _ready_location(group, root, errors=errors)
     if not ready:
-      raise DependencyError(f"Addon dependency group {group} is unavailable")
+      raise DependencyError(f"Addon dependency group {group} is unavailable ({', '.join(errors)})")
     if location is not None:
       locations.append(str(location))
   group_paths = {str(root / group) for group in REQUIREMENTS.group_modules}
   sys.path[:] = [path for path in sys.path if path not in group_paths]
   sys.path[:0] = locations
+
+
+def retry_activation_offroad(groups, is_offroad):
+  """Recover in the addon process without delaying manager or installing onroad."""
+  groups = _groups(groups)
+  retry_s = INSTALLER.retry_initial_s
+  while True:
+    if not is_offroad():
+      time.sleep(INSTALLER.poll_s)
+      continue
+    try:
+      prepare_groups(groups, cancel_check=lambda: not is_offroad())
+      activate_groups(groups)
+      print(f"[addon dependencies] Ready: {', '.join(groups)}", flush=True)
+      return
+    except DependencyInstallCancelled:
+      print("[addon dependencies] Installation paused until offroad.", flush=True)
+      time.sleep(INSTALLER.poll_s)
+    except DependencyError as error:
+      print(f"[addon dependencies] {error}. Retrying in {retry_s}s when offroad.", flush=True)
+      time.sleep(retry_s)
+      retry_s = min(2 * retry_s, INSTALLER.retry_max_s)
 
 
 def main(argv=None):

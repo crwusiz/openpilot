@@ -21,9 +21,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
 
-from openpilot.selfdrive.addon.dependencies import activate_groups
+from openpilot.selfdrive.addon.dependencies import DependencyError, activate_groups, retry_activation_offroad
 
-activate_groups(("dashboard",))
+try:
+  activate_groups(("dashboard",))
+except DependencyError as error:
+  # Only the managed device process can wait for a late network connection.
+  if __name__ != "__main__" or os.getenv("MANAGER_DAEMON") != "dashboard" or not Path("/AGNOS").is_file():
+    raise
+  from openpilot.common.params import Params
+
+  print(f"[dashboard] {error}. Waiting for offroad dependency setup.", flush=True)
+  retry_activation_offroad(("dashboard",), partial(Params().get_bool, "IsOffroad"))
 
 import requests
 from ansi2html import Ansi2HTMLConverter

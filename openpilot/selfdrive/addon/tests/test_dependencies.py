@@ -1,12 +1,13 @@
 import io
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from openpilot.selfdrive.addon import dependencies as deps
 
@@ -79,7 +80,7 @@ class TestDependencyPreparation(unittest.TestCase):
     return target
 
   @staticmethod
-  def overlay_imports(_group, _pins, _root, overlay=None):
+  def overlay_imports(_group, _pins, _root, overlay=None, *, errors=None):
     return overlay is not None
 
   def test_system_exact_versions_and_imports_need_no_writable_cache(self):
@@ -118,6 +119,12 @@ class TestDependencyPreparation(unittest.TestCase):
     with patch.object(deps, "_probe", return_value=False):
       self.assertFalse(deps.groups_ready(("cluster-render",), deps_root=self.overlay))
 
+  def test_activation_reports_stale_cache_and_probe_timeouts(self):
+    self.installed("dashboard", b"old==1\n")
+    with patch.object(deps.subprocess, "run", side_effect=subprocess.TimeoutExpired("python", deps.PROBE.timeout_s)):
+      with self.assertRaisesRegex(deps.DependencyError, "system: probe exceeded .*requirements or Python ABI changed"):
+        deps.activate_groups(("dashboard",), deps_root=self.overlay)
+
   def test_onroad_preparation_never_calls_installer(self):
     with patch.object(deps, "_probe", return_value=False), patch.object(deps, "_run_installer") as installer:
       with self.assertRaisesRegex(deps.DependencyError, "while offroad"):
@@ -139,6 +146,22 @@ class TestDependencyPreparation(unittest.TestCase):
       with self.assertRaisesRegex(deps.DependencyError, "version/import check"):
         deps.prepare_groups(("cluster-usb",), deps_root=self.overlay)
     self.assertEqual((target / "payload").read_text(), "old")
+
+  def test_driving_starts_during_stage_probe_preserves_old_group(self):
+    target = self.installed("dashboard", b"old==1\n")
+    onroad = threading.Event()
+
+    def probe(_group, _pins, _root, overlay=None, *, errors=None):
+      if overlay is None:
+        return False
+      onroad.set()
+      return True
+
+    with patch.object(deps, "_probe", side_effect=probe), patch.object(deps, "_run_installer"):
+      with self.assertRaises(deps.DependencyInstallCancelled):
+        deps.prepare_groups(("dashboard",), deps_root=self.overlay, cancel_check=onroad.is_set)
+    self.assertEqual((target / "payload").read_text(), "old")
+    self.assertFalse(list(self.overlay.glob("*.staging-*")))
 
   def test_atomic_publication_failure_restores_previous_group(self):
     target = self.installed("cluster-render")
@@ -188,9 +211,12 @@ class TestDependencyPreparation(unittest.TestCase):
     (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: addon-probe-demo\nVersion: 1.2.3\n")
     with patch.dict(deps.REQUIREMENTS.group_modules, {"cluster-usb": ("addon_probe_demo",)}):
       self.assertTrue(deps._probe("cluster-usb", [("addon-probe-demo", "1.2.3")], self.overlay, package))
-      self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "9.9.9")], self.overlay, package))
+      errors = []
+      self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "9.9.9")], self.overlay, package, errors=errors))
+      self.assertIn("addon-probe-demo==9.9.9 required, found 1.2.3", errors[-1])
       (package / "addon_probe_demo.py").write_text("raise ImportError('native dependency unavailable')\n")
-      self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "1.2.3")], self.overlay, package))
+      self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "1.2.3")], self.overlay, package, errors=errors))
+      self.assertIn("ImportError: native dependency unavailable", errors[-1])
     self.assertNotIn("addon_probe_demo", sys.modules)
 
   def test_per_group_lock_serializes_publishers(self):
@@ -215,6 +241,63 @@ class TestDependencyPreparation(unittest.TestCase):
     self.assertFalse(worker.is_alive())
     self.assertFalse(errors)
     self.assertTrue(entered.is_set())
+
+
+class TestDashboardRecovery(unittest.TestCase):
+  def test_only_managed_device_start_recovers_before_ui_imports(self):
+    script = str(Path(deps.__file__).with_name("dashboard.py"))
+    params = Mock()
+    params.Params.return_value.get_bool.return_value = True
+    for name, daemon, agnos, recover in (
+      ("__main__", "dashboard", True, True),
+      ("__main__", "dashboard", False, False),
+      ("__main__", "", True, False),
+      ("dashboard", "dashboard", True, False),
+    ):
+      with self.subTest(name=name, daemon=daemon, agnos=agnos), patch.dict(os.environ, MANAGER_DAEMON=daemon), \
+           patch.object(Path, "is_file", return_value=agnos), patch.dict(sys.modules, {"openpilot.common.params": params}), \
+           patch.object(deps, "activate_groups", side_effect=deps.DependencyError("missing")), \
+           patch.object(deps, "retry_activation_offroad", side_effect=SystemExit) as retry:
+        with self.assertRaises(SystemExit if recover else deps.DependencyError):
+          runpy.run_path(script, run_name=name)
+        if recover:
+          groups, is_offroad = retry.call_args.args
+          self.assertEqual(groups, ("dashboard",))
+          self.assertTrue(is_offroad())
+          params.Params.return_value.get_bool.assert_called_once_with("IsOffroad")
+        else:
+          retry.assert_not_called()
+
+  def test_waits_for_offroad_and_cancels_when_driving_starts(self):
+    offroad = Mock(return_value=False)
+
+    def park(_seconds):
+      offroad.return_value = True
+
+    def prepare(groups, *, cancel_check):
+      self.assertEqual(groups, ("dashboard",))
+      self.assertFalse(cancel_check())
+      if prepare_mock.call_count == 1:
+        offroad.return_value = False
+        self.assertTrue(cancel_check())
+        raise deps.DependencyInstallCancelled("onroad")
+
+    with patch.object(deps, "prepare_groups", side_effect=prepare) as prepare_mock, patch.object(deps, "activate_groups") as activate, \
+         patch.object(deps.time, "sleep", side_effect=park) as sleep:
+      deps.retry_activation_offroad(("dashboard",), offroad)
+    self.assertEqual(prepare_mock.call_count, 2)
+    self.assertEqual(sleep.call_args_list, [call(1), call(1)])
+    activate.assert_called_once_with(("dashboard",))
+
+  def test_retries_install_and_activation_with_bounded_backoff(self):
+    offline = deps.DependencyError("offline")
+    with patch.object(deps, "prepare_groups", side_effect=[offline] * 5 + [True, True]) as prepare, \
+         patch.object(deps, "activate_groups", side_effect=[deps.DependencyError("probe failed"), None]) as activate, \
+         patch.object(deps.time, "sleep") as sleep:
+      deps.retry_activation_offroad(("dashboard",), lambda: True)
+    self.assertEqual(prepare.call_count, 7)
+    self.assertEqual(activate.call_args_list, [call(("dashboard",)), call(("dashboard",))])
+    self.assertEqual(sleep.call_args_list, [call(s) for s in (30, 60, 120, 240, 300, 300)])
 
 
 class TestInstallerLifecycle(unittest.TestCase):
