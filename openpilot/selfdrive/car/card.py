@@ -217,7 +217,7 @@ class Car:
     if self.can_diagnostics is not None:
       radar_parser = self.RI.rcp if self.RI.rcp is not None else getattr(self.RI, 'rcp_scc', None)
       self.can_diagnostics.observe(can_list, CS, RD, self.can_rcv_cum_timeout_counter, self.CI.can_parsers.values(),
-                                   radar_parser, initialized=self.initialized_prev)
+                                   radar_parser, initialized=self.initialized_prev, sm=self.sm)
 
     return CS, RD
 

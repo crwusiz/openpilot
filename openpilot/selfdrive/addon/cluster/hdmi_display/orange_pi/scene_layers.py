@@ -113,6 +113,29 @@ class _HudKey(NamedTuple):
   speed: int
   speed_color: tuple
   timer: float | None
+  limit_label: str | None
+  atc_distance: int | None
+
+
+_Box = tuple[int, int, int, int]
+
+
+class _HudDamage(NamedTuple):
+  """Non-overlapping Pillow boxes with exclusive right and bottom edges."""
+  speed: _Box | None
+  timer: _Box | None
+  limit: _Box | None
+  indicator: _Box | None
+  atc: _Box | None
+
+  def texture_update(self, previous):
+    # SDL takes a single span starting at row zero. Include all changed
+    # instruments, even when a prepared image needed a different correction.
+    boxes = [box for box in self if box is not None]
+    rows = max(box[3] for box in boxes)
+    if self.timer:
+      return previous, rows
+    return previous, rows, (min(box[0] for box in boxes), max(box[2] for box in boxes))
 
 
 def _private_font(font, **options):
@@ -141,7 +164,7 @@ class _HudPrefetch:
     self.future = self.key = None
     self.submitted = 0
 
-  def _paint(self, hud, key: _HudKey, base, rows):
+  def _paint(self, hud, key: _HudKey, base, damage):
     painter = self.painter
     if painter is None:
       raise RuntimeError("Cannot prepare a closed HUD")
@@ -149,22 +172,22 @@ class _HudPrefetch:
     painter.config.speed_unit = "km/h" if key.metric else "mph"
     painter._long_indicator_alphas = key.indicator_alphas
     image = painter._copy_overlay(base) if base is not None else painter._new_overlay(True)
-    painter._draw_hud(image, hud, True, rows if base is not None else 0, key.blinker_steps)
+    painter._draw_hud(image, hud, True, damage if base is not None else None, key.blinker_steps)
     storage, painter._overlay_storage = painter._overlay_storage, None
     return image, storage
 
-  def submit(self, hud, key, base, rows):
+  def submit(self, hud, key, base, damage):
     if self.painter is None:
       return
     if self.future is not None:
-      if self.key == key or not self.future.done() or self.painter._changed_top_rows(key, self.key):
+      if self.key == key or not self.future.done() or self.painter._hud_damage(key, self.key):
         return
       self.take(None)  # Retire an obsolete result before reusing the worker.
     if self.executor is None:
       return
     snapshot, self.key = deepcopy((hud, key))
     try:
-      self.future = self.executor.submit(self._paint, snapshot, self.key, base, rows)
+      self.future = self.executor.submit(self._paint, snapshot, self.key, base, damage)
       self.submitted += 1
     except RuntimeError as error:
       self._disable(error)
@@ -176,11 +199,11 @@ class _HudPrefetch:
     try:
       result = future.result()
       if key == self.key:
-        return (*result, 0)
+        return (*result, None)
       # The worker is finished and this image has never been published.
-      # Its new owner can refresh the speed and timer without copying again.
-      rows = self.painter._changed_top_rows(key, self.key)
-      return (*result, rows) if rows else None
+      # Its new owner can refresh individual instruments without another copy.
+      damage = self.painter._hud_damage(key, self.key)
+      return (*result, damage) if damage else None
     except Exception as error:
       self._disable(error)
       return None
@@ -666,7 +689,14 @@ class LayeredRenderer(ClusterRenderer):
     for name in ("stock_limit_speed_left_dist", "cam_limit_speed_left_dist", "section_left_dist"):
       values.pop(name, None)
     values["set_speed"] = self._value(hud.get("set_speed", hud.get("cruise_speed"))) if hud.get("is_cruise_set") else "--"
-    return values, guidance, limit, label, self._sdi_icons(hud, limit)
+    # The wire distance and its decoded value describe the same ATC label.
+    # A different state, reason, title or visibility still invalidates the HUD.
+    distance = None
+    if isinstance(hud.get("atc"), dict) and "distance" in hud["atc"]:
+      values.pop("atc_distance", None)
+      values["atc"] = dict(hud["atc"])
+      distance = values["atc"].pop("distance")
+    return (values, guidance, limit, self._sdi_icons(hud, limit)), label, distance
 
   @staticmethod
   def _can_share_rgba():
@@ -724,49 +754,81 @@ class LayeredRenderer(ClusterRenderer):
       if preparing and self._blink_started_at is None:
         return None
       steps = self._blinker_steps(hud, self._tbt_width if guidance is not None else 0)
-    return _HudKey(bool(has_camera), bool(self.config.is_metric), self._hud_cache_values(hud, guidance), self._long_indicator_alphas, steps,
-                   speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"))
+    panels, label, distance = self._hud_cache_values(hud, guidance)
+    return _HudKey(bool(has_camera), bool(self.config.is_metric), panels, self._long_indicator_alphas, steps,
+                   speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"), label, distance)
 
-  def _changed_top_rows(self, key, old):
+  def _hud_damage(self, key, old):
     if key is None or old is None or not key.has_camera or not old.has_camera:
-      return 0
-    if key.metric != old.metric or key.panels != old.panels or key.indicator_alphas != old.indicator_alphas or key.blinker_steps != old.blinker_steps:
-      return 0
-    if key.speed == old.speed and key.speed_color == old.speed_color:
-      return self.border_size
+      return None
+    if key.metric != old.metric or key.panels != old.panels or key.blinker_steps != old.blinker_steps:
+      return None
+    speed = timer = limit = indicator = atc = None
+    if key.timer != old.timer:
+      timer = 0, 0, self.target_w, self.border_size
     # The normal three-digit speed and unit occupy the transparent space
     # reserved between the two blind-spot indicators, above the blinkers.
-    if self.row_h < 150 or self.camera_w / 2 <= self._tbt_width + self._bsd_speed_clearance or max(key.speed, old.speed) > 999:
-      return 0
-    return self.content_y + round(self.row_h)
+    if key.speed != old.speed or key.speed_color != old.speed_color:
+      if self.row_h < 150 or self.camera_w / 2 <= self._tbt_width + self._bsd_speed_clearance or max(key.speed, old.speed) > 999:
+        return None
+      left, right = self._speed_span()
+      speed = left, self.content_y, right, self.content_y + round(self.row_h)
+    if key.limit_label != old.limit_label or key.indicator_alphas != old.indicator_alphas or key.atc_distance != old.atc_distance:
+      if self.panel_w < 150 or self.row_h < 150 or key.blinker_steps:
+        return None
+      bottom = self.content_y + self.content_h
+      if key.limit_label != old.limit_label:
+        limit = self.left_aux_x, self.content_y, self.camera_x, bottom
+      if key.indicator_alphas != old.indicator_alphas:
+        indicator = self.right_panel_x, self.content_y, self.right_panel_x + self.panel_w, bottom
+      if key.atc_distance != old.atc_distance:
+        box = self._atc_box(key.panels[0]["atc"])
+        if box is None or box[0] <= self.camera_x + self._tbt_width:
+          return None
+        atc = box[0], box[1], box[2] + 1, box[3] + 1
+    damage = _HudDamage(speed, timer, limit, indicator, atc)
+    return damage if any(damage) else None
 
   def _speed_span(self):
     cx = self.camera_x + self.camera_w // 2
     half = int(self._bsd_speed_clearance) - 2
     return cx - half, cx + half
 
-  def _draw_hud(self, image, data, has_camera, rows=0, blinker_steps=None):
-    if not rows:
+  def _draw_hud(self, image, data, has_camera, damage=None, blinker_steps=None):
+    if damage is None:
       return super()._draw_hud(image, data, has_camera, blinker_steps=blinker_steps)
     draw = ImageDraw.Draw(image)
-    if rows > self.border_size:
-      left, right = self._speed_span()
-      image.paste((0, 0, 0, 0), (left, self.content_y, right, rows))
+    if damage.limit or damage.indicator:
+      # Map the read-only background. Restore each opaque column before
+      # compositing so fading icons never accumulate on a retained frame.
+      base = Image.fromarray(self._overlay_camera_base)
+      if damage.limit:
+        image.paste(base.crop(damage.limit), damage.limit)
+        self._draw_left_aux_panel(image, draw, data, Colors.WHITE, Colors.RED)
+      if damage.indicator:
+        image.paste(base.crop(damage.indicator), damage.indicator)
+        self._draw_right_panel(image, draw, data, Colors.RED)
+    if damage.atc:
+      image.paste((0, 0, 0, 0), damage.atc)
+      self._draw_atc(image, draw, data["atc"])
+    if damage.speed:
+      image.paste((0, 0, 0, 0), damage.speed)
       self._draw_camera_overlays(draw, data, Colors.WHITE)
-    draw.rectangle((0, 0, self.target_w - 1, self.border_size - 1), fill=self._get_border_color(data))
-    self._draw_ignore_limit_timer(image, data)
+    if damage.timer:
+      draw.rectangle((0, 0, self.target_w - 1, self.border_size - 1), fill=self._get_border_color(data))
+      self._draw_ignore_limit_timer(image, data)
 
   def prepare_hud(self, hud):
-    # Do not advance animations here. If the next real presentation changes
-    # an indicator, units, warning or navigation, its key will reject the work.
+    # Do not advance animations here. The display thread corrects changed
+    # instruments or rejects the result on a warning or layout change.
     if self._hud_prefetch is not None and self._parallel_path:
       key = self._hud_key(hud, True, preparing=True)
       if key is not None and key != self._hud_cache_key:
         # Only share the immutable pixels of a published HUD. The worker
         # takes its own copy before drawing, with no shared PIL surface.
-        rows = self._changed_top_rows(key, self._hud_cache_key)
-        base = self.overlay_buffer(self._hud_cache_image) if rows else None
-        self._hud_prefetch.submit(hud, key, base, rows)
+        damage = self._hud_damage(key, self._hud_cache_key)
+        base = self.overlay_buffer(self._hud_cache_image) if damage else None
+        self._hud_prefetch.submit(hud, key, base, damage)
 
   def render_overlay(self, transform, models, has_camera):
     started = time.monotonic()
@@ -787,21 +849,16 @@ class LayeredRenderer(ClusterRenderer):
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
     # SDL damage is relative to the last published image, even if the
     # unpublished worker image only needs a small correction.
-    rows = 0 if hud_reused else self._changed_top_rows(hud_key, self._hud_cache_key)
-    self.overlay_update = None
-    if rows and hud_key is not None and self._hud_cache_key is not None:
-      if rows > self.border_size and hud_key.timer == self._hud_cache_key.timer:
-        self.overlay_update = self._hud_cache_image, rows, self._speed_span()
-      else:
-        self.overlay_update = self._hud_cache_image, rows
+    damage = None if hud_reused else self._hud_damage(hud_key, self._hud_cache_key)
+    self.overlay_update = damage.texture_update(self._hud_cache_image) if damage else None
     prepared, jobs = None, 0
     if self._hud_prefetch is not None:
       jobs, self._hud_prefetch.submitted = self._hud_prefetch.submitted, 0
       prepared = self._hud_prefetch.take(hud_key if not hud_reused else None)
     if prepared is not None:
-      image, self._overlay_storage, rows = prepared
+      image, self._overlay_storage, damage = prepared
     else:
-      image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera, self._hud_cache_image if rows else None)
+      image = self._hud_cache_image if hud_reused else self._new_overlay(has_camera, self._hud_cache_image if damage else None)
     copied_at = time.monotonic()
     path_pixels = None
     path_future = None
@@ -857,8 +914,8 @@ class LayeredRenderer(ClusterRenderer):
     hud_cpu_started = thread_time()
     try:
       if not hud_reused:
-        if prepared is None or rows:
-          self._draw_hud(image, hud, has_camera, rows, hud_key.blinker_steps if hud_key is not None else None)
+        if prepared is None or damage:
+          self._draw_hud(image, hud, has_camera, damage, hud_key.blinker_steps if hud_key is not None else None)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None
     finally:

@@ -1288,13 +1288,19 @@ class ClusterRenderer:
                    outline=status_color, width=self.border_size)
     self._draw_ignore_limit_timer(image, data)
 
-  def _draw_atc(self, image, draw, atc):
+  def _atc_box(self, atc):
     # Keep the Pi guidance column, USB bottom-centre TBT and central alerts clear.
     if self.camera_w < 800 or self.camera_h < 320:
-      return
+      return None
     right = self.camera_x + self.camera_w - 12
     bottom = self.camera_y + self.camera_h - 12
-    left, top = right - 300, bottom - (76 if atc["reason"] else 42)
+    return right - 300, bottom - (76 if atc["reason"] else 42), right, bottom
+
+  def _draw_atc(self, image, draw, atc):
+    box = self._atc_box(atc)
+    if box is None:
+      return
+    left, top, right, bottom = box
     background = ImageDraw.Draw(image, "RGBA") if image.mode == "RGB" else draw
     background.rounded_rectangle((left, top, right, bottom), radius=10, fill=(12, 24, 38, 224))
     accent = Colors.CAUTION if atc["state"] in ("blocked", "canceled") else (148, 214, 255)

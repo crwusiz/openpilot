@@ -316,15 +316,19 @@ def fake_aiortc(monkeypatch):
   return peers
 
 
-def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_frame_ack(monkeypatch, fake_aiortc):
+@pytest.mark.parametrize("enabled,uptime", [(False, 60), (True, None), (True, 7), (True, 60)])
+def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_frame_ack(monkeypatch, fake_aiortc, enabled, uptime):
   monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 0.02)
+  monkeypatch.setattr(h264_receiver.STREAM, "loaded_at_s", 18)
+  monkeypatch.setattr(h264_receiver, "_boot_seconds", lambda: uptime)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2.0)
-  receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
+  receiver = h264_receiver.H264Receiver(pi_sock, {**HELLO_DATA, "receiver_timing": enabled})
   try:
     receiver.start()
     kind, _sequence, offer = read_control(c4_sock)
-    assert kind == KIND.offer and offer == {"type": "offer", "sdp": "v=0\r\na=recvonly\r\n"}
+    timing = {"pi_uptime_s": 60, "pi_h264_age_s": 42} if enabled and uptime == 60 else {}
+    assert kind == KIND.offer and offer == {"type": "offer", "sdp": "v=0\r\na=recvonly\r\n", **timing}
     # State can precede the answer while the encoder is warming up.
     c4_sock.sendall(pack_control(KIND.state, {"state_seq": 7}))
     c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))

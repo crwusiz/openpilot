@@ -17,6 +17,24 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import c
 from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtController, serve_controller
 
 
+def test_route_options_record_changes_without_assuming_model_activation(caplog):
+  caplog.set_level("INFO", logger="navi_tbt")
+  flags = {"NavModelEnabled": False, "AutoTurnControl": True, "ClusterShowAtc": True}
+  params = SimpleNamespace(get_bool=flags.__getitem__)
+  previous = navi_tbt_controller._log_options(params, False, None)
+  assert navi_tbt_controller._log_options(params, False, previous) == previous
+  previous = navi_tbt_controller._log_options(params, True, previous)
+  del flags["NavModelEnabled"]
+  assert navi_tbt_controller._log_options(params, True, previous) == previous
+  flags.update(NavModelEnabled=True, ClusterShowAtc=False)
+  navi_tbt_controller._log_options(params, True, previous)
+  assert caplog.messages == [
+    "[TBT OPTIONS] navigation=0 nav_model=0 atc=1 show_atc=1",
+    "[TBT OPTIONS] navigation=1 nav_model=0 atc=1 show_atc=1",
+    "[TBT OPTIONS] navigation=1 nav_model=1 atc=1 show_atc=0",
+  ]
+
+
 def guidance_payload(*, turn_type=13, distance=3, remaining=400):
   return json.dumps({
     "rgData": {

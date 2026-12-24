@@ -22,7 +22,7 @@ from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
 from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, set_banner
-from openpilot.selfdrive.navigation.pmtiles import PMTiles, decode_directory, tile_id
+from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError, decode_directory, tile_id
 from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
 from openpilot.selfdrive.navigation.route import RouteTracker
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
@@ -282,6 +282,44 @@ class TestEndToEnd(TileServerCase):
 
 
 class TestRemoteTiles(TileServerCase):
+  def test_invalid_metadata_never_reaches_the_range_request(self):
+    for url, expires in ((self.url, float('nan')), (self.url, float('inf')), (self.url, True), (self.url, 0), (' ', 1)):
+      with self.subTest(expires=expires):
+        self.api.get.return_value.json.return_value = {'url': url, 'expires': expires}
+        with self.assertRaises(TileFetchError) as caught:
+          RemoteTiles()
+        self.assertEqual((caught.exception.stage, caught.exception.reason), ('metadata', 'invalid_response'))
+        self.assertNotIn('secret', str(caught.exception))
+    self.assertFalse(self.server.requests)
+
+  def test_safe_error_details(self):
+    response = requests.Response()
+    response.status_code = 403
+    for error, reason, status in (
+      (requests.HTTPError(self.url, response=response), 'http', 403),
+      (requests.Timeout(self.url), 'timeout', None),
+      (requests.exceptions.SSLError(self.url), 'tls', None),
+      (requests.ConnectionError(self.url), 'connection', None),
+      (ValueError(self.url), 'invalid_response', None),
+    ):
+      with self.subTest(reason=reason):
+        self.api.get.side_effect = error
+        with self.assertRaises(TileFetchError) as caught:
+          RemoteTiles()
+        exc = caught.exception
+        self.assertEqual((exc.stage, exc.reason, exc.status), ('metadata', reason, status))
+        self.assertNotIn('secret', str(exc))
+        self.assertTrue(exc.__suppress_context__)
+    self.api.get.side_effect = None
+    with patch('requests.Session.get', side_effect=requests.Timeout(self.url)):
+      with self.assertRaises(TileFetchError) as caught:
+        RemoteTiles()
+      self.assertEqual(caught.exception.stage, 'range')
+    self.api.get_token.side_effect = RuntimeError(self.url)
+    with self.assertRaises(TileFetchError) as caught:
+      RemoteTiles()
+    self.assertEqual(caught.exception.stage, 'token')
+
   def test_shared_cache_and_refresh(self):
     with closing(PMTiles(RemoteTiles())) as archive:
       archive.source.expires = 0  # the signed URL is refreshed before the next fetch

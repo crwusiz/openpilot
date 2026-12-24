@@ -39,7 +39,19 @@ else:
 
 
 LOG = logging.getLogger("cluster_receiver")
+
+
+def _boot_seconds():
+  # The wall clock can jump after Wi-Fi connects. Linux boot time also
+  # includes suspension. Omit the sample when this clock isn't available.
+  try:
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME))
+  except (AttributeError, OSError, ValueError):
+    return None
+
+
 STREAM = SimpleNamespace(
+  loaded_at_s=_boot_seconds(),
   negotiation_timeout_s=15.0,
   timeout_s=8.0,
   peer_close_timeout_s=3.0,
@@ -1288,6 +1300,10 @@ class H264Receiver:
         if callable(configure_buffers):
           configure_buffers()
         offer = {"type": "offer", "sdp": peer.localDescription.sdp}
+        if self.hello.get("receiver_timing") is True and STREAM.loaded_at_s is not None:
+          uptime = _boot_seconds()
+          if uptime is not None and uptime >= STREAM.loaded_at_s:
+            offer.update(pi_uptime_s=uptime, pi_h264_age_s=uptime - STREAM.loaded_at_s)
         if getattr(self._jitter_recovery, "arrival", None) is not None:
           offer["rtp_gap_probe"] = True
         if self.hello.get("state_path_delta") == SCENE.delta_encoding:

@@ -26,6 +26,17 @@ def test_c4_radio_windows_are_independent_of_pi_resources_and_reported_only_when
   assert "13:20:10 | c4_wifi_" in details and details.count("c4_wifi_tx_bad=3") == 1
 
 
+def test_slice_repair_counts_exclude_resets_hidden_video_and_old_receivers():
+  def sample(second, requested, filled, off=0):
+    return report(f"10:00:{second:02}", 20, 50, extra=f" | jitter_slice_nacks={requested} | jitter_slice_fills={filled}", off=off)
+
+  rows = [sample(1, 1, 0), sample(2, 3, 1), sample(3, 4, 2, off=1), sample(4, 8, 4), None,
+          sample(5, 20, 10), sample(6, 1, 0), sample(7, 2, 1), report("10:00:08", 20, 50), sample(9, 6, 5)]
+  result = compare(rows)
+  assert "Single-slice burst repair requests: 3 over 2 observed report intervals" in result
+  assert "Requested slice gaps filled in time: 2 over 2 observed report intervals" in result
+
+
 def test_compare_scene_traffic_and_burst_recovery_respects_new_connections():
   peak = (" | rtp_gap_max_ms=501 | rtp_pi_rx_packets=0 | rtp_pi_rx_span_ms=260"
           + " | camera_gap_rtp_count=1 | camera_gap_rtp_total_ms=501 | camera_gap_rtp_max_ms=501"

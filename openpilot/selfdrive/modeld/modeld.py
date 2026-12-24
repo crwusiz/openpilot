@@ -387,13 +387,15 @@ def main(demo=False):
     CP = get_demo_car_params()
   else:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
-  cloudlog.info("modeld got CarParams: %s", CP.brand)
   atc = None
   if model.navigation and CP.brand == 'hyundai' and not CP.passive:
     from opendbc.car.hyundai.values import HyundaiFlags
     if CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and not CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
       atc = AutoTurn()
   nav = NavControl(params, NavigationInput(), atc) if model.navigation else None
+  # Availability is fixed at startup. Runtime switches and actual commands
+  # can change independently of the loaded checkpoint.
+  cloudlog.info("modeld got CarParams: %s, nav_model_loaded=%d, atc_available=%d", CP.brand, model.navigation, atc is not None)
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function

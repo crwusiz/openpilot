@@ -41,7 +41,10 @@ CONTINUITY_REFERENCES = (
 )
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
-KEYFRAME_RELEASES = (("jitter_burst_releases", "after delayed pictures"), ("jitter_history_releases", "after sender history expired"))
+JITTER_COUNTERS = (("jitter_burst_releases", "Early keyframe releases after delayed pictures"),
+                   ("jitter_history_releases", "Early keyframe releases after sender history expired"),
+                   ("jitter_slice_nacks", "Single-slice burst repair requests"),
+                   ("jitter_slice_fills", "Requested slice gaps filled in time"))
 SENDER = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(PERF|SEND_PERF)\] ")
 
 
@@ -515,7 +518,7 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   shared_alerts = Counter()
   parameter_copies = []
   state_sizes = {}
-  early_releases, release_intervals = Counter(), Counter()
+  jitter_totals, jitter_intervals = Counter(), Counter()
   drops = DisplayDrops()
   delay_samples = delayed_250 = delayed_500 = 0
   delay_sum = delay_max = 0.0
@@ -733,14 +736,14 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       display_delay = delay
     current = {}
     drops.observe(clock, fields, previous, current)
-    for key, _ in KEYFRAME_RELEASES:
-      releases = counter(fields, key)
-      if releases is not None:
-        current[key] = releases
+    for key, _ in JITTER_COUNTERS:
+      value = counter(fields, key)
+      if value is not None:
+        current[key] = value
         last = previous.get(key)
-        if isinstance(last, int) and releases >= last:
-          early_releases[key] += releases - last
-          release_intervals[key] += 1
+        if isinstance(last, int) and value >= last:
+          jitter_totals[key] += value - last
+          jitter_intervals[key] += 1
     for name, key in STAGES:
       value = number(fields, key)
       if value is None:
@@ -805,9 +808,9 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     rows.append(f"C4 input sequence gaps: {sum(source_gaps)} ({len(source_gaps)} reports)")
   for encoding, sizes in sorted(state_sizes.items()):
     rows.append(f"TCP scene {encoding}: median estimated {median(sizes):.0f} bytes per update ({len(sizes)} reports)")
-  for key, reason in KEYFRAME_RELEASES:
-    if release_intervals[key]:
-      rows.append(f"Early keyframe releases {reason}: {early_releases[key]} over {release_intervals[key]} observed report intervals")
+  for key, label in JITTER_COUNTERS:
+    if jitter_intervals[key]:
+      rows.append(f"{label}: {jitter_totals[key]} over {jitter_intervals[key]} observed report intervals")
   if backlog_reports:
     rows.append(f"C4 HUD waits for unsent TCP data: {backlog_waits}, {backlog_ms:.2f} ms total ({backlog_reports} reports)")
   if parameter_copies:

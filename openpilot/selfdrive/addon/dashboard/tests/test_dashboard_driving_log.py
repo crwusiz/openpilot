@@ -361,6 +361,19 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
   assert '12.5' in snapshot.text
 
 
+def test_tile_diagnostics_exclude_signed_urls_and_exception_text(tmp_path):
+  created = datetime.fromisoformat("2026-12-24 18:30:00").timestamp()
+  fields = {"stage": "metadata", "reason": "http", "http_status": 403, "retry_seconds": 20}
+  event = dict(event="mapsd.tiles_unavailable", url="private", detail="secret", **fields)
+  write_log(tmp_path, "swaglog.1", "\n".join(swag_record(created, item) for item in (
+    event, dict(event, reason="secret"), dict(event, stage="private"), dict(event, http_status="private"),
+  )) + "\n")
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 1
+  assert "private" not in snapshot.text and "secret" not in snapshot.text
+  assert json.loads(snapshot.text.split("mapsd.tiles_unavailable ", 1)[1]) == fields
+
+
 def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
   created = datetime.fromisoformat('2026-12-03 12:34:56.750').timestamp()
   fields = {
@@ -382,7 +395,9 @@ def test_driving_log_exports_whitelisted_typed_can_fault_fields(tmp_path):
     'motion_at_report': {'can_boot_ns': 1_980_000, 'steering_rate_dps': 248.0, 'gear': 'reverse'},
     'control_edges': [{'can_boot_ns': 1_780_000, 'button': 'decelCruise', 'pressed': True, 'cruise_available': True}],
     'motion_at_steer_fault': {'can_boot_ns': 1_980_000, 'steering_rate_dps': 248.0, 'mdps_bus': 1, 'mdps_boot_ns': 1_970_000,
-                              'mdps_lka_toi_fail': 0, 'mdps_adas_aci_fault_lv2': 1},
+                              'mdps_lka_toi_fail': 0, 'mdps_adas_aci_fault_lv2': 4, 'mdps_warning_lamp': 0, 'mdps_adas_active_lv2': 1,
+                              'lat_active': False, 'control_mono_ns': 1_975_000, 'panda_index': 0, 'panda_mono_ns': 1_940_000,
+                              'tx_buffer_overflow': 0, 'rx_buffer_overflow': 0, 'safety_tx_blocked': 28, 'spi_error_count': 0},
     'steer_clear_boot_ns': 2_500_000,
   }
   typed = swag_record(created, {'event': 'card.can_fault', 'unrelated': 'ignored CAN field', **fields,

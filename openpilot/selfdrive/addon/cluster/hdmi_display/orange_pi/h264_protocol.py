@@ -45,7 +45,7 @@ FEEDBACK = SimpleNamespace(
     "yuv_stale_skipped",
     "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed", "jitter_idr_nacks",
     "jitter_newer_idrs", "jitter_late_discards", "jitter_broken_references", "jitter_drained_frames", "jitter_deadline_releases",
-    "jitter_burst_releases", "jitter_history_releases",
+    "jitter_burst_releases", "jitter_history_releases", "jitter_slice_nacks", "jitter_slice_fills",
     "hud_prepare_jobs", "hud_prepared", "hud_reused", "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms",
     "rgb_convert_avg_ms", "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
     "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz", "pi_wifi_signal_dbm",

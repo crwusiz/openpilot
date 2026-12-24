@@ -53,11 +53,34 @@ def _steering_fault_signals(parsers, stamp):
     values = parser.vl.get("MDPS")
     if not values or "LKA_ToiFailStat" not in values or "ADAS_AciFault_Lv2" not in values:
       continue
-    when = parser.ts_nanos.get("MDPS", {}).get("LKA_ToiFailStat", 0)
+    timestamps = parser.ts_nanos.get("MDPS", {})
+    when = timestamps.get("LKA_ToiFailStat", 0)
     if 0 < when <= stamp and (values["LKA_ToiFailStat"] or values["ADAS_AciFault_Lv2"]):
-      return {"mdps_bus": parser.bus, "mdps_boot_ns": when, "mdps_lka_toi_fail": values["LKA_ToiFailStat"],
-              "mdps_adas_aci_fault_lv2": values["ADAS_AciFault_Lv2"]}
+      signals = {"mdps_bus": parser.bus, "mdps_boot_ns": when, "mdps_lka_toi_fail": values["LKA_ToiFailStat"],
+                 "mdps_adas_aci_fault_lv2": values["ADAS_AciFault_Lv2"]}
+      for field, name in (("WarningLamp", "mdps_warning_lamp"), ("ADAS_ActiveStat_Lv2", "mdps_adas_active_lv2")):
+        if field in values and timestamps.get(field) == when:
+          signals[name] = values[field]
+      return signals
   return {}
+
+
+def _steering_context(sm, bus):
+  # A controller may report temporary unavailability during parking. Record
+  # the last valid samples with their own timestamps, only at fault onset.
+  context = {}
+  if sm is None:
+    return context
+  if sm.valid["carControl"] and sm.alive["carControl"]:
+    context.update(control_mono_ns=sm.logMonoTime["carControl"], lat_active=sm["carControl"].latActive)
+  if bus is not None and sm.valid["pandaStates"] and sm.alive["pandaStates"]:
+    index = bus // 4
+    if 0 <= index < len(sm["pandaStates"]):
+      panda = sm["pandaStates"][index]
+      context.update(panda_index=index, panda_mono_ns=sm.logMonoTime["pandaStates"],
+                     tx_buffer_overflow=panda.txBufferOverflow, rx_buffer_overflow=panda.rxBufferOverflow,
+                     safety_tx_blocked=panda.safetyTxBlocked, spi_error_count=panda.spiErrorCount)
+  return context
 
 
 class CanFaultDiagnostics:
@@ -118,7 +141,7 @@ class CanFaultDiagnostics:
       self._controls.append(edge)
     self._control_state = state
 
-  def observe(self, can_list, cs, rd, timeout_count, car_parsers, radar_parser, *, initialized):
+  def observe(self, can_list, cs, rd, timeout_count, car_parsers, radar_parser, *, initialized, sm=None):
     if can_list:
       self.last_can_ns = can_list[-1][0]
     if rd is not None:
@@ -149,8 +172,9 @@ class CanFaultDiagnostics:
         if self.steer_fault_boot_ns is None:
           self.steer_fault_boot_ns = self.last_can_ns if last_can_age_ns is not None and self.last_can_ns > 0 else now
           if last_can_age_ns is not None and self.last_can_ns > 0:
-            self._steer_motion = {'can_boot_ns': self.last_can_ns, **self._motion_sample(cs),
-                                  **_steering_fault_signals(car_parsers, self.last_can_ns)}
+            signals = _steering_fault_signals(car_parsers, self.last_can_ns)
+            self._steer_motion = {'can_boot_ns': self.last_can_ns, **self._motion_sample(cs), **signals,
+                                  **_steering_context(sm, signals.get("mdps_bus"))}
       elif (self.steer_fault_boot_ns is not None and last_can_age_ns is not None
             and self.last_can_ns > self.steer_fault_boot_ns and self._steer_clear_ns is None):
         self._steer_clear_ns = self.last_can_ns

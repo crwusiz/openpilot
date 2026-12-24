@@ -40,6 +40,18 @@ def _next_counter(value: int) -> int:
   return ((value + 1) & 0xffffffff) or 1
 
 
+def _log_options(params, navigation: bool, previous):
+  # initData is a startup snapshot. Record the requested settings separately
+  # from modelV2, which reports what the running model actually used.
+  try:
+    options = (navigation, params.get_bool("NavModelEnabled"), params.get_bool("AutoTurnControl"), params.get_bool("ClusterShowAtc"))
+  except (KeyError, OSError, RuntimeError, ValueError):
+    return previous
+  if options != previous:
+    log.info("[TBT OPTIONS] navigation=%d nav_model=%d atc=%d show_atc=%d", *options)
+  return options
+
+
 class NaviTbtController(asyncio.DatagramProtocol):
   connected: bool
   active: bool
@@ -369,6 +381,7 @@ def main():
 
   params = Params()
   pm = messaging.PubMaster(["naviTbt", "naviTbtRoute"])
+  options = None
 
   def publish(status):
     msg = messaging.new_message("naviTbt", valid=True)
@@ -376,10 +389,13 @@ def main():
     pm.send("naviTbt", msg)
 
   def publish_route(route):
-    if params.get_bool("NavigationEnabled"):
+    nonlocal options
+    navigation = params.get_bool("NavigationEnabled")
+    if navigation:
       msg = messaging.new_message("naviTbtRoute", valid=bool(route["points"]))
       msg.naviTbtRoute = route
       pm.send("naviTbtRoute", msg)
+    options = _log_options(params, navigation, options)
 
   with queued_file_logging(log, args.log_file, mode="a", max_bytes=DEBUG.max_bytes, backup_count=DEBUG.backup_count), suppress(KeyboardInterrupt):
     asyncio.run(run_controller(publish, args.listen, args.port, publish_route))

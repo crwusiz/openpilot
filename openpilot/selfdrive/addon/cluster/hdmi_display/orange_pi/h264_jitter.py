@@ -17,6 +17,8 @@ JITTER = SimpleNamespace(
   nack_retry_s=0.025,  # Retry halfway through the 20 Hz frame period.
   max_retry_packets=4,
   max_outstanding_repairs=8,
+  max_slice_gap=12,  # Up to three four-packet C4 batches in a single live FU-A.
+  slice_nack_interval_s=1.0,
   repair_history=96,  # C4 retains this many RTP packets.
   reassembly_packets=256,  # Headroom for a burst of two GOPs, with zero prefetch.
   discard_ttl_s=3.0,  # Cover delayed originals across multiple keyframe recoveries.
@@ -98,6 +100,7 @@ class _NackRetry:
     self.missing = set()
     self.retried = set()
     self.last_idr_request = None
+    self.last_slice_at = -float("inf")
     self.pending = None
     self._timer = self._task = None
 
@@ -149,6 +152,27 @@ class _NackRetry:
         return False
     return self._select(now, packet.ssrc, packet if missed else None, previous_max)
 
+  def _live_slice_gap(self, packet, previous_max, outstanding, now):
+    # Several old holes and one contiguous gap in the current picture need
+    # different treatment. Only the latter can be repaired with a single
+    # bounded request, without repeating the previous chain or waiting longer.
+    if (previous_max is None or outstanding != len(self.missing) or outstanding > JITTER.max_slice_gap
+        or ((packet.sequence_number - previous_max) & 0xffff) != outstanding + 1
+        or self.recovery.waiting_for_idr or self.recovery.last_picture_at is None
+        or not 0 <= now - self.recovery.last_picture_at < JITTER.stale_frame_s
+        or now - self.last_slice_at < JITTER.slice_nack_interval_s or self.last_idr_request == (packet.ssrc, packet.timestamp)):
+      return False
+    ring = self.recovery.native._packets
+    prev = ring[previous_max % len(ring)]
+    if (prev is None or prev.sequence_number != previous_max or prev.marker or prev.timestamp != packet.timestamp
+        or prev.ssrc != packet.ssrc or prev.payload_type != packet.payload_type):
+      return False
+    left, right = prev.payload, packet.payload
+    if len(left) < 3 or len(right) < 3 or left[0] != right[0] or right[0] & 31 != 28:
+      return False
+    kind = right[1] & 31
+    return kind in (1, 5) and left[1] & 31 == kind and not left[1] & 0x40 and not right[1] & 0x80
+
   def _select(self, now, media_ssrc, packet=None, previous_max=None):
     if packet is None and (self.pending is None or now - self.pending[0] >= JITTER.repair_grace_s):
       self._clear_pending()
@@ -170,7 +194,15 @@ class _NackRetry:
       outstanding = len(self.missing)
       if previous_max is not None:
         self.missing = {seq for seq in self.missing if 0 < ((seq - previous_max) & 0xffff) < 0x8000}
-      if outstanding > JITTER.max_outstanding_repairs:
+      if outstanding > JITTER.max_outstanding_repairs and self._live_slice_gap(packet, previous_max, outstanding, now):
+        self.last_slice_at = now
+        self.recovery.slice_pending = SimpleNamespace(ssrc=media_ssrc, payload_type=packet.payload_type, timestamp=packet.timestamp,
+                                                      first=(packet.sequence_number - outstanding) & 0xffff, count=outstanding,
+                                                      since=now, missing=self.missing.copy())
+        self.recovery.slice_nacks += 1
+        if packet.payload[1] & 31 == 5:
+          self.last_idr_request = media_ssrc, packet.timestamp
+      elif outstanding > JITTER.max_outstanding_repairs:
         # A burst can take the parameter sets just before an IDR. Limit
         # recovery to the preceding packet at a slice start or a short
         # hole inside a fragmented slice. Send at most once per IDR.
@@ -220,6 +252,8 @@ class H264JitterRecovery:
     self.initial_fragments = deque(maxlen=native.capacity)
     self.late_discards = self.broken_references = 0
     self.resyncs = self.idr_nacks = self.newer_idrs = 0
+    self.slice_nacks = self.slice_fills = 0
+    self.slice_pending = None
     self.marker_frames = self.nack_retries = self.nack_suppressed = 0
     self.last_packet_at = self.last_picture_at = None
     self._last_picture_pts = None
@@ -240,6 +274,7 @@ class H264JitterRecovery:
     fields = {"rtp_gap_max_ms": self.packet_gap * 1000, "jitter_output_gap_max_ms": self.picture_gap * 1000,
               "jitter_marker_frames": self.marker_frames, "jitter_nack_retries": self.nack_retries,
               "jitter_nack_suppressed": self.nack_suppressed,
+              "jitter_slice_nacks": self.slice_nacks, "jitter_slice_fills": self.slice_fills,
               "jitter_idr_nacks": self.idr_nacks, "jitter_newer_idrs": self.newer_idrs,
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases,
@@ -255,6 +290,8 @@ class H264JitterRecovery:
 
   def add(self, packet, **kwargs):
     now = self.clock()
+    if self.slice_pending is not None:
+      self._track_slice(packet, now, self.slice_pending)
     if self.arrival is not None:
       self.arrival.packet(packet, now)
     if self.last_packet_at is not None:
@@ -478,10 +515,31 @@ class H264JitterRecovery:
           now = min(now, seen[1])
     return now
 
+  def _track_slice(self, packet, now, pending):
+    # Count a filled hole only while it is still in the live receive window.
+    # RTP does not distinguish a late original from a retransmission.
+    origin = self.native._origin
+    if (origin is None or now - pending.since >= JITTER.repair_grace_s
+        or ((pending.first - origin) & 0xffff) >= self.native.capacity):
+      self.slice_pending = None
+    elif packet.ssrc == pending.ssrc and packet.payload_type == pending.payload_type and packet.timestamp == pending.timestamp:
+      pending.missing.discard(packet.sequence_number)
+      if not pending.missing:
+        self.slice_fills += 1
+        self.slice_pending = None
+
   def _wait_for_repair(self, packet, now):
     # Only bypass the grace for an already verified independent picture.
     # A different stream cannot evict packets from this sender's cache.
     marker = self.complete_marker
+    # A partially repaired burst must not buy a new wait for each remaining
+    # fragment. Keep the original history bound until the entire hole fills.
+    pending = self.slice_pending
+    if (pending is not None and self.missing_seq is not None and ((self.missing_seq - pending.first) & 0xffff) < pending.count
+        and packet.ssrc == pending.ssrc and packet.payload_type == pending.payload_type
+        and (marker is None or (packet.ssrc == marker.ssrc and packet.payload_type == marker.payload_type))
+        and JITTER.repair_history <= ((packet.sequence_number - pending.first) & 0xffff) < 0x8000):
+      return False
     if (self.missing_seq is not None
         and (marker is None or (packet.ssrc == marker.ssrc and packet.payload_type == marker.payload_type))
         and JITTER.repair_history <= ((packet.sequence_number - self.missing_seq) & 0xffff) < 0x8000

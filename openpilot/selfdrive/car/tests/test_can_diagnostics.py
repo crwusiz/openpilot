@@ -246,6 +246,37 @@ def test_mdps_snapshot_reads_only_observed_indications(toi, aci):
   assert diag._steering_fault_signals([parser], 100) == {}
 
 
+def test_parking_fault_keeps_observed_lamp_and_panda_counters(monkeypatch):
+  class Messages(dict):
+    valid = {"carControl": True, "pandaStates": True}
+    alive = valid.copy()
+    logMonoTime = {"carControl": 99, "pandaStates": 75}
+
+  log = Mock()
+  monkeypatch.setattr(diag, "cloudlog", log)
+  monkeypatch.setattr(diag, "BOOTTIME_CLOCK", None)
+  monkeypatch.setattr(diag.time, "monotonic_ns", lambda: 102)
+  values = {"LKA_ToiFailStat": 0, "ADAS_AciFault_Lv2": 4, "WarningLamp": 0, "ADAS_ActiveStat_Lv2": 1}
+  parser = SimpleNamespace(bus=4, vl={"MDPS": values}, ts_nanos={"MDPS": dict.fromkeys(values, 100)})
+  panda = SimpleNamespace(txBufferOverflow=0, rxBufferOverflow=0, safetyTxBlocked=28, spiErrorCount=0)
+  sm = Messages(carControl=SimpleNamespace(latActive=False), pandaStates=[None, panda])
+  cs = car_state()
+  cs.steerFaultTemporary, cs.gearShifter = True, "reverse"
+  diag.CanFaultDiagnostics().observe([(100, [])], cs, None, 0, [parser], None, initialized=True, sm=sm)
+  motion = log.event.call_args.kwargs["motion_at_steer_fault"]
+  assert motion["mdps_warning_lamp"] == 0 and motion["mdps_adas_active_lv2"] == 1
+  assert not motion["lat_active"] and motion["control_mono_ns"] == 99
+  assert motion["panda_index"] == 1 and motion["panda_mono_ns"] == 75
+  assert motion["tx_buffer_overflow"] == motion["rx_buffer_overflow"] == motion["spi_error_count"] == 0
+  assert motion["safety_tx_blocked"] == 28
+  parser.ts_nanos["MDPS"]["WarningLamp"] = 90
+  assert "mdps_warning_lamp" not in diag._steering_fault_signals([parser], 100)
+  sm.alive["carControl"] = False
+  assert diag._steering_context(sm, None) == diag._steering_context(sm, 8) == {}
+  sm.valid["pandaStates"] = False
+  assert diag._steering_context(sm, 4) == {}
+
+
 def test_control_edges_are_bounded_and_reset_on_clock_regression():
   fault, cs = diag.CanFaultDiagnostics(), car_state()
   for stamp in range(1, 100):

@@ -4,12 +4,13 @@ import time
 import numpy as np
 
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.pmtiles import PMTiles
+from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError
 from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer
 from openpilot.selfdrive.navigation.route import RouteTracker, local_meters
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
 RETRY_SECONDS = 10
+MAX_RETRY_SECONDS = 60
 MAX_ROUTE_POINTS = 65536
 MAX_OFF_ROUTE_M = 25.
 PREFETCH_M = 2000.
@@ -53,6 +54,7 @@ class MapsD:
     self.prefetch_at = 0.
     self.last_render = 0.
     self.retry_at = 0.0
+    self.tile_retry_seconds = RETRY_SECONDS
 
   def _update_route(self, sm, now: float):
     service, route_id = selected_route(sm, now)
@@ -106,12 +108,23 @@ class MapsD:
         self.last_render = now
         image = self._render(self.tracker, sm[source], now - sm.recv_time[source])
         if image is not None:
+          self.tile_retry_seconds = RETRY_SECONDS
           return image, sm.logMonoTime[source]
+    except TileFetchError as error:
+      from openpilot.common.swaglog import cloudlog
+      self.close()
+      # A request can consume the whole initial delay. Measure the pause
+      # from its completion and never publish the last successful image.
+      delay = self.tile_retry_seconds
+      self.retry_at = time.monotonic() + delay
+      self.tile_retry_seconds = min(delay * 2, MAX_RETRY_SECONDS)
+      cloudlog.event('mapsd.tiles_unavailable', error=True, stage=error.stage, reason=error.reason,
+                     http_status=error.status, retry_seconds=delay)
     except Exception:  # a failed fetch, or a corrupt cached tile
       from openpilot.common.swaglog import cloudlog
       cloudlog.exception('mapsd.render_failed')
       self.close()  # a changed archive needs a fresh reader
-      self.retry_at = now + RETRY_SECONDS
+      self.retry_at = time.monotonic() + RETRY_SECONDS
     return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
 
   def close(self):

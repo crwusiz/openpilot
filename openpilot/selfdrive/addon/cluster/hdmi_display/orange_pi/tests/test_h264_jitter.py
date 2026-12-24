@@ -91,6 +91,7 @@ def replay(stream, recover, *, loss_at=None, repair=False):
         continue
       for encoded in frames if isinstance(frames, list) else [frames]:
         for frame in decoder.decode(encoded):
+          assert isinstance(frame, av.VideoFrame) and frame.pts is not None
           presentation_times.append(clock[0])
           decoded[frame.pts // 4500] = frame.to_ndarray().tobytes()
   return max(np.diff(presentation_times)), decoded, getattr(jitter, "resyncs", 0)
@@ -357,6 +358,116 @@ def test_overloaded_repair_window_yields_to_fresh_pictures_then_recovers():
   clock[0] = 0.04
   assert nack.add(packet(14, 13500, b"\x61\xb0")) and nack.missing == {12}
   assert not nack.add(packet(15, 13500, b"\x61\xb0"))
+
+
+@pytest.mark.parametrize("kind", [1, 5])
+@pytest.mark.parametrize("lost", [9, 10, 12])
+def test_single_live_slice_burst_requests_exactly_one_range_and_counts_fills_across_wrap(kind, lost):
+  clock = [1.0]
+  recovery, nack = nack_adapter(clock)
+  start = 65531
+  header = packet(start - 1, 0, b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x01")
+  assert not nack.add(header)
+  recovery.add(header)
+  clock[0] += 0.05
+  first = packet(start, 4500, bytes([0x7c, 0x80 | kind, 1]), False)
+  assert not nack.add(first)
+  recovery.add(first)
+  tail = packet(start + lost + 1, 4500, bytes([0x7c, 0x40 | kind, 2]))
+  assert nack.add(tail) and nack.pending is None
+  expected = {(start + i) & 0xffff for i in range(1, lost + 1)}
+  assert nack.missing == expected and recovery.take_metrics()["jitter_slice_nacks"] == 1
+  recovery.add(tail)
+  clock[0] += 0.035
+  for seq in sorted(expected):
+    assert recovery.take_metrics()["jitter_slice_fills"] == 0
+    part = packet(seq, 4500, bytes([0x7c, kind, 3]), False)
+    assert not nack.add(part)
+    recovery.add(part)
+  assert recovery.take_metrics()["jitter_slice_fills"] == 1
+  # Another burst in the same second must not add load to a struggling link.
+  first = packet(start + lost + 2, 9000, b"\x7c\x81\x01", False)
+  assert not nack.add(first)
+  recovery.add(first)
+  assert not nack.add(packet(start + 2 * lost + 3, 9000, b"\x7c\x41\x02"))
+  assert recovery.slice_nacks == 1 and recovery.nack_suppressed == lost
+
+
+@pytest.mark.parametrize("reason", ["large", "earlier", "cross_frame", "other_sender", "other_type", "new_slice",
+                                    "end", "different_nal", "no_ring", "stale", "waiting", "marker"])
+def test_slice_repair_does_not_expand_the_general_repair_window(reason):
+  recovery, nack = nack_adapter([1.0])
+  recovery.last_picture_at = 0.6 if reason == "stale" else 0.98
+  recovery.waiting_for_idr = reason == "waiting"
+  if reason == "earlier":
+    previous = packet(8, 0, b"\x7c\x81\x01", False)
+    assert not nack.add(previous)
+    recovery.add(previous)
+  first = packet(10, 4500, b"\x7c\x41\x01" if reason == "end" else b"\x7c\x81\x01", reason == "marker")
+  nack.add(first)
+  if reason != "no_ring":
+    recovery.add(first)
+  payload = {"new_slice": b"\x7c\x81\x01", "different_nal": b"\x7c\x45\x01"}.get(reason, b"\x7c\x41\x01")
+  tail = packet(24 if reason == "large" else 21, 9000 if reason == "cross_frame" else 4500, payload)
+  tail.ssrc += int(reason == "other_sender")
+  tail.payload_type += int(reason == "other_type")
+  assert not nack.add(tail) and not nack.missing and nack.pending is None
+  assert recovery.slice_nacks == 0
+
+
+@pytest.mark.parametrize("stale", [True, False])
+def test_late_burst_packets_do_not_count_as_timely_slice_repair(stale):
+  clock = [1.0]
+  recovery, nack = nack_adapter(clock)
+  recovery.waiting_for_idr = False
+  recovery.last_picture_at = 0.95
+  first = packet(0, 4500, b"\x7c\x81\x01", False)
+  nack.add(first)
+  recovery.add(first)
+  assert nack.add(packet(11, 4500, b"\x7c\x41\x01"))
+  if stale:
+    clock[0] += 0.2
+  else:
+    recovery.native._origin = 12
+  for i in range(1, 11):
+    part = packet(i, 4500, b"\x7c\x01\x01", False)
+    assert not nack.add(part)
+    recovery.add(part)
+  assert recovery.slice_nacks == 1 and not recovery.slice_fills and recovery.slice_pending is None
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_fragment_burst_repair_decodes_only_complete_reference_pictures(encoded_video, complete):
+  stream = encoded_video[:13]
+  expected = replay(stream, False)[1]
+  clock = [0.0]
+  recovery, nack = nack_adapter(clock)
+  decoder = H264Decoder()
+  decoded, requests = {}, []
+
+  def receive(part):
+    if nack.add(part):
+      requests.append(nack.missing.copy())
+    _, frames = recovery.add(part)
+    for picture in frames if isinstance(frames, list) else ([frames] if frames else []):
+      for frame in decoder.decode(picture):
+        assert isinstance(frame, av.VideoFrame) and frame.pts is not None
+        decoded[frame.pts // 4500] = frame.to_ndarray().tobytes()
+
+  missing = stream[5][3:13]
+  for i, parts in enumerate(stream):
+    clock[0] = i * 0.05
+    for part in parts:
+      if i != 5 or part not in missing:
+        receive(part)
+    if i == 5:
+      assert requests == [{part.sequence_number for part in missing}]
+      assert 5 not in decoded
+      clock[0] += 0.03
+      for part in reversed(missing if complete else missing[1:]):
+        receive(part)
+  assert recovery.slice_nacks == 1 and recovery.slice_fills == int(complete)
+  assert decoded == {i: pixels for i, pixels in expected.items() if complete or not 5 <= i < 10}
 
 
 @pytest.mark.parametrize("slice_start", (b"\x65\x01", b"\x7c\x85\x01"))
@@ -677,6 +788,38 @@ def test_large_reordered_run_can_still_repair_after_two_camera_periods():
     _, frames = recovery.add(packet(i, 4500, b"\x61\x03", marker=i == 9))
   first = frames[0] if isinstance(frames, list) else frames
   assert first.timestamp == 4500 and recovery.resyncs == 0
+
+
+@pytest.mark.parametrize("repair_before_idr", [False, True])
+def test_partial_slice_repair_keeps_original_history_deadline_across_wrap(repair_before_idr):
+  clock = [0.]
+  recovery, nack = nack_adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  base = 65530
+
+  def receive(seq, pts, payload, marker=True):
+    part = packet(base + seq, pts, payload, marker)
+    nack.add(part)
+    return recovery.add(part)[1]
+
+  assert receive(0, 0, key)
+  clock[0] = 0.02
+  assert not receive(1, 4500, b"\x7c\x81\x01", False)
+  assert not receive(12, 4500, b"\x7c\x41\x01")
+  assert recovery.slice_nacks == 1
+  if not repair_before_idr:
+    assert not receive(13, 9000, key)
+  clock[0] = 0.055
+  for i in range(2, 11):  # the final fragment of the ten-packet gap is still absent
+    assert not receive(i, 4500, b"\x7c\x01\x01", False)
+  if repair_before_idr:
+    assert not receive(13, 9000, key)
+  clock[0] = 0.1
+  for i in range(14, 98):
+    assert not receive(i, 13500, b"\x61\x01", False)
+  frames = receive(98, 13500, b"\x61\x01", False)
+  first = frames[0] if isinstance(frames, list) else frames
+  assert first.timestamp == 9000 and recovery.history_releases == 1 and not recovery.slice_fills
 
 
 def test_later_packet_exhausts_sender_history_while_a_small_loss_is_pending():

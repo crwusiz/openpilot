@@ -1,4 +1,5 @@
 """Byte ranges of the hosted PMTiles basemap, cached on disk."""
+import math
 import re
 import time
 from pathlib import Path
@@ -9,7 +10,7 @@ from openpilot.common.api import Api
 from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH
+from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH, TileFetchError
 
 CACHE_LIMIT = 64 * 1024 * 1024
 MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
@@ -38,16 +39,26 @@ class RemoteTiles:
       raise
 
   def _fetch(self, offset: int, length: int) -> bytes:
+    stage = 'metadata'
     try:
       if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
-        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=self.api.get_token(), timeout=10)
+        stage = 'token'
+        token = self.api.get_token()
+        stage = 'metadata'
+        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=token, timeout=10)
         response.raise_for_status()
         metadata = response.json()
-        self.url, self.expires = metadata['url'], metadata['expires']
+        url, expires = metadata['url'], metadata['expires']
+        if not isinstance(url, str) or not url.strip() or type(expires) not in (int, float) or not 0 < expires < math.inf:
+          raise TileFetchError(stage, 'invalid_response')
+        self.url, self.expires = url, expires
+      stage = 'range'
       headers = {'Range': f'bytes={offset}-{offset + length - 1}', 'Accept-Encoding': 'identity'}
       if self.etag is not None:
         headers['If-Match'] = self.etag
       with self.session.get(self.url, headers=headers, timeout=10, stream=True) as response:
+        if response.status_code != 412:  # A changed ETag needs a new archive reader.
+          response.raise_for_status()
         if response.status_code != 206:
           raise OSError(f'Map tile range request failed ({response.status_code})')
         match = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', response.headers.get('Content-Range', ''))
@@ -66,9 +77,17 @@ class RemoteTiles:
           raise OSError('Truncated map tile range response')
         self.size, self.etag = size, etag
         return bytes(data)
+    except requests.HTTPError as error:
+      status = error.response.status_code if error.response is not None else None
+      raise TileFetchError(stage, 'http', status) from None
+    except requests.Timeout:
+      raise TileFetchError(stage, 'timeout') from None
+    except requests.exceptions.SSLError:
+      raise TileFetchError(stage, 'tls') from None
+    except requests.ConnectionError:
+      raise TileFetchError(stage, 'connection') from None
     except (requests.RequestException, ValueError, KeyError, TypeError, RuntimeError):
-      # requests exceptions contain the signed URL; keep it out of logs.
-      raise OSError('Unable to fetch map tiles') from None
+      raise TileFetchError(stage, 'unavailable' if stage == 'token' else 'invalid_response') from None
 
   def _store(self, offset: int, data: bytes):
     (self.cache / f'{offset}-{len(data)}').write_bytes(data)

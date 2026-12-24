@@ -1366,6 +1366,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rtp_contiguous_gap_max_ms": 116.25, "yuv_recovery_dequeued": 1, "rtp_gap_kernel_end_s": 3899.259,
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
+               "jitter_slice_nacks": 3, "jitter_slice_fills": 2,
                "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
                "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "jitter_history_releases": 2, "camera_stalls_500ms": 2,
                "camera_intervals": 17, "camera_interval_sum_ms": 1445.2, "camera_gaps_100ms": 4, "camera_gaps_250ms": 3,
@@ -1442,6 +1443,11 @@ def test_camera_age_uses_the_native_boot_clock_including_suspend(monkeypatch):
   assert network.camera_clock_ns() == 9
 
 
+@pytest.mark.parametrize("uptime,age", [(None, None), (True, 1), (12, False), (2, 3), (10, -1), (2**32, 10), ("12", 1)])
+def test_receiver_timing_ignores_missing_or_invalid_samples(uptime, age):
+  assert network._receiver_timing_fields({"pi_uptime_s": uptime, "pi_h264_age_s": age}) == ""
+
+
 @asyncio_test
 async def test_real_control_socket_negotiates_video_separately_and_streams_state_without_frame_acks(monkeypatch, display_readiness):
   messages, statuses = [], []
@@ -1454,7 +1460,8 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
   try:
     kind, _, hello = await network.read_control(reader)
     assert kind == wire.KIND.hello and hello["codec"] == "h264" and hello["transport"] == "webrtc"
-    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer"})
+    assert hello["receiver_timing"] is True
+    await network.write_control(writer, wire.KIND.offer, {"type": "offer", "sdp": "v=0\r\noffer", "pi_uptime_s": 51, "pi_h264_age_s": 29})
     assert (await network.read_control(reader))[0] == wire.KIND.answer
     for _ in range(3):
       kind, sequence, state = await network.read_control(reader)
@@ -1471,7 +1478,7 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
         break
       await asyncio.sleep(0.005)
     assert server.screen_off
-    assert any("compose=pi" in message for message in messages)
+    assert any("compose=pi" in message and "pi_uptime_s=51 | pi_h264_age_s=29" in message for message in messages)
   finally:
     writer.close()
     await writer.wait_closed()

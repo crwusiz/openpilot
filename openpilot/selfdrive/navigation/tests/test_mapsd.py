@@ -1,5 +1,7 @@
 import struct
+import sys
 import time
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -7,6 +9,7 @@ import pytest
 
 from openpilot.cereal import log
 from openpilot.selfdrive.navigation.mapsd import MAX_ROUTE_POINTS, PREFETCH_M, MapsD
+from openpilot.selfdrive.navigation.pmtiles import TileFetchError
 from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import METERS_PER_DEGREE, cumulative_distance
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
@@ -129,6 +132,38 @@ def test_prefetch_is_bounded_by_distance_even_for_sparse_routes(frame):
     points = mapsd.renderer.prefetch.call_args.args[0]
     assert cumulative_distance(points)[-1] == pytest.approx(PREFETCH_M)
   assert mapsd.renderer.prefetch.call_count == 2
+
+
+def test_fetch_backoff_starts_after_failure_and_resets_after_recovery(frame, monkeypatch):
+  sm, mapsd = frame
+  now = [100.]
+  logger = MagicMock()
+  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', SimpleNamespace(cloudlog=logger))
+  monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+
+  def timeout(*_args):
+    now[0] += 11.
+    raise TileFetchError('metadata', 'timeout')
+
+  render = MagicMock(side_effect=timeout)
+  monkeypatch.setattr(mapsd, '_render', render)
+  for index, delay in enumerate((10, 20, 40, 60, 60), 1):
+    sm.recv_time.update(dict.fromkeys(sm, now[0]))
+    assert_blank(sm, mapsd)
+    assert mapsd.retry_at == now[0] + delay
+    logger.event.assert_called_with('mapsd.tiles_unavailable', error=True, stage='metadata', reason='timeout',
+                                    http_status=None, retry_seconds=delay)
+    now[0] = mapsd.retry_at - .01
+    sm.recv_time.update(dict.fromkeys(sm, now[0]))
+    assert_blank(sm, mapsd)
+    assert render.call_count == logger.event.call_count == index
+    now[0] = mapsd.retry_at
+  render.side_effect = None
+  render.return_value = np.ones((SIZE, SIZE), dtype=np.uint8)
+  assert mapsd.update(sm)[1]
+  render.side_effect = timeout
+  assert_blank(sm, mapsd)
+  assert mapsd.retry_at == now[0] + 10
 
 
 def test_replay_without_instructions_uses_the_native_route(frame):

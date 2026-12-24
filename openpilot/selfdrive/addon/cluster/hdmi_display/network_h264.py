@@ -320,6 +320,13 @@ async def read_control(reader, budget_s=SESSION.control_read_timeout_s):
   return await asyncio.wait_for(read(), budget_s)
 
 
+def _receiver_timing_fields(offer):
+  uptime, age = offer.get("pi_uptime_s"), offer.get("pi_h264_age_s")
+  if type(uptime) is int and type(age) is int and 0 <= age <= uptime < 2**32:
+    return f" | pi_uptime_s={uptime} | pi_h264_age_s={age}"
+  return ""
+
+
 async def read_initial_offer(reader):
   started = time.monotonic()
   message = await read_control(reader, budget_s=SESSION.initial_offer_timeout_s)
@@ -984,7 +991,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                   "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
                   "jitter_drained_frames", "jitter_deadline_releases", "jitter_burst_releases", "jitter_history_releases",
-                  "jitter_idr_nacks", "jitter_newer_idrs",
+                  "jitter_idr_nacks", "jitter_newer_idrs", "jitter_slice_nacks", "jitter_slice_fills",
                   "rtp_contiguous_gap_max_ms",
                   "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_kernel_end_s", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",
                   "rtp_gap_tcp_updates", "rtp_gap_tcp_max_ms", "udp_read_batch_max", "udp_rtp_timed", "udp_rtp_seen",
@@ -1156,7 +1163,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
                                         "state_hz": 20, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
-                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True}, budget_s=SESSION.handshake_write_timeout_s)
+                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True,
+                                        "receiver_timing": True}, budget_s=SESSION.handshake_write_timeout_s)
       phase = "offer"
       # The Pi prepares fonts/scene assets and imports its decoder before
       # sending the first offer. Keep this cold-start allowance separate
@@ -1191,7 +1199,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       start_bps = "external" if self.bitrate.disabled else min(self.bitrate.current, BITRATE.minimum_bps)
       flog("[CLUSTER_H264_CONNECTED] codec=h264 | transport=webrtc | camera=road | compose=pi | ack=telemetry_only"
            + f" | bitrate_start_target_bps={start_bps} | bitrate_ceiling_bps={self.bitrate.ceiling}"
-           + f" | bitrate_start_deferred={int(self.bitrate.startup_deferred)}")
+           + f" | bitrate_start_deferred={int(self.bitrate.startup_deferred)}" + _receiver_timing_fields(offer))
       flog(f"[CLUSTER_H264_STATE_ENCODING] encoding={compression or 'json'} | negotiated=1 | decoded_limit_bytes={CONTROL.max_size}")
       workers = [asyncio.create_task(self._states(writer, track, stream, compression=compression), name="scene_state"),
                  asyncio.create_task(self._network_budget(writer, stream), name="network_budget"),

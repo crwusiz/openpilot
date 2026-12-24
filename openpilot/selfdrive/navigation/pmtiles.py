@@ -7,6 +7,13 @@ from functools import lru_cache
 HEADER_LENGTH = 127
 
 
+class TileFetchError(OSError):
+  """A failed byte source. Keep signed URLs and server responses out of diagnostics."""
+  def __init__(self, stage: str, reason: str, status: int | None = None):
+    super().__init__('Unable to fetch map tiles')
+    self.stage, self.reason, self.status = stage, reason, status
+
+
 def read_varint(data: bytes, offset: int) -> tuple[int, int]:
   value = 0
   for shift in range(0, 70, 7):

@@ -69,9 +69,35 @@ def test_navdy_raw_guidance_only(frame, code, kind, state):
 def test_unprotected_flag_and_source(frame):
   frame.nav.turnType, frame.nav.unprotectedLeft = 12, True
   assert frame.observe().kind == "unprotectedLeft"
-  frame.nav.turnType, frame.nav.naviType = 104, 0
+  frame.nav.turnType, frame.nav.naviType = 104, -1
   result = frame.observe(10, fix=True)
   assert result.reasons == (R.source,) and result.kind == "other" and not result.direction
+
+
+@pytest.mark.parametrize(("code", "kind", "state"), [
+  (12, "turnLeft", "observe"), (13, "turnRight", "observe"),
+  (104, "exitRight", "unknown"), (114, "exitRight", "unknown"),
+  (105, "exitLeft", "excluded"), (115, "exitLeft", "excluded"),
+  (6, "other", "excluded"), (117, "other", "excluded"), (201, "other", "excluded"), (1067, "other", "excluded"),
+])
+def test_tmap_observer_uses_raw_navigation_codes(frame, code, kind, state):
+  frame.nav.naviType, frame.nav.turnType = 0, code
+  result = frame.observe()
+  assert (result.kind, result.state, result.navi_type) == (kind, state, 0)
+  if kind == "other":
+    assert result.reasons == (R.other,) and not result.direction
+  elif kind == "exitRight":
+    assert result.unknowns == (R.coverage, R.need, R.freshness)
+  elif state == "observe":
+    assert result.reasons == (R.turn,)
+
+
+def test_tmap_observer_does_not_treat_conflicting_flags_as_an_exit(frame):
+  frame.nav.naviType, frame.nav.turnType, frame.nav.unprotectedLeft = 0, 104, True
+  result = frame.observe()
+  assert result.state == "excluded" and not result.direction
+  frame.nav.turnType = 12
+  assert frame.observe(10, fix=True).kind == "unprotectedLeft"
 
 
 @pytest.mark.parametrize(("field", "value", "reason"), [

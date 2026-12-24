@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import LABEL, REASON as R
-from openpilot.selfdrive.navigation.tbt import MANEUVERS
+from openpilot.selfdrive.navigation.tbt import MANEUVERS, TMAP_MANEUVERS
 
 SERVICES = ("naviTbt", "carState", "carControl", "modelV2", "radarState")
 # Diagnostic time/distance windows only. The 2 Hz status can repeat a fix already published on receipt.
@@ -16,6 +16,7 @@ REVIEW_DISTANCE_M = 350
 PROGRESS_TOLERANCE_M = 15.
 POINT_TOLERANCE_M = 50.
 RIGHT_CANDIDATES = ("forkRight", "exitRight")
+MANEUVERS_BY_SOURCE = {0: TMAP_MANEUVERS, 1: MANEUVERS}
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,9 +286,13 @@ class ATCObserver:
         return ATCResult("unknown", (R.stale,))
 
     source = nav.naviType
-    kind = MANEUVERS.get(nav.turnType, "other") if source == 1 else "other"
+    # The observer and navd read the same raw turn codes. A display icon
+    # can represent several instructions and must never select a maneuver.
+    kind = MANEUVERS_BY_SOURCE.get(source, {}).get(nav.turnType, "other")
     if kind == "turnLeft" and nav.unprotectedLeft:
       kind = "unprotectedLeft"
+    elif nav.unprotectedLeft and kind != "unprotectedLeft":
+      kind = "other"
     direction = "left" if kind.endswith("Left") else "right" if kind.endswith("Right") else ""
     distance = self._track(nav, source, (nav.sessionId, nav.routeEpoch), stamp, age, self.prev_speed or 0.)
     lamp = car.blinkerLamp if car is not None else 0
@@ -298,8 +303,8 @@ class ATCObserver:
                        navi_type=source, turn_type=nav.turnType, distance_raw=nav.distance, distance=distance,
                        age=age, publish_age=publish_age, lever=lever, lamp=lamp, manual_start=bool(start), manual_direction=start)
 
-    if source != 1 or kind == "other":
-      return result("excluded", R.source if source != 1 else R.other)
+    if kind == "other":
+      return result("excluded", R.source if source not in MANEUVERS_BY_SOURCE else R.other)
     if distance <= 0:
       return result("excluded", R.passed)
     if kind in ("forkLeft", "exitLeft"):
