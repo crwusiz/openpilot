@@ -6,7 +6,7 @@ from types import ModuleType, SimpleNamespace
 from capnp import KjException
 import pytest
 
-from openpilot.selfdrive.addon import dashboard_mount_stream as mount_stream
+from openpilot.selfdrive.addon.dashboard import dashboard_mount_stream as mount_stream
 
 
 class FakeMessaging:

@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from openpilot.selfdrive.addon.dashboard_mount import MountAdjustment
+from openpilot.selfdrive.addon.dashboard.dashboard_mount import MountAdjustment
 
 
 _STEP_NS = 10_000_000

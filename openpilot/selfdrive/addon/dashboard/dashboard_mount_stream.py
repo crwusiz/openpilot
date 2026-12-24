@@ -4,7 +4,7 @@ import math
 import time
 from types import SimpleNamespace
 
-from openpilot.selfdrive.addon.dashboard_mount import TimedVector
+from openpilot.selfdrive.addon.dashboard.dashboard_mount import TimedVector
 
 STREAM = SimpleNamespace(
   sample_max_age_ns=250_000_000,

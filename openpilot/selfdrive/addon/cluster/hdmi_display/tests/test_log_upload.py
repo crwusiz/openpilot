@@ -91,8 +91,9 @@ ftp_upload_file() {
 ''', encoding="utf-8", newline="\n")
   collector = root / "openpilot/selfdrive/addon/cluster/hdmi_display/pi_log_collector.py"
   collector.parent.mkdir(parents=True)
-  exporter = root / "openpilot/selfdrive/addon/dashboard_driving_log.py"
-  shutil.copyfile(ROOT / "openpilot/selfdrive/addon/dashboard_driving_log.py", exporter)
+  exporter = root / "openpilot/selfdrive/addon/dashboard/dashboard_driving_log.py"
+  exporter.parent.mkdir()
+  shutil.copyfile(ROOT / exporter.relative_to(root), exporter)
   shutil.copyfile(ROOT / "openpilot/selfdrive/addon/cluster/camera_metrics.py", collector.parent.parent / "camera_metrics.py")
   collector.write_text('''import argparse
 import os
@@ -362,7 +363,7 @@ def test_tbt_truncated_during_snapshot_is_omitted_from_upload(sandbox):
 
 
 def test_failed_driving_collection_warns_and_keeps_cluster_uploads(sandbox):
-  exporter = sandbox / "openpilot/selfdrive/addon/dashboard_driving_log.py"
+  exporter = sandbox / "openpilot/selfdrive/addon/dashboard/dashboard_driving_log.py"
   exporter.write_text('print("partial export")\nraise SystemExit(1)\n', encoding="utf-8")
   result = _upload(sandbox)
   assert result.returncode == 0, result.stderr

@@ -1,14 +1,24 @@
 import json
+import subprocess
+import sys
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
 from openpilot.common.logging_extra import SwagLogFileFormatter
-from openpilot.selfdrive.addon import dashboard_driving_log
+from openpilot.selfdrive.addon.dashboard import dashboard_driving_log
 
 
 def write_log(root, name, content):
   (root / name).write_text(content, encoding='utf-8')
+
+
+def test_standalone_exporter_works_outside_the_checkout(tmp_path):
+  write_log(tmp_path, 'navi_debug.log', '2026-11-30 12:00:00.000 [INFO] navigation sample\n')
+  script = Path(dashboard_driving_log.__file__).resolve()
+  result = subprocess.run([sys.executable, '-I', str(script), '.'], cwd=tmp_path, capture_output=True, check=True, timeout=10)
+  assert 'navigation sample' in result.stdout.decode('utf-8')
 
 
 def swag_record(created, message):

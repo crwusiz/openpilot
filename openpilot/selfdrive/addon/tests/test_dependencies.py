@@ -56,6 +56,17 @@ class TestDependencySelection(unittest.TestCase):
     with patch.dict(os.environ, {"ADDON_DEPS_ROOT": "a-local-cache"}):
       self.assertEqual(deps.default_deps_root(), Path("a-local-cache"))
 
+  def test_manual_and_device_installs_use_the_same_addon_files(self):
+    root = deps.REQUIREMENTS.directory
+    includes = [root / line.removeprefix("-r ") for line in (root / "requirements.txt").read_text().splitlines() if line.startswith("-r ")]
+    files = []
+    for group in deps.REQUIREMENTS.group_modules:
+      path, _content, pins = deps._requirements(group)
+      self.assertEqual(path.parent, root / ("dashboard" if group == "dashboard" else "cluster"))
+      self.assertTrue(pins)
+      files.append(path)
+    self.assertCountEqual(includes, files)
+
 
 class TestDependencyPreparation(unittest.TestCase):
   def setUp(self):
@@ -66,11 +77,13 @@ class TestDependencyPreparation(unittest.TestCase):
     self.requirements.mkdir()
     self.overlay = self.root / "packages"
     self.content = b"fake-package==1.2.3\n"
-    for group in deps.REQUIREMENTS.group_modules:
-      (self.requirements / f"requirements-{group}.txt").write_bytes(self.content)
     self.patcher = patch.object(deps.REQUIREMENTS, "directory", self.requirements)
     self.patcher.start()
     self.addCleanup(self.patcher.stop)
+    for group in deps.REQUIREMENTS.group_modules:
+      path = deps._requirements_path(group)
+      path.parent.mkdir(exist_ok=True)
+      path.write_bytes(self.content)
 
   def installed(self, group, content=None):
     target = self.overlay / group
@@ -108,9 +121,9 @@ class TestDependencyPreparation(unittest.TestCase):
     self.installed("cluster-render")
     with patch.object(deps, "_probe", side_effect=self.overlay_imports):
       self.assertTrue(deps.groups_ready(("cluster-render",), deps_root=self.overlay))
-      (self.requirements / "requirements-cluster-render.txt").write_bytes(self.content + b"# changed\n")
+      deps._requirements_path("cluster-render").write_bytes(self.content + b"# changed\n")
       self.assertFalse(deps.groups_ready(("cluster-render",), deps_root=self.overlay))
-      (self.requirements / "requirements-cluster-render.txt").write_bytes(self.content)
+      deps._requirements_path("cluster-render").write_bytes(self.content)
       with patch.object(deps, "_python_abi", return_value="other-python-abi"):
         self.assertFalse(deps.groups_ready(("cluster-render",), deps_root=self.overlay))
 
@@ -245,7 +258,7 @@ class TestDependencyPreparation(unittest.TestCase):
 
 class TestDashboardRecovery(unittest.TestCase):
   def test_only_managed_device_start_recovers_before_ui_imports(self):
-    script = str(Path(deps.__file__).with_name("dashboard.py"))
+    script = str(Path(deps.__file__).parent / "dashboard/dashboard.py")
     params = Mock()
     params.Params.return_value.get_bool.return_value = True
     for name, daemon, agnos, recover in (

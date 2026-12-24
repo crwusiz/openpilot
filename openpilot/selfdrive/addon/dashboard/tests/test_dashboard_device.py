@@ -11,7 +11,7 @@ import pytest
 from nicegui import Client, core, ui
 
 from openpilot.cereal import log
-from openpilot.selfdrive.addon import dashboard
+from openpilot.selfdrive.addon.dashboard import dashboard
 
 
 def calibration_bytes(rpy, status='calibrated', *, valid=True):
@@ -193,6 +193,9 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       assert 'aria-label="CPU 0"' in page.cpu.content and '25.0%' in page.cpu.content
       assert 'aria-label="CPU 3"' in page.cpu.content and '75.0%' in page.cpu.content
       assert 'aria-label="CPU 7"' in page.cpu.content and '100.0%' in page.cpu.content
+      assert 'data-load="normal" style="--cpu-usage: 25.0%"' in page.cpu.content
+      assert 'data-load="elevated" style="--cpu-usage: 75.0%"' in page.cpu.content
+      assert 'data-load="high" style="--cpu-usage: 100.0%"' in page.cpu.content
 
       await invoke(timer.tick)
       assert 'aria-label="CPU 3"' not in page.cpu.content

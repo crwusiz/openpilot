@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 
 from nicegui import Client, core, ui
 
-from openpilot.selfdrive.addon import dashboard
+from openpilot.selfdrive.addon.dashboard import dashboard
 
 
 class TestDashboardTerminal(unittest.IsolatedAsyncioTestCase):

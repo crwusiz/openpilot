@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx2
 from fastapi import FastAPI
 
-from openpilot.selfdrive.addon.drive_video import DriveVideoError, DriveVideoLibrary, create_drive_video_router
+from openpilot.selfdrive.addon.dashboard.drive_video import DriveVideoError, DriveVideoLibrary, create_drive_video_router
 
 
 class DriveVideoFixture:
@@ -50,7 +50,7 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
       source = self.footage(name)
       timestamp = 20 if name.startswith('new') else 10
       os.utime(source.parent, (timestamp, timestamp))
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'):
       catalog = self.library.catalog()
     self.assertTrue(catalog['ffmpeg_available'])
     self.assertEqual([route['name'] for route in catalog['routes']], ['new--route', 'old--route'])
@@ -78,8 +78,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
   def test_prepare_prefers_existing_nonempty_mp4_without_ffmpeg(self):
     source = self.footage()
     mp4 = self.footage(filename='qcamera.mp4', content=b'original mp4')
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value=None), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run') as convert:
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value=None), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run') as convert:
       self.assertEqual(self.library.prepare(source.parent.name), mp4)
     convert.assert_not_called()
     self.assertEqual(mp4.read_bytes(), b'original mp4')
@@ -119,8 +119,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
 
   def test_ts_remux_is_cached_and_rebuilt_when_source_changes(self):
     source = self.footage()
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux) as convert:
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux) as convert:
       output = self.library.prepare(source.parent.name)
       self.assertEqual(output.read_bytes(), b'prepared browser video')
       self.assertEqual(output.suffix, '.mp4')
@@ -137,7 +137,7 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
 
   def test_ts_without_ffmpeg_reports_service_unavailable(self):
     source = self.footage()
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value=None):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value=None):
       self.assertFalse(self.library.catalog()['ffmpeg_available'])
       self.assert_error(503, source.parent.name)
 
@@ -152,8 +152,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
         return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'audio muxing failed')
       return self.remux(command, *args, **kwargs)
 
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=convert):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=convert):
       output = self.library.prepare(source.parent.name)
     self.assertEqual(output.read_bytes(), b'prepared browser video')
     self.assertEqual(len(calls), 2)
@@ -164,8 +164,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
     self.cache.mkdir()
     partial = self.cache / 'interrupted.part.mp4'
     partial.write_bytes(b'incomplete video')
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux):
       output = self.library.prepare(source.parent.name)
     self.assertFalse(partial.exists())
     self.assertEqual(list(self.cache.iterdir()), [output])
@@ -180,8 +180,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
             raise subprocess.TimeoutExpired(command, 1)
           return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'invalid input')
 
-        with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-             patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=convert):
+        with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+             patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=convert):
           self.assert_error(502, source.parent.name)
         self.assertEqual([path for path in self.cache.glob('**/*') if path.is_file()], [])
         self.assertEqual(source.read_bytes(), b'transport stream')
@@ -196,8 +196,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
       self.assertTrue(finish.wait(timeout=5))
       return self.remux(command, *args, **kwargs)
 
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=convert) as process, \
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=convert) as process, \
          ThreadPoolExecutor(max_workers=2) as pool:
       first = pool.submit(self.library.prepare, source.parent.name)
       try:
@@ -213,8 +213,8 @@ class TestDriveVideoLibrary(DriveVideoFixture, unittest.TestCase):
     first = self.footage('first--route--0')
     second = self.footage('second--route--0')
     third = self.footage('third--route--0')
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux):
       pinned = self.library.acquire(first.parent.name)
       try:
         self.library.prepare(second.parent.name)
@@ -261,8 +261,8 @@ class TestDriveVideoAPI(DriveVideoFixture, unittest.IsolatedAsyncioTestCase):
 
   async def test_remuxed_video_supports_seeking_and_reuses_prepared_cache(self):
     source = self.footage()
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux) as process:
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux) as process:
       prepared = await self.client.get(f'/api/drives/prepare/{source.parent.name}')
       self.assertEqual(prepared.status_code, 200)
       response = await self.client.get(prepared.json()['url'], headers={'Range': 'bytes=0-7'})
@@ -273,8 +273,8 @@ class TestDriveVideoAPI(DriveVideoFixture, unittest.IsolatedAsyncioTestCase):
 
   async def test_invalid_ranges_release_cached_video_pins(self):
     source = self.footage()
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux):
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux):
       for byte_range, status in (('bytes=not-a-range', 400), ('bytes=1000-2000', 416)):
         with self.subTest(byte_range=byte_range):
           response = await self.client.get(f'/api/drives/video/{source.parent.name}', headers={'Range': byte_range})
@@ -297,8 +297,8 @@ class TestDriveVideoAPI(DriveVideoFixture, unittest.IsolatedAsyncioTestCase):
       if message['type'] == 'http.response.start':
         raise asyncio.CancelledError
 
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=self.remux), \
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=self.remux), \
          self.assertRaises(asyncio.CancelledError):
       await self.app(scope, receive, send)
     self.assertEqual(self.library._readers, {})
@@ -319,8 +319,8 @@ class TestDriveVideoAPI(DriveVideoFixture, unittest.IsolatedAsyncioTestCase):
       original_release(path)
       released.set()
 
-    with patch('openpilot.selfdrive.addon.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
-         patch('openpilot.selfdrive.addon.drive_video.subprocess.run', side_effect=convert), \
+    with patch('openpilot.selfdrive.addon.dashboard.drive_video.shutil.which', return_value='/usr/bin/ffmpeg'), \
+         patch('openpilot.selfdrive.addon.dashboard.drive_video.subprocess.run', side_effect=convert), \
          patch.object(self.library, 'release', side_effect=release):
       request = asyncio.create_task(self.client.get(f'/api/drives/video/{source.parent.name}'))
       try:

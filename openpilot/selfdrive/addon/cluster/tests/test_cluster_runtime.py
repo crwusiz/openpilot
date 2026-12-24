@@ -17,7 +17,7 @@ class InterpreterReplaced(BaseException):
 
 @pytest.fixture
 def launcher_module():
-  path = Path(__file__).parents[2] / "cluster_run.py"
+  path = Path(__file__).parents[1] / "cluster_run.py"
   spec = importlib.util.spec_from_file_location("cluster_launcher_under_test", path)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
@@ -107,16 +107,18 @@ def test_invalid_inherited_context_is_removed_without_logging_contents(runtime, 
 @pytest.fixture
 def launcher(monkeypatch, launcher_module):
   logger = Mock()
-  diagnostics = SimpleNamespace(close_crash_log=Mock(), close_log=Mock(), initialize_crash_log=Mock(), record_crash=Mock(),
-                                record_shutdown_stage=Mock())
+  diagnostics = SimpleNamespace(close_crash_log=Mock(), close_log=Mock(), initialize_crash_log=Mock(), initialize_log=Mock(),
+                                record_crash=Mock(), record_shutdown_stage=Mock())
   runner = Mock()
+  config = Mock()
   monkeypatch.setattr(launcher_module, "configure_cluster_runtime", Mock())
+  monkeypatch.setattr(launcher_module, "run_cluster", runner)
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_logging", diagnostics)
   monkeypatch.setitem(sys.modules, "openpilot.common.realtime", SimpleNamespace(set_core_affinity=Mock()))
   monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=logger))
   monkeypatch.setitem(sys.modules, "setproctitle", SimpleNamespace(setproctitle=Mock()))
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.main", SimpleNamespace(cluster_main=runner))
-  return SimpleNamespace(module=launcher_module, diagnostics=diagnostics, logger=logger, runner=runner)
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_config", SimpleNamespace(ClusterConfig=config))
+  return SimpleNamespace(module=launcher_module, diagnostics=diagnostics, logger=logger, runner=runner, config=config)
 
 
 def test_launcher_captures_bootstrap_failure_before_cloudlog_is_available(launcher):
@@ -132,7 +134,7 @@ def test_launcher_captures_bootstrap_failure_before_cloudlog_is_available(launch
 
 
 def test_launcher_preserves_cluster_import_failure_and_nonzero_exit(launcher, monkeypatch):
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.main", None)
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_config", None)
   with pytest.raises(ModuleNotFoundError):
     launcher.module.main()
   error, stage = launcher.diagnostics.record_crash.call_args.args
@@ -152,6 +154,9 @@ def test_launcher_preserves_runtime_failure_after_backend_cleanup(launcher):
 
 def test_launcher_normal_exit_does_not_record_a_crash(launcher):
   launcher.module.main()
+  launcher.diagnostics.initialize_log.assert_called_once_with(camera_logger=launcher.logger.info)
+  launcher.runner.assert_called_once_with(launcher.config.return_value)
+  launcher.diagnostics.close_log.assert_called_once()
   launcher.diagnostics.record_crash.assert_not_called()
   launcher.diagnostics.close_crash_log.assert_not_called()
   assert [call.args[0] for call in launcher.diagnostics.record_shutdown_stage.call_args_list] == [
@@ -173,8 +178,7 @@ import faulthandler
 import os
 import sys
 from types import SimpleNamespace
-from openpilot.selfdrive.addon import cluster_run
-from openpilot.selfdrive.addon.cluster import cluster_logging
+from openpilot.selfdrive.addon.cluster import cluster_logging, cluster_run
 
 if len(sys.argv) > 4:
     try:
@@ -190,12 +194,12 @@ sys.modules['openpilot.common.realtime'] = SimpleNamespace(set_core_affinity=lam
 sys.modules['openpilot.common.swaglog'] = SimpleNamespace(cloudlog=logger)
 sys.modules['setproctitle'] = SimpleNamespace(setproctitle=lambda *_a: None)
 
-def fail():
+def fail(*_args):
     raise RuntimeError('subprocess lifecycle test')
 
 cluster_run.configure_cluster_runtime = fail if mode == 'bootstrap_failure' else lambda: None
-sys.modules['openpilot.selfdrive.addon.cluster.main'] = None if mode == 'import_failure' else SimpleNamespace(
-    cluster_main=fail if mode == 'backend_failure' else lambda: None)
+sys.modules['openpilot.selfdrive.addon.cluster.cluster_config'] = None if mode == 'import_failure' else SimpleNamespace(ClusterConfig=object)
+cluster_run.run_cluster = fail if mode == 'backend_failure' else lambda _config: None
 
 def late_exit():
     assert faulthandler.is_enabled()
@@ -260,8 +264,7 @@ def test_actual_native_bootstrap_closes_old_descriptor_and_installs_a_new_handle
   script = textwrap.dedent("""
 import os
 import sys
-from openpilot.selfdrive.addon import cluster_run
-from openpilot.selfdrive.addon.cluster import cluster_logging
+from openpilot.selfdrive.addon.cluster import cluster_logging, cluster_run
 
 cluster_logging.CRASH.path, cluster_logging.DEBUG.path = sys.argv[1:3]
 def exec_bootstrap():

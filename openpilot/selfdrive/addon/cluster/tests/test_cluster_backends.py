@@ -36,20 +36,13 @@ def test_importing_backend_does_not_load_optional_display_dependencies(monkeypat
   load_backend(directory)
 
 
-def test_dispatcher_import_does_not_load_display_backends_or_composition_pipeline(monkeypatch):
-  for name, module in {
-    "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
-    PREFIX + "cluster_config": SimpleNamespace(ClusterConfig=Mock(), USB=Mock(), NETWORK=Mock()),
-    PREFIX + "cluster_logging": SimpleNamespace(close_log=Mock(), flog=Mock(), initialize_log=Mock()),
-    PREFIX + "cluster_policy": SimpleNamespace(enforce_cluster_transport=Mock()),
-  }.items():
-    monkeypatch.setitem(sys.modules, name, module)
-  block_imports(monkeypatch, "cv2", "usb", "library", "teleoprtc", PREFIX + "usb_display", PREFIX + "hdmi_display",
-                PREFIX + "usb_display.runtime", PREFIX + "cluster_live_camera", PREFIX + "cluster_renderer")
-  path = Path(__file__).parents[1] / "main.py"
+def test_launcher_import_defers_native_libraries_and_backends_until_bootstrap(monkeypatch):
+  block_imports(monkeypatch, "cv2", "numpy", "usb", "library", "teleoprtc", "openpilot.common", PREFIX.rstrip("."))
+  path = Path(__file__).parents[1] / "cluster_run.py"
   spec = importlib.util.spec_from_file_location("cluster_dispatcher_under_test", path)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
+  assert module.BOOTSTRAP.base_dir == Path(__file__).resolve().parents[5]
 
 
 def test_usb_dispatch_always_uses_h264_without_loading_network_runtime(monkeypatch):

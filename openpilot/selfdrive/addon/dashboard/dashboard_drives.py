@@ -6,42 +6,23 @@ from nicegui import ui
 DRIVES = SimpleNamespace(
   init_delay_s=0.1,
   html='''
-  <section id="dashboard-drives" class="w-full mt-4" aria-label="저장된 주행영상">
-    <p class="text-blue-200 text-lg font-bold">저장된 주행영상</p>
-    <p class="text-slate-300 mb-4">기기에 저장된 전방 주행영상(qcamera)을 재생합니다. 주행과 구간을 선택한 후 재생을 누르세요.
+  <section id="dashboard-drives" aria-label="저장된 주행영상">
+    <p class="section-title">저장된 주행영상</p>
+    <p class="drives-description">기기에 저장된 전방 주행영상(qcamera)을 재생합니다. 주행과 구간을 선택한 후 재생을 누르세요.
       구간이 끝나면 같은 주행의 다음 재생 가능한 구간으로 이어집니다. 녹화 중인 구간은 완료 후 새로고침하세요.</p>
     <div class="drives-selectors">
       <label>주행 (날짜 · 이름 · 구간 수)<select id="dashboard-drives-route" disabled aria-label="주행 선택"></select></label>
       <label>구간<select id="dashboard-drives-segment" disabled aria-label="구간 선택"></select></label>
     </div>
     <div class="drives-controls">
-      <button id="dashboard-drives-refresh" type="button" class="custom-btn btn-restart">새로고침</button>
-      <button id="dashboard-drives-play" type="button" class="custom-btn btn-green-start" disabled>재생</button>
-      <button id="dashboard-drives-stop" type="button" class="custom-btn btn-red-stop">중지</button>
+      <button id="dashboard-drives-refresh" type="button" class="custom-btn btn-drives-refresh">새로고침</button>
+      <button id="dashboard-drives-play" type="button" class="custom-btn btn-play" disabled>재생</button>
+      <button id="dashboard-drives-stop" type="button" class="custom-btn btn-stop">중지</button>
     </div>
-    <p id="dashboard-drives-warning" class="text-amber-200 mt-3" hidden></p>
-    <p id="dashboard-drives-status" class="text-slate-300 my-3" role="status" aria-live="polite">주행영상 목록을 불러오는 중입니다.</p>
+    <p id="dashboard-drives-warning" hidden></p>
+    <p id="dashboard-drives-status" role="status" aria-live="polite">주행영상 목록을 불러오는 중입니다.</p>
     <video id="dashboard-drives-video" controls playsinline preload="metadata" aria-label="주행영상 재생"></video>
   </section>
-''',
-  styles='''
-  <style>
-    #dashboard-drives .drives-selectors { display: grid; grid-template-columns: minmax(0, 3fr) minmax(100px, 1fr); gap: 12px; }
-    #dashboard-drives label { display: block; min-width: 0; color: #93C5FD; font-weight: 600; }
-    #dashboard-drives select {
-      display: block; width: 100%; min-height: 56px; margin-top: 6px; padding: 8px 16px;
-      border: 1.5px solid #3A4A6B; border-radius: 20px; background: #1A2235; color: #E8EEFF;
-      text-overflow: ellipsis; font: inherit; color-scheme: dark;
-    }
-    #dashboard-drives .drives-controls { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
-    #dashboard-drives button { cursor: pointer; }
-    #dashboard-drives button:disabled, #dashboard-drives select:disabled { opacity: .45; cursor: default; }
-    #dashboard-drives-status { overflow-wrap: anywhere; }
-    #dashboard-drives video { display: block; width: 100%; max-height: 65vh; background: #000; border: 1px solid #3A4A6B; border-radius: 12px; }
-    @media (max-width: 600px) {
-      #dashboard-drives .drives-selectors { grid-template-columns: minmax(0, 1fr); }
-    }
-  </style>
 ''',
   init_javascript=r'''
   (async () => {
@@ -74,7 +55,7 @@ DRIVES = SimpleNamespace(
     const selectedSegment = () => selectedRoute()?.segments.find(segment => segment.name === segmentSelect.value);
     const message = (text, error = false) => {
       status.textContent = text;
-      status.style.color = error ? '#FCA5A5' : '';
+      status.dataset.state = error ? 'error' : 'ready';
     };
     const updateControls = () => {
       routeSelect.disabled = loading || !routes.length;
@@ -218,8 +199,7 @@ DRIVES = SimpleNamespace(
 
 
 def render_tab_drives(tabs):
-  ui.add_head_html(DRIVES.styles)
-  ui.html(DRIVES.html).classes('w-full')
+  ui.html(DRIVES.html).classes('drives-panel')
 
   def initialize():
     if tabs.value == 'DRIVES':

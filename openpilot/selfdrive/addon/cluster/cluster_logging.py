@@ -133,8 +133,7 @@ def record_crash(error, stage):
   record = f"[{time.strftime(LOG_TIME.record)}] [CLUSTER_CRASH] stage={stage} pid={os.getpid()}\n{detail}"
   console_log(_bounded_text(record, CRASH.max_record_bytes))
   _write_crash_record(record)
-  # cluster_main may already have closed the session log in its finally block.
-  # Keep performance logs compact; the separate crash upload retains the stack.
+  # Keep performance logs compact. The separate crash upload retains the stack.
   description = " ".join(_bounded_text(str(trace), CRASH.max_summary_bytes).splitlines())
   flog(f"[CLUSTER_CRASH] stage={stage} pid={os.getpid()} | {type(error).__name__}: {description}"
        + f" | crash_log={CRASH.path}")

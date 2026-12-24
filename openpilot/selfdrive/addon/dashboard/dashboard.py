@@ -21,6 +21,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
 
+if not __package__:  # manager starts dashboard.py from this directory.
+  base_dir = str(Path(__file__).resolve().parents[4])
+  if base_dir not in sys.path:
+    sys.path.insert(0, base_dir)
+
 from openpilot.selfdrive.addon.dependencies import DependencyError, activate_groups, retry_activation_offroad
 
 try:
@@ -44,11 +49,11 @@ from openpilot.common.linux import LinuxSystemStats
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import get_connected_pi_ip
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import PROFILE, normalize_hdmi_profile
-from openpilot.selfdrive.addon.dashboard_driving_log import read_driving_log
-from openpilot.selfdrive.addon.dashboard_drives import render_tab_drives
-from openpilot.selfdrive.addon.dashboard_mount import MountAdjustment
-from openpilot.selfdrive.addon.dashboard_mount_stream import MountSensorStream, get_mount_sensor_stream
-from openpilot.selfdrive.addon.drive_video import DriveVideoLibrary, create_drive_video_router
+from openpilot.selfdrive.addon.dashboard.dashboard_driving_log import read_driving_log
+from openpilot.selfdrive.addon.dashboard.dashboard_drives import render_tab_drives
+from openpilot.selfdrive.addon.dashboard.dashboard_mount import MountAdjustment
+from openpilot.selfdrive.addon.dashboard.dashboard_mount_stream import MountSensorStream, get_mount_sensor_stream
+from openpilot.selfdrive.addon.dashboard.drive_video import DriveVideoLibrary, create_drive_video_router
 
 # ── 환경 설정 및 유틸리티 ───────────────────────────────────────
 SERVER = SimpleNamespace(
@@ -145,7 +150,7 @@ CAMERA = SimpleNamespace(
   }
   document.querySelectorAll('[id^="dashboard-camera-"][id$="-status"]').forEach(status => {
     status.innerText = 'Stopped';
-    status.style.background = 'rgba(0,0,0,0.65)';
+    status.dataset.state = 'idle';
   });
 ''',
 )
@@ -191,7 +196,7 @@ DRIVE_VIDEOS = DriveVideoLibrary(PATHS.realdata, PATHS.video_cache)
 app.include_router(create_drive_video_router(DRIVE_VIDEOS))
 # The angled comma four product image from https://www.comma.ai/media.
 DEVICE.image_url = app.add_static_file(
-  local_file=Path(__file__).resolve().parents[1] / 'assets' / 'images' / 'comma-four-angled.webp',
+  local_file=Path(__file__).resolve().parents[2] / 'assets' / 'images' / 'comma-four-angled.webp',
   url_path='/assets/comma-four-angled.webp',
 )
 
@@ -309,7 +314,7 @@ def _is_dashboard_process(process: Path) -> bool:
   argv = (process / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
   if len(argv) < 2 or not re.fullmatch(rb'python(?:\d+(?:\.\d+)*)?', os.path.basename(argv[0])):
     return False
-  if argv[1:3] == [b'-m', b'openpilot.selfdrive.addon.dashboard']:
+  if argv[1] == b'-m' and len(argv) > 2 and argv[2] in (b'openpilot.selfdrive.addon.dashboard', b'openpilot.selfdrive.addon.dashboard.dashboard'):
     return True
   script = Path(os.fsdecode(argv[1]))
   return script.name == 'dashboard.py' and (process / 'cwd' / script).resolve() == Path(__file__).resolve()
@@ -546,13 +551,11 @@ async def run_script_async(name: str, path: str, args: list[str] | None = None, 
       ui.notify(f"[{name}] 실행 실패: {script_error}", type='negative', position='top')
       return 1
 
-  with ui.dialog().classes('backdrop-blur-sm') as dialog, ui.card().classes(
-    'w-[95vw] max-w-4xl bg-[#0D1117] border border-[#3A4A6B] p-0 shadow-2xl'
-  ):
-    with ui.row().classes('w-full px-4 py-3 border-b border-[#3A4A6B] bg-[#1A2235] justify-between items-center'):
-      ui.label(f'실행 중: {name}').classes('text-white font-bold text-[1.1rem]')
-      close_btn = ui.button(icon='close', on_click=dialog.close).props('flat round dense color=white').classes('hidden')
-    log_container = ui.html().classes('w-full bg-[#0D1117]')
+  with ui.dialog().classes('command-dialog') as dialog, ui.card().classes('command-card'):
+    with ui.row().classes('command-header'):
+      ui.label(f'실행 중: {name}').classes('command-title')
+      close_btn = ui.button(icon='close', on_click=dialog.close, color=None).props('flat round dense').classes('btn-close hidden')
+    log_container = ui.html().classes('command-output')
 
   dialog.on_value_change(lambda event: dialog.delete() if not event.value else None)
   converter = Ansi2HTMLConverter(inline=True, dark_bg=True)
@@ -565,7 +568,7 @@ async def run_script_async(name: str, path: str, args: list[str] | None = None, 
     if dialog.is_deleted:
       return
     log_container.content = (
-      f'<div class="log-viewer" id="{viewer_id}" style="border:none; box-shadow:none; height:60vh;">'
+      f'<div class="log-viewer" id="{viewer_id}">'
       + f'{converter.convert(header + output, full=False)}</div>'
     )
     _ = ui.run_javascript(f'var v=document.getElementById("{viewer_id}");if(v)v.scrollTop=v.scrollHeight;')
@@ -682,375 +685,10 @@ def get_routes(root: Path) -> list[Route]:
   return sorted(routes.values(), key=lambda candidate: candidate.modified, reverse=True)
 
 
-# ── 전역 CSS 스타일 정의 (모바일 텍스트 랩핑/비율 최적화) ───────
 def apply_styles():
-  ui.add_head_html("""
-    <style>
-    body { background-color: #0B0E14; color: #E8EEFF; }
+  ui.add_css(Path(__file__).with_name('dashboard_styles.css'))
+  ui.add_css(Path(__file__).with_name('button_styles.css'))
 
-    /* ── 커스텀 그라데이션 버튼 ── */
-    button.custom-btn {
-        border-radius: 50px !important;
-        height: auto !important; min-height: 56px !important;
-        padding: 6px 16px 6px 60px !important;
-        text-align: left !important;
-        font-weight: 900 !important;
-        font-size: 0.88em !important;
-        letter-spacing: 0.05em !important;
-        text-transform: uppercase !important;
-        color: #E8EEFF !important;
-        box-shadow: 0 5px 22px rgba(0,0,0,0.45), 0 1px 4px rgba(0,0,0,0.3) !important;
-        transition: all 0.22s ease !important;
-        justify-content: flex-start !important;
-        position: relative !important;
-        overflow: hidden !important;
-        border: none !important;
-    }
-    button.custom-btn .q-btn__content {
-        justify-content: flex-start !important;
-        width: 100%; white-space: normal !important; line-height: 1.2 !important;
-    }
-    button.custom-btn:hover {
-        transform: translateY(-2px) !important; filter: brightness(1.18) !important; box-shadow: 0 8px 30px rgba(0,0,0,0.5) !important;
-    }
-    button.custom-btn:active {
-        transform: translateY(0) !important; filter: brightness(0.95) !important;
-    }
-
-    button.custom-btn::before {
-        content: '' !important; position: absolute !important; left: 5px !important; top: 50% !important; transform: translateY(-50%) !important;
-        width: 46px !important; height: 46px !important; background: rgba(255,255,255,0.18) !important; border-radius: 50% !important;
-        border: 2px solid rgba(255,255,255,0.35) !important; box-shadow: 0 2px 8px rgba(0,0,0,0.25) !important;
-        font-size: 1.4em !important; line-height: 42px !important; text-align: center !important;
-        display: block !important; pointer-events: none !important; z-index: 2 !important;
-    }
-    button.custom-btn .q-focus-helper { display: none !important; }
-
-    button.btn-blue { background: linear-gradient(90deg, #1E3A8A 0%, #3B82F6 100%) !important; box-shadow: 0 5px 22px rgba(59,130,246,0.5) !important; }
-    button.btn-blue::before { content: '🔍' !important; }
-
-    button.btn-blue-pull { background: linear-gradient(90deg, #1E3A8A 0%, #3B82F6 100%) !important; box-shadow: 0 5px 22px rgba(59,130,246,0.5) !important; }
-    button.btn-blue-pull::before { content: '⬇' !important; }
-
-    button.btn-yellow, button.btn-restart {
-        background: linear-gradient(90deg, #78350F 0%, #F59E0B 100%) !important;
-        box-shadow: 0 5px 22px rgba(245,158,11,0.45) !important;
-    }
-    button.btn-yellow::before { content: '✦' !important; }
-    button.btn-restart::before { content: '↻' !important; }
-    button.btn-red { background: linear-gradient(90deg, #7F1D1D 0%, #EF4444 100%) !important; box-shadow: 0 5px 22px rgba(239,68,68,0.5) !important;}
-    button.btn-red::before { content: '⏻' !important; }
-    button.btn-green, button.btn-green-route, button.btn-green-start {
-        background: linear-gradient(90deg, #065F46 0%, #10B981 100%) !important;
-        box-shadow: 0 5px 22px rgba(16,185,129,0.45) !important;
-    }
-    button.btn-green::before { content: '⬆' !important; }
-    button.btn-green-route::before { content: '🚀' !important; }
-    button.btn-green-start::before { content: '▶' !important; }
-    button.btn-red-stop { background: linear-gradient(90deg, #7F1D1D 0%, #EF4444 100%) !important; box-shadow: 0 5px 22px rgba(239,68,68,0.5) !important;}
-    button.btn-red-stop::before { content: '⏹' !important; }
-    button.btn-default { background: linear-gradient(90deg, #2A3348 0%, #3A4A6B 100%) !important; }
-    button.btn-default::before { content: '👁' !important; }
-    button.btn-camera { background: linear-gradient(90deg, #1E3A8A 0%, #3B82F6 100%) !important; box-shadow: 0 5px 22px rgba(59,130,246,0.5) !important; }
-    button.btn-camera::before { content: '📷' !important; }
-
-    .camera-grid {
-        display: grid; grid-template-columns: minmax(0, 62fr) minmax(0, 38fr);
-        grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 12px;
-        width: 100%; height: clamp(360px, 60vh, 640px);
-    }
-    .camera-card {
-        display: flex; flex-direction: column; min-width: 0; min-height: 0;
-        padding: 12px; background: #111827; border: 1.5px solid #3A4A6B; border-radius: 12px;
-    }
-    .camera-card-road { grid-row: span 2; }
-    .camera-card-title { color: #E8EEFF; font-weight: 700; margin-bottom: 8px; }
-    .camera-card-index { color: #60A5FA; margin-right: 12px; }
-    .camera-video-wrap { position: relative; flex: 1; min-height: 0; background: #000; border-radius: 8px; overflow: hidden; }
-    .camera-video-wrap video { display: block; width: 100%; height: 100%; object-fit: contain; }
-    .camera-status {
-        position: absolute; top: 8px; right: 8px; max-width: calc(100% - 16px);
-        padding: 4px 8px; border-radius: 12px; color: #E8EEFF; background: rgba(0,0,0,0.65);
-        font-size: 12px; pointer-events: none;
-    }
-
-    /* 새로고침 버튼 전용 스타일 */
-    button.refresh-btn {
-        min-height: 40px !important; padding: 0 12px !important;
-        background: #232E45 !important; color: #60A5FA !important; border: 1px solid #3A4A6B !important;
-    }
-
-    /* ── 드롭다운(Selectbox) ── */
-    .q-field__control {
-        background: linear-gradient(90deg, #1A2235 0%, #232E45 100%) !important;
-        border-radius: 50px !important; border: 1.5px solid #3A4A6B !important;
-        box-shadow: 0 4px 16px rgba(0,0,0,0.4) !important; padding: 0 20px !important;
-        min-height: 56px !important; height: 56px !important;
-    }
-    .q-field__control:before { display: none !important; }
-    .q-field__native { color: #E8EEFF !important; font-weight: 600 !important; font-size: 0.95em !important; }
-    .q-field__append i { color: #7B8EC8 !important; }
-
-    /* ── 상태 카드(Pill Card) ── */
-    .pill-card {
-        display: flex; align-items: center; height: auto; min-height: 56px; border-radius: 50px;
-        box-shadow: 0 5px 22px rgba(0,0,0,0.4); font-weight: 700; font-size: 0.82em;
-        letter-spacing: 0.05em; text-transform: uppercase; padding: 6px 16px 6px 0;
-        background: linear-gradient(90deg, #1A2235 0%, #232E45 100%);
-        border: 1.5px solid #3A4A6B; width: 100%; overflow: hidden;
-    }
-    .pill-card-icon {
-        display: flex; align-items: center; justify-content: center;
-        min-width: 46px; height: 46px; margin: 0 10px 0 5px;
-        background: rgba(255,255,255,0.08); border-radius: 50%; font-size: 1.25em;
-        border: 1.5px solid rgba(255,255,255,0.15); flex-shrink: 0;
-    }
-    .pill-card-text {
-        color: #7B8EC8; line-height: 1.2;
-        flex: 1; min-width: 0; white-space: normal !important; overflow: visible !important;
-    }
-    .pill-card-value {
-        font-size: 0.95em; font-weight: 600; color: #E8EEFF; margin-top: 2px;
-        text-transform: none; white-space: normal !important; overflow: visible !important; overflow-wrap: anywhere;
-    }
-
-    .card-success { border-left: 4px solid #10B981; }
-    .card-danger { border-left: 4px solid #EF4444; }
-    .card-warning { border-left: 4px solid #D97706; }
-    .card-info { border-left: 4px solid #3B82F6; }
-
-    /* ── 탭 메뉴 커스텀 (모바일 두줄 메뉴명 최적화) ── */
-    .tabs-custom .q-tab { padding: 0 10px !important; min-height: 54px !important; }
-    .tabs-custom .q-tab__icon { font-size: 1.4em !important; margin-bottom: 2px !important; }
-    .tabs-custom .q-tab__label { font-size: 0.7em !important; font-weight: 800 !important; letter-spacing: 0.05em; }
-
-    /* ── 토글 스위치 ── */
-    .toggle-groups.q-btn-group { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-    .toggle-groups .q-btn { min-height: 46px; padding: 6px 4px; font-weight: 700; border-radius: 12px !important; }
-    .custom-toggle { font-size: 1.2em; flex-shrink: 0; }
-    .custom-toggle .q-toggle__inner {
-        width: 70px !important; height: 32px !important; padding: 0 !important;
-        border-radius: 16px !important; background: #E03535 !important;
-        box-shadow: inset 0 2px 5px rgba(0,0,0,0.35) !important;
-        transition: background 0.2s ease !important; position: relative !important;
-    }
-    .custom-toggle .q-toggle__track { display: none !important; }
-    .custom-toggle .q-toggle__thumb {
-        position: absolute !important; width: 24px !important; height: 24px !important;
-        background: white !important; border-radius: 50% !important;
-        top: 4px !important; left: 4px !important; transform: none !important;
-        transition: left 0.2s ease !important; box-shadow: 0 2px 4px rgba(0,0,0,0.35) !important;
-    }
-    .custom-toggle .q-toggle__thumb .q-icon, .custom-toggle .q-toggle__thumb::after, .custom-toggle .q-focus-helper { display: none !important; }
-    .custom-toggle .q-toggle__inner::before {
-        content: 'OFF'; position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
-        color: white; font-size: 11px; font-weight: 800; font-family: sans-serif; pointer-events: none; line-height: 1;
-    }
-    .custom-toggle[aria-checked="true"] .q-toggle__inner, .custom-toggle:has(input:checked) .q-toggle__inner { background: #10B981 !important; }
-    .custom-toggle[aria-checked="true"] .q-toggle__inner::before, .custom-toggle:has(input:checked) .q-toggle__inner::before {
-        content: 'ON'; left: 10px; right: auto;
-    }
-    .custom-toggle[aria-checked="true"] .q-toggle__thumb, .custom-toggle:has(input:checked) .q-toggle__thumb { left: 42px !important; }
-
-    /* ── 로그 뷰어 ── */
-    .log-viewer {
-        background: #0D1117;
-        border: 1.5px solid #3A4A6B;
-        border-radius: 12px;
-        padding: 16px 20px;
-
-        /* 폰트 렌더링 최적화 */
-        font-family: 'Roboto Mono', 'Consolas', 'Menlo', 'Courier New', monospace;
-        font-size: 1.15em;
-        font-weight: 500;
-        line-height: 1.5;
-        letter-spacing: 0.02em;
-        -webkit-font-smoothing: antialiased;
-        -moz-osx-font-smoothing: grayscale;
-        color: #E8EEFF;
-
-        white-space: pre-wrap;
-        word-break: keep-all;
-        overflow-wrap: break-word;
-
-        height: 60vh;
-        min-height: 430px;
-        overflow-y: auto;
-        box-shadow: inset 0 2px 12px rgba(0,0,0,0.5);
-        width: 100%;
-    }
-
-    .log-viewer span {
-        -webkit-font-smoothing: antialiased;
-        -moz-osx-font-smoothing: grayscale;
-    }
-
-    .log-statusbar {
-        background: linear-gradient(90deg, #1A2235, #232E45);
-        border: 1.5px solid #3A4A6B;
-        border-left: 4px solid #3B82F6;
-        border-radius: 12px;
-        padding: 10px 16px;
-        font-family: 'Roboto Mono', 'Consolas', 'Menlo', monospace;
-        font-size: 1.15em;
-        font-weight: 600;
-        -webkit-font-smoothing: antialiased;
-        color: #93C5FD;
-        width: 100%;
-        margin-top: 8px;
-    }
-    .log-error { border-left-color: #EF4444 !important; color: #FCA5A5 !important; }
-
-    .device-position-panel, .device-cpu-panel {
-        background: #111827; border: 1.5px solid #3A4A6B; border-radius: 12px;
-        padding: 16px; width: 100%;
-    }
-    .device-cpu-grid {
-        display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
-        gap: 6px 20px;
-    }
-    .device-cpu-row {
-        display: grid; grid-template-columns: minmax(6ch, max-content) minmax(0, 1fr) 6ch;
-        align-items: center; gap: 8px; font: 0.8rem monospace;
-    }
-    .device-cpu-percent { text-align: right; }
-    .device-cpu-meter {
-        position: relative; height: 12px; border-radius: 3px; overflow: hidden; background: #2A3851;
-    }
-    .device-cpu-meter::after {
-        content: ''; position: absolute; inset: 0;
-        background: repeating-linear-gradient(90deg, transparent 0 calc(5% - 1px), #111827 calc(5% - 1px) 5%);
-    }
-    .device-cpu-fill { height: 100%; background: #69E2B5; }
-    .device-cpu-fill[data-load="high"] { background: #FCA5A5; }
-    .device-cpu-fill[data-load="elevated"] { background: #FCD34D; }
-    .device-cpu-status { color: #C0CDE3; font-size: 0.82rem; }
-    .device-position-grid {
-        display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-        align-items: stretch; gap: 12px;
-        --pitch-color: #7DC7FF; --yaw-color: #69E2B5;
-    }
-    .device-orientation-scene {
-        position: relative; min-width: 0; height: clamp(205px, 42vh, 320px); isolation: isolate;
-        overflow: hidden; border: 1px solid #354662; border-radius: 10px;
-        background: radial-gradient(ellipse at 50% 44%, #243650 0%, #151F31 52%, #0B111B 100%);
-    }
-    .device-orientation-scene::before {
-        content: ''; position: absolute; inset: 0; opacity: 0.35;
-        background-image: linear-gradient(#344B68 1px, transparent 1px), linear-gradient(90deg, #344B68 1px, transparent 1px);
-        background-size: 18px 18px; mask-image: radial-gradient(ellipse at center, black 5%, transparent 74%);
-    }
-    .device-camera-guide, .device-camera-posed {
-        position: absolute; left: 50%; top: 54%; width: min(78%, 360px); height: 84%; object-fit: contain;
-        transform: translate(-50%, -50%) perspective(320px) rotateX(var(--pitch, 0deg)) rotateY(var(--yaw, 0deg)) scale(var(--outline-scale, 1));
-    }
-    .device-camera-guide {
-        --outline-scale: 1.03; filter: brightness(0) invert(85%); opacity: 0.45;
-    }
-    .device-camera-posed {
-        filter: brightness(1.38) drop-shadow(0 6px 8px #0009);
-    }
-    .device-axis-line { position: absolute; opacity: 0.55; }
-    .device-axis-line-yaw { left: 50%; top: 8%; bottom: 16%; border-left: 1px dashed var(--yaw-color); }
-    .device-axis-line-pitch { left: 9%; right: 12%; top: 61%; border-top: 1px dashed var(--pitch-color); transform: rotate(-12deg); }
-    .device-orbit { position: absolute; border: 2px solid currentColor; border-radius: 50%; z-index: 1; }
-    .device-orbit-yaw {
-        left: 20%; width: 60%; top: 18%; height: 22%; color: var(--yaw-color); border-top-color: transparent;
-    }
-    .device-orbit-pitch {
-        left: 15%; width: 22%; top: 36%; height: 49%; color: var(--pitch-color); border-right-color: transparent; transform: rotate(-18deg);
-    }
-    .device-orbit[data-turn]::after {
-        content: ''; position: absolute; width: 14px; height: 14px; background: currentColor;
-        clip-path: polygon(0 0, 100% 50%, 0 100%);
-    }
-    .device-orbit[data-turn="left"]::after { left: 3%; bottom: 5%; transform: rotate(198deg); }
-    .device-orbit[data-turn="right"]::after { right: 3%; bottom: 5%; transform: rotate(-18deg); }
-    .device-orbit[data-turn="up"]::after { left: 7%; top: 12%; transform: rotate(-37deg); }
-    .device-orbit[data-turn="down"]::after { left: 41%; bottom: -6%; transform: rotate(13deg); }
-    .device-axis-tag { position: absolute; z-index: 2; font-size: 0.75rem; font-weight: 800; }
-    .device-axis-tag-yaw { right: 12%; top: 10%; color: var(--yaw-color); }
-    .device-axis-tag-pitch { left: 4%; top: 48%; color: var(--pitch-color); }
-    .device-orientation-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0 0; color: #C0CDE3; font-size: 0.75rem; }
-    .device-orientation-legend i { display: inline-block; width: 14px; margin-right: 5px; vertical-align: middle; border-top: 2px solid #A6B4CB; }
-    .device-orientation-legend .measured { border-color: #7DC7FF; }
-    .device-position-readings { display: grid; gap: 7px; margin: 0; }
-    .device-position-readings > div {
-        background: #1A2235; border-left: 3px solid var(--axis-color); border-radius: 7px;
-        padding: 7px 10px; min-width: 0;
-    }
-    .device-reading-pitch { --axis-color: var(--pitch-color); }
-    .device-reading-yaw { --axis-color: var(--yaw-color); }
-    .device-position-readings dt {
-        display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; column-gap: 8px;
-        color: var(--axis-color); font-size: 0.78rem; font-weight: 700;
-    }
-    .device-position-range { color: #C0CDE3; font-size: 0.75rem; font-weight: 600; }
-    .device-position-readings dd { margin: 0; }
-    .device-position-value { font-size: 1.08rem; font-weight: 800; color: #E8EEFF; font-variant-numeric: tabular-nums; }
-    .device-position-adjustment { color: #D4DFF3; font-size: 0.82rem; }
-    .device-position-adjustment span { color: var(--axis-color); font-weight: 800; }
-    .device-position-status { color: #B2C0D8; font-size: 0.75rem; margin: 6px 0 0; }
-    .device-position-aligned .device-position-status { color: var(--yaw-color); font-weight: 700; }
-    .device-position-aligned .device-camera-posed { filter: brightness(1.38) drop-shadow(0 0 5px #69E2B5B0); }
-    .device-position-panel button { min-height: 36px; }
-    .device-mount-controls { border-top: 1px solid #354662; padding-top: 8px; }
-    .device-mount-status { color: #C0CDE3; font-size: 0.82rem; }
-    .device-saved-position {
-        background: #1A2235; border-radius: 7px; color: #D4DFF3; padding: 6px 10px; font-size: 0.82rem;
-    }
-
-    @media (min-width: 769px) and (max-height: 540px) {
-        .device-position-panel, .device-cpu-panel { padding: 10px; }
-        .device-orientation-scene { height: clamp(100px, calc(100vh - 320px), 228px); }
-    }
-    @media (min-width: 769px) and (max-height: 335px) {
-        .device-position-readings > div { padding: 3px 8px; }
-        .device-position-readings div { line-height: 1.15; }
-    }
-
-    /* ── 모바일 환경 강제 최적화 미디어 쿼리 ── */
-    @media (max-width: 768px) {
-        .camera-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 3fr) minmax(0, 2fr); }
-        .camera-card-road { grid-column: span 2; grid-row: auto; }
-        .camera-card { padding: 8px; }
-        button.custom-btn { padding: 6px 8px 6px 44px !important; min-height: 48px !important; }
-        button.custom-btn .q-btn__content {
-            font-size: 0.8rem !important; white-space: normal !important; overflow: visible !important;
-            line-height: 1.15 !important; text-overflow: clip !important;
-        }
-        button.custom-btn::before {
-            width: 34px !important; height: 34px !important; font-size: 1.1em !important; line-height: 30px !important; left: 4px !important;
-        }
-        .camera-controls button.custom-btn { padding: 38px 8px 8px !important; }
-        .camera-controls button.custom-btn::before { top: 4px !important; left: 50% !important; transform: translateX(-50%) !important; }
-        .camera-controls button.custom-btn .q-btn__content { justify-content: center !important; text-align: center !important; font-size: 0.75rem !important; }
-
-        .pill-card { min-height: 48px !important; padding-right: 12px !important; }
-        .pill-card-icon {
-            min-width: 34px !important; height: 34px !important; font-size: 1.1em !important; margin-left: 4px !important; margin-right: 8px !important;
-        }
-        .pill-card-text { font-size: 0.65rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
-        .pill-card-value { font-size: 0.85rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important;}
-
-        .q-field__control { height: 48px !important; min-height: 48px !important; padding: 0 14px !important;}
-        .q-field__native { font-size: 0.85em !important; }
-
-        .tabs-custom .q-tab { flex: 0 0 auto !important; padding: 0 6px !important; min-width: 48px !important; min-height: 48px !important; }
-        .tabs-custom .q-tab__icon { font-size: 1.25em !important; }
-        .tabs-custom .q-tab__label { font-size: 0.6rem !important; }
-        .device-position-panel, .device-cpu-panel { padding: 14px; }
-        .device-position-grid { grid-template-columns: minmax(0, 1fr); }
-        .device-orientation-scene { height: 226px; }
-        .device-position-readings { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    }
-    @media (max-width: 440px) {
-        .toggle-groups.q-btn-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-        .device-orientation-scene { height: 176px; }
-        .device-position-readings { grid-template-columns: minmax(0, 1fr); }
-    }
-    </style>
-  """)
 
 # ── 탭별 렌더링 함수들 ─────────────────────────────────────
 
@@ -1058,7 +696,7 @@ def render_status_card(title: str, value: str, icon: str, card_class: str):
   ui.html(
     f'<div class="pill-card {card_class}"><div class="pill-card-icon">{icon}</div>'
     + f'<div class="pill-card-text">{title}<div class="pill-card-value">{html_lib.escape(value)}</div></div></div>'
-  ).classes('w-full')
+  )
 
 @dataclass
 class _CommitCheckState:
@@ -1073,9 +711,8 @@ def render_tab_functions():
 
   @ui.refreshable
   def functions_content():
-    with ui.column().classes('w-full gap-3 mt-4'):
-
-      with ui.element('div').classes('w-full grid grid-cols-1 sm:grid-cols-3 gap-3'):
+    with ui.column().classes('functions-panel'):
+      with ui.element('div').classes('functions-grid'):
         m_opts = [SETTINGS.no_selection, *SETTINGS.manufacturer_lists]
         c_m = get_param_text("SelectedManufacturer", m_opts[0])
         if c_m not in m_opts:
@@ -1088,7 +725,7 @@ def render_tab_functions():
             ui.notify(f"제조사 변경 실패: {e}", type='negative', position='top')
           _ = functions_content.refresh()
 
-        ui.select(m_opts, value=c_m, label='🌐 Manufacturer', on_change=on_m_change).classes('w-full text-blue-200')
+        ui.select(m_opts, value=c_m, label='🌐 Manufacturer', on_change=on_m_change).classes('dashboard-select')
 
         c_opts = [SETTINGS.no_selection, *get_list_from_file(f"{PATHS.params}/CarList")]
         c_c = get_param_text("SelectedCar", c_opts[0])
@@ -1102,7 +739,7 @@ def render_tab_functions():
           else:
             ui.notify("현재 제조사의 차종 목록에서 다시 선택해주세요.", type='warning', position='top')
           _ = functions_content.refresh()
-        ui.select(c_opts, value=c_c, label='🚗 Car Model', on_change=on_c_change).classes('w-full text-blue-200')
+        ui.select(c_opts, value=c_c, label='🚗 Car Model', on_change=on_c_change).classes('dashboard-select')
 
         b_opts = [SETTINGS.no_selection, *get_list_from_file(f"{PATHS.params}/GitBranchList")]
         c_b = get_param_text("SelectedBranch", b_opts[0])
@@ -1114,7 +751,7 @@ def render_tab_functions():
           else:
             params.remove("SelectedBranch")
           _ = functions_content.refresh()
-        ui.select(b_opts, value=c_b, label='🌿 Git Branch', on_change=on_b_change).classes('w-full text-blue-200')
+        ui.select(b_opts, value=c_b, label='🌿 Git Branch', on_change=on_b_change).classes('dashboard-select')
 
       commit_output = get_param_text("CommitCompare")
       comparison = _parse_commit_compare(commit_output)
@@ -1132,7 +769,7 @@ def render_tab_functions():
       else:
         commit_info, card_cls, icon = "Check required", "card-warning", "🔍"
 
-      with ui.element('div').classes('w-full grid grid-cols-1 sm:grid-cols-3 gap-3 items-center mt-2'):
+      with ui.element('div').classes('functions-grid update-actions'):
         async def do_check_updates():
           if commit_state.running:
             return
@@ -1159,14 +796,14 @@ def render_tab_functions():
             commit_state.running = False
             _ = functions_content.refresh()
 
-        check_button = ui.button('CHECK UPDATES', on_click=do_check_updates, color=None).classes('custom-btn btn-blue w-full')
+        check_button = ui.button('CHECK UPDATES', on_click=do_check_updates, color=None).classes('custom-btn btn-check')
         if commit_state.running:
           check_button.disable()
 
         render_status_card("UPDATE STATUS", commit_info, icon, card_cls)
 
       if comparison is not None and comparison[1] == "!=" and not commit_state.running and not commit_state.failed:
-        with ui.element('div').classes('w-full grid grid-cols-1 sm:grid-cols-3 gap-3 items-center mt-2'):
+        with ui.element('div').classes('functions-grid update-actions'):
           async def do_git_pull():
             current_comparison = _parse_commit_compare(get_param_text("CommitCompare"))
             if commit_state.running or commit_state.failed or current_comparison is None or current_comparison[1] != "!=":
@@ -1176,15 +813,15 @@ def render_tab_functions():
             await run_script_async("Git Pull", f"{PATHS.scripts}/gitpull.sh", show_modal=True)
             _ = functions_content.refresh()
 
-          ui.button('GIT PULL NOW', on_click=do_git_pull, color=None).classes('custom-btn btn-blue-pull w-full')
+          ui.button('GIT PULL NOW', on_click=do_git_pull, color=None).classes('custom-btn btn-pull')
           render_status_card("NEW UPDATE AVAILABLE", "Please pull the latest changes.", "⚠️", "card-warning")
 
-      with ui.element('div').classes('w-full grid grid-cols-2 sm:grid-cols-3 gap-3 items-center mt-2'):
+      with ui.element('div').classes('functions-grid power-actions'):
         async def do_restart():
           await run_script_async("Restart", f"{PATHS.scripts}/restart.sh")
 
-        ui.button('REBOOT', on_click=lambda: subprocess.Popen(["sudo", "reboot"], start_new_session=True), color=None).classes('custom-btn btn-red w-full')
-        ui.button('RESTART', on_click=do_restart, color=None).classes('custom-btn btn-restart w-full')
+        ui.button('RESTART', on_click=do_restart, color=None).classes('custom-btn btn-restart')
+        ui.button('REBOOT', on_click=lambda: subprocess.Popen(["sudo", "reboot"], start_new_session=True), color=None).classes('custom-btn btn-reboot')
 
   functions_content()
 
@@ -1310,7 +947,7 @@ def _device_cpu_html(usage: dict[int, float] | None) -> str:
         <span aria-hidden="true">CPU {core}</span>
         <div class="device-cpu-meter" role="meter" aria-label="CPU {core}"
              aria-valuemin="0" aria-valuemax="100" aria-valuenow="{percent:.1f}">
-          <div class="device-cpu-fill" data-load="{load}" style="width: {percent:.1f}%"></div>
+          <div class="device-cpu-fill" data-load="{load}" style="--cpu-usage: {percent:.1f}%"></div>
         </div>
         <span class="device-cpu-percent" aria-hidden="true">{percent:.1f}%</span>
       </div>''')
@@ -1466,23 +1103,23 @@ def render_tab_device(tabs):
       reset_calibration()
       update_saved_position(None)
 
-  with ui.column().classes('w-full max-w-4xl mt-2 mx-auto'):
-    with ui.column().classes('device-cpu-panel gap-2'):
-      ui.label('CPU 코어별 부하').classes('text-lg font-bold')
-      cpu_panel = ui.html(_device_cpu_html({})).classes('w-full').props('id="device-cpu"')
-    with ui.column().classes('device-position-panel gap-2'):
-      with ui.row().classes('w-full items-center justify-between gap-2'):
-        ui.label('Device Position').classes('text-lg font-bold')
-        ui.button('RESET CALIBRATION', icon='restart_alt', on_click=reset_position).props('outline dense color=amber-5').classes('px-2')
-      with ui.row().classes('device-mount-controls w-full items-center gap-x-3 gap-y-1'):
-        ui.label('장착 조정 모드').classes('font-bold')
-        start_button = ui.button('기준 잡기', icon='adjust', on_click=start_mount).props('dense color=blue-8').classes('px-2')
-        stop_button = ui.button('조정 종료', on_click=lambda: finish_mount()).props('dense outline color=blue-3').classes('px-2')
+  with ui.column().classes('device-panel'):
+    with ui.column().classes('device-cpu-panel'):
+      ui.label('CPU 코어별 부하').classes('section-title')
+      cpu_panel = ui.html(_device_cpu_html({})).props('id="device-cpu"')
+    with ui.column().classes('device-position-panel'):
+      with ui.row().classes('device-panel-title'):
+        ui.label('Device Position').classes('section-title')
+        ui.button('RESET CALIBRATION', icon='restart_alt', on_click=reset_position, color=None).props('outline dense').classes('btn-calibration')
+      with ui.row().classes('device-mount-controls'):
+        ui.label('장착 조정 모드').classes('device-mount-label')
+        start_button = ui.button('기준 잡기', icon='adjust', on_click=start_mount, color=None).props('dense').classes('btn-mount-start')
+        stop_button = ui.button('조정 종료', on_click=lambda: finish_mount(), color=None).props('dense outline').classes('btn-mount-stop')
         stop_button.set_visibility(False)
         mount_status = ui.label(DEVICE.mount_idle_status).classes('device-mount-status').props('role=status')
-      position_panel = ui.html(_device_position_html(None)).classes('w-full').props('id="device-position"')
-      with ui.row().classes('device-saved-position w-full items-center justify-between gap-1') as saved_row:
-        ui.label('저장된 보정값').classes('font-bold')
+      position_panel = ui.html(_device_position_html(None)).props('id="device-position"')
+      with ui.row().classes('device-saved-position') as saved_row:
+        ui.label('저장된 보정값').classes('device-saved-label')
         saved_angles = ui.label('Pitch — · Yaw —')
       saved_row.set_visibility(False)
 
@@ -1510,10 +1147,8 @@ def render_tab_device(tabs):
 
 def render_tab_toggles(tabs=None):
   groups = list(SETTINGS.toggle_groups)
-  group = ui.toggle(groups, value=groups[0]).props(
-    'unelevated color=blue-grey-9 toggle-color=blue-8 aria-label="Toggle groups"'
-  ).classes('toggle-groups w-full')
-  content = ui.column().classes('w-full gap-4 mt-4').style('word-break: keep-all')
+  group = ui.toggle(groups, value=groups[0]).props('unelevated aria-label="Toggle groups"').classes('toggle-groups')
+  content = ui.column().classes('toggle-list')
 
   def toggles_content():
     korean = get_param_text("LanguageSetting", "en").removeprefix("main_") == "ko"
@@ -1538,11 +1173,11 @@ def render_tab_toggles(tabs=None):
           if k in ("LanguageSetting", "ClusterEnable"):
             toggles_content()
 
-        with ui.row().classes('w-full flex-nowrap items-center border-b border-gray-800 pb-3'):
-          ui.switch(value=init_val, on_change=on_change).props(f'aria-label="{toggle_label}"').classes('custom-toggle shrink-0')
-          with ui.column().classes('gap-1 ml-3 flex-1 min-w-0'):
-            ui.label(toggle_label).classes('text-[0.95rem] md:text-lg font-bold text-white leading-tight break-words whitespace-normal')
-            ui.label(ko if korean else en).classes('text-[0.75rem] md:text-sm text-gray-400 leading-snug break-words whitespace-normal')
+        with ui.row().classes('toggle-row'):
+          ui.switch(value=init_val, on_change=on_change).props(f'aria-label="{toggle_label}"').classes('custom-toggle')
+          with ui.column().classes('toggle-copy'):
+            ui.label(toggle_label).classes('toggle-name')
+            ui.label(ko if korean else en).classes('toggle-description')
 
         if key == "ClusterEnable" and init_val:
           transport = get_param_text("ClusterDisplayTransport", "usb")
@@ -1561,11 +1196,9 @@ def render_tab_toggles(tabs=None):
             value=transport,
             label="Cluster display transport",
             on_change=on_transport_change,
-          ).classes('w-full text-blue-200')
+          ).classes('dashboard-select')
           ui.label('H.264 영상을 전송합니다. 출력 방식을 변경하면 Cluster가 재시작됩니다. 필요한 패키지는 오프로드 상태에서 준비됩니다.' if korean else
-                   'Streams H.264 video. Changing the output restarts Cluster. Required packages are prepared while offroad.').classes(
-            'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
-          )
+                   'Streams H.264 video. Changing the output restarts Cluster. Required packages are prepared while offroad.').classes('toggle-hint')
 
           if transport == "network":
             profile = normalize_hdmi_profile(get_param_text("ClusterHdmiProfile", PROFILE.default))
@@ -1584,14 +1217,12 @@ def render_tab_toggles(tabs=None):
               value=profile,
               label="HDMI monitor",
               on_change=on_hdmi_profile_change,
-            ).classes('w-full text-blue-200')
+            ).classes('dashboard-select')
             ui.label('모니터를 변경하면 Cluster가 재시작되고 새 해상도가 적용됩니다.' if korean else
-                     'Changing the monitor restarts Cluster and applies the new resolution.').classes(
-              'text-[0.75rem] md:text-sm text-gray-400 -mt-3 ml-1'
-            )
+                     'Changing the monitor restarts Cluster and applies the new resolution.').classes('toggle-hint')
 
         if key == "ClusterEnable":
-          pi_status = ui.label(get_orange_pi_status_text(korean=korean)).classes('text-sm text-blue-200 break-words w-full')
+          pi_status = ui.label(get_orange_pi_status_text(korean=korean)).classes('pi-status')
 
           def refresh_pi_status(status_label=pi_status):
             if tabs is None or tabs.value == 'TOGGLES':
@@ -1620,13 +1251,13 @@ def render_tab_logs(tabs):
   converter = Ansi2HTMLConverter(inline=True, dark_bg=True)
   log_read_lock = asyncio.Lock()
   driving_snapshot: str | None = None
-  with ui.column().classes('w-full mt-2 gap-6'):
-    with ui.column().classes('w-full gap-2'):
-      ui.label('📂 Route Data Upload').classes('text-green-200 text-lg font-bold')
+  with ui.column().classes('logs-panel'):
+    with ui.column().classes('log-section'):
+      ui.label('📂 Route Data Upload').classes('section-title route-title')
       route_map: dict[str, Route] = {}
-      route_status = ui.label('Loading routes...').classes('text-yellow-200')
-      with ui.element('div').classes('w-full grid grid-cols-4 gap-2 items-center') as route_controls:
-        sel_route = ui.select({}, label="Select Route to Upload").classes('col-span-3 min-w-0')
+      route_status = ui.label('Loading routes...').classes('route-status')
+      with ui.element('div').classes('log-controls') as route_controls:
+        sel_route = ui.select({}, label="Select Route to Upload").classes('route-selector')
 
         async def upload_route():
           route = route_map.get(sel_route.value)
@@ -1658,7 +1289,7 @@ def render_tab_logs(tabs):
             if not upload_button.is_deleted:
               upload_button.enable()
 
-        upload_button = ui.button('ROUTE UPLOAD', on_click=upload_route, color=None).classes('custom-btn btn-green-route col-span-1')
+        upload_button = ui.button('ROUTE UPLOAD', on_click=upload_route, color=None).classes('custom-btn btn-route')
       route_controls.set_visibility(False)
       route_scan = asyncio.Lock()
 
@@ -1690,10 +1321,10 @@ def render_tab_logs(tabs):
 
       tabs.on_value_change(refresh_routes)
 
-    with ui.column().classes('w-full gap-2'):
-      ui.label('📄 System Logs').classes('text-blue-200 text-lg font-bold')
-      with ui.element('div').classes('w-full grid grid-cols-4 gap-2 items-center'):
-        sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value=LOGS.driving_debug, label="Select Log File").classes('col-span-2 min-w-0')
+    with ui.column().classes('log-section'):
+      ui.label('📄 System Logs').classes('section-title logs-title')
+      with ui.element('div').classes('log-controls'):
+        sel_log = ui.select([LOGS.driving_debug, *LOGS.files], value=LOGS.driving_debug, label="Select Log File").classes('log-selector')
 
         async def view_log():
           await load_log(sel_log.value)
@@ -1717,7 +1348,7 @@ def render_tab_logs(tabs):
             except (OSError, RuntimeError, TimeoutError) as log_read_error:
               if not viewer_container.is_deleted and name == sel_log.value:
                 driving_snapshot = None
-                viewer_container.content = f'<div style="color:#FCA5A5; font-weight:bold;">❌ {html_lib.escape(str(log_read_error))}</div>'
+                viewer_container.content = f'<div class="log-error-message">❌ {html_lib.escape(str(log_read_error))}</div>'
                 status_container.content = '<div class="log-statusbar log-error">⚠️ 파일을 불러오지 못했습니다.</div>'
               return
             if viewer_container.is_deleted or name != sel_log.value:
@@ -1763,8 +1394,8 @@ def render_tab_logs(tabs):
             return
           await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh", args=[str(path)])
 
-        ui.button('VIEW', on_click=view_log, color=None).classes('custom-btn btn-default col-span-1')
-        log_upload_button = ui.button('UPLOAD', on_click=upload_log, color=None).classes('custom-btn btn-green col-span-1')
+        ui.button('VIEW', on_click=view_log, color=None).classes('custom-btn btn-view')
+        log_upload_button = ui.button('UPLOAD', on_click=upload_log, color=None).classes('custom-btn btn-upload')
 
         def change_log():
           nonlocal driving_snapshot
@@ -1772,9 +1403,9 @@ def render_tab_logs(tabs):
 
         sel_log.on_value_change(change_log)
 
-      with ui.element('div').classes('log-viewer w-full mt-2').props('id="logContainer"'):
+      with ui.element('div').classes('log-viewer').props('id="logContainer"'):
         viewer_container = ui.html('파일을 선택한 후 View 버튼을 눌러주세요.')
-      status_container = ui.html('<div class="log-statusbar">📂 대기 중...</div>').classes('w-full')
+      status_container = ui.html('<div class="log-statusbar">📂 대기 중...</div>').classes('log-status')
 
 def render_tab_terminal(tabs):
   conv = Ansi2HTMLConverter(inline=True, dark_bg=True)
@@ -1782,10 +1413,10 @@ def render_tab_terminal(tabs):
   last_capture: tuple[bool, str] | None = None
   lines = 0
 
-  with ui.column().classes('w-full mt-4'):
+  with ui.column().classes('terminal-panel'):
     with ui.element('div').classes('log-viewer').props('id="termContainer"'):
       viewer = ui.html('Loading...')
-    statusbar = ui.html('<div class="log-statusbar">Loading...</div>').classes('w-full')
+    statusbar = ui.html('<div class="log-statusbar">Loading...</div>').classes('log-status')
 
   async def update_terminal():
     nonlocal last_capture, lines
@@ -1807,7 +1438,7 @@ def render_tab_terminal(tabs):
       if capture_failed:
         if not changed:
           return
-        viewer.content = f'<div style="color:#FCA5A5; font-weight:bold;">❌ {html_lib.escape(content)}</div>'
+        viewer.content = f'<div class="log-error-message">❌ {html_lib.escape(content)}</div>'
         statusbar.content = '<div class="log-statusbar log-error">⚠️ tmux 세션을 찾을 수 없습니다.</div>'
       else:
         if changed:
@@ -1848,13 +1479,13 @@ def _camera_start_javascript() -> str:
       const session = {pc: null, stopped: false, controller: new AbortController(), panels: new Map()};
       window.dashboardCameraSession = session;
       const current = () => window.dashboardCameraSession === session && !session.stopped;
-      const update = (camera, message, color = 'rgba(0,0,0,0.65)') => {
+      const update = (camera, message, state = 'idle') => {
         const panel = session.panels.get(camera);
         if (!current() || !panel) return;
         panel.status.innerText = message;
-        panel.status.style.background = color;
+        panel.status.dataset.state = state;
       };
-      const updateAll = (message, color) => cameras.forEach(camera => update(camera, message, color));
+      const updateAll = (message, state) => cameras.forEach(camera => update(camera, message, state));
       session.stop = (message = 'Stopped') => {
         if (session.stopped) return;
         session.stopped = true;
@@ -1867,7 +1498,7 @@ def _camera_start_javascript() -> str:
           if (panel.video.onwaiting === panel.onwaiting) panel.video.onwaiting = null;
           if (window.dashboardCameraSession === session && message !== null) {
             panel.status.innerText = message;
-            panel.status.style.background = 'rgba(0,0,0,0.65)';
+            panel.status.dataset.state = 'idle';
           }
         }
         session.panels.clear();
@@ -1881,7 +1512,7 @@ def _camera_start_javascript() -> str:
           const status = document.getElementById(`dashboard-camera-${camera}-status`);
           if (!video || !status) throw new Error('Camera panels did not initialize.');
           const panel = {video, status, stream: null};
-          panel.onplaying = () => update(camera, '● Stream Active', 'rgba(16,185,129,0.75)');
+          panel.onplaying = () => update(camera, '● Stream Active', 'active');
           panel.onwaiting = () => update(camera, 'Waiting for video...');
           video.onplaying = panel.onplaying;
           video.onwaiting = panel.onwaiting;
@@ -1909,10 +1540,10 @@ def _camera_start_javascript() -> str:
         pc.onconnectionstatechange = () => {
           if (!current()) return;
           if (pc.connectionState === 'failed') {
-            updateAll('Connection failed. Check the network and press CAMERA VIEW (WEB) again.', 'red');
+            updateAll('Connection failed. Check the network and press CAMERA VIEW (WEB) again.', 'error');
             session.stop(null);
           } else if (pc.connectionState === 'disconnected') {
-            updateAll('Connection interrupted. Waiting to reconnect...', 'orange');
+            updateAll('Connection interrupted. Waiting to reconnect...', 'disconnected');
           } else if (pc.connectionState === 'closed') {
             updateAll('Stream ended. Press CAMERA VIEW (WEB) to reconnect.');
           }
@@ -1959,7 +1590,7 @@ def _camera_start_javascript() -> str:
         await pc.setRemoteDescription(answer);
       } catch (error) {
         if (!current()) return;
-        updateAll(error.name === 'AbortError' ? 'Camera request timed out. Press CAMERA VIEW (WEB) to retry.' : error.message, 'red');
+        updateAll(error.name === 'AbortError' ? 'Camera request timed out. Press CAMERA VIEW (WEB) to retry.' : error.message, 'error');
         session.stop(null);
       }
     })();
@@ -1973,7 +1604,7 @@ def render_tab_camera(tabs):
 
   tabs.on_value_change(change_tab)
 
-  with ui.column().classes('w-full mt-4'):
+  with ui.column().classes('camera-panel'):
     def start_stream():
       _ = ui.run_javascript(_camera_start_javascript())
 
@@ -1985,10 +1616,10 @@ def render_tab_camera(tabs):
       _ = ui.run_javascript(CAMERA.stop_javascript)
       params.put_bool("CameraPreview", False, block=True)
 
-    with ui.element('div').classes('camera-controls w-full grid grid-cols-3 gap-2 items-stretch'):
-      ui.button('CAMERA VIEW (WEB)', on_click=start_stream, color=None).classes('custom-btn btn-camera w-full')
-      ui.button('CAMERA VIEW (DEVICE)', on_click=show_device, color=None).classes('custom-btn btn-camera w-full')
-      ui.button('STOP', on_click=stop_stream, color=None).classes('custom-btn btn-red-stop w-full')
+    with ui.element('div').classes('camera-controls'):
+      ui.button('CAMERA VIEW (WEB)', on_click=start_stream, color=None).classes('custom-btn btn-camera')
+      ui.button('CAMERA VIEW (DEVICE)', on_click=show_device, color=None).classes('custom-btn btn-camera')
+      ui.button('STOP', on_click=stop_stream, color=None).classes('custom-btn btn-stop')
 
     cards = ''.join(
       f'<div class="camera-card camera-card-{camera}">'
@@ -1999,7 +1630,7 @@ def render_tab_camera(tabs):
       + '</div></div>'
       for index, (title, camera) in enumerate(CAMERA.options.items(), start=1)
     )
-    ui.html(f'<div class="camera-grid">{cards}</div>').classes('w-full mt-4')
+    ui.html(f'<div class="camera-grid">{cards}</div>').classes('camera-preview')
 
 # ── 메인 앱 구동 (Main) ──────────────────────────────────────
 @ui.page('/')
@@ -2007,17 +1638,12 @@ def main_page():
   ui.dark_mode().enable()
   apply_styles()
 
-  with ui.row().classes(
-    'w-full flex-nowrap items-center justify-between px-2 pt-2 pb-1 gap-1 bg-[#0B0E14] sticky top-0 z-50 border-b border-[#1A2235]'):
-    with ui.row().classes('flex-nowrap items-center shrink-0 px-1 gap-2'):
-      ui.html(
-        '<div style="font-size: 1.0rem; font-weight: 900; line-height: 1.1; color: #E8EEFF; letter-spacing: 0.02em;">'
-        + 'Openpilot<br><span style="color:#3B82F6;">Dashboard</span></div>')
-      ui.button(icon='refresh', on_click=lambda: ui.run_javascript('window.location.reload()')).classes(
-        'refresh-btn rounded-full')
+  with ui.row().classes('dashboard-header'):
+    with ui.row().classes('dashboard-brand'):
+      ui.html('<div class="dashboard-title">Openpilot<br><span>Dashboard</span></div>')
+      ui.button(icon='refresh', on_click=lambda: ui.run_javascript('window.location.reload()'), color=None).classes('refresh-btn')
 
-    with ui.tabs().props('align="right" active-color="white" indicator-color="white"').classes(
-      'flex-1 overflow-x-auto tabs-custom') as tabs:
+    with ui.tabs().props('align="right"').classes('tabs-custom') as tabs:
       ui.tab('FUNCTIONS', icon='rocket')
       ui.tab('DEVICE', icon='devices')
       ui.tab('TOGGLES', icon='settings')
@@ -2026,7 +1652,7 @@ def main_page():
       ui.tab('LOGS', icon='list_alt')
       ui.tab('TERMINAL', icon='terminal')
 
-  with ui.tab_panels(tabs, value='FUNCTIONS').classes('w-full bg-transparent px-2 md:px-4'):
+  with ui.tab_panels(tabs, value='FUNCTIONS').classes('dashboard-panels'):
     with ui.tab_panel('FUNCTIONS'):
       render_tab_functions()
     with ui.tab_panel('DEVICE'):
@@ -2042,9 +1668,13 @@ def main_page():
     with ui.tab_panel('TERMINAL'):
       render_tab_terminal(tabs)
 
-if __name__ in {"__main__", "__mp_main__"}:
+def main():
   from openpilot.common.realtime import set_core_affinity
 
   set_core_affinity(SERVER.cpu_cores)
   _prepare_dashboard_port()
   ui.run(host=SERVER.host, port=SERVER.port, title="Openpilot Dashboard", show=False, reload=False)
+
+
+if __name__ in {"__main__", "__mp_main__"}:
+  main()

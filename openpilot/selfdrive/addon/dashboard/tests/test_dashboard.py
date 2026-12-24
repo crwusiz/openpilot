@@ -17,7 +17,7 @@ import httpx2
 from nicegui import Client, core, ui
 from starlette.requests import Request
 
-from openpilot.selfdrive.addon import dashboard
+from openpilot.selfdrive.addon.dashboard import dashboard
 
 
 def select_toggle_group(client, name):
@@ -92,6 +92,7 @@ class TestDashboardHelpers(unittest.TestCase):
       script = owner / 'cwd/dashboard.py'
       for argv, matches in ((['python3', 'dashboard.py'], True),
                             (['python3', '-m', 'openpilot.selfdrive.addon.dashboard'], True),
+                            (['python3', '-m', 'openpilot.selfdrive.addon.dashboard.dashboard'], True),
                             (['python3', 'other/dashboard.py'], False), (['python3', '-m', 'http.server'], False)):
         (owner / 'cmdline').write_bytes(b'\0'.join(os.fsencode(arg) for arg in argv) + b'\0')
         with self.subTest(argv=argv), patch.object(dashboard, '__file__', str(script)), \
@@ -682,7 +683,7 @@ class TestDashboardCameraJavascript(unittest.TestCase):
       global.requestAnimationFrame = fn => fn();
       global.window = {};
       const cameras = ['road', 'driver', 'wideRoad'];
-      const statuses = Object.fromEntries(cameras.map(camera => [camera, {innerText: '', style: {}}]));
+      const statuses = Object.fromEntries(cameras.map(camera => [camera, {innerText: '', dataset: {}}]));
       const videos = Object.fromEntries(cameras.map(camera => {
         const video = {srcObject: null, play: async () => video.onplaying()};
         return [camera, video];
@@ -763,16 +764,23 @@ class TestDashboardCameraJavascript(unittest.TestCase):
         if (scenario === 'playing') {
           for (const camera of cameras) {
             assert.equal(statuses[camera].innerText, '● Stream Active');
+            assert.equal(statuses[camera].dataset.state, 'active');
             assert.deepEqual(videos[camera].srcObject.getTracks(), [received[0][camera]]);
           }
           videos.road.onwaiting();
           assert.match(statuses.road.innerText, /Waiting/);
+          assert.equal(statuses.road.dataset.state, 'idle');
           assert.equal(statuses.driver.innerText, '● Stream Active');
           assert.equal(statuses.wideRoad.innerText, '● Stream Active');
+          pc.connectionState = 'disconnected'; pc.onconnectionstatechange();
+          for (const status of Object.values(statuses)) assert.equal(status.dataset.state, 'disconnected');
+          videos.road.onplaying();
+          assert.equal(statuses.road.dataset.state, 'active');
         }
         if (scenario === 'failed') {
           pc.connectionState = 'failed'; pc.onconnectionstatechange();
           for (const status of Object.values(statuses)) assert.match(status.innerText, /Connection failed/);
+          for (const status of Object.values(statuses)) assert.equal(status.dataset.state, 'error');
           assert.equal(pc.closed, true);
         }
         if (scenario === 'stop') {
@@ -787,7 +795,10 @@ class TestDashboardCameraJavascript(unittest.TestCase):
           for (const status of Object.values(statuses)) assert.match(status.innerText, /Camera request timed out/);
           assert.equal(pc.closed, true);
         }
-        if (scenario === 'stop_tracks') eval(STOP);
+        if (scenario === 'stop_tracks') {
+          eval(STOP);
+          for (const status of Object.values(statuses)) assert.equal(status.dataset.state, 'idle');
+        }
         if (['stop_tracks', 'failed'].includes(scenario)) {
           for (const camera of cameras) {
             assert.equal(received[0][camera].stopped, 1);
@@ -1107,6 +1118,22 @@ class TestDashboardCommitUpdates(unittest.IsolatedAsyncioTestCase):
   @staticmethod
   def status_card(client):
     return next(element.content for element in client.elements.values() if isinstance(element, ui.html) and 'UPDATE STATUS' in element.content)
+
+  async def test_restart_precedes_reboot_and_runs_a_separate_command(self):
+    with self.functions_page({}) as state, patch.object(dashboard, 'run_script_async', AsyncMock()) as restart, \
+         patch.object(dashboard.subprocess, 'Popen') as reboot:
+      buttons = [e for e in state.client.elements.values() if isinstance(e, ui.button) and e.text in ('RESTART', 'REBOOT')]
+      self.assertEqual([button.text for button in buttons], ['RESTART', 'REBOOT'])
+      self.assertIs(buttons[0].parent_slot, buttons[1].parent_slot)
+      self.assertIn('power-actions', buttons[0].parent_slot.parent.classes)
+      self.assertIn('btn-restart', buttons[0].classes)
+      self.assertIn('btn-reboot', buttons[1].classes)
+      await state.callbacks['RESTART']()
+      restart.assert_awaited_once_with('Restart', f'{dashboard.PATHS.scripts}/restart.sh')
+      reboot.assert_not_called()
+      state.callbacks['REBOOT']()
+      reboot.assert_called_once_with(['sudo', 'reboot'], start_new_session=True)
+      restart.assert_awaited_once()
 
   def test_parser_validates_full_hashes_and_preserves_short_hash_compatibility(self):
     for local, remote in [('a' * 40, 'b' * 40), ('a' * 40, 'a' * 40), ('1234567', 'abcdef0')]:
@@ -1476,6 +1503,9 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'run_javascript'), patch.object(ui, 'timer'), \
          patch.object(dashboard, 'get_list_from_file', return_value=[]), patch.object(dashboard, 'get_routes', return_value=[]):
       dashboard.main_page()
+    for selector in ('.dashboard-header', '.pill-card', '.device-position-grid', '.toggle-list', '.camera-status',
+                     '#dashboard-drives', '.log-viewer', '.btn-restart', '.btn-reboot', '.btn-drives-refresh', '.toggle-groups'):
+      self.assertIn(selector, client.head_html)
     selects = [element for element in client.elements.values() if isinstance(element, ui.select)]
     self.assertEqual([element.value for element in selects[:3]], ['HYUNDAI', '[ Not Selected ]', '[ Not Selected ]'])
     self.assertIn('DEVICE', [element._props['name'] for element in client.elements.values() if isinstance(element, ui.tab)])

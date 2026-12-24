@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from types import SimpleNamespace
 
-if __package__:
-  from .cluster.camera_metrics import CameraSummary
-else:  # scripts/log_upload.sh runs this file directly.
-  from cluster.camera_metrics import CameraSummary
+if not __package__:  # scripts/log_upload.sh runs this file directly.
+  sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from openpilot.selfdrive.addon.cluster.camera_metrics import CameraSummary
 
 
 EXPORT = SimpleNamespace(
@@ -344,7 +345,6 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
 
 if __name__ == '__main__':
   import argparse
-  import sys
 
   parser = argparse.ArgumentParser(description='Export the merged driving diagnostics log.')
   parser.add_argument('log_dir', type=Path)

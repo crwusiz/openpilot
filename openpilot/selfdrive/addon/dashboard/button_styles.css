@@ -1,0 +1,193 @@
+/* Action buttons share a shape and interaction states. Each action supplies its own palette and icon. */
+button.custom-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  height: auto;
+  min-height: 56px;
+  padding: 6px 16px 6px 60px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 50px;
+  background: linear-gradient(90deg, var(--btn-colors));
+  box-shadow: 0 5px 22px var(--btn-glow, rgb(0 0 0 / 45%));
+  color: white;
+  font-size: 0.88em;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  text-align: left;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: transform 0.2s, box-shadow 0.2s, filter 0.2s;
+}
+
+button.custom-btn .q-btn__content {
+  justify-content: flex-start;
+  width: 100%;
+  white-space: normal;
+  line-height: 1.2;
+}
+
+button.custom-btn::before {
+  content: var(--btn-icon);
+  position: absolute;
+  inset: 50% auto auto 5px;
+  transform: translateY(-50%);
+  width: 46px;
+  height: 46px;
+  background: rgb(255 255 255 / 18%);
+  border: 2px solid rgb(255 255 255 / 35%);
+  border-radius: 50%;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
+  font-size: 1.4em;
+  line-height: 42px;
+  text-align: center;
+  display: block;
+  pointer-events: none;
+}
+
+button.custom-btn .q-focus-helper { display: none; }
+button.custom-btn:focus-visible { outline: 2px solid white; outline-offset: 2px; }
+button.custom-btn:disabled { cursor: default; opacity: 0.45; }
+button.custom-btn:enabled:hover { transform: translateY(-2px); box-shadow: 0 8px 25px var(--btn-glow, rgb(0 0 0 / 50%)); }
+button.custom-btn:enabled:active { transform: translateY(0); filter: brightness(0.95); }
+
+/* FUNCTIONS */
+.btn-check, .btn-pull, .btn-camera {
+  --btn-colors: #1e3a8a, #3b82f6;
+  --btn-glow: rgb(59 130 246 / 50%);
+}
+.btn-check { --btn-icon: '🔍'; }
+.btn-pull { --btn-icon: '⬇'; }
+.btn-camera { --btn-icon: '📷'; }
+
+/* Stack the two actions in the same column as CHECK UPDATES. */
+.power-actions button { grid-column: 1; }
+.btn-restart {
+  --btn-colors: #6025b2, #a82998;
+  --btn-glow: rgb(158 46 202 / 42%);
+  --btn-icon: '↻';
+}
+.btn-reboot {
+  --btn-colors: #ae3d02, #c54a03 55%, #f97316;
+  --btn-glow: rgb(249 115 22 / 42%);
+  --btn-icon: '⏻';
+}
+
+/* LOGS, CAMERA and DRIVES */
+.btn-upload, .btn-route, .btn-play {
+  --btn-colors: #065f46, #10b981;
+  --btn-glow: rgb(16 185 129 / 45%);
+}
+.btn-upload { --btn-icon: '⬆'; }
+.btn-route { --btn-icon: '🚀'; }
+.btn-play { --btn-icon: '▶'; }
+.btn-stop {
+  --btn-colors: #7f1d1d, #ef4444;
+  --btn-glow: rgb(239 68 68 / 50%);
+  --btn-icon: '⏹';
+}
+.btn-view {
+  --btn-colors: #2a3348, #3a4a6b;
+  --btn-icon: '👁';
+}
+.btn-drives-refresh {
+  --btn-colors: #78350f, #f59e0b;
+  --btn-glow: rgb(245 158 11 / 45%);
+  --btn-icon: '↻';
+}
+#dashboard-drives .drives-controls {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 16px;
+}
+
+/* Header, tabs, dialogs and DEVICE */
+.tabs-custom .q-tab { padding: 0 10px !important; min-height: 54px !important; }
+.tabs-custom .q-tab--active, .tabs-custom .q-tab__indicator { color: white; }
+.tabs-custom .q-tab__icon { font-size: 1.4em !important; margin-bottom: 2px !important; }
+.tabs-custom .q-tab__label { font-size: 0.7em !important; font-weight: 800 !important; letter-spacing: 0.05em; }
+button.refresh-btn {
+  min-height: 40px;
+  padding: 0 12px;
+  background: #232e45;
+  color: #60a5fa;
+  border: 1px solid #3a4a6b;
+  border-radius: 50px;
+}
+button.btn-close { color: white; }
+.device-position-panel button { min-height: 36px; padding-inline: 8px; }
+button.btn-calibration { color: #ffca28; }
+button.btn-mount-start { color: white; background: #1976d2; }
+button.btn-mount-stop { color: #90caf9; }
+
+/* TOGGLES */
+.toggle-groups.q-btn-group { display: grid; width: 100%; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.toggle-groups .q-btn {
+  min-height: 46px;
+  padding: 6px 4px;
+  font-weight: 700;
+  background: #37474f;
+  border-radius: 12px !important;
+}
+.toggle-groups .q-btn[aria-pressed="true"] { background: #1976d2 !important; }
+
+/* ── 토글 스위치 ── */
+.custom-toggle { font-size: 1.2em; flex-shrink: 0; }
+.custom-toggle .q-toggle__inner {
+    width: 70px !important; height: 32px !important; padding: 0 !important;
+    border-radius: 16px !important; background: #E03535 !important;
+    box-shadow: inset 0 2px 5px rgba(0,0,0,0.35) !important;
+    transition: background 0.2s ease !important; position: relative !important;
+}
+.custom-toggle .q-toggle__track { display: none !important; }
+.custom-toggle .q-toggle__thumb {
+    position: absolute !important; width: 24px !important; height: 24px !important;
+    background: white !important; border-radius: 50% !important;
+    top: 4px !important; left: 4px !important; transform: none !important;
+    transition: left 0.2s ease !important; box-shadow: 0 2px 4px rgba(0,0,0,0.35) !important;
+}
+.custom-toggle .q-toggle__thumb .q-icon, .custom-toggle .q-toggle__thumb::after, .custom-toggle .q-focus-helper { display: none !important; }
+.custom-toggle .q-toggle__inner::before {
+    content: 'OFF'; position: absolute; right: 8px; top: 50%; transform: translateY(-50%);
+    color: white; font-size: 11px; font-weight: 800; font-family: sans-serif; pointer-events: none; line-height: 1;
+}
+.custom-toggle[aria-checked="true"] .q-toggle__inner, .custom-toggle:has(input:checked) .q-toggle__inner { background: #10B981 !important; }
+.custom-toggle[aria-checked="true"] .q-toggle__inner::before, .custom-toggle:has(input:checked) .q-toggle__inner::before {
+    content: 'ON'; left: 10px; right: auto;
+}
+.custom-toggle[aria-checked="true"] .q-toggle__thumb, .custom-toggle:has(input:checked) .q-toggle__thumb { left: 42px !important; }
+
+@media (max-width: 768px) {
+  .tabs-custom .q-tab { flex: 0 0 auto !important; padding: 0 6px !important; min-width: 48px !important; min-height: 48px !important; }
+  .tabs-custom .q-tab__icon { font-size: 1.25em !important; }
+  .tabs-custom .q-tab__label { font-size: 0.6rem !important; }
+  .log-controls > button { grid-column: span 2; }
+  .log-controls > :first-child, .log-controls > .btn-route { grid-column: 1 / -1; }
+  button.custom-btn { padding: 6px 8px 6px 44px; min-height: 48px; }
+  button.custom-btn .q-btn__content {
+    font-size: 0.8rem;
+    line-height: 1.15;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  button.custom-btn::before { width: 34px; height: 34px; font-size: 1.1em; line-height: 30px; left: 4px; }
+  .camera-controls button.custom-btn, .drives-controls button.custom-btn {
+    padding: 38px 8px 8px;
+    justify-content: center;
+    text-align: center;
+    font-size: 0.75rem;
+  }
+  .camera-controls button.custom-btn::before, .drives-controls button.custom-btn::before {
+    top: 4px;
+    left: 50%;
+    transform: translateX(-50%);
+  }
+  .camera-controls button.custom-btn .q-btn__content { justify-content: center; font-size: 0.75rem; }
+}
+
+@media (max-width: 440px) {
+  .toggle-groups.q-btn-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

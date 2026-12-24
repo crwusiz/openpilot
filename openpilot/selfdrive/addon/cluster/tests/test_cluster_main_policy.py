@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from openpilot.selfdrive.addon.cluster import cluster_run
 from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, NETWORK, USB, selected_transport
 from openpilot.selfdrive.addon.cluster.cluster_frame_clock import ClusterFrameClock
 
@@ -22,12 +23,15 @@ def cluster(monkeypatch):
   camera_factory = Mock(return_value=camera)
   display_factory = Mock(return_value=display)
   policy = Mock(return_value=True)
+  logs = Mock()
   prefix = "openpilot.selfdrive.addon.cluster."
   modules = {
+    "setproctitle": SimpleNamespace(setproctitle=Mock()),
+    "openpilot.common.realtime": SimpleNamespace(set_core_affinity=Mock()),
     "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
     prefix + "cluster_config": SimpleNamespace(ClusterConfig=lambda: config, DISPLAY=DISPLAY, NETWORK=NETWORK,
                                                USB=USB, selected_transport=selected_transport),
-    prefix + "cluster_logging": SimpleNamespace(close_log=Mock(), flog=Mock(), initialize_log=Mock()),
+    prefix + "cluster_logging": logs,
     prefix + "cluster_display_pipeline": SimpleNamespace(ClusterDisplayPipeline=lambda d: pipeline),
     prefix + "cluster_live_camera": SimpleNamespace(ClusterLiveCamera=camera_factory),
     prefix + "cluster_models": SimpleNamespace(ClusterModels=lambda: models),
@@ -57,45 +61,50 @@ def cluster(monkeypatch):
       return previous
     return module.run_composed_cluster(config, display, wait_for_frame=wait_for_frame, check_runtime=display.check_encoder)
   monkeypatch.setattr(sys.modules[prefix + "usb_display.main"], "run_usb_cluster", run_usb)
-  spec = importlib.util.spec_from_file_location("cluster_main_under_test", Path(__file__).parents[1] / "main.py")
-  entrypoint = importlib.util.module_from_spec(spec)
-  spec.loader.exec_module(entrypoint)
-  module.cluster_main = entrypoint.cluster_main
-  module.close_log = entrypoint.close_log
+  monkeypatch.setattr(cluster_run, "configure_cluster_runtime", Mock())
   monkeypatch.setattr(module.signal, "signal", Mock())
   return SimpleNamespace(module=module, config=config, display=display, pipeline=pipeline, policy=policy,
                          camera=camera, camera_factory=camera_factory, display_factory=display_factory, models=models,
-                         entrypoint=entrypoint)
+                         run=cluster_run.main, logs=logs, dependencies=modules[prefix + "dependencies"].ensure_cluster_dependencies)
 
 
 def test_existing_egpu_prevents_opening_usb_display(cluster):
   cluster.policy.return_value = False
-  cluster.module.cluster_main()
+  cluster.run()
   cluster.display_factory.assert_not_called()
-  cluster.module.close_log.assert_called_once()
+  cluster.logs.close_log.assert_called_once()
 
 
 def test_egpu_attached_during_dependency_probe_prevents_opening_usb(cluster):
   cluster.policy.side_effect = [True, False]
-  cluster.module.cluster_main()
+  cluster.run()
   cluster.display_factory.assert_not_called()
   cluster.pipeline.start.assert_not_called()
 
 
-def test_configuration_error_still_closes_session_log(cluster, monkeypatch):
-  monkeypatch.setattr(cluster.entrypoint, "ClusterConfig", Mock(side_effect=ValueError("bad transport")))
-  with pytest.raises(ValueError, match="bad transport"):
-    cluster.module.cluster_main()
+def test_selection_change_while_preparing_dependencies_skips_launch(cluster):
+  cluster.dependencies.return_value = False
+  cluster.run()
+  cluster.dependencies.assert_called_once_with(cluster.config)
   cluster.display_factory.assert_not_called()
-  cluster.module.close_log.assert_called_once()
+  cluster.pipeline.start.assert_not_called()
+  cluster.logs.close_log.assert_called_once()
+
+
+def test_configuration_error_still_closes_session_log(cluster, monkeypatch):
+  monkeypatch.setattr(sys.modules["openpilot.selfdrive.addon.cluster.cluster_config"], "ClusterConfig", Mock(side_effect=ValueError("bad transport")))
+  with pytest.raises(ValueError, match="bad transport"):
+    cluster.run()
+  cluster.display_factory.assert_not_called()
+  cluster.logs.close_log.assert_called_once()
 
 
 def test_backend_error_still_closes_session_log(cluster, monkeypatch):
   backend = sys.modules["openpilot.selfdrive.addon.cluster.usb_display.main"]
   monkeypatch.setattr(backend, "run_usb_cluster", Mock(side_effect=RuntimeError("backend startup failed")))
   with pytest.raises(RuntimeError, match="backend startup failed"):
-    cluster.module.cluster_main()
-  cluster.module.close_log.assert_called_once()
+    cluster.run()
+  cluster.logs.close_log.assert_called_once()
 
 
 def test_renderer_setup_failure_stops_workers_and_closes_acquired_resources(cluster, monkeypatch):
@@ -105,14 +114,14 @@ def test_renderer_setup_failure_stops_workers_and_closes_acquired_resources(clus
   monkeypatch.setattr(cluster.module, "ClusterRenderer", Mock(side_effect=RuntimeError("renderer setup failed")))
 
   with pytest.raises(RuntimeError, match="renderer setup failed"):
-    cluster.module.cluster_main()
+    cluster.run()
 
   assert cleanup.mock_calls == [call.pipeline(), call.display(), call.camera(), call.models()]
 
 
 def test_hotplug_stops_workers_without_sending_clear_frame(cluster):
   cluster.policy.side_effect = [True, True, False]
-  cluster.module.cluster_main()
+  cluster.run()
   cluster.pipeline.close.assert_called_once()
   cluster.pipeline.push.assert_not_called()
   cluster.display.send_image.assert_not_called()
@@ -144,12 +153,12 @@ def test_network_dispatch_does_not_start_composition_pipeline_or_raw_rgb_camera(
   cluster.config.display_transport = "network"
   runner = Mock()
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.hdmi_display.network_h264", SimpleNamespace(run_h264_cluster=runner))
-  cluster.module.cluster_main()
+  cluster.run()
   runner.assert_called_once_with(cluster.config)
   cluster.display_factory.assert_not_called()
   cluster.pipeline.start.assert_not_called()
   cluster.camera_factory.assert_not_called()
-  cluster.module.close_log.assert_called_once()
+  cluster.logs.close_log.assert_called_once()
 
 
 def _set_frame_clock(cluster, monkeypatch):
@@ -174,7 +183,7 @@ def test_usb_skips_render_and_encode_while_transport_is_full(cluster, monkeypatc
   cluster.policy.side_effect = [True, True, True, False]
   cluster.pipeline.has_render_capacity.side_effect = [False] * 18 + [True, True]
 
-  cluster.module.cluster_main()
+  cluster.run()
 
   assert renderer.render.call_count == cluster.pipeline.push.call_count == 2
   assert cluster.models.get_health_data.call_count == 20
@@ -210,7 +219,7 @@ def test_render_cpu_statistics_exclude_waiting_and_reset_each_window(cluster, mo
     return object()
 
   renderer.render.side_effect = render
-  cluster.module.cluster_main()
+  cluster.run()
   logs = [call.args[0] for call in cluster.module.flog.call_args_list if "[CLUSTER_MAIN_PERF]" in call.args[0]]
   assert len(logs) == 2
   assert all("render_avg=40.0ms" in log and "render_cpu_avg=10.0ms" in log for log in logs)
@@ -223,7 +232,7 @@ def test_driving_input_fault_limits_rendering_and_camera_preprocessing(cluster, 
   cluster.models.get_health_data.return_value = {
     'onroad_started': True, 'model_seen': True, 'model_age_ms': 1200.0, 'diagnostic_events': (),
   }
-  cluster.module.cluster_main()
+  cluster.run()
   assert 0 < renderer.render.call_count <= 10
   assert cluster.pipeline.push.call_count == renderer.render.call_count
   assert cluster.models.get_health_data.call_count == 40
@@ -238,7 +247,7 @@ def test_disconnected_display_prepares_only_one_bootstrap_image_per_second(clust
   renderer = _set_frame_clock(cluster, monkeypatch)
   cluster.policy.side_effect = [True, True, True, True, False]
 
-  cluster.module.cluster_main()
+  cluster.run()
 
   assert renderer.render.call_count == cluster.pipeline.push.call_count == 2
   assert cluster.models.get_health_data.call_count == 40

@@ -135,8 +135,8 @@ procs = [
   # Process add
   PythonProcess("navi_controller", "openpilot.selfdrive.addon.navi_controller", always_run, enabled=not PC),
   PythonProcess("navi_tbt_controller", "openpilot.selfdrive.addon.navi_tbt_controller", always_run, enabled=not PC),
-  NativeProcess("dashboard", "openpilot/selfdrive/addon", ["python3", "dashboard.py"], always_run),
-  PythonProcess("cluster", "openpilot.selfdrive.addon.cluster_run", and_(cluster_enable, only_onroad),
+  NativeProcess("dashboard", "openpilot/selfdrive/addon/dashboard", ["python3", "dashboard.py"], always_run),
+  PythonProcess("cluster", "openpilot.selfdrive.addon.cluster.cluster_run", and_(cluster_enable, only_onroad),
   ),
 ]
 

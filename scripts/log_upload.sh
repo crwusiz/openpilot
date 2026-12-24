@@ -88,7 +88,7 @@ snapshot_c4_companions() {
 
 snapshot_driving_log() {
   local log_dir="$1" directory="$2" exporter temporary
-  exporter="${SCRIPT_DIR}/../openpilot/selfdrive/addon/dashboard_driving_log.py"
+  exporter="${SCRIPT_DIR}/../openpilot/selfdrive/addon/dashboard/dashboard_driving_log.py"
   temporary="$directory/.driving_debug.log.snapshot"
   if "${CLUSTER_PYTHON:-python3}" "$exporter" "$log_dir" > "$temporary" &&
      [[ -s $temporary ]] && chmod 400 "$temporary" && mv -- "$temporary" "$directory/driving_debug.log"; then

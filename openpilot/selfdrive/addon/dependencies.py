@@ -120,8 +120,13 @@ def _groups(groups):
   return result
 
 
+def _requirements_path(group: str) -> Path:
+  addon = group.partition("-")[0]
+  return REQUIREMENTS.directory / addon / f"requirements-{group}.txt"
+
+
 def _requirements(group):
-  path = REQUIREMENTS.directory / f"requirements-{group}.txt"
+  path = _requirements_path(group)
   try:
     content = path.read_bytes()
   except OSError as error:

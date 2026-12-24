@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Start the cluster and load only the selected USB or HDMI display backend."""
+
 import json
 import os
 import sys
@@ -7,7 +9,7 @@ from types import SimpleNamespace
 
 
 BOOTSTRAP = SimpleNamespace(
-  base_dir=Path(__file__).resolve().parents[3],
+  base_dir=Path(__file__).resolve().parents[4],
   thread_env=("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"),
   min_nice=5,
   cpu_cores=[0, 1, 2],
@@ -17,8 +19,7 @@ if str(BOOTSTRAP.base_dir) not in sys.path:
 
 
 def configure_cluster_runtime() -> None:
-  # These libraries are loaded by cluster.main after this function. Limit only
-  # this auxiliary process, before native worker pools are initialized.
+  # Limit this auxiliary process before imports initialize native worker pools.
   for name in BOOTSTRAP.thread_env:
     os.environ[name] = "1"
   if sys.platform == "linux" and "numpy" in sys.modules and os.environ.get("CLUSTER_NATIVE_BOOTSTRAP") != "1":
@@ -53,11 +54,42 @@ def configure_cluster_runtime() -> None:
       cloudlog.warning(f"Failed to lower cluster scheduling priority: {e}")
 
 
+def run_cluster(config) -> None:
+  from openpilot.selfdrive.addon.cluster.cluster_config import NETWORK, USB
+  from openpilot.selfdrive.addon.cluster.cluster_logging import flog
+  from openpilot.selfdrive.addon.cluster.cluster_policy import enforce_cluster_transport
+
+  transport = config.display_transport
+  flog(f"[CLUSTER_START] transport={transport} codec=h264")
+  if not enforce_cluster_transport(config.params, transport):
+    flog("[CLUSTER_EXIT] Selected transport is blocked by the cluster policy.")
+    return
+
+  from openpilot.selfdrive.addon.cluster.dependencies import ensure_cluster_dependencies
+  if not ensure_cluster_dependencies(config):
+    flog("[CLUSTER_EXIT] Cluster selection changed while preparing dependencies.")
+    return
+
+  if transport == USB.name:
+    # Dependency probes can take long enough for the eGPU to appear.
+    if not enforce_cluster_transport(config.params, transport):
+      flog("[CLUSTER_EXIT] USB transport became unavailable during dependency preparation.")
+      return
+    from openpilot.selfdrive.addon.cluster.usb_display.main import run_usb_cluster
+    run_usb_cluster(config)
+  elif transport == NETWORK.name:
+    from openpilot.selfdrive.addon.cluster.hdmi_display.main import run_network_cluster
+    run_network_cluster(config)
+  else:
+    raise ValueError(f"Unsupported cluster display transport: {transport}")
+
+
 def main() -> None:
   # Keep startup diagnostics available before imports that load native libraries.
   from openpilot.selfdrive.addon.cluster.cluster_logging import (
     close_log,
     initialize_crash_log,
+    initialize_log,
     record_crash,
     record_shutdown_stage,
   )
@@ -73,17 +105,17 @@ def main() -> None:
     from openpilot.common.realtime import set_core_affinity
     from openpilot.common.swaglog import cloudlog
 
-    setproctitle("openpilot.selfdrive.addon.cluster_run")
+    setproctitle("openpilot.selfdrive.addon.cluster.cluster_run")
     cloudlog.bind(daemon="cluster")
     set_core_affinity(BOOTSTRAP.cpu_cores)
 
     cloudlog.info("Starting cluster display process...")
     stage = "cluster imports"
-    from openpilot.selfdrive.addon.cluster.main import cluster_main
+    from openpilot.selfdrive.addon.cluster.cluster_config import ClusterConfig
 
     stage = "cluster startup or main loop"
-    cloudlog.info("Initializing cluster main loop.")
-    cluster_main()
+    initialize_log(camera_logger=cloudlog.info)
+    run_cluster(ClusterConfig())
   except KeyboardInterrupt:
     if cloudlog is not None:
       cloudlog.info("Cluster process interrupted by user.")

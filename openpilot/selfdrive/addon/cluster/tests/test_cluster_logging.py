@@ -119,7 +119,7 @@ def test_failed_debug_write_closes_its_own_handle_before_retry(crash_logs, monke
 def test_python_crash_is_separate_from_debug_and_survives_fresh_sessions(crash_logs, capsys):
   cluster_logging.initialize_crash_log()
   cluster_logging.initialize_log()
-  cluster_logging.close_log()  # cluster_main closes before the launcher catches.
+  cluster_logging.close_log()  # Also exercise crash reporting with a closed session log.
   try:
     raise ImportError("native module unavailable")
   except ImportError as error:

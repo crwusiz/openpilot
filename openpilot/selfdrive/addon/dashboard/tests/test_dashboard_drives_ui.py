@@ -2,7 +2,7 @@ import shutil
 import subprocess
 import unittest
 
-from openpilot.selfdrive.addon.dashboard_drives import DRIVES
+from openpilot.selfdrive.addon.dashboard.dashboard_drives import DRIVES
 
 
 @unittest.skipUnless(shutil.which('node'), 'Node is needed for the browser lifecycle tests')
@@ -12,7 +12,7 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
       const assert = require('node:assert/strict');
       const script = process.argv[1], scenario = process.argv[2], stopScript = process.argv[3];
       class Target {
-        constructor() { this.listeners = new Map(); this.style = {}; this.value = ''; this.options = []; this.isConnected = true; this.src = ''; }
+        constructor() { this.listeners = new Map(); this.dataset = {}; this.value = ''; this.options = []; this.isConnected = true; this.src = ''; }
         addEventListener(name, callback) {
           if (!this.listeners.has(name)) this.listeners.set(name, new Set());
           this.listeners.get(name).add(callback);
@@ -143,10 +143,12 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
           assert.equal(nodes.warning.hidden, false);
           await nodes.play.emit('click');
           assert.ok(nodes.status.textContent.includes('ffmpeg가 필요합니다.'));
+          assert.equal(nodes.status.dataset.state, 'error');
           assert.equal(nodes.video.src, '');
           assert.equal(nodes.play.disabled, false);
           fetchHandler = defaultFetch;
           await nodes.play.emit('click');
+          assert.equal(nodes.status.dataset.state, 'ready');
           nodes.video.error = {code: 4};
           await nodes.video.emit('error');
           assert.ok(nodes.status.textContent.includes('브라우저'));

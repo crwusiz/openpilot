@@ -27,7 +27,7 @@ def load_helper(relative, name, namespace):
    + "CLUSTER_LOG_WARNING: Crash log saved for retry\n", "Crash log saved for retry; Pi collection failed"),
 ])
 def test_both_ui_upload_paths_preserve_crash_and_pi_partial_failures(output, expected):
-  dashboard = load_helper("openpilot/selfdrive/addon/dashboard.py", "_get_log_upload_warning", {"Path": Path})
+  dashboard = load_helper("openpilot/selfdrive/addon/dashboard/dashboard.py", "_get_log_upload_warning", {"Path": Path})
   assert dashboard("/data/openpilot/scripts/log_upload.sh", output) == expected
   assert dashboard("/data/openpilot/scripts/other.sh", output) is None
 
@@ -40,7 +40,7 @@ def test_both_ui_upload_paths_preserve_crash_and_pi_partial_failures(output, exp
 
 def test_ui_upload_warnings_remain_bounded_and_do_not_turn_command_failures_into_success():
   output = "CLUSTER_LOG_WARNING: " + "x" * 2000
-  dashboard = load_helper("openpilot/selfdrive/addon/dashboard.py", "_get_log_upload_warning", {"Path": Path})
+  dashboard = load_helper("openpilot/selfdrive/addon/dashboard/dashboard.py", "_get_log_upload_warning", {"Path": Path})
   assert len(dashboard("log_upload.sh", output)) == 600
   community = load_helper("openpilot/selfdrive/ui/layouts/settings/community.py", "execute_log_upload",
                           {"subprocess": SimpleNamespace(run=Mock(return_value=subprocess.CompletedProcess([], 1, output, "")))})
