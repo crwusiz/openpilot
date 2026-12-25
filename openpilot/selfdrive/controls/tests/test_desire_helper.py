@@ -1,6 +1,5 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from opendbc.car import structs
 from openpilot.cereal import log
@@ -10,11 +9,6 @@ from openpilot.selfdrive.controls.lib import desire_helper
 
 class TestLaneChangeAvailability(unittest.TestCase):
   def setUp(self):
-    params_patch = patch.object(desire_helper, 'Params')
-    self.params = params_patch.start().return_value
-    self.addCleanup(params_patch.stop)
-    self.params.get_bool.return_value = False
-    self.params.get.return_value = 0
     self.helper = desire_helper.DesireHelper()
     self.carstate = structs.CarState(vEgo=20., leftLaneLine=10, rightLaneLine=10)
     self.model_data = {
@@ -51,24 +45,22 @@ class TestLaneChangeAvailability(unittest.TestCase):
       with self.subTest(changes=changes):
         self.assertEqual(self.warmup(self.model_data | changes), expected)
 
-  def test_line_colours_and_types_match_lane_line_check(self):
+  def test_only_detected_dashed_lines_allow_availability_regardless_of_colour(self):
     cases = (
-      (0, 20, 30, (False, True)),
-      (0, 25, 35, (False, True)),
-      (0, 11, 15, (True, True)),
-      (1, 20, 30, (True, True)),
-      (1, 11, 15, (False, True)),
-      (1, 15, 11, (True, False)),
-      (1, 18, 17, (False, False)),
-      (2, 15, 11, (True, False)),
-      (None, 20, 30, (False, True)),
+      (10, 20, (True, True)),
+      (25, 15, (True, True)),
+      (30, 35, (True, True)),
+      (11, 25, (False, True)),
+      (15, 21, (True, False)),
+      (18, 17, (False, False)),
+      (-1, 0, (False, False)),
+      (0, 10, (False, True)),
+      (20, -1, (True, False)),
     )
-    for mode, left, right, expected in cases:
-      with self.subTest(mode=mode, left=left, right=right):
-        self.helper = desire_helper.DesireHelper()
-        self.params.get.return_value = mode
+    for left, right, expected in cases:
+      with self.subTest(left=left, right=right):
         self.carstate.leftLaneLine, self.carstate.rightLaneLine = left, right
-        self.assertEqual(self.warmup(self.model_data), expected)
+        self.assertEqual(self.update(self.model_data), expected)
 
   def test_blindspots_block_only_the_corresponding_side(self):
     self.carstate.leftBlindspot = True
@@ -108,16 +100,6 @@ class TestLaneChangeAvailability(unittest.TestCase):
     self.assertEqual(self.update(self.model_data, lateral_active=False), (True, True))
     self.assertEqual(self.helper.lane_change_state, log.LaneChangeState.off)
 
-  def test_setting_changes_are_refreshed_within_one_second(self):
-    self.carstate.leftLaneLine, self.carstate.rightLaneLine = 11, 20
-    self.assertEqual(self.update(self.model_data), (True, False))
-    self.params.get.return_value = 1
-    while self.helper.frame % round(1. / DT_MDL) != 0:
-      self.assertEqual(self.update(self.model_data), (True, False))
-    self.assertEqual(self.update(self.model_data), (False, True))
-    self.assertEqual(self.params.get.call_count, 2)
-    self.params.get.assert_called_with('LaneLineCheck', return_default=True)
-
   def test_existing_lane_change_progression(self):
     self.carstate.leftBlinker = True
     self.update(self.model_data)
@@ -134,8 +116,6 @@ class TestLaneChangeAvailability(unittest.TestCase):
     self.assertFalse(self.helper.lane_change_available_left)
 
   def test_right_blinker_waits_for_matching_driver_torque(self):
-    self.params.get_bool.return_value = True  # Previously enabled on an upgraded device.
-    self.helper = desire_helper.DesireHelper()
     self.carstate.rightBlinker = True
     self.carstate.steeringTorque = -1.
     for _ in range(round(5. / DT_MDL)):

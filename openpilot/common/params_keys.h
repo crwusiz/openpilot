@@ -148,7 +148,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Version", {PERSISTENT, STRING}},
 
     // add
-    {"LaneLineCheck", {PERSISTENT, INT, "0"}},
     {"PrebuiltEnable", {PERSISTENT, BOOL}},
     {"RadarTrackEnable", {PERSISTENT, BOOL}},
     {"IsHda2", {PERSISTENT, BOOL}},
@@ -161,7 +160,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ClusterEnable", {PERSISTENT, BOOL}},
     {"ClusterDisplayTransport", {PERSISTENT, STRING, "network"}},
     {"ClusterHdmiProfile", {PERSISTENT, STRING, "1920x480"}},
-    {"ClusterShowTbt", {PERSISTENT, BOOL, "1"}},
+    {"ClusterShowTbt", {PERSISTENT, BOOL, "0"}},
     {"ClusterShowAtc", {PERSISTENT, BOOL, "0"}},
 
     {"SelectedManufacturer", {PERSISTENT, STRING}},

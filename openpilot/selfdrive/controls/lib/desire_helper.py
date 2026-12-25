@@ -1,7 +1,6 @@
 from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
-from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.lane_change_availability import LaneChangeAvailability
 
 ROAD_EDGE_CONFIDENCE_THRESHOLD = 0.5
@@ -45,9 +44,6 @@ class DesireHelper:
     self.steering_pressed = False
     self.desire = log.Desire.none
 
-    self.params = Params()
-    self.frame = 0
-    self.lane_line_check = 0
     self.lane_change_available_left = False
     self.lane_change_available_right = False
     self.lane_change_availability = {side: LaneChangeAvailability(side) for side in ('left', 'right')}
@@ -58,7 +54,7 @@ class DesireHelper:
     self.lane_change_available_right = False
     for side in ('left', 'right'):
       lane_line_info = getattr(carstate, f'{side}LaneLine')
-      line_allowed = lane_line_info > 0 and (lane_line_info % 10 in (0, 5) if self.lane_line_check >= 1 else lane_line_info // 10 != 2)
+      line_allowed = lane_line_info > 0 and lane_line_info % 10 in (0, 5)
       if model_data is not None:
         line_allowed = line_allowed and not check_invalid_lane(model_data.get('laneLineProbs', ()),
                                                                model_data.get('roadEdgeStds', ()), side == 'left')
@@ -70,9 +66,6 @@ class DesireHelper:
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
   def update(self, carstate, lateral_active, lane_change_prob, model_data=None, radar_state=None):
-    if self.frame % round(1.0 / DT_MDL) == 0:
-      self.lane_line_check = self.params.get("LaneLineCheck", return_default=True) or 0
-    self.frame += 1
     self._update_lane_change_availability(carstate, model_data, radar_state)
 
     v_ego = carstate.vEgo
