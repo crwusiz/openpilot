@@ -29,18 +29,11 @@ Quick start: `bash <(curl -fsSL openpilot.comma.ai)`
 
 </div>
 
+<div align="center">
+  <a href="https://youtu.be/nO-Zst9sWQY" title="Introducing openpilot 1.0"><img src="https://github.com/user-attachments/assets/927ba440-652b-4237-815d-94bccb292748" alt="Introducing openpilot 1.0" width="100%"></a>
+</div>
+
 [![openpilot on the comma 4](https://comma.ai/_app/immutable/assets/four_screen_on.j5nKGF7z.avif)](https://comma.ai/shop/comma-3x)
-
----
-<table>
-  <tr>
-    <td><a href="https://youtu.be/NmBfgOanCyk" title="Video By Greer Viau"><img src="https://github.com/commaai/openpilot/assets/8762862/2f7112ae-f748-4f39-b617-fabd689c3772"></a></td>
-    <td><a href="https://youtu.be/VHKyqZ7t8Gw" title="Video By Logan LeGrand"><img src="https://github.com/commaai/openpilot/assets/8762862/92351544-2833-40d7-9e0b-7ef7ae37ec4c"></a></td>
-    <td><a href="https://youtu.be/SUIZYzxtMQs" title="A drive to Taco Bell"><img src="https://github.com/commaai/openpilot/assets/8762862/05ceefc5-2628-439c-a9b2-89ce77dc6f63"></a></td>
-  </tr>
-</table>
-
----
 
 [![](https://i.imgur.com/TMtVMV8.png)](#)
 
