@@ -72,6 +72,9 @@ sleep() {
 }
 ftp_upload_file() {
   printf 'UPLOAD %s\n' "$2"
+  if [[ ${TEST_CLOSE:-} == relock && $1 == "$TEST_RECORDING/qlog.zst" ]]; then
+    touch "$TEST_RECORDING/rlog.lock"
+  fi
   [[ ${1##*/} != "${TEST_FAIL_FILE:-}" ]]
 }
 """)
@@ -118,13 +121,25 @@ def test_logs_only_upload_keeps_nas_layout_and_legacy_dashboard_mode(tmp_path, u
   assert "ROUTE_LOG_UPLOAD_RESULT uploaded=2 failed=0 skipped=0" in output.stdout
   uploads = [line for line in output.stdout.splitlines() if line.startswith("UPLOAD ")]
   assert all(line.startswith("UPLOAD /tmux_log/") and f"_CarName_DongleId/{folder.name}/" in line for line in uploads)
-  assert [line.rsplit("/", 1)[-1] for line in uploads] == ["rlog.zst", "qlog.zst"]
+  assert [line.rsplit("/", 1)[-1] for line in uploads] == ["qlog.zst", "rlog.zst"]
 
   dashboard = upload_command(folder, logs_only=False)
   assert dashboard.returncode == 0, dashboard.stderr
   assert f"/{folder.name}/qcamera.ts" in dashboard.stdout
   assert "ROUTE_LOG_UPLOAD_RESULT uploaded=3 failed=0 skipped=0" in dashboard.stdout
   assert ".tmp" not in dashboard.stdout and "dcamera" not in dashboard.stdout
+
+
+def test_parked_upload_covers_the_whole_route_before_newest_raw_segment(tmp_path, upload_command):
+  folders = [segment(tmp_path, ROUTE + f"--{i}") for i in (0, 1, 2)]
+  result = upload_command(*folders)
+  assert result.returncode == 0, result.stderr
+  uploads = [line.rsplit("/", 2)[-2:] for line in result.stdout.splitlines() if line.startswith("UPLOAD ")]
+  expected = [[folder.name, "qlog.zst"] for folder in folders]
+  assert uploads == expected + [[folder.name, "rlog.zst"] for folder in reversed(folders)]
+  changed = upload_command(*folders, wait_closed="relock")
+  assert changed.returncode == 2 and "uploaded=5 failed=0 skipped=1" in changed.stdout
+  assert f"/{folders[-1].name}/rlog.zst" not in changed.stdout
 
 
 def test_dashboard_upload_does_not_report_success_for_missing_or_failed_recordings(tmp_path, upload_command):
@@ -152,8 +167,10 @@ def test_logs_only_reports_partial_or_total_failure_and_checks_pairs_again(tmp_p
   assert partial.returncode == 2, partial.stderr
   assert "ROUTE_LOG_UPLOAD_RESULT uploaded=2 failed=2 skipped=2" in partial.stdout
   uploads = [line for line in partial.stdout.splitlines() if line.startswith("UPLOAD ")]
-  assert len(uploads) == 3 and all(f"/{complete.name}/" in line for line in uploads[:2])
-  assert uploads[-1].endswith(f"/{incomplete.name}/rlog.zst")
+  assert len(uploads) == 3
+  assert uploads[0].endswith(f"/{complete.name}/qlog.bz2")
+  assert uploads[1].endswith(f"/{incomplete.name}/rlog.zst")
+  assert uploads[2].endswith(f"/{complete.name}/rlog.bz2")
   failed = upload_command(active, no_logs)
   assert failed.returncode == 1
   assert "ROUTE_LOG_UPLOAD_RESULT uploaded=0 failed=0 skipped=2" in failed.stdout

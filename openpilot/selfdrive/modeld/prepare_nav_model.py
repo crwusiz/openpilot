@@ -1,6 +1,8 @@
 """Build the N16 navigation model once on an offroad C4 with a powered Chestnut."""
 
 import argparse
+from collections.abc import Callable
+from contextlib import contextmanager
 import hashlib
 from http.client import HTTPException
 import json
@@ -25,6 +27,7 @@ ONNX_SHA256 = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a"
 CHECKPOINT = "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182"
 TINYGRAD_DIR = Path(__file__).resolve().parents[3] / "tinygrad_repo"
 DEFAULT_OUTPUT = model_path("nav_driving", chestnut=True)
+Progress = Callable[[str], None]
 
 
 def _runtime_digest() -> str:
@@ -78,10 +81,12 @@ def _check_device() -> None:
     raise RuntimeError("N16 preparation requires offroad mode and a connected, powered Chestnut")
 
 
-def _copy_verified(source: BinaryIO, target: Path) -> None:
+def _copy_verified(source: BinaryIO, target: Path, progress: Progress | None = None) -> None:
   digest = hashlib.sha256()
   with target.open("wb") as dest:
     while chunk := source.read(1024 * 1024):
+      if progress:
+        progress("downloading")
       dest.write(chunk)
       digest.update(chunk)
       if dest.tell() > ONNX_SIZE:
@@ -90,12 +95,14 @@ def _copy_verified(source: BinaryIO, target: Path) -> None:
       raise ValueError("N16 ONNX size or SHA256 mismatch")
 
 
-def _download(url: str, target: Path) -> None:
+def _download(url: str, target: Path, progress: Progress | None) -> None:
+  if progress:
+    progress("downloading")
   with urllib.request.urlopen(url, timeout=60) as source:
-    _copy_verified(source, target)
+    _copy_verified(source, target, progress)
 
 
-def _get_source(onnx: Path | None) -> Path:
+def _get_source(onnx: Path | None, progress: Progress | None = None) -> Path:
   cache = ONNX_CACHE
   if onnx is None and cache.is_file() and cache.stat().st_size == ONNX_SIZE and _sha256(cache) == ONNX_SHA256:
     print(f"Using verified N16 ONNX cache at {cache}", flush=True)
@@ -112,15 +119,15 @@ def _get_source(onnx: Path | None) -> Path:
     else:
       print("Downloading and verifying N16 ONNX from GitHub Releases", flush=True)
       try:
-        _download(ONNX_URL, staged)
+        _download(ONNX_URL, staged, progress)
       except (URLError, ConnectionError, TimeoutError, HTTPException, ValueError) as error:
         print(f"GitHub download failed ({error}), retrying from Hugging Face", flush=True)
-        _download(HF_URL, staged)
+        _download(HF_URL, staged, progress)
     os.replace(staged, cache)
   return cache
 
 
-def _compile(source: Path, output: Path) -> None:
+def _compile(source: Path, output: Path, progress: Progress | None = None) -> None:
   env = dict(os.environ, PYTHONPATH=str(TINYGRAD_DIR), DEV="USB+AMD:LLVM", GMMU="0")
   env.setdefault("AM_POWER_LIMIT", "100")
   compiler = TINYGRAD_DIR / "examples/openpilot/compile_onnx.py"
@@ -133,6 +140,8 @@ def _compile(source: Path, output: Path) -> None:
           process.wait(timeout=0.5)
         except subprocess.TimeoutExpired:
           _check_device()
+          if progress:
+            progress("compiling")
     finally:
       if process.poll() is None:
         process.kill()
@@ -140,21 +149,50 @@ def _compile(source: Path, output: Path) -> None:
       raise subprocess.CalledProcessError(process.returncode, command)
 
 
-def prepare_nav_model(onnx: Path | None = None) -> Path:
+@contextmanager
+def _build_lock():
+  # The CLI and the manager can be started together. Only one may use the GPU.
+  if os.name != "posix":
+    yield
+    return
+  import fcntl
+  fd = os.open(DEFAULT_OUTPUT.parent, os.O_RDONLY)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    yield
+  finally:
+    os.close(fd)
+
+
+def prepare_nav_model(onnx: Path | None = None, *, progress: Progress | None = None) -> Path:
   _check_device()
-  source = _get_source(onnx)
+  with _build_lock():
+    if progress:
+      progress("checking")
+      try:
+        return verified_nav_model_path()
+      except (OSError, ValueError):
+        pass
+    return _build(_get_source(onnx, progress), progress)
+
+
+def _build(source: Path, progress: Progress | None) -> Path:
   path = DEFAULT_OUTPUT
   with tempfile.TemporaryDirectory(dir=path.parent, prefix=".nav-", suffix=".tmp") as tmp:
     compiled = Path(tmp) / path.name
     runtime = _runtime_digest()
     _check_device()
+    if progress:
+      progress("compiling")
     print("Compiling N16 on Chestnut. Keep the device offroad and powered.", flush=True)
-    _compile(source, compiled)
+    _compile(source, compiled, progress)
     if compiled.stat().st_size <= 1024 or runtime != _runtime_digest():
       raise ValueError("Incomplete N16 build or tinygrad changed during compilation")
     manifest = _manifest_path(compiled)
     manifest.write_text(json.dumps({"onnx": ONNX_SHA256, "tinygrad": runtime, "size": compiled.stat().st_size, "sha256": _sha256(compiled)}))
     _check_device()
+    if progress:
+      progress("installing")
     # A reader between the two replacements will reject a mismatched checksum.
     os.replace(compiled, path)
     os.replace(manifest, _manifest_path(path))

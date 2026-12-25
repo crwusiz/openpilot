@@ -39,6 +39,7 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT as NAV_MODEL_PATH, verified_nav_model_path, validate_nav_model
@@ -315,21 +316,25 @@ def main(demo=False):
   st = time.monotonic()
   cloudlog.warning("loading model")
   model = None
+  nav_model_state = "no_chestnut"
   if CHESTNUT:
     big_model = None
     def load_big():
-      nonlocal big_model
+      nonlocal big_model, nav_model_state
       try:
         wait_for_chestnut()
+        nav_model_state = "missing"
         # Keep one checkpoint for the whole drive. NOO gates route inputs per frame.
         if NAV_MODEL_PATH.is_file():
           try:
             m = ModelState(cam_w, cam_h, True, navigation=True)
             m.warmup()
+            nav_model_state = "loaded"
             big_model = m
             cloudlog.info("Chestnut N16 navigation model ready")
             return
           except Exception:
+            nav_model_state = "load_failed"
             cloudlog.exception("N16 unavailable, loading standard Chestnut model")
         m = ModelState(cam_w, cam_h, True)
         m.warmup()
@@ -393,6 +398,7 @@ def main(demo=False):
     if CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and not CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
       atc = AutoTurn()
   nav = NavControl(params, NavigationInput(), atc) if model.navigation else None
+  atc_status = AtcStatus(params, cloudlog.event, nav_model_state if model.chestnut else "small")
   # Availability is fixed at startup. Runtime switches and actual commands
   # can change independently of the loaded checkpoint.
   cloudlog.info("modeld got CarParams: %s, nav_model_loaded=%d, atc_available=%d", CP.brand, model.navigation, atc is not None)
@@ -504,6 +510,7 @@ def main(demo=False):
       model = small_model
       assert model is not None
       nav = atc = None
+      atc_status.model_state = "fallback"
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
@@ -553,6 +560,7 @@ def main(demo=False):
       pm.send('modelV2', modelv2_send)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
+      atc_status.update(time.monotonic_ns(), nav, sm, meta, modelv2_send.valid)
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":

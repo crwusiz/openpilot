@@ -397,7 +397,7 @@ def test_park_trip_duration_omits_seconds_at_minute_and_hour_boundaries(renderer
 
 
 @pytest.mark.parametrize("metric,distance", [(True, "200 m"), (False, "0.1 mi")])
-def test_usb_atc_keeps_tbt_and_camera_warning_visible(renderer_module, metric, distance):
+def test_usb_guidance_and_camera_warning_ignore_legacy_status(renderer_module, metric, distance):
   assets = Path(__file__).parents[3] / "assets"
   font_path = str(assets / "fonts" / "NotoSansKR-Bold.ttf")
   config = SimpleNamespace(width=1920, height=462, fps=20, asset_dir=assets, require_assets=True,
@@ -413,15 +413,10 @@ def test_usb_atc_keeps_tbt_and_camera_warning_visible(renderer_module, metric, d
 
   before = render()
   renderer._centered.reset_mock()
-  atc = {"state": "unknown", "status": "미확인", "title": "우측 분기", "reason": "후방 감시 미확인", "distance": 200}
-  visible = render(atc=atc)
+  visible = render(atc={"state": "blocked", "distance": 200, "reason": distance})
   labels = {call.args[3] for call in renderer._centered.call_args_list}
-  assert {"ATC  미확인", f"우측 분기  약 {distance}", "후방 감시 미확인", "WAITING FOR CAMERA SIGNAL..."} <= labels
+  assert "WAITING FOR CAMERA SIGNAL..." in labels and np.array_equal(before, visible)
   assert renderer_module._navdy_tbt_text(hud) in labels
-  y, x = np.where(np.any(before != visible, axis=2))
-  assert renderer.camera_x + renderer.camera_w * 0.7 < x.min() < x.max() < renderer.right_aux_x
-  assert renderer.camera_y + renderer.camera_h * 0.7 < y.min() < y.max() < renderer.camera_y + renderer.camera_h
-  np.testing.assert_array_equal(before, render())
 
 
 @pytest.mark.parametrize("size", [(1920, 462), (1920, 480), (1920, 720)])

@@ -72,7 +72,10 @@ def _steering_context(sm, bus):
   if sm is None:
     return context
   if sm.valid["carControl"] and sm.alive["carControl"]:
-    context.update(control_mono_ns=sm.logMonoTime["carControl"], lat_active=sm["carControl"].latActive)
+    control = sm["carControl"]
+    context.update(control_mono_ns=sm.logMonoTime["carControl"], control_enabled=control.enabled, lat_active=control.latActive)
+    if math.isfinite(control.actuators.steeringAngleDeg):
+      context['requested_angle_deg'] = round(control.actuators.steeringAngleDeg, 2)
   if bus is not None and sm.valid["pandaStates"] and sm.alive["pandaStates"]:
     index = bus // 4
     if 0 <= index < len(sm["pandaStates"]):

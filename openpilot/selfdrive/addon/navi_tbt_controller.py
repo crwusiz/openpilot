@@ -44,11 +44,11 @@ def _log_options(params, navigation: bool, previous):
   # initData is a startup snapshot. Record the requested settings separately
   # from modelV2, which reports what the running model actually used.
   try:
-    options = (navigation, params.get_bool("NavModelEnabled"), params.get_bool("AutoTurnControl"), params.get_bool("ClusterShowAtc"))
+    options = (navigation, params.get_bool("NavModelEnabled"), params.get_bool("AutoTurnControl"))
   except (KeyError, OSError, RuntimeError, ValueError):
     return previous
   if options != previous:
-    log.info("[TBT OPTIONS] navigation=%d nav_model=%d atc=%d show_atc=%d", *options)
+    log.info("[TBT OPTIONS] navigation=%d nav_model=%d atc=%d", *options)
   return options
 
 

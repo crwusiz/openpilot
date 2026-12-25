@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.navigation.mapsd import MAX_ROUTE_POINTS, PREFETCH_M, MapsD
+from openpilot.selfdrive.navigation.mapsd import MAX_ROUTE_POINTS, PREFETCH_M, MapInputStatus, MapsD
 from openpilot.selfdrive.navigation.pmtiles import TileFetchError
 from openpilot.selfdrive.navigation.renderer import SIZE
 from openpilot.selfdrive.navigation.route import METERS_PER_DEGREE, cumulative_distance
@@ -49,6 +49,30 @@ def frame(monkeypatch):
 def assert_blank(sm, mapsd):
   image, timestamp = mapsd.update(sm)
   assert timestamp == 0 and not image.any()
+
+
+def test_map_status_uses_render_input_and_reports_missing_gps_with_a_valid_route(frame, monkeypatch):
+  sm, mapsd = frame
+  publish = MagicMock()
+  status = MapInputStatus(publish)
+
+  def update(now):
+    monkeypatch.setattr(time, 'monotonic', lambda: now)
+    sm.recv_time['navInstruction'] = now
+    _, stamp = mapsd.update(sm)
+    status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(stamp))
+
+  update(100.)
+  publish.assert_called_once_with('mapsd.input_status', gps_fix=True, route=True, rendered=True)
+  sm['gpsLocationExternal'].hasFix = False
+  update(100.5)
+  assert publish.call_count == 1
+  update(101.)
+  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False)
+  update(130.)
+  assert publish.call_count == 2
+  update(131.)
+  assert publish.call_count == 3
 
 
 def test_instruction_selects_cached_route_and_compensates_for_gps_age(frame):

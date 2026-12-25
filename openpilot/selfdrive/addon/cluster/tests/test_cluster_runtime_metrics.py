@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 import sys
 import threading
-from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,7 +11,6 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics, read_process_resources
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON
 
 
 @pytest.fixture
@@ -724,116 +722,7 @@ def test_cluster_follows_phone_facilities_even_with_legacy_route_estimates(clust
   assert (hud["navdy_turn_type"], hud["navdy_distance"], hud["navdy_next_turn_type"], hud["navdy_next_distance"]) == expected
   assert (hud["navdy_destination_distance"], hud["navdy_remaining_seconds"]) == (67729, 2665)
   assert (guidance.turnType, guidance.distance, guidance.nextTurnType, guidance.nextDistance) == (*current[:2], *following[:2])
-
-
-def _atc_inputs(state):
-  car = _car_message(20., 3.)
-  vars(car).update(gearShifter=2, canValid=True, buttonEvents=[], blinkerLamp=0, blinkerLever=0,
-                   leftBlinkerStalkCount=0, rightBlinkerStalkCount=0, rightLaneLine=10, rightBlindspot=True,
-                   rightLongDist=0., rightRearLongDist=0., steeringPressed=False, steeringTorque=0.,
-                   steerFaultTemporary=False, steerFaultPermanent=False)
-  model = _model_message([0., 20.])
-  model.meta = SimpleNamespace(laneChangeState=0, laneChangeDirection=0, laneChangeAvailableRight=False, desire=0)
-  model.laneLineProbs = [0.9] * 4
-  model.roadEdgeStds = [1., 1.]
-  state.messages.update(
-    carState=car, modelV2=model, controlsState=SimpleNamespace(deprecated=SimpleNamespace(vCruise=80.)),
-    carControl=SimpleNamespace(latActive=True, leftBlinker=False, rightBlinker=False,
-                               cruiseControl=SimpleNamespace(cancel=False), hudControl=SimpleNamespace(leadDistanceBars=3)),
-    naviTbt=SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0., naviType=1, routePoints=25,
-                            turnType=1070, distance=160, nextTurnType=12, nextDistance=300, destinationDistance=2400,
-                            arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=False, nextUnprotectedLeft=False,
-                            naverGuideHint=0, nextNaverGuideHint=0, sessionId=3, routeEpoch=1, guidanceSeq=1,
-                            guidanceMonoTime=int(state.clock.now * 1e9)),
-  )
-  for service in ("carState", "carControl", "modelV2", "naviTbt"):
-    state.updated[service] = state.models.sm.valid[service] = state.models.sm.alive[service] = True
-    state.models.sm.logMonoTime[service] = int(state.clock.now * 1e9)
-
-
-@pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
-def test_atc_toggle_is_independent_of_tbt_and_leaves_controls_unchanged(cluster_models):
-  state = cluster_models
-  models = state.models
-  settings = {"ClusterShowTbt": True, "ClusterShowAtc": b"1"}
-  models._params.get = settings.get
-  _atc_inputs(state)
-  models._update_once()
-  before = models.get_hud_data()
-  assert "atc" not in before
-  assert (before["navdy_turn_type"], before["navdy_next_distance"]) == (6, 140)
-
-  settings.update(ClusterShowAtc=True, ClusterShowTbt=False)
-  state.clock.now += 0.75
-  models._update_once()
-  assert "atc" not in models.get_hud_data()
-  state.clock.now += 0.25
-  _atc_inputs(state)
-  original = deepcopy(state.messages)
-  models._update_once()
-  valid, hud, _ = models.get_render_data()
-  assert valid and hud["atc"]["state"] == "blocked" and hud["atc"]["reason"] == REASON.bsd
-  assert {k: v for k, v in hud.items() if k.startswith("navdy_")} == {k: v for k, v in before.items() if k.startswith("navdy_")}
-  assert not hud["left_blinker"] and not hud["right_blinker"] and hud["lat_active"]
-  assert state.messages == original
-
-  settings["ClusterShowAtc"] = False
-  state.clock.now += 1.
-  models._update_once()
-  assert "atc" not in models.get_hud_data()
-  assert state.messages == original
-
-
-@pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
-def test_atc_observes_brief_countersteer_between_hud_reads(cluster_models):
-  state = cluster_models
-  state.models._params.get = {"ClusterShowAtc": True}.get
-  _atc_inputs(state)
-  state.models._update_once()
-  assert state.models.get_hud_data()["atc"]["state"] == "blocked"
-  car = state.messages["carState"]
-  state.updated.update(naviTbt=False, modelV2=False, carControl=False)
-  for pressed in (True, False):
-    state.clock.now += 0.02
-    state.models.sm.logMonoTime["carState"] = int(state.clock.now * 1e9)
-    car.steeringPressed, car.steeringTorque = pressed, float(pressed)
-    state.models._update_once()
-  _, hud, _ = state.models.get_render_data()
-  assert not hud["steering_pressed"]
-  assert (hud["atc"]["state"], hud["atc"]["reason"]) == ("canceled", REASON.counter)
-
-
-@pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
-def test_atc_expires_without_polling_and_rejects_invalid_or_replaced_guidance(cluster_models):
-  state = cluster_models
-  models = state.models
-  state.clock.now = 1.
-  models._params.get = {"ClusterShowAtc": True}.get
-  _atc_inputs(state)
-  models._update_once()
-  state.clock.now = 1.349
-  assert models.get_hud_data()["atc"]["distance"] == 160
-  state.clock.now = 1.350
-  assert "atc" not in models.get_render_data()[1]
-  assert "atc" not in models.get_hud_data()
-
-  _atc_inputs(state)
-  nav = state.messages["naviTbt"]
-  nav.routeEpoch, nav.guidanceMonoTime = 2, 0
-  models._update_once()
-  hud = models.get_hud_data()
-  assert hud["navdy_guidance_valid"] and hud["navdy_distance"] == 160
-  assert hud["atc"]["reason"] == REASON.route and hud["atc"]["distance"] == -1
-  nav.turnType, nav.guidanceSeq, nav.guidanceMonoTime = 13, 2, models.sm.logMonoTime["naviTbt"]
-  models._update_once()
-  assert models.get_hud_data()["atc"]["reason"] == REASON.turn
-  for flag in (models.sm.valid, models.sm.alive):
-    flag["naviTbt"] = False
-    models._update_once()
-    assert models.get_hud_data()["atc"]["distance"] == -1
-    flag["naviTbt"] = True
-    models._update_once()
-    assert models.get_hud_data()["atc"]["distance"] == 160
+  assert "atc" not in hud
 
 
 @pytest.mark.parametrize('cluster_models', [True], indirect=True)

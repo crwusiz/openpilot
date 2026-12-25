@@ -4,7 +4,7 @@ import math
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON as R, decode_atc, encode_atc
+from openpilot.selfdrive.controls.lib.atc_labels import REASON as R
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND
 from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
 from openpilot.selfdrive.controls.lib.atc_observer import OBSERVER, ATCObserver
@@ -38,7 +38,6 @@ class Frame:
       self.nav.guidanceSeq += 1
     readers = {k: v.as_reader() for k, v in self.messages.items()}
     result = self.observer.update(now, readers, self.stamps, self.valid)
-    assert decode_atc(encode_atc(result.hud())) == result.hud()
     return result
 
 

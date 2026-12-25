@@ -11,10 +11,10 @@ PACKAGE = SimpleNamespace(
     "control_socket.py", "cluster_receiver.py", "display_controls.py", "navdy_confirmation.py", "receiver_dependencies.py",
     "hdmi_display.py", "hdmi_profiles.py", "receiver_build.py", "receiver_resources.py", "texture_presenter.py", "touch_status.py",
     "h264_protocol.py", "h264_jitter.py", "rtp_arrival.py", "h264_receiver.py", "h264_scene.py", "scene_layers.py", "camera_frame.py", "path_worker.py",
-    "tbt_icons.py", "atc_labels.py",
+    "tbt_icons.py",
     "cluster_renderer.py", "cluster_render_support.py", "model_render_support.py", "hud_render_support.py", "color_support.py", "receiver_assets.txt",
   ),
-  retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py"},
+  retired_files={"cluster_protocol.py", "frame_stream.py", "tcp_diagnostics.py", "atc_labels.py"},
   max_assets=256,
   asset_path=re.compile(r"""assets/(?:
     fonts/[a-zA-Z0-9_-]+\.ttf

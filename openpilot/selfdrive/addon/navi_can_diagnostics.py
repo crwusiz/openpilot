@@ -12,6 +12,7 @@ NAVI_CAN = SimpleNamespace(
   }),
   display_addresses=(0x161, 0x162),
   report_interval_ns=5_000_000_000,
+  max_alert_edges=12,
   ccnc_fault_names=('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS'),
 )
 
@@ -27,8 +28,21 @@ class DisplayFrameStats:
   icon_changes: int = 0
   faults: dict[str, set[int]] = field(default_factory=dict)
   hands_warnings: set[tuple[int, int, int]] = field(default_factory=set)
+  active_alert: int = 0
+  alert_edges: list[tuple[int, int]] = field(default_factory=list)
+  missed_edges: int = 0
 
-  def observe(self, address: int, data: bytes):
+  def _alert(self, stamp_ns: int, value: int):
+    if value == self.active_alert:
+      return
+    self.active_alert = value
+    if len(self.alert_edges) == NAVI_CAN.max_alert_edges:
+      # Preserve the first transition and the latest state even if the input flaps.
+      self.alert_edges.pop()
+      self.missed_edges += 1
+    self.alert_edges.append((stamp_ns, value))
+
+  def observe(self, address: int, data: bytes, stamp_ns: int):
     counter = data[2]
     if self.counter is not None:
       delta = (counter - self.counter) % 256
@@ -43,6 +57,9 @@ class DisplayFrameStats:
       alert3 = data[17] >> 3
       if alert2 in (1, 2) or alert3 == 26:
         self.hands_warnings.add((alert2, alert3, data[20] >> 4))
+        self._alert(stamp_ns, alert2 | (alert3 << 5))
+      else:
+        self._alert(stamp_ns, 0)
       return
 
     hdp = (data[23] >> 4) & 1
@@ -50,19 +67,32 @@ class DisplayFrameStats:
     self.hdp = hdp
     # Thirteen adjacent three-bit fault fields start at bit 213.
     faults = (int.from_bytes(data[26:], 'little') >> 5) & ((1 << (3 * len(NAVI_CAN.ccnc_fault_names))) - 1)
+    self._alert(stamp_ns, faults)
     if faults:
       for idx, name in enumerate(NAVI_CAN.ccnc_fault_names):
         value = (faults >> (3 * idx)) & 7
         if value:
           self.faults.setdefault(name, set()).add(value)
 
-  def report(self):
+  def report(self, clock: str):
     summary = {'counter': self.counter, 'counter_repeats': self.repeats, 'counter_jumps': self.jumps}
     if self.icons is not None:
       summary.update(hda_icon=self.icons[0], lfa_icon=self.icons[1], icon_changes=self.icon_changes,
                      hands_warnings=[{'alert2': a, 'alert3': b, 'sound2': s} for a, b, s in sorted(self.hands_warnings)])
     else:
       summary.update(hdp=self.hdp, hdp_changes=self.hdp_changes, faults={k: sorted(v) for k, v in self.faults.items()})
+    if self.alert_edges:
+      # Decode only the transitions, outside the per-frame CAN processing path.
+      edges = []
+      for stamp, value in self.alert_edges:
+        if self.icons is not None:
+          state = {'alert2': value & 31, 'alert3': value >> 5}
+        else:
+          state = {name: code for i, name in enumerate(NAVI_CAN.ccnc_fault_names) if (code := (value >> (3 * i)) & 7)}
+        edges.append({clock: stamp, 'state': state})
+      summary.update(alert_edges=edges, missed_edges=self.missed_edges)
+      self.alert_edges.clear()
+      self.missed_edges = 0
     self.repeats = self.jumps = self.hdp_changes = self.icon_changes = 0
     self.faults.clear()
     self.hands_warnings.clear()
@@ -86,7 +116,7 @@ class NaviCanDiagnostics:
     self.frames: dict[tuple[str, int, int], FrameStats] = {}
     self.report_ns = None
 
-  def observe(self, frames: list[CanData], now_ns: int, *, outgoing: bool = False):
+  def observe(self, frames: list[CanData], now_ns: int, *, outgoing: bool = False, can_boot_ns: int | None = None):
     addresses = NAVI_CAN.addresses
     for address, data, src in frames:
       if address not in addresses:
@@ -116,7 +146,7 @@ class NaviCanDiagnostics:
       if is_display:
         if stats.display is None:
           stats.display = DisplayFrameStats()
-        stats.display.observe(address, data)
+        stats.display.observe(address, data, now_ns if can_boot_ns is None else can_boot_ns)
       elif address == 0x4B9 and len(data) == 8:
         stats.route_states.add(data[2] >> 6)
       elif address in (0x4BA, 0x4B0, 0x094, 0x098):
@@ -149,7 +179,7 @@ class NaviCanDiagnostics:
       if stats.profiles:
         frame['path_profile'] = sorted(stats.profiles)
       if stats.display is not None and stats.count:
-        frame.update(stats.display.report())
+        frame.update(stats.display.report('mono_ns' if source == 'tx' else 'can_boot_ns'))
       summary[key] = frame
 
       if stats.count:

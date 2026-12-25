@@ -423,8 +423,8 @@ msgid "Experimental mode is currently unavailable on this car since the car's st
 msgstr "이 차량은 롱컨 제어에 순정 ACC를 사용하므로 현재 실험 모드를 사용할 수 없습니다."
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
-msgid "Experimental route input for N16. Requires Navigation and a prepared Chestnut. Changes apply immediately. N16 keeps running when off."
-msgstr "내비게이션과 N16 모델이 준비된 Chestnut이 필요합니다. 주행 중 경로 입력은 즉시 바뀌며, NOO를 꺼도 N16은 계속 실행됩니다."
+msgid "Experimental route input. With Navigation on, N16 prepares offroad on a powered Chestnut. The initial 815 MB download may use hotspot data."
+msgstr "실험적 경로 입력입니다. 내비게이션과 함께 켜면 오프로드에서 전원이 연결된 Chestnut으로 N16을 자동 준비합니다. 최초 약 815 MB 다운로드에 테더링 데이터를 쓸 수 있습니다."
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
 msgid "Experimental turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. Applies immediately. Be ready to steer or brake."

@@ -1,7 +1,6 @@
-"""Shared observer labels. The Orange Pi scene protocol only allows numeric HUD fields."""
+"""Labels for offline ATC replay."""
 from types import SimpleNamespace
 
-# These orders are wire IDs. Append new entries, never reuse an old position.
 LABEL = SimpleNamespace(
   status={
     "idle": "대기", "excluded": "제외", "observe": "관찰", "blocked": "차단",
@@ -31,29 +30,3 @@ REASON = SimpleNamespace(
   control_cancel="제어 취소 요청",
   signal_request="방향등 요청", change_request="차로변경 요청", turn_request="회전 요청",
 )
-
-WIRE = SimpleNamespace(
-  states=tuple(LABEL.status),
-  titles=tuple(LABEL.title.values()),
-  reasons=tuple(vars(REASON).values()),
-)
-
-
-def encode_atc(atc):
-  return {
-    "atc_state": WIRE.states.index(atc["state"]),
-    "atc_kind": WIRE.titles.index(atc["title"]),
-    "atc_reason": WIRE.reasons.index(atc["reason"]),
-    "atc_distance": atc["distance"],
-  }
-
-
-def decode_atc(hud):
-  if "atc_state" not in hud:
-    return None
-  state, kind, reason, distance = (hud.get(key) for key in ("atc_state", "atc_kind", "atc_reason", "atc_distance"))
-  if not (all(type(n) is int for n in (state, kind, reason, distance)) and 0 <= state < len(WIRE.states)
-          and 0 <= kind < len(WIRE.titles) and 0 <= reason < len(WIRE.reasons) and -1 <= distance <= 2**31 - 1):
-    return None
-  return {"state": WIRE.states[state], "status": LABEL.status[WIRE.states[state]], "title": WIRE.titles[kind],
-          "reason": WIRE.reasons[reason], "distance": distance}

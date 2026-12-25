@@ -132,6 +132,36 @@ Path(sys.argv[2]).write_bytes(b"compiled" * 200)
       nav.prepare_nav_model()
     self.download.assert_not_called()
 
+  def test_auto_only_builds_once_and_reuses_cache_after_runtime_update(self):
+    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
+    stages = []
+    self.assertEqual(nav.prepare_nav_model(progress=stages.append), self.output)
+    self.assertEqual(set(stages), {"checking", "downloading", "compiling", "installing"})
+    stages.clear()
+    with patch.object(nav, "_compile") as compiler:
+      self.assertEqual(nav.prepare_nav_model(progress=stages.append), self.output)
+      self.assertEqual(stages, ["checking"])
+      compiler.assert_not_called()
+    self.compiler.write_text(self.compiler.read_text() + "\n# updated compiler\n")
+    self.assertEqual(nav.prepare_nav_model(progress=stages.append), nav.verified_nav_model_path())
+    self.assertIn("compiling", stages)
+    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
+
+  def test_auto_interrupted_during_transfer_or_before_install(self):
+    self.download.side_effect = [io.BytesIO(self.source.read_bytes()) for _ in range(2)]
+    for stage in ("downloading", "installing"):
+      stages = []
+      def interrupt(current, stage=stage, stages=stages):
+        stages.append(current)
+        if current == stage and (current != "downloading" or stages.count("downloading") == 2):
+          raise RuntimeError("interrupted")
+
+      with self.assertRaisesRegex(RuntimeError, "interrupted"):
+        nav.prepare_nav_model(progress=interrupt)
+      self.assertEqual(self.output.read_bytes(), b"previous")
+      self.assertEqual(self.cache.exists(), stage == "installing")
+      self.assertFalse(list(self.root.rglob(".nav-*")))
+
   def test_onroad_stops_compiler(self):
     self.device.side_effect = [None, None, RuntimeError("onroad")]
     with patch.object(subprocess, "Popen") as popen:

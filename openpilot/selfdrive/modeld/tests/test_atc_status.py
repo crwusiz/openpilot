@@ -1,0 +1,89 @@
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
+from openpilot.selfdrive.modeld.atc_status import AtcStatus
+from openpilot.selfdrive.modeld.nav_control import NavControl
+from openpilot.selfdrive.navigation.model_input import NavigationInput
+from openpilot.selfdrive.navigation.tbt import tbt_route_id
+
+NOW = 100_000_000_000
+FRAME = 50_000_000
+
+
+def test_requested_but_missing_model_reports_periodically():
+  params = SimpleNamespace(get_bool=lambda k: True, get=lambda k: "network")
+  publish = Mock()
+  logger = AtcStatus(params, publish, "missing")
+  sm = {"carControl": log.Event.new_message().init("carControl")}
+  meta = log.ModelDataV2.new_message().meta
+  meta.desire = log.Desire.laneChangeRight
+  for i in range(601):
+    logger.update(NOW + i * FRAME, None, sm, meta, True)
+  assert publish.call_count == 2
+  event = publish.call_args.kwargs
+  assert event["requested"] and not event["available"] and not event["active"]
+  assert (event["state"], event["model"], event["prep"], event["desire"]) == ("no_model", "missing", "network", 0)
+
+
+@pytest.mark.parametrize("code,command,direction,desire", [(13, 10, 2, log.Desire.turnRight), (12, 15, 1, log.Desire.turnLeft)])
+def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire):
+  params = SimpleNamespace(get_bool=lambda k: True, get=lambda k: "ready")
+  publish = Mock()
+  logger = AtcStatus(params, publish, "loaded")
+  services = ("carState", "carControl", "radarState", "atcSensors", "navInstruction", "naviTbt")
+  data = {s: log.Event.new_message().init(s) for s in services}
+  sm = Mock(valid=dict.fromkeys(services, True))
+  sm.__getitem__ = Mock(side_effect=data.__getitem__)
+  cs, cc, sensors = data["carState"], data["carControl"], data["atcSensors"]
+  cs.gearShifter, cs.canValid, cs.vEgo = "drive", True, 5.
+  cc.enabled = cc.latActive = True
+  sensors.rearValid = sensors.signalsValid = True
+  tbt = data["naviTbt"]
+  tbt.connected = tbt.active = tbt.guidanceValid = True
+  tbt.guidanceAge = 0.
+  tbt.sessionId, tbt.routeEpoch, tbt.naviType, tbt.turnType = 10, 1, 0, code
+  route = tbt_route_id(tbt)
+  data["navInstruction"].external, data["navInstruction"].routeId = True, route
+  client = Mock(timestamp_sof=route)
+  client.recv.return_value = SimpleNamespace(width=256, height=256, data=bytes(65536))
+  control = NavControl(params, NavigationInput(client), AutoTurn())
+
+  def frame(index):
+    now = NOW + FRAME * index
+    sm.logMonoTime = dict.fromkeys(services, now)
+    client.timestamp_eof = now
+    if index % 20 == 0:
+      tbt.guidanceSeq += 1
+      tbt.guidanceMonoTime = now
+      tbt.distance = 30 - 5 * (index // 20)
+      tbt.destinationDistance = tbt.distance + 1000
+    inputs = control.update(sm, cs.vEgo, now)
+    model = log.ModelDataV2.new_message()
+    model.roadEdges = [{"x": [0., 10.], "y": [y, y]} for y in (-2., 2.)]
+    model.roadEdgeStds = [.2, .2]
+    model.laneLineProbs = [.1, .9, .9, .1]
+    control.fill_meta(model, True)
+    logger.update(now, control, sm, model.meta, True)
+    if inputs:
+      assert inputs['navigation'][command] == 1 and model.meta.navMapValid
+    return model.meta
+
+  for i in range(32):
+    meta = frame(i)
+    assert meta.desire == log.Desire.none
+  assert meta.atcDirection.raw == direction
+  assert publish.call_args.kwargs["state"] == "wait_lamp"
+  sensors.signalActive, cs.blinkerLamp = True, direction
+  for i in range(32, 52):
+    assert frame(i).desire == log.Desire.none
+  assert frame(52).desire == desire
+  assert frame(53).desire == desire
+  assert publish.call_args.kwargs["state"] == "turn"
+  cs.brakePressed = True
+  canceled = frame(54)
+  assert not canceled.atcDirection.raw and not canceled.navCommand and control.clear_atc
+  assert publish.call_args.kwargs["ended"] and publish.call_args.kwargs["reason"] == "override"

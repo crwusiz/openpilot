@@ -234,7 +234,7 @@ def test_driving_upload_includes_current_segments_only_from_park_button(sandbox,
     assert (segment / "rlog.lock").exists()
   else:
     assert sorted(names[:-2]) == expected
-    assert [name.split("/")[-2:] for name in names[-2:]] == [[segment.name, "rlog.zst"], [segment.name, "qlog.zst"]]
+    assert [name.split("/")[-2:] for name in names[-2:]] == [[segment.name, "qlog.zst"], [segment.name, "rlog.zst"]]
   uploaded = sandbox.parent / "uploaded"
   assert (uploaded / primary.name).read_bytes() == primary.read_bytes()
   assert (uploaded / tbt.name).read_bytes() == tbt.read_bytes()

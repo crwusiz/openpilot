@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import time
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -14,6 +15,26 @@ MAX_RETRY_SECONDS = 60
 MAX_ROUTE_POINTS = 65536
 MAX_OFF_ROUTE_M = 25.
 PREFETCH_M = 2000.
+STATUS = SimpleNamespace(sample_s=1., heartbeat_s=30.)
+
+
+class MapInputStatus:
+  """Explain an unavailable map even when the navigation model is not loaded."""
+  def __init__(self, publish):
+    self.publish = publish
+    self.next_sample = self.next_report = 0.
+    self.previous = None
+
+  def update(self, gps_fix: bool, route: bool, rendered: bool):
+    now = time.monotonic()
+    if now < self.next_sample:
+      return
+    self.next_sample = now + STATUS.sample_s
+    state = gps_fix, route, rendered
+    if state != self.previous or now >= self.next_report:
+      self.previous = state
+      self.next_report = now + STATUS.heartbeat_s
+      self.publish('mapsd.input_status', gps_fix=gps_fix, route=route, rendered=rendered)
 
 
 def selected_route(sm, now: float) -> tuple[str | None, int]:
@@ -48,6 +69,7 @@ def route_points(service: str, msg) -> np.ndarray | None:
 
 class MapsD:
   def __init__(self):
+    self.gps_fix = False
     self.renderer = None
     self.tracker = None
     self.route_id = 0
@@ -99,6 +121,7 @@ class MapsD:
     now = time.monotonic()
     self._update_route(sm, now)
     source = latest_gps_source(sm)
+    self.gps_fix = source is not None
     try:
       if self.tracker is not None and source is not None and now >= self.retry_at:
         if now - self.last_render > 2.:
@@ -139,6 +162,7 @@ def main():
   from msgq.visionipc import VisionIpcServer
   from openpilot.cereal.visionipc import VisionStreamType
   from openpilot.common.realtime import Ratekeeper
+  from openpilot.common.swaglog import cloudlog
 
   rk = Ratekeeper(20.0)
   sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute', 'naviTbtRoute', 'navInstruction'])
@@ -146,6 +170,7 @@ def main():
   server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, 4, SIZE, SIZE, SIZE * SIZE, SIZE, SIZE * SIZE)
   server.start_listener()
   mapsd = MapsD()
+  status = MapInputStatus(cloudlog.event)
   try:
     while True:
       sm.update(0)
@@ -153,6 +178,7 @@ def main():
       start_ns = time.monotonic_ns()
       image, timestamp = mapsd.update(sm)
       server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame, mapsd.route_id if timestamp else 0, start_ns)
+      status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(timestamp))
       rk.keep_time()
   finally:
     mapsd.close()

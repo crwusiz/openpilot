@@ -227,6 +227,8 @@ class _NackRetry:
         # A burst can take the parameter sets just before an IDR. Limit
         # recovery to the preceding packet at a slice start or a short
         # hole inside a fragmented slice. Send at most once per IDR.
+        width = ((packet.sequence_number - previous_max - 1) & 0xffff) if previous_max is not None else 0
+        single_burst = width > JITTER.max_slice_gap and width == outstanding == len(self.missing)
         payload = packet.payload
         kind = payload[0] & 31 if len(payload) >= 2 else None
         idr_fragment = kind == 28 and len(payload) >= 3 and payload[1] & 31 == 5
@@ -240,6 +242,10 @@ class _NackRetry:
           self.recovery.idr_nacks += 1
         else:
           self.missing.clear()
+          if single_burst:
+            # No packet in this new range was requested. Still allow two periods
+            # for reordering before a verified, independent IDR may supersede it.
+            self.recovery.unrequested = (media_ssrc, packet.payload_type, (packet.sequence_number - width) & 0xffff, width, now)
       self.recovery.nack_suppressed += outstanding - len(self.missing)
       if not self.missing:
         return False
@@ -275,6 +281,9 @@ class H264JitterRecovery:
     self.resyncs = self.idr_nacks = self.newer_idrs = 0
     self.slice_nacks = self.slice_fills = 0
     self.slice_pending = None
+    self.unrequested = None
+    self.unrequested_releases = 0
+    self._unrequested_deadline = None
     self.marker_frames = self.nack_retries = self.nack_suppressed = 0
     self.last_packet_at = self.last_picture_at = None
     self._last_picture_pts = None
@@ -300,6 +309,7 @@ class H264JitterRecovery:
               "jitter_late_discards": self.late_discards, "jitter_broken_references": self.broken_references,
               "jitter_drained_frames": self.drained_frames, "jitter_deadline_releases": self.deadline_releases,
               "jitter_burst_releases": self.burst_releases, "jitter_history_releases": self.history_releases,
+              "jitter_unrequested_releases": self.unrequested_releases,
               "rtp_contiguous_gap_max_ms": self.contiguous_gap * 1000}
     if self.gap_timestamps is not None:
       fields["gap_start_pts"], fields["gap_end_pts"] = self.gap_timestamps
@@ -538,6 +548,10 @@ class H264JitterRecovery:
     return frame
 
   def _repair_deadline(self):
+    due = self._normal_deadline()
+    return due if self._unrequested_deadline is None else min(due, self._unrequested_deadline)
+
+  def _normal_deadline(self):
     # A burst after radio silence can contain a whole new GOP. An intact
     # IDR can end an existing stall without another full repair timeout.
     due = self.missing_since + JITTER.repair_grace_s
@@ -690,6 +704,16 @@ class H264JitterRecovery:
     start = self._independent_start(marker, missing, end)
     if start is None:
       return pli, frames
+    if not retained:
+      self._unrequested_deadline = None
+      if self.unrequested is not None and self.last_picture_at is not None:
+        ssrc, payload_type, first, count, since = self.unrequested
+        offset = (sequence - first) & 0xffff
+        if (marker.ssrc == ssrc and marker.payload_type == payload_type and 0 <= now - since < JITTER.repair_grace_s
+            and offset < count
+            # A second gap may have a live repair request. Keep its full grace.
+            and all(ring[(origin + i) % len(ring)] is not None for i in range(missing + count - offset, end))):
+          self._unrequested_deadline = since + JITTER.burst_repair_s
     # Retained markers have already reached a deadline or gone beyond
     # sender history. Rechecking just the older marker would restart a wait.
     if not retained and self._wait_for_repair(marker, now):
@@ -697,7 +721,10 @@ class H264JitterRecovery:
       self._arm_deadline(marker, now)
       return pli, frames
 
-    if now < self._repair_deadline():
+    early_unrequested = self._repair_deadline() <= now < self._normal_deadline()
+    if early_unrequested:
+      self.unrequested_releases += 1
+    elif now < self._repair_deadline():
       self.history_releases += 1
     if retained:
       # During the grace period a burst can put another intact IDR beyond
@@ -720,7 +747,8 @@ class H264JitterRecovery:
     self._remember_discard(now, origin, end + 1, marker.ssrc, marker.timestamp, frames)
     self.native.remove(start)
     self.resyncs += 1
-    if (self.last_picture_at is not None and now < min(self.missing_since + JITTER.repair_grace_s, self.last_picture_at + JITTER.stale_frame_s)
+    if (not early_unrequested and self.last_picture_at is not None
+        and now < min(self.missing_since + JITTER.repair_grace_s, self.last_picture_at + JITTER.stale_frame_s)
         and now >= self._repair_deadline()):
       self.burst_releases += 1
     self.missing_seq = None

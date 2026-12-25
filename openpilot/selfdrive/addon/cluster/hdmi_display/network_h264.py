@@ -25,7 +25,6 @@ from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRun
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRATE, ClusterBitrateController
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_wifi import StreamWifiPower
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import GapInterfaceSampler
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
@@ -214,9 +213,7 @@ def scene_snapshot(config, models, health, degraded=False):
   """Build plain scene data; pack_scene validates it once before transmission."""
   valid, hud, path = models.get_render_data()
   hud = _plain(hud)
-  if "atc" in hud:
-    # Older Pi receivers accept additional numbers, but reject nested HUD objects.
-    hud.update(encode_atc(hud.pop("atc")))
+  hud.pop("atc", None)  # Do not forward a legacy nested HUD object.
   if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
     hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
   arrival = hud.get("navdy_arrival_time")
@@ -990,7 +987,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                   "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
                   "rtp_gap_max_ms", "jitter_output_gap_max_ms", "jitter_marker_frames", "jitter_nack_retries", "jitter_nack_suppressed",
                   "jitter_late_discards", "jitter_broken_references",
-                  "jitter_drained_frames", "jitter_deadline_releases", "jitter_burst_releases", "jitter_history_releases",
+                  "jitter_drained_frames", "jitter_deadline_releases", "jitter_burst_releases", "jitter_history_releases", "jitter_unrequested_releases",
                   "jitter_idr_nacks", "jitter_newer_idrs", "jitter_slice_nacks", "jitter_slice_fills",
                   "rtp_contiguous_gap_max_ms",
                   "rtp_gap_seq_step", "rtp_gap_kernel_ms", "rtp_gap_kernel_end_s", "rtp_gap_socket_wait_ms", "rtp_gap_dispatch_ms", "rtp_gap_prev_wait_ms",

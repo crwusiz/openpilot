@@ -189,24 +189,22 @@ def test_prepared_hud_never_reuses_a_speed_dependent_border(prefetch_scene):
 
 
 @pytest.mark.parametrize("mapped", [True, False])
-@pytest.mark.parametrize("reason", ["회전 관찰 전용", ""])
-def test_prepared_hud_corrects_only_changed_instruments_and_reports_published_damage(prefetch_scene, mapped, reason):
+def test_prepared_hud_corrects_only_changed_instruments_and_reports_published_damage(prefetch_scene, mapped):
   renderer = prefetch_scene.renderer
   worker = renderer._hud_prefetch
   renderer._shared_rgba = worker.painter._shared_rgba = mapped
-  atc = {"state": "observe", "status": "관찰", "title": "우회전", "distance": 210, "reason": reason}
-  hud = dict(_changing_hud(), atc=atc, atc_distance=210, stock_limit_speed=50, stock_limit_speed_left_dist=350,
+  hud = dict(_changing_hud(), stock_limit_speed=50, stock_limit_speed_left_dist=350,
              left_blindspot=True, right_blindspot=True, navdy_connected=True, navdy_active=True,
              navdy_guidance_valid=True, navdy_turn_type=13, navdy_distance=240, navdy_navi_type=0)
   previous = _hud_overlay(renderer, hud)
   retained = previous.tobytes()
-  renderer.prepare_hud(dict(hud, atc=dict(atc, distance=188), atc_distance=188, stock_limit_speed_left_dist=300))
+  renderer.prepare_hud(dict(hud, stock_limit_speed_left_dist=300))
   worker.future.result(timeout=5)
-  hud.update(atc=dict(atc, distance=98), atc_distance=98, v_ego=24, stock_limit_speed_left_dist=300)
+  hud.update(v_ego=24, stock_limit_speed_left_dist=300)
   current = _hud_overlay(renderer, hud)
   assert renderer.last_frame_timings["hud_prepared"] == 1
   token, bottom, (left, right) = renderer.overlay_update
-  assert token is previous and 0 < left <= renderer.left_aux_x < renderer.right_aux_x - 12 < right < current.width
+  assert token is previous and 0 < left <= renderer.left_aux_x < current.width // 2 < right < renderer.right_aux_x
   restored = previous.copy()
   box = left, 0, right, bottom
   restored.paste(current.crop(box), box)
@@ -215,11 +213,9 @@ def test_prepared_hud_corrects_only_changed_instruments_and_reports_published_da
   renderer._hud_cache_key = None
   assert current.tobytes() == _hud_overlay(renderer, hud).tobytes()
 
-  # A different reason changes the height of the card. No stale preparation
-  # or partial transfer may leave an old warning behind.
-  renderer.prepare_hud(dict(hud, atc=dict(atc, distance=55), atc_distance=55))
+  renderer.prepare_hud(dict(hud, v_ego=25))
   worker.future.result(timeout=5)
-  hud.update(atc=dict(atc, reason="경로 확인", state="blocked"))
+  hud.update(right_blindspot=False)
   _hud_overlay(renderer, hud)
   assert renderer.last_frame_timings["hud_prepared"] == 0 and renderer.overlay_update is None
 

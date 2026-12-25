@@ -5,8 +5,20 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 source "${SCRIPT_DIR}/ftp_upload_utils.sh"
 
+upload_segment_file() {
+  local path="$1" folder="${1%/*}" name="${1##*/}"
+  shift
+  if ftp_upload_file "$path" "$remote_route/${folder##*/}/$name" "$@"; then
+    log "INFO" "Uploaded: ${folder##*/}/${name}"
+    uploaded=$((uploaded + 1))
+  else
+    log "WARNING" "Failed to upload: ${folder##*/}/${name}"
+    failed=$((failed + 1))
+  fi
+}
+
 process_segment() {
-  local log_folder="$1"
+  local log_folder="${1%/}"
   local current_idx="$2"
   local total_count="$3"
 
@@ -16,7 +28,7 @@ process_segment() {
   log "INFO" "Processing segment ${current_idx}/${total_count}: ${folder_name}"
 
   local -a locks=() rlogs=() qlogs=() cameras=() options=()
-  local file fname
+  local file
   local failed_before=$failed
   shopt -s nullglob
   locks=("$log_folder"/*.lock)
@@ -52,17 +64,16 @@ process_segment() {
     log "WARNING" "Incomplete rlog/qlog pair: ${folder_name}"
     failed=$((failed + 1))
   fi
+  if (( logs_only )); then
+    # Cover the full timeline with small qlogs first. An interrupted large
+    # transfer should not also hide every event at the end of the drive.
+    deferred_rlogs+=("${rlogs[@]}")
+    rlogs=()
+  fi
   for file in "${cameras[@]}" "${rlogs[@]}" "${qlogs[@]}"; do
-    fname=${file##*/}
-    if ftp_upload_file "$file" "$remote_route/$folder_name/$fname" "${options[@]}"; then
-      log "INFO" "Uploaded: ${fname}"
-      uploaded=$((uploaded + 1))
-    else
-      log "WARNING" "Failed to upload: ${folder_name}/${fname}"
-      failed=$((failed + 1))
-    fi
+    upload_segment_file "$file" "${options[@]}"
   done
-  if (( failed == failed_before )); then
+  if (( !logs_only && failed == failed_before )); then
     log "SUCCESS" "Completed segment ${folder_name}"
   fi
 }
@@ -89,6 +100,7 @@ main() {
   local total_segments=$#
   local current_segment=0
   local uploaded=0 failed=0 skipped=0 remote_route=""
+  local -a deferred_rlogs=() locks=()
   remote_route="/${FTP_DEFAULT_DIR}/$(date +%Y-%m-%d)_$(get_param "CarName")_$(get_param "DongleId")"
 
   log "INFO" "Starting route upload with ${total_segments} segments"
@@ -97,6 +109,23 @@ main() {
     current_segment=$((current_segment + 1))
     process_segment "$log_folder" "$current_segment" "$total_segments"
   done
+
+  # The parked uploader supplies segments in time order. Prioritize recent
+  # raw evidence, and recheck files after the qlog pass and any close wait.
+  local i file folder
+  shopt -s nullglob
+  for (( i=${#deferred_rlogs[@]}-1; i>=0; i-- )); do
+    file=${deferred_rlogs[i]}
+    folder=${file%/*}
+    locks=("$folder"/*.lock)
+    if [[ -L $folder || ! -d $folder || -L $file || ! -f $file || ! -s $file ]] || (( ${#locks[@]} )); then
+      log "WARNING" "Skipped changed or active recording: ${folder##*/}/${file##*/}"
+      skipped=$((skipped + 1))
+      continue
+    fi
+    upload_segment_file "$file" --max-time 180 --retry-max-time 180
+  done
+  shopt -u nullglob
 
   printf 'ROUTE_LOG_UPLOAD_RESULT uploaded=%s failed=%s skipped=%s\n' "$uploaded" "$failed" "$skipped"
   if (( uploaded == 0 )); then return 1; fi

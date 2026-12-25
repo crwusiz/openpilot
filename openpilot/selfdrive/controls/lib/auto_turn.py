@@ -101,6 +101,7 @@ class AutoTurn:
     self.feedback_until = 0.
     self.canceled = False
     self.withdraw_desire = False
+    self.status = "idle"
 
   def suppress_guidance(self, cue):
     return (self.canceled and self.point is not None and cue is not None and cue.fix > 0
@@ -110,7 +111,8 @@ class AutoTurn:
   def owns_signal(self):
     return self.direction != Direction.none or self.last_time < self.feedback_until
 
-  def _stop(self, completed=False):
+  def _stop(self, status="tracking", *, completed=False):
+    self.status = status
     if self.direction:
       self.feedback_until = self.last_time + SIGNAL.feedback_hold_s
       self.canceled = not completed
@@ -167,7 +169,7 @@ class AutoTurn:
       # Keep the one-request lockout and lamp feedback window across a quick off/on.
       # A pending approach must be established again from new fixes.
       self.last_time = now
-      self._stop()
+      self._stop("disabled")
       if not self.used:
         self.point = None
       self.approaching = False
@@ -192,14 +194,22 @@ class AutoTurn:
       countersteer = cs.steeringPressed and (cs.steeringTorque < 0 if left else cs.steeringTorque > 0)
       if cancel or lever or (cc.latActive and countersteer):
         self.used = True
-    if (not continuous or not tracked or model is None or cue is None or
-        not all(fresh(sm, s, now_ns, TIMING.max_car_age_ns) for s in ('carState', 'carControl', 'atcSensors')) or
-        not fresh(sm, 'radarState', now_ns, TIMING.max_radar_age_ns) or
-        not (cc.enabled and cc.latActive and cs.canValid and not cs.canTimeout and str(cs.gearShifter) == 'drive'
-             and sensors.rearValid and sensors.signalsValid and math.isfinite(speed) and speed > TRACKING.min_speed_mps)
-        or cs.steerFaultTemporary or cs.steerFaultPermanent or cs.vehicleSensorsInvalid
-        or cs.steeringDisengage or cs.standstill or cs.lowSpeedAlert or override):
-      self._stop()
+    if not continuous or not tracked or model is None or cue is None:
+      self._stop("tracking")
+      return
+    if (not all(fresh(sm, s, now_ns, TIMING.max_car_age_ns) for s in ('carState', 'carControl', 'atcSensors'))
+        or not fresh(sm, 'radarState', now_ns, TIMING.max_radar_age_ns)):
+      self._stop("stale")
+      return
+    if not (cc.enabled and cc.latActive and cs.canValid and not cs.canTimeout and str(cs.gearShifter) == 'drive'):
+      self._stop("controls")
+      return
+    if not sensors.rearValid or not sensors.signalsValid:
+      self._stop("sensors")
+      return
+    if (not math.isfinite(speed) or speed <= TRACKING.min_speed_mps or cs.steerFaultTemporary or cs.steerFaultPermanent
+        or cs.vehicleSensorsInvalid or cs.steeringDisengage or cs.standstill or cs.lowSpeedAlert or override):
+      self._stop("override" if override else "vehicle")
       return
 
     left = cue.command == TURN.left_command
@@ -215,16 +225,17 @@ class AutoTurn:
         or (not turn and (not sensors.laneValid or not lane_stamp or not 0 <= now_ns - lane_stamp < LANE_LINE.max_age_ns
                           or lane_stamp < self.last_lane_stamp or cs.rightLaneLine % 10 in LANE_LINE.solid_types))
         or (not self.direction and (self.used or sensors.signalActive or cs.leftBlinker or cs.rightBlinker or cs.blinkerLamp))):
-      self._stop()
+      self._stop("blocked")
       return
 
     self.last_lane_stamp = lane_stamp
     if not self.executing:
       ready = outer_lane(model, left) if turn else cs.rightLaneLine == LANE_LINE.white_dashed and model.meta.laneChangeAvailableRight
       if not ready or not in_signal_range(cue, speed):
-        self._stop()
+        self._stop("lane" if not ready else "distance")
         return
       if not self.direction:
+        self.status = "confirming"
         # Require continuous clearance and fresh dashed evidence. A republished
         # camera frame cannot by itself establish a newly opened lane.
         self.clear_since = self.clear_since or now_ns
@@ -243,8 +254,9 @@ class AutoTurn:
       self.last_lamp = now
     if (now - self.started >= TIMING.max_duration_s or (not self.first_lamp and now - self.started >= SIGNAL.timeout_s)
         or (self.first_lamp and (not sensors.signalActive or now - self.last_lamp >= SIGNAL.max_lamp_gap_s))):
-      self._stop()
+      self._stop("lamp_timeout" if not self.first_lamp else "timeout")
       return
+    self.status = "signal" if self.first_lamp else "wait_lamp"
     if not self.first_lamp or now - self.first_lamp < SIGNAL.min_time_s:
       return
     if turn:
@@ -257,6 +269,8 @@ class AutoTurn:
     elif now - self.executing >= LANE_CHANGE.min_duration_s:
       state = model.meta.desireState
       if len(state) <= Desire.laneChangeRight or not 0. <= state[Desire.laneChangeRight] <= 1.:
-        self._stop()
+        self._stop("invalid_output")
       elif state[Desire.laneChangeRight] < LANE_CHANGE.completion_prob:
-        self._stop(completed=True)
+        self._stop("complete", completed=True)
+    if self.desire:
+      self.status = "turn" if turn else "lane_change"

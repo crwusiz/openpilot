@@ -88,7 +88,7 @@ _services: dict[str, tuple] = {
   "naviData": (True, 10., 10),
   "naviTbt": (True, 2., 2),
   "naviTbtRoute": (False, 0., None, QueueSize.MEDIUM),
-  "atcSensors": (False, 20.),
+  "atcSensors": (True, 20., 10),
 
   # debug
   "uiDebug": (True, 0., 1),

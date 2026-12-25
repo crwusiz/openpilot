@@ -1,7 +1,7 @@
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from heapq import heappush, heappushpop, nlargest
+from heapq import heappop, heappush, heappushpop, nlargest
 from io import BytesIO
 import json
 import os
@@ -30,6 +30,9 @@ PRIORITY = SimpleNamespace(
   panda=32,
   spi_lock=16,
   tiles=2,
+  map_inputs=4,
+  atc=16,
+  cluster_alerts=6,
   mismatch=8,
 )
 
@@ -50,11 +53,18 @@ EVENT = SimpleNamespace(
   panda='pandad.can_diagnostic',
   spi_lock='pandad.spi_lock',
   tiles='mapsd.tiles_unavailable',
+  map_inputs='mapsd.input_status',
+  atc='modeld.atc_status',
   mismatch='selfdrived.controls_mismatch',
 )
 
 FIELDS = SimpleNamespace(
+  atc=frozenset({
+    'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
+    'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
+  }),
   tiles=frozenset({'stage', 'reason', 'http_status', 'retry_seconds'}),
+  map_inputs=frozenset({'gps_fix', 'route', 'rendered'}),
   lag=frozenset({
     'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
     'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
@@ -78,7 +88,8 @@ FIELDS = SimpleNamespace(
     'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
     'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
     'mdps_bus', 'mdps_boot_ns', 'mdps_lka_toi_fail', 'mdps_adas_aci_fault_lv2', 'mdps_warning_lamp', 'mdps_adas_active_lv2',
-    'control_mono_ns', 'lat_active', 'panda_index', 'panda_mono_ns', 'tx_buffer_overflow', 'rx_buffer_overflow',
+    'control_mono_ns', 'control_enabled', 'requested_angle_deg', 'lat_active', 'panda_index', 'panda_mono_ns',
+    'tx_buffer_overflow', 'rx_buffer_overflow',
     'safety_tx_blocked', 'spi_error_count',
   }),
 )
@@ -118,7 +129,9 @@ PANDA.summaries = {
 }
 
 LOG.swaglog_events = {
+  EVENT.atc: ('[ATC] [INFO]', FIELDS.atc),
   EVENT.tiles: ('[MAPSD] [ERROR]', FIELDS.tiles),
+  EVENT.map_inputs: ('[MAPSD] [INFO]', FIELDS.map_inputs),
   EVENT.lag: ('[SELFDRIVED] [INFO]', FIELDS.lag),
   EVENT.can: ('[CARD] [ERROR]', FIELDS.can),
   EVENT.mismatch: ('[SELFDRIVED] [ERROR]', FIELDS.mismatch),
@@ -210,7 +223,7 @@ def _swaglog_paths(path: Path) -> list[Path]:
 def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, str, str, float]]:
   for raw in BytesIO(data):
     if not (b'selfdrived.lagging' in raw or b'selfdrived.controls_mismatch' in raw or b'card.can_fault' in raw or b'mapsd.tiles_unavailable' in raw
-            or b'SPI: CAN TX diagnostic' in raw or b'SPI: lock diagnostic' in raw
+            or b'modeld.atc_status' in raw or b'mapsd.input_status' in raw or b'SPI: CAN TX diagnostic' in raw or b'SPI: lock diagnostic' in raw
             or b'sendcan queue diagnostic' in raw or b'CAN RX publish gap' in raw or b'[CLUSTER_H264_' in raw):
       continue
     try:
@@ -234,6 +247,16 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
         continue
       label, allowed_fields = LOG.swaglog_events[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
+      if event == EVENT.atc:
+        if 'state' not in fields or any(
+          not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value)) if key in ('state', 'reason', 'model', 'prep')
+          else not (type(value) in (bool, int) and 0 <= value <= 255) for key, value in fields.items()
+        ):
+          continue
+        # Preserve short requests and withdrawals ahead of routine heartbeats.
+        priority_ms = float(bool(fields.get('direction') or fields.get('ended')))
+      if event == EVENT.map_inputs and (fields.keys() != FIELDS.map_inputs or not all(type(v) is bool for v in fields.values())):
+        continue
       if event == EVENT.tiles:
         # Never copy a URL, exception string or server response into the upload.
         if (fields.get('stage') not in ('token', 'metadata', 'range')
@@ -279,7 +302,8 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
     f'# Output: up to {EXPORT.max_entries:,} entries and {EXPORT.max_output_bytes:,} UTF-8 bytes.',
     (f'# Priority limits: {PRIORITY.lag} lag, {PRIORITY.can} CAN fault, '
      + f'{PRIORITY.panda} Panda RX/TX, {PRIORITY.spi_lock} SPI lock, '
-     + f'{PRIORITY.mismatch} controls mismatch, {PRIORITY.tiles} map tile failures.'),
+     + f'{PRIORITY.mismatch} controls mismatch, {PRIORITY.tiles} map tile failures, {PRIORITY.atc} ATC status, '
+     + f'{PRIORITY.map_inputs} map input states, {PRIORITY.cluster_alerts} cluster warning changes.'),
   ]
 
   def text_entries():
@@ -304,8 +328,16 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
       notes.append('# SELFDRIVED: ' + ('no lag entries in scanned files' if chunks else 'swaglog missing or unreadable'))
 
   def ranked_entries():
+    cluster_alerts = []
     for i, (stamp, text) in enumerate(text_entries()):
+      if '[NAVI CAN]' in text and '"alert_edges":' in text:
+        heappush(cluster_alerts, (stamp, i, text))
+        if len(cluster_alerts) <= PRIORITY.cluster_alerts:
+          continue
+        stamp, i, text = heappop(cluster_alerts)
       yield False, stamp, False, i, text
+    for stamp, i, text in cluster_alerts:
+      yield True, stamp, False, i, text
 
     # Preserve the longest SPI stalls even if brief contention continues later in the drive.
     # Each other event type retains its most recent entries.
@@ -316,6 +348,8 @@ def read_driving_log(log_dir: Path, swaglog_dir: Path) -> DrivingLogSnapshot:
       EVENT.spi_lock: PRIORITY.spi_lock,
       EVENT.mismatch: PRIORITY.mismatch,
       EVENT.tiles: PRIORITY.tiles,
+      EVENT.map_inputs: PRIORITY.map_inputs,
+      EVENT.atc: PRIORITY.atc,
     }
     retained = {event: [] for event in priority_limits}
     for i, (event, stamp, text, priority_ms) in enumerate(swaglog_entries()):

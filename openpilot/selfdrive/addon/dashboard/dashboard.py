@@ -76,6 +76,23 @@ SETTINGS = SimpleNamespace(
   no_selection="[ Not Selected ]",
   manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
   pi_status_interval_s=1.0,
+  nav_status_interval_s=3.0,
+  nav_preparation={
+    "offroad": ("Waiting for ignition off", "시동 끄기 대기"),
+    "chestnut": ("Connect and power Chestnut", "Chestnut 연결과 전원 확인"),
+    "stock_models": ("Check the stock Chestnut and warp files", "기본 Chestnut·warp 파일 확인"),
+    "cooling": ("Waiting for cooling", "온도 하강 대기"),
+    "space": ("Low free space", "저장 공간 부족"),
+    "network": ("Waiting for unmetered Wi-Fi or Ethernet", "비과금 Wi-Fi 또는 유선 연결 대기"),
+    "checking": ("Verifying files", "파일 확인 중"),
+    "busy": ("Another build is running", "다른 빌드 진행 중"),
+    "downloading": ("Downloading and verifying", "다운로드 및 검증 중"),
+    "compiling": ("Compiling on Chestnut", "Chestnut에서 컴파일 중"),
+    "installing": ("Installing", "설치 중"),
+    "ready": ("Prepared for next model start", "준비 완료, 다음 모델 시작 시 로드"),
+    "interrupted": ("Paused until offroad", "중단됨, 다음 오프로드에서 다시 시도"),
+    "failed": ("Preparation failed, will retry offroad", "준비 실패, 오프로드에서 다시 시도"),
+  },
   toggle_groups={
     "Default": (
       ("PcmCruiseEnable", "PcmCruise",
@@ -112,17 +129,16 @@ SETTINGS = SimpleNamespace(
       ("ClusterShowTbt", "TBT Guidance Display",
        "Show the current maneuver, next maneuver and remaining distance on the Orange Pi HDMI display.",
        "Orange Pi HDMI 화면에 현재 안내, 다음 안내와 남은 거리를 표시합니다."),
-      ("ClusterShowAtc", "ATC Status Display",
-       "Show ATC decisions and reasons for blocked turns or exits along the Naver route. This does not control steering or turn signals.",
-       "네이버 경로에 따른 ATC의 회전·분기 판단과 차단 사유를 표시합니다. 조향이나 방향지시등을 제어하지 않습니다."),
     ),
     "Navigation": (
       ("NavigationEnabled", "Navigation",
        "Show directions from Navdy or a route to the destination set in comma connect.",
        "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
       ("NavModelEnabled", "NOO · N16",
-       "Send the route to N16 on Chestnut. Requires Navigation. Changes apply immediately. Turning this off stops route input and ATC. N16 keeps running.",
-       "Chestnut에 설치된 N16에 경로를 전달합니다. Navigation이 필요합니다. 변경은 즉시 적용됩니다. 끄면 경로 입력과 ATC가 중단되고 N16은 계속 실행됩니다."),
+       "With Navigation on, prepare N16 offroad on a powered Chestnut. An uncached download uses 815 MB and may use hotspot data. "
+       + "Turning off stops route input and ATC.",
+       "Navigation과 함께 켜면 오프로드에서 전원이 연결된 Chestnut으로 자동 준비합니다. "
+       + "캐시가 없으면 약 815 MB를 받으며 테더링 데이터를 쓸 수 있습니다. 끄면 경로 입력과 ATC가 중단됩니다."),
       ("CanfdBlinkerControl", "CANFD SPAS Blinkers",
        "Control turn signals during lane changes on supported vehicles. Changes take effect the next time you start the vehicle.",
        "지원 차량에서 차로 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
@@ -1145,6 +1161,14 @@ def render_tab_device(tabs):
   client.on_disconnect(sync_device_activity)
 
 
+def nav_preparation_text(korean):
+  if not (params.get_bool("NavigationEnabled") and params.get_bool("NavModelEnabled")):
+    return ""
+  state = get_param_text("NavModelPrepState")
+  labels = SETTINGS.nav_preparation.get(state, ("Waiting for offroad checks", "오프로드 확인 대기"))
+  return "N16 · " + labels[int(korean)]
+
+
 def render_tab_toggles(tabs=None):
   groups = list(SETTINGS.toggle_groups)
   group = ui.toggle(groups, value=groups[0]).props('unelevated aria-label="Toggle groups"').classes('toggle-groups')
@@ -1178,6 +1202,10 @@ def render_tab_toggles(tabs=None):
           with ui.column().classes('toggle-copy'):
             ui.label(toggle_label).classes('toggle-name')
             ui.label(ko if korean else en).classes('toggle-description')
+
+        if key == "NavModelEnabled":
+          preparation = ui.label(nav_preparation_text(korean)).classes('toggle-hint')
+          ui.timer(SETTINGS.nav_status_interval_s, lambda label=preparation: label.set_text(nav_preparation_text(korean)))
 
         if key == "ClusterEnable" and init_val:
           transport = get_param_text("ClusterDisplayTransport", "usb")

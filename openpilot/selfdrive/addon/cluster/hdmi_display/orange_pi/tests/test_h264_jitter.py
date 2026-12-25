@@ -852,6 +852,81 @@ def test_verified_idr_counts_wait_from_first_evidence_of_a_gap(lost, marker_ms):
   asyncio.run(run())
 
 
+@pytest.mark.parametrize("lost,repair", [(12, False), (13, False), (18, True), (50, False)])
+def test_unrequested_burst_shortens_only_the_wait_for_a_verified_idr(lost, repair):
+  clock = [0.]
+  recovery, nack = nack_adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  base = 65529
+
+  def submit(seq, timestamp, payload, marker=True):
+    part = packet(base + seq, timestamp, payload, marker)
+    assert not nack.add(part)
+    return recovery.add(part)[1]
+
+  assert submit(0, 0, key)
+  clock[0] = .01
+  assert not submit(lost + 1, 4500, b"\x61\x03")
+  clock[0] = .06
+  assert not submit(lost + 2, 9000, key)
+  if repair:
+    clock[0] = .09
+    for i in range(1, lost + 1):
+      frames = submit(i, 4500, b"\x61\x03", False)
+    first = frames[0] if isinstance(frames, list) else frames
+    assert first.timestamp == 4500 and not recovery.resyncs
+  else:
+    clock[0] = .109
+    assert not submit(lost + 3, 13500, b"\x7c\x81\x01", False)
+    clock[0] = .111
+    frames = submit(lost + 4, 13500, b"\x7c\x41\x02")
+    if lost <= 12:
+      assert not frames
+    else:
+      first = frames[0] if isinstance(frames, list) else frames
+      assert first.timestamp == 9000 and recovery.resyncs == 1
+  assert recovery.take_metrics()["jitter_unrequested_releases"] == int(lost > 12 and not repair)
+  assert recovery.history_releases == recovery.burst_releases == 0
+
+
+def test_unrequested_burst_timer_flushes_a_verified_idr_during_radio_silence():
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    now = 0.
+    recovery.clock = lambda: now
+    try:
+      await rtc._handle_rtp_packet(packet(65530, 0, key), arrival_time_ms=0)
+      assert queue.get_nowait()[1].timestamp == 0
+      now = .01
+      marker = packet(8, 9000, key)
+      await rtc._handle_rtp_packet(marker, arrival_time_ms=10)
+      assert recovery._repair_deadline() == pytest.approx(.11)
+      for instant in (.109, .111):
+        now = instant
+        assert queue.empty() and recovery._timer is not None
+        recovery._cancel_timer()
+        await recovery._flush(marker)
+      assert recovery._timer is None and recovery.unrequested_releases == 1
+      assert queue.get_nowait()[1].timestamp == 9000 and queue.empty()
+    finally:
+      recovery.close()
+  asyncio.run(run())
+
+
+def test_second_requested_gap_preserves_normal_repair_grace():
+  clock = [0.]
+  recovery, nack = nack_adapter(clock)
+  key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+  for seq, ts, payload, at in ((0, 0, key, 0.), (14, 4500, b"\x61\x03", .01), (16, 9000, b"\x65\x02", .05), (17, 13500, key, .06)):
+    clock[0] = at
+    part = packet(seq, ts, payload)
+    assert bool(nack.add(part)) == (seq == 16)
+    recovery.add(part)
+  assert recovery._repair_deadline() == pytest.approx(.16)
+  assert recovery.unrequested_releases == 0
+
+
 def test_large_reordered_run_can_still_repair_after_two_camera_periods():
   clock = [0.]
   recovery = adapter(clock)

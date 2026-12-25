@@ -42,6 +42,7 @@ CONTINUITY_REFERENCES = (
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
 JITTER_COUNTERS = (("jitter_burst_releases", "Early keyframe releases after delayed pictures"),
+                   ("jitter_unrequested_releases", "Early keyframe releases after an unrequested burst"),
                    ("jitter_history_releases", "Early keyframe releases after sender history expired"),
                    ("jitter_slice_nacks", "Single-slice burst repair requests"),
                    ("jitter_slice_fills", "Requested slice gaps filled in time"))

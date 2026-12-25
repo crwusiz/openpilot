@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import LABEL, REASON as R
+from openpilot.selfdrive.controls.lib.atc_labels import LABEL, REASON as R
 from openpilot.selfdrive.controls.lib.atc_checks import CLEARANCE, COMMAND, LANE_LINE, SIGNAL, front_gap_blocked
 from openpilot.selfdrive.navigation.tbt import MANEUVERS, TMAP_MANEUVERS
 

@@ -259,13 +259,15 @@ def test_parking_fault_keeps_observed_lamp_and_panda_counters(monkeypatch):
   values = {"LKA_ToiFailStat": 0, "ADAS_AciFault_Lv2": 4, "WarningLamp": 0, "ADAS_ActiveStat_Lv2": 1}
   parser = SimpleNamespace(bus=4, vl={"MDPS": values}, ts_nanos={"MDPS": dict.fromkeys(values, 100)})
   panda = SimpleNamespace(txBufferOverflow=0, rxBufferOverflow=0, safetyTxBlocked=28, spiErrorCount=0)
-  sm = Messages(carControl=SimpleNamespace(latActive=False), pandaStates=[None, panda])
+  sm = Messages(carControl=SimpleNamespace(enabled=True, latActive=False, actuators=SimpleNamespace(steeringAngleDeg=22.5)),
+                pandaStates=[None, panda])
   cs = car_state()
   cs.steerFaultTemporary, cs.gearShifter = True, "reverse"
   diag.CanFaultDiagnostics().observe([(100, [])], cs, None, 0, [parser], None, initialized=True, sm=sm)
   motion = log.event.call_args.kwargs["motion_at_steer_fault"]
   assert motion["mdps_warning_lamp"] == 0 and motion["mdps_adas_active_lv2"] == 1
   assert not motion["lat_active"] and motion["control_mono_ns"] == 99
+  assert motion["control_enabled"] and motion["requested_angle_deg"] == 22.5
   assert motion["panda_index"] == 1 and motion["panda_mono_ns"] == 75
   assert motion["tx_buffer_overflow"] == motion["rx_buffer_overflow"] == motion["spi_error_count"] == 0
   assert motion["safety_tx_blocked"] == 28

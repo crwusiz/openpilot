@@ -14,7 +14,6 @@ import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_h264 as network
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_protocol as wire
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import decode_atc
 
 
 @pytest.fixture(autouse=True)
@@ -614,7 +613,7 @@ def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   assert not network.scene_snapshot(config(), data, {})["model_valid"]
 
 
-def test_atc_uses_numeric_scene_fields_independent_of_the_tbt_toggle():
+def test_legacy_atc_card_is_excluded_from_the_scene():
   source, settings = models(), config()
   settings.show_tbt = False
   original = source.get_render_data.return_value[1]
@@ -622,11 +621,8 @@ def test_atc_uses_numeric_scene_fields_independent_of_the_tbt_toggle():
   original.update(atc=atc, navdy_connected=True, navdy_turn_type=1067)
   scene = network.scene_snapshot(settings, source, {})
   hud = wire.decode_payload(wire.pack_scene(scene)[wire.CONTROL.header.size:])["hud"]
-  assert "navdy_connected" not in hud and "atc" not in hud
-  assert all(type(hud[field]) is int for field in ("atc_state", "atc_kind", "atc_reason", "atc_distance"))
-  assert decode_atc(hud) == atc and original["atc"] is atc
-  del original["atc"]
-  assert not any(key.startswith("atc") for key in network.scene_snapshot(settings, source, {})["hud"])
+  assert "navdy_connected" not in hud and not any(key.startswith("atc") for key in hud)
+  assert original["atc"] is atc
 
 
 @pytest.mark.parametrize("now,seconds", [(1_800_000_000.8, 4020), (1_800_004_020, 0), (1_800_004_021, None)])
@@ -1366,7 +1362,7 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "rtp_contiguous_gap_max_ms": 116.25, "yuv_recovery_dequeued": 1, "rtp_gap_kernel_end_s": 3899.259,
                "rtp_gap_max_ms": 120, "jitter_output_gap_max_ms": 139.7, "jitter_marker_frames": 121, "jitter_nack_retries": 3,
                "jitter_late_discards": 7, "jitter_broken_references": 4, "jitter_nack_suppressed": 11,
-               "jitter_slice_nacks": 3, "jitter_slice_fills": 2,
+               "jitter_slice_nacks": 3, "jitter_slice_fills": 2, "jitter_unrequested_releases": 1,
                "pi_resource_age_ms": 2100, "pi_system_cpu_pct": 15, "pi_cpu_pct": 110, "pi_gpu_pct": 11, "pi_wifi_freq_mhz": 2457,
                "jitter_drained_frames": 3, "jitter_deadline_releases": 1, "jitter_history_releases": 2, "camera_stalls_500ms": 2,
                "camera_intervals": 17, "camera_interval_sum_ms": 1445.2, "camera_gaps_100ms": 4, "camera_gaps_250ms": 3,

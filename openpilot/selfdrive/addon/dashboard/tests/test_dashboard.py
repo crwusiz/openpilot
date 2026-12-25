@@ -158,7 +158,7 @@ class TestDashboardHelpers(unittest.TestCase):
     expected = {
       'Default': ['PcmCruise', 'Cruise State Controls', 'CANFD HDA2', 'CameraSCC', 'Radar Track', 'Alpha Longitudinal'],
       'Hardware': ['Cabin Camera Hardware Missing', 'Language (en/ko)'],
-      'Cluster': ['Cluster', 'TBT Guidance Display', 'ATC Status Display'],
+      'Cluster': ['Cluster', 'TBT Guidance Display'],
       'Navigation': ['Navigation', 'NOO · N16', 'CANFD SPAS Blinkers', 'Auto Turn Control'],
     }
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
@@ -277,9 +277,8 @@ class TestDashboardHelpers(unittest.TestCase):
           monitors = [element for element in selects if element.label == 'HDMI monitor']
           self.assertEqual(len(monitors), int(enabled and transport == 'network'))
           switches = {e.props['aria-label']: e for e in client.elements.values() if isinstance(e, ui.switch)}
-          self.assertEqual(list(switches), ['Cluster', 'TBT Guidance Display', 'ATC Status Display'])
+          self.assertEqual(list(switches), ['Cluster', 'TBT Guidance Display'])
           self.assertTrue(switches['TBT Guidance Display'].value)
-          self.assertFalse(switches['ATC Status Display'].value)
           if monitors:
             self.assertGreater(switches['TBT Guidance Display'].id, monitors[0].id)
             self.assertEqual(monitors[0].value, '1920x480')
@@ -303,10 +302,6 @@ class TestDashboardHelpers(unittest.TestCase):
       select_toggle_group(client, 'Cluster')
       switches = {e.props['aria-label']: e for e in client.elements.values() if isinstance(e, ui.switch)}
       tbt = switches['TBT Guidance Display']
-      atc = switches['ATC Status Display']
-      self.assertFalse(atc.value)
-      atc.set_value(True)
-      self.assertTrue(params.get_bool('ClusterShowAtc'))
       self.assertFalse(params.get_bool('CanfdBlinkerControl'))
       self.assertTrue(tbt.value)
       tbt.set_value(False)
@@ -316,7 +311,19 @@ class TestDashboardHelpers(unittest.TestCase):
       blinker.set_value(True)
       self.assertTrue(params.get_bool('CanfdBlinkerControl'))
       self.assertFalse(params.get_bool('ClusterShowTbt'))
-      self.assertTrue(params.get_bool('ClusterShowAtc'))
+
+  def test_n16_readiness_only_for_requested_navigation(self):
+    params = dashboard.MockParams()
+    with patch.object(dashboard, 'params', params):
+      params.put('NavModelPrepState', 'compiling')
+      params.put_bool('NavModelEnabled', True)
+      self.assertEqual(dashboard.nav_preparation_text(True), "")
+      params.put_bool('NavigationEnabled', True)
+      self.assertIn("컴파일", dashboard.nav_preparation_text(True))
+      params.put('NavModelPrepState', 'network')
+      self.assertIn("Wi-Fi", dashboard.nav_preparation_text(False))
+      params.put('NavModelPrepState', 'ready')
+      self.assertIn("준비 완료", dashboard.nav_preparation_text(True))
 
   def test_navigation_toggles_are_editable_onroad_and_reload_independent_settings(self):
     params = dashboard.MockParams()
@@ -335,7 +342,6 @@ class TestDashboardHelpers(unittest.TestCase):
           self.assertEqual(switch.value, saved)
           switch.set_value(not saved)
           self.assertEqual(params.get_bool(key), not saved)
-        self.assertFalse(params.get_bool('ClusterShowAtc'))
         self.assertFalse(params.get_bool('CanfdBlinkerControl'))
 
   def test_transport_change_persists_and_reports_restart(self):

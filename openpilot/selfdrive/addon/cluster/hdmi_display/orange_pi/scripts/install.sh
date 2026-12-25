@@ -30,7 +30,7 @@ for index in "${!files[@]}"; do
     chmod 644 -- "$TARGET/${files[index]}"
   fi
 done
-for retired in cluster_protocol.py frame_stream.py tcp_diagnostics.py; do
+for retired in cluster_protocol.py frame_stream.py tcp_diagnostics.py atc_labels.py; do
   package_safe_parents "$TARGET" "$retired" || fail 'Unsafe retired module path.'
   rm -f -- "$TARGET/$retired"
 done

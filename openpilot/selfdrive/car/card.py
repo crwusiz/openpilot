@@ -189,8 +189,8 @@ class Car:
       self.spas_signals.observe(can_list, now, can_clock_nanos)
     if self.navi_can_diagnostics is not None and can_list:
       received_ns = time.monotonic_ns()
-      for _, frames in can_list:
-        self.navi_can_diagnostics.observe(frames, received_ns)
+      for can_boot_ns, frames in can_list:
+        self.navi_can_diagnostics.observe(frames, received_ns, can_boot_ns=can_boot_ns)
 
     # Update carState from CAN
     CS = self.CI.update(can_list)

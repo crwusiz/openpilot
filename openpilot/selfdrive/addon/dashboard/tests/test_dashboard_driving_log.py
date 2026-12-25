@@ -26,6 +26,33 @@ def swag_record(created, message):
   return SwagLogFileFormatter(None).format(json.dumps({'created': created, 'level': 'INFO', 'msg': message}))
 
 
+def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monkeypatch):
+  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'atc', 3)
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 3)
+  records = [
+    {"state": "turn", "desire": 2, "direction": 2, "signal_active": True, "location": "private"},
+    {"state": "canceled", "reason": "override", "ended": True},
+    *[{"state": "no_map", "command": 10, "map": False} for _ in range(5)],
+    {"state": "no_map", "reason": "https://private"}, {"state": "turn", "lamp": {"value": "private"}},
+  ]
+  write_log(tmp_path, 'swaglog.0001', '\n'.join(swag_record(1700000000 + i, {"event": "modeld.atc_status", **row})
+                                               for i, row in enumerate(records)))
+  text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+  assert "private" not in text
+  rows = [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line]
+  assert [row["state"] for row in rows] == ["turn", "canceled", "no_map"]
+  assert rows[0]["signal_active"] and rows[1]["ended"] and not rows[2]["map"]
+
+
+def test_driving_log_preserves_cluster_warning_transition_under_pressure(tmp_path, monkeypatch):
+  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
+  lines = ['2026-12-25 20:10:47.405 [INFO] [NAVI CAN] frames={"rx2:162":{"alert_edges":[{"can_boot_ns":25,"state":{"LSS":1}}]}}',
+           '2026-12-25 20:10:48.000 [INFO] next', '2026-12-25 20:10:49.000 [INFO] newest']
+  write_log(tmp_path, 'navi_debug.log', '\n'.join(lines) + '\n')
+  text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+  assert '"LSS":1' in text and 'newest' in text and '[INFO] next' not in text
+
+
 def native_record(created, filename, message, levelnum=40):
   return SwagLogFileFormatter(None).format(json.dumps({
     'created': created, 'filename': f'selfdrive/pandad/{filename}', 'levelnum': levelnum, 'msg': message,
@@ -359,6 +386,18 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
   assert 'sample 500' not in snapshot.text
   assert snapshot.text.index('[SELFDRIVED]') < snapshot.text.index('sample 750')
   assert '12.5' in snapshot.text
+
+
+def test_map_input_status_only_accepts_boolean_fields(tmp_path):
+  created = datetime.fromisoformat("2026-12-25 20:00:00").timestamp()
+  fields = {"gps_fix": False, "route": True, "rendered": False}
+  event = dict(event="mapsd.input_status", latitude=37., detail="private", **fields)
+  write_log(tmp_path, "swaglog.1", "\n".join(swag_record(created, item) for item in (
+    event, dict(event, route="private"), dict(event, gps_fix=0), {"event": "mapsd.input_status"},
+  )) + "\n")
+  snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
+  assert snapshot.entry_count == 1
+  assert json.loads(snapshot.text.split("[MAPSD] [INFO] mapsd.input_status ", 1)[1]) == fields
 
 
 def test_tile_diagnostics_exclude_signed_urls_and_exception_text(tmp_path):

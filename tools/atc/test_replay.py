@@ -4,7 +4,7 @@ import pytest
 import zstandard as zstd
 
 from openpilot.cereal import log
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON
+from openpilot.selfdrive.controls.lib.atc_labels import REASON
 from tools.atc import replay
 
 START_NS = 1_000_000_000

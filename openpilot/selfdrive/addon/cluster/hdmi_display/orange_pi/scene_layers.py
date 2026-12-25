@@ -114,7 +114,6 @@ class _HudKey(NamedTuple):
   speed_color: tuple
   timer: float | None
   limit_label: str | None
-  atc_distance: int | None
 
 
 _Box = tuple[int, int, int, int]
@@ -126,7 +125,6 @@ class _HudDamage(NamedTuple):
   timer: _Box | None
   limit: _Box | None
   indicator: _Box | None
-  atc: _Box | None
 
   def texture_update(self, previous):
     # SDL takes a single span starting at row zero. Include all changed
@@ -689,14 +687,7 @@ class LayeredRenderer(ClusterRenderer):
     for name in ("stock_limit_speed_left_dist", "cam_limit_speed_left_dist", "section_left_dist"):
       values.pop(name, None)
     values["set_speed"] = self._value(hud.get("set_speed", hud.get("cruise_speed"))) if hud.get("is_cruise_set") else "--"
-    # The wire distance and its decoded value describe the same ATC label.
-    # A different state, reason, title or visibility still invalidates the HUD.
-    distance = None
-    if isinstance(hud.get("atc"), dict) and "distance" in hud["atc"]:
-      values.pop("atc_distance", None)
-      values["atc"] = dict(hud["atc"])
-      distance = values["atc"].pop("distance")
-    return (values, guidance, limit, self._sdi_icons(hud, limit)), label, distance
+    return (values, guidance, limit, self._sdi_icons(hud, limit)), label
 
   @staticmethod
   def _can_share_rgba():
@@ -754,16 +745,16 @@ class LayeredRenderer(ClusterRenderer):
       if preparing and self._blink_started_at is None:
         return None
       steps = self._blinker_steps(hud, self._tbt_width if guidance is not None else 0)
-    panels, label, distance = self._hud_cache_values(hud, guidance)
+    panels, label = self._hud_cache_values(hud, guidance)
     return _HudKey(bool(has_camera), bool(self.config.is_metric), panels, self._long_indicator_alphas, steps,
-                   speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"), label, distance)
+                   speed, self._current_speed_color(hud), hud.get("ignore_limit_timer"), label)
 
   def _hud_damage(self, key, old):
     if key is None or old is None or not key.has_camera or not old.has_camera:
       return None
     if key.metric != old.metric or key.panels != old.panels or key.blinker_steps != old.blinker_steps:
       return None
-    speed = timer = limit = indicator = atc = None
+    speed = timer = limit = indicator = None
     if key.timer != old.timer:
       timer = 0, 0, self.target_w, self.border_size
     # The normal three-digit speed and unit occupy the transparent space
@@ -773,7 +764,7 @@ class LayeredRenderer(ClusterRenderer):
         return None
       left, right = self._speed_span()
       speed = left, self.content_y, right, self.content_y + round(self.row_h)
-    if key.limit_label != old.limit_label or key.indicator_alphas != old.indicator_alphas or key.atc_distance != old.atc_distance:
+    if key.limit_label != old.limit_label or key.indicator_alphas != old.indicator_alphas:
       if self.panel_w < 150 or self.row_h < 150 or key.blinker_steps:
         return None
       bottom = self.content_y + self.content_h
@@ -781,12 +772,7 @@ class LayeredRenderer(ClusterRenderer):
         limit = self.left_aux_x, self.content_y, self.camera_x, bottom
       if key.indicator_alphas != old.indicator_alphas:
         indicator = self.right_panel_x, self.content_y, self.right_panel_x + self.panel_w, bottom
-      if key.atc_distance != old.atc_distance:
-        box = self._atc_box(key.panels[0]["atc"])
-        if box is None or box[0] <= self.camera_x + self._tbt_width:
-          return None
-        atc = box[0], box[1], box[2] + 1, box[3] + 1
-    damage = _HudDamage(speed, timer, limit, indicator, atc)
+    damage = _HudDamage(speed, timer, limit, indicator)
     return damage if any(damage) else None
 
   def _speed_span(self):
@@ -808,9 +794,6 @@ class LayeredRenderer(ClusterRenderer):
       if damage.indicator:
         image.paste(base.crop(damage.indicator), damage.indicator)
         self._draw_right_panel(image, draw, data, Colors.RED)
-    if damage.atc:
-      image.paste((0, 0, 0, 0), damage.atc)
-      self._draw_atc(image, draw, data["atc"])
     if damage.speed:
       image.paste((0, 0, 0, 0), damage.speed)
       self._draw_camera_overlays(draw, data, Colors.WHITE)
