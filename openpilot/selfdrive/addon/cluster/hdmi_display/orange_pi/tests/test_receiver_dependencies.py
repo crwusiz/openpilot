@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_dependencies as deps
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_jitter, receiver_dependencies as deps
 
 
 @pytest.fixture
@@ -16,6 +16,57 @@ def pins(monkeypatch, tmp_path):
   monkeypatch.setattr(deps, "import_module", lambda _: SimpleNamespace(__version__=values["pygame"]))
   (tmp_path / "requirements.txt").write_text("".join(f"{k}=={v}\n" for k, v in values.items()), encoding="ascii")
   return values
+
+
+def test_jitter_support_follows_the_receiver_pin_and_keeps_legacy_pcs(pins, tmp_path):
+  legacy = {"1.14.0", "1.15.0", "1.17.2"}
+  assert h264_jitter.JITTER.supported_versions == legacy | {pins["aiortc"]}
+  req = tmp_path / "requirements.txt"
+  req.write_text(req.read_text().replace(f"aiortc=={pins['aiortc']}", "aiortc==99.0.0"), encoding="ascii")
+  assert h264_jitter._supported_versions() == legacy | {"99.0.0"}
+  req.write_text("aiortc>=99", encoding="ascii")
+  assert h264_jitter._supported_versions() == legacy
+  req.unlink()
+  assert h264_jitter._supported_versions() == legacy
+
+
+@pytest.fixture
+def media_pins(monkeypatch):
+  aiortc = pytest.importorskip("aiortc")
+  av = pytest.importorskip("av")
+  pins = {"aiortc": aiortc.__version__, "av": av.__version__}
+  monkeypatch.setattr(deps, "requirements", lambda: pins)
+  return pins
+
+
+@pytest.mark.parametrize("package", ["aiortc", "av"])
+def test_jitter_check_rejects_stale_installs_even_for_supported_versions(media_pins, package):
+  media_pins[package] = "99.0.0"
+  with pytest.raises(RuntimeError, match=rf"Version mismatch: {package}=.* expected=99\.0\.0"):
+    deps.check_jitter()
+
+
+def test_jitter_check_decodes_the_recovered_picture(media_pins, capsys):
+  if media_pins["aiortc"] not in h264_jitter.JITTER.supported_versions:
+    pytest.skip("unsupported local aiortc version")
+  rgb = deps.check_jitter()
+  assert rgb.shape == (16, 16, 3) and not rgb.any()
+  assert "recovery=complete_idr decode=ok" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("failure", ["native", "deadline", "decode"])
+def test_jitter_check_stops_an_incompatible_update(monkeypatch, media_pins, failure):
+  from aiortc.codecs.h264 import H264Decoder
+  monkeypatch.setattr(h264_jitter.JITTER, "supported_versions", {media_pins["aiortc"]})
+  if failure == "native":
+    monkeypatch.setattr(h264_jitter, "install_h264_jitter_recovery", lambda _: None)
+  elif failure == "deadline":
+    monkeypatch.setattr(h264_jitter.H264JitterRecovery, "_arm_deadline", lambda *_: None)
+  else:
+    monkeypatch.setattr(H264Decoder, "decode", lambda *_: [])
+  reason = {"native": "complete_idr unavailable", "deadline": "IDR hold", "decode": "unexpected recovered"}[failure]
+  with pytest.raises(RuntimeError, match=f"jitter check failed .*{reason}"):
+    deps.check_jitter()
 
 
 @pytest.mark.parametrize("invalid", ["", "aiortc>=1.17", "--extra-index-url option", "aiortc==1.4\naiortc==1.4",

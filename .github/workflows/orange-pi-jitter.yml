@@ -1,0 +1,61 @@
+name: Orange Pi H.264 compatibility
+
+on:
+  push:
+    paths:
+      - '.github/workflows/orange-pi-jitter.yml'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/requirements.txt'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/scripts/prepare_h264.sh'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/**.py'
+  pull_request:
+    paths:
+      - '.github/workflows/orange-pi-jitter.yml'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/requirements.txt'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/scripts/prepare_h264.sh'
+      - 'openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi/**.py'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  jitter:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14']
+    env:
+      RECEIVER: openpilot/selfdrive/addon/cluster/hdmi_display/orange_pi
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pinned receiver packages
+        working-directory: ${{ env.RECEIVER }}
+        run: |
+          # Python 3.14 on the Pi uses Ubuntu's KMSDRM-enabled pygame.
+          python - <<'PY' > "$RUNNER_TEMP/receiver.txt"
+          import sys
+          from receiver_dependencies import requirements
+          for name, version in requirements().items():
+              if name != "pygame" or sys.version_info < (3, 14):
+                  print(f"{name}=={version}")
+          PY
+          python -m pip install --only-binary=:all: pytest -r "$RUNNER_TEMP/receiver.txt"
+          python -m pip check
+      - name: Verify pinned aiortc and PyAV with packet loss
+        run: python -I -B "$RECEIVER/receiver_dependencies.py" check-jitter
+      - name: Test H.264 recovery and pixel conversion
+        run: |
+          python -m pytest -q -rs \
+            "$RECEIVER/tests/test_h264_jitter.py" \
+            "$RECEIVER/tests/test_receiver_dependencies.py" \
+            "$RECEIVER/tests/test_h264_receiver.py::test_rgb_converter_reuses_context_and_preserves_rgb_pixels"
+      - name: Test the pre-install check with pygame
+        if: matrix.python != '3.14'
+        run: python -m pytest -q "$RECEIVER/tests/test_scripts.py::test_dependency_check_probes_the_media_stack_before_updating"

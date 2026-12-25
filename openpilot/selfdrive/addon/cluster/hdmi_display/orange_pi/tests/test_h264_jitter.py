@@ -5,9 +5,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import H264JitterRecovery, h264_offer_codecs, install_h264_jitter_recovery
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import (
+  JITTER, H264JitterRecovery, h264_offer_codecs, install_h264_jitter_recovery,
+)
 
 aiortc = pytest.importorskip("aiortc")
+from aiortc.codecs import base
 from aiortc.codecs.h264 import H264Decoder, H264Encoder, h264_depayload
 from aiortc.jitterbuffer import JitterBuffer
 from aiortc.rtcrtpreceiver import NackGenerator
@@ -52,6 +55,8 @@ def encoded_video():
   encoder.options = {"preset": "ultrafast", "tune": "zerolatency", "x264-params": "scenecut=0:keyint=5:min-keyint=5:repeat-headers=1:slices=1"}
   background = np.random.default_rng(99).integers(0, 255, (160, 224, 3), dtype=np.uint8)
   packetizer = H264Encoder()
+  # 1.18 requires an explicit RTP payload limit. Match the previous packetizer.
+  options = {"config": base.EncoderConfig(max_payload_size=1300)} if hasattr(base, "EncoderConfig") else {}
   stream = []
   seq = 65511
   for index in range(45):
@@ -60,7 +65,7 @@ def encoded_video():
     frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
     frame.pts = index
     encoded, = encoder.encode(frame)
-    payloads, timestamp = packetizer.pack(encoded)
+    payloads, timestamp = packetizer.pack(encoded, **options)
     stream.append([packet(seq + j, timestamp, data, j == len(payloads) - 1) for j, data in enumerate(payloads)])
     seq += len(payloads)
   return stream
@@ -68,7 +73,7 @@ def encoded_video():
 
 def replay(stream, recover, *, loss_at=None, repair=False):
   clock = [0.0]
-  native = JitterBuffer(capacity=512 if aiortc.__version__ == "1.17.2" else 128, is_video=True)
+  native = aiortc.RTCRtpReceiver("video", SimpleNamespace(state="connected"))._RTCRtpReceiver__jitter_buffer
   jitter = H264JitterRecovery(native, lambda: clock[0]) if recover else native
   decoder = H264Decoder()
   presentation_times = []
@@ -305,12 +310,19 @@ def test_native_overflow_cannot_deliver_a_picture_from_a_broken_reference_chain(
   assert jitter.take_metrics()["jitter_late_discards"] == 1
 
 
+def _install(receiver):
+  if aiortc.__version__ not in JITTER.supported_versions:
+    pytest.skip("native adapter disabled for this aiortc version")
+  recovery = install_h264_jitter_recovery(receiver)
+  assert isinstance(recovery, H264JitterRecovery)
+  assert receiver._RTCRtpReceiver__jitter_buffer is recovery
+  return recovery
+
+
 def nack_adapter(clock):
   receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True),
                              _RTCRtpReceiver__nack_generator=NackGenerator())
-  recovery = install_h264_jitter_recovery(receiver)
-  if recovery is None:
-    pytest.skip("native adapter disabled for this aiortc version")
+  recovery = _install(receiver)
   recovery.clock = lambda: clock[0]
   return recovery, receiver._RTCRtpReceiver__nack_generator
 
@@ -607,10 +619,8 @@ def test_partial_headers_predicted_and_truncated_frames_cannot_skip_a_gap(payloa
 
 def test_install_is_scoped_to_supported_unstarted_video_buffers(monkeypatch):
   receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True))
-  if aiortc.__version__ in ("1.14.0", "1.15.0", "1.17.2"):
-    enabled = install_h264_jitter_recovery(receiver)
-    assert isinstance(enabled, H264JitterRecovery)
-    assert receiver._RTCRtpReceiver__jitter_buffer is enabled
+  if aiortc.__version__ in JITTER.supported_versions:
+    _install(receiver)
   assert install_h264_jitter_recovery(SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(16))) is None
   monkeypatch.setattr(aiortc, "__version__", "unknown")
   original = JitterBuffer(128, is_video=True)
@@ -618,13 +628,24 @@ def test_install_is_scoped_to_supported_unstarted_video_buffers(monkeypatch):
   assert install_h264_jitter_recovery(untouched) is None and untouched._RTCRtpReceiver__jitter_buffer is original
 
 
+def test_incompatible_receiver_keeps_both_native_objects(monkeypatch):
+  rtc = aiortc.RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  native = rtc._RTCRtpReceiver__jitter_buffer
+  nack = rtc._RTCRtpReceiver__nack_generator
+  if hasattr(rtc, "_retry_feedback"):
+    monkeypatch.setattr(native, "give_up", None)
+  else:
+    monkeypatch.setattr(nack, "add", None)
+  assert install_h264_jitter_recovery(rtc) is None
+  assert rtc._RTCRtpReceiver__jitter_buffer is native and rtc._RTCRtpReceiver__nack_generator is nack
+
+
 def _rtc_receiver():
   from aiortc import RTCRtpReceiver
   from aiortc.rtcrtpparameters import RTCRtpCodecParameters
   rtc = RTCRtpReceiver("video", SimpleNamespace(state="connected"))
-  recovery = install_h264_jitter_recovery(rtc)
-  if recovery is None:
-    pytest.skip("native adapter disabled for this aiortc version")
+  recovery = _install(rtc)
+  assert recovery.nack is not None and rtc._RTCRtpReceiver__nack_generator is recovery.nack
   assert recovery.loop is asyncio.get_running_loop()
   rtc._RTCRtpReceiver__codecs[0] = RTCRtpCodecParameters(mimeType="video/H264", clockRate=90000, payloadType=0)
   # Inspect the real decoder queue synchronously, with no network or worker.
@@ -650,9 +671,64 @@ def test_missing_fragment_is_requested_again_without_another_rtp_packet():
       assert requests == [(0, [0, 65535])]
       await rtc._handle_rtp_packet(packet(65535, 4500, b"\x61\xb0"), arrival_time_ms=101)
       await asyncio.wait_for(retried.wait(), timeout=1)
+      if hasattr(rtc, "_retry_feedback"):
+        # Simulate a native retry tick after its 200 ms interval.
+        recovery.nack.native.last_request -= 0.25
+        await rtc._retry_feedback()
       assert requests == [(0, [0, 65535]), (0, [0])]
       assert not recovery.nack.add(packet(2, 9000, b"\x61\xb0"))
       assert recovery.nack._timer is None and recovery.nack_retries == 1
+    finally:
+      recovery.close()
+
+  asyncio.run(run())
+
+
+@pytest.mark.skipif(not hasattr(aiortc.RTCRtpReceiver, "_retry_feedback"), reason="aiortc before periodic video feedback")
+def test_feedback_timeout_discards_broken_references_until_an_idr():
+  async def run():
+    rtc, recovery, queue = _rtc_receiver()
+    now = 0.0
+    recovery.clock = lambda: now
+    key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
+    predicted = b"\x61\x03"
+    plis = []
+
+    async def request(ssrc):
+      plis.append(ssrc)
+
+    rtc._send_rtcp_pli = request
+    try:
+      # Feedback can run before a usable first header establishes the ring origin.
+      await rtc._handle_rtp_packet(packet(65532, 0, b"\x65\x02"), arrival_time_ms=0)
+      await rtc._retry_feedback()
+      assert recovery.native._origin is None and queue.empty() and not plis
+      await rtc._handle_rtp_packet(packet(65533, 4500, key), arrival_time_ms=50)
+      assert queue.get_nowait()[1].timestamp == 0
+      await rtc._handle_rtp_packet(packet(65535, 13500, predicted), arrival_time_ms=150)
+      await rtc._retry_feedback()
+      assert queue.empty() and not plis and not recovery.waiting_for_idr
+
+      # Expire a gap during silence. The following P picture lacks a reference.
+      # An old duplicate is the last arrival before the timeout.
+      await rtc._handle_rtp_packet(packet(65533, 4500, key), arrival_time_ms=160)
+      assert recovery.late_discards == 1
+      received, codec, last = rtc._RTCRtpReceiver__last_packet
+      rtc._RTCRtpReceiver__last_packet = (received - 1.2, codec, last)
+      now = 1.2
+      await rtc._retry_feedback()
+      assert queue.empty() and plis == [last.ssrc] and recovery.waiting_for_idr
+      assert recovery.broken_references == 1 and recovery.native._origin == 0
+      await rtc._handle_rtp_packet(packet(65534, 9000, predicted), arrival_time_ms=1300)
+      assert recovery.late_discards == 2 and queue.empty()
+
+      await rtc._handle_rtp_packet(packet(0, 18000, predicted), arrival_time_ms=1350)
+      assert queue.empty() and recovery.waiting_for_idr
+      # After a long stall an intact IDR can resume immediately.
+      await rtc._handle_rtp_packet(packet(2, 27000, key), arrival_time_ms=1400)
+      await rtc._handle_rtp_packet(packet(3, 31500, predicted), arrival_time_ms=1600)
+      assert recovery.resyncs == 1 and not recovery.waiting_for_idr
+      assert [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())] == [22500, 27000]
     finally:
       recovery.close()
 
@@ -768,7 +844,7 @@ def test_verified_idr_counts_wait_from_first_evidence_of_a_gap(lost, marker_ms):
         now = instant
         assert recovery._timer is not None and queue.empty()
         recovery._cancel_timer()
-        recovery._flush(marker)
+        await recovery._flush(marker)
     assert recovery._timer is None and recovery.deadline_releases == int(marker_ms < 160)
     assert queue.get_nowait()[1].timestamp == 9000 and queue.empty()
     assert recovery.history_releases == recovery.burst_releases == 0
@@ -857,14 +933,18 @@ def test_other_stream_cannot_exhaust_repair_history(field):
   assert recovery.resyncs == recovery.history_releases == 0
 
 
-@pytest.mark.parametrize("finish", ["deadline", "repaired", "closed"])
+@pytest.mark.parametrize("finish", ["deadline", "first_idr", "repaired", "closed"])
 def test_complete_keyframe_behind_loss_has_a_real_deadline_during_radio_silence(finish):
   async def run():
     rtc, recovery, queue = _rtc_receiver()
     key = b"\x78\x00\x02\x67\x01\x00\x02\x68\x01\x00\x02\x65\x02"
     base = 0xffffffff - 4500
-    await rtc._handle_rtp_packet(packet(65534, base, key), arrival_time_ms=0)
-    assert queue.get_nowait()[1].timestamp == 0
+    if finish == "first_idr":
+      await rtc._handle_rtp_packet(packet(65534, base, b"\x61\x03"), arrival_time_ms=0)
+      assert queue.empty() and recovery.waiting_for_idr
+    else:
+      await rtc._handle_rtp_packet(packet(65534, base, key), arrival_time_ms=0)
+      assert queue.get_nowait()[1].timestamp == 0
     await rtc._handle_rtp_packet(packet(0, base + 9000, key), arrival_time_ms=50)
     assert queue.empty() and recovery._timer is not None
     if finish == "closed":
@@ -873,9 +953,12 @@ def test_complete_keyframe_behind_loss_has_a_real_deadline_during_radio_silence(
       await rtc._handle_rtp_packet(packet(65535, base + 4500, b"\x61\x03"), arrival_time_ms=60)
     await asyncio.sleep(0.19)
     assert recovery._timer is None
-    assert recovery.deadline_releases == int(finish == "deadline")
+    assert recovery.deadline_releases == int(finish in ("deadline", "first_idr"))
+    if finish == "first_idr":
+      # The timer-released IDR must also unblock aiortc's own keyframe gate.
+      await rtc._handle_rtp_packet(packet(1, base + 13500, b"\x61\x03"), arrival_time_ms=250)
     timestamps = [queue.get_nowait()[1].timestamp for _ in range(queue.qsize())]
-    assert timestamps == {"closed": [], "repaired": [4500, 9000], "deadline": [9000]}[finish]
+    assert timestamps == {"closed": [], "repaired": [4500, 9000], "deadline": [9000], "first_idr": [0, 4500]}[finish]
     recovery.close()
 
   asyncio.run(run())

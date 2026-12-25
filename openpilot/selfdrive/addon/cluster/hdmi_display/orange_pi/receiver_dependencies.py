@@ -1,5 +1,6 @@
 """Use the media wheels selected by this receiver's pinned requirements."""
 
+import asyncio
 import hashlib
 from functools import cache
 from importlib import import_module, metadata
@@ -90,24 +91,89 @@ def repair_needed():
   return False
 
 
+async def _probe_jitter():
+  """Exercise the real RTP receive path without a peer, camera or worker thread."""
+  from aiortc import RTCRtpReceiver
+  from aiortc.codecs.h264 import H264Decoder
+  from aiortc.rtcrtpparameters import RTCRtpCodecParameters
+  from aiortc.rtp import RtpPacket
+  if __package__:
+    from .h264_jitter import JITTER, install_h264_jitter_recovery
+  else:
+    from h264_jitter import JITTER, install_h264_jitter_recovery
+
+  rtc = RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  recovery = install_h264_jitter_recovery(rtc)
+  if recovery is None:
+    raise RuntimeError("complete_idr unavailable (native jitter buffer selected)")
+  try:
+    if recovery.receiver is not rtc or recovery.nack is None:
+      raise RuntimeError("missing jitter deadline or NACK handler")
+    # Queue encoded pictures for synchronous inspection. No transport is started.
+    rtc._RTCRtpReceiver__codecs[96] = RTCRtpCodecParameters(mimeType="video/H264", clockRate=90000, payloadType=96)
+    rtc._RTCRtpReceiver__decoder_thread = object()
+    queue = rtc._RTCRtpReceiver__decoder_queue
+    # One black 16x16 baseline frame encoded with x264, SPS/PPS/IDR in a STAP-A.
+    payload = bytes.fromhex("78 0013 6742c01fdde840000003004000000a23c60ce0 0004 68ce0fc8 000a 6588843a2628000902e0")
+    first = RtpPacket(payload_type=96, sequence_number=65534, timestamp=0, marker=1, payload=payload)
+    key = RtpPacket(payload_type=96, sequence_number=0, timestamp=9000, marker=1, payload=payload)
+    recovery.clock = lambda: 0.0
+    await rtc._handle_rtp_packet(first, arrival_time_ms=0)
+    if queue.qsize() != 1 or queue.get_nowait()[1].timestamp != 0:
+      raise RuntimeError("initial IDR did not reach the decoder")
+    # Lose 65535 across sequence wrap and stop sending. Advance the repair
+    # deadline explicitly so checks are deterministic even on a busy Pi.
+    await rtc._handle_rtp_packet(key, arrival_time_ms=100)
+    if hasattr(rtc, "_retry_feedback"):
+      await rtc._retry_feedback()
+    if not queue.empty() or recovery.nack.missing != {65535} or recovery._timer is None:
+      raise RuntimeError("missing packet did not trigger NACK and IDR hold")
+    recovery.clock = lambda: JITTER.repair_grace_s + 0.01
+    recovery._cancel_timer()
+    await recovery._flush(key)
+    if recovery.deadline_releases != 1 or recovery.resyncs != 1 or queue.qsize() != 1:
+      raise RuntimeError("complete IDR was not recovered after loss")
+    _, encoded = queue.get_nowait()
+    pictures = H264Decoder().decode(encoded)
+    if len(pictures) != 1 or pictures[0].pts != 9000 or (pictures[0].width, pictures[0].height) != (16, 16):
+      raise RuntimeError("unexpected recovered H.264 picture")
+    return pictures[0].to_ndarray(format="rgb24")
+  finally:
+    recovery.close()
+
+
+def check_jitter():
+  import aiortc
+  import av
+  pins = requirements()
+  for name, version in (("aiortc", aiortc.__version__), ("av", av.__version__)):
+    if version != pins[name]:
+      raise RuntimeError(f"Version mismatch: {name}={version} expected={pins[name]}")
+
+  if __package__:
+    from .h264_jitter import h264_offer_codecs
+  else:
+    from h264_jitter import h264_offer_codecs
+
+  if not h264_offer_codecs(aiortc.RTCRtpSender.getCapabilities("video").codecs):
+    raise RuntimeError("aiortc does not advertise H.264 constrained baseline")
+  versions_used = f"aiortc={aiortc.__version__} av={av.__version__}"
+  try:
+    rgb = asyncio.run(_probe_jitter())
+  except Exception as error:
+    raise RuntimeError(f"H.264 jitter check failed ({versions_used}): {error}") from error
+  print(f"[CLUSTER_H264_DEPS] {versions_used} recovery=complete_idr decode=ok")
+  return rgb
+
+
 def check(path=None):
   activate(path)
   print("[CLUSTER_H264_DEPS]", check_versions())
 
   import cv2
   import pygame
-  from aiortc import RTCRtpSender
-  from av import CodecContext, VideoFrame
   from PIL import Image
-  if __package__:
-    from .h264_jitter import h264_offer_codecs
-  else:
-    from h264_jitter import h264_offer_codecs
-
-  if not h264_offer_codecs(RTCRtpSender.getCapabilities("video").codecs):
-    raise RuntimeError("aiortc does not advertise H.264 constrained baseline")
-  CodecContext.create("h264", "r").open()
-  rgb = VideoFrame(4, 4, "yuv420p").to_ndarray(format="rgb24")
+  rgb = check_jitter()
   image = Image.fromarray(cv2.resize(rgb, (2, 2)))
   pygame.image.frombuffer(image.tobytes(), image.size, image.mode)
 
@@ -152,9 +218,12 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["system"]:
       import_module("pip")
       check_system(requirements())
+    elif sys.argv[1:] == ["check-jitter"]:
+      activate()
+      check_jitter()
     elif sys.argv[1:2] == ["check"] and len(sys.argv) in (2, 3):
       check(Path(sys.argv[2]) if len(sys.argv) == 3 else None)
     else:
-      raise ValueError("Expected check, system or install")
+      raise ValueError("Expected check, check-jitter, system or install")
   except Exception as error:
     sys.exit(f"[CLUSTER_H264_DEPS] {error}")

@@ -5,6 +5,22 @@ import time
 from collections import deque
 from types import SimpleNamespace
 
+if __package__:
+  from . import receiver_dependencies
+else:
+  import receiver_dependencies
+
+
+def _supported_versions():
+  # Keep previously verified PC installs working. Read the current receiver
+  # pin once at startup, never on the RTP path.
+  legacy = frozenset(("1.14.0", "1.15.0", "1.17.2"))
+  try:
+    return legacy | {receiver_dependencies.requirements()["aiortc"]}
+  except (OSError, ValueError):
+    return legacy
+
+
 JITTER = SimpleNamespace(
   profile_level_id="42e01f",
   packetization_mode="1",
@@ -23,7 +39,7 @@ JITTER = SimpleNamespace(
   reassembly_packets=256,  # Headroom for a burst of two GOPs, with zero prefetch.
   discard_ttl_s=3.0,  # Cover delayed originals across multiple keyframe recoveries.
   recent_packets=2048,  # Identities only; do not retain RTP payloads.
-  supported_versions=("1.14.0", "1.15.0", "1.17.2"),
+  supported_versions=_supported_versions(),
   annex_b=b"\x00\x00\x00\x01",
   adjacent_pts_ticks=6750,  # One and a half frame periods at 90 kHz.
 )
@@ -119,6 +135,11 @@ class _NackRetry:
     self._timer = None
     if self.pending is not None and self._task is None:
       self._task = self.recovery.loop.create_task(self._retry(self.pending))
+
+  def retry(self):
+    # aiortc 1.18 polls for repeat NACKs. Our one bounded retry runs at
+    # 25 ms, before its 200 ms retry interval and the end of our repair grace.
+    return False
 
   async def _retry(self, pending):
     try:
@@ -259,13 +280,13 @@ class H264JitterRecovery:
     self._last_picture_pts = None
     self._picture_due_at = 0.0
     self._burst_until = 0.0
-    self.last_packet_seq = self.last_packet_pts = None
+    self.last_packet_seq = self.last_packet_pts = self.last_packet_ssrc = None
     self.gap_timestamps = None
     self.arrival = None
     self.packet_gap = self.picture_gap = self.contiguous_gap = 0.0
     self.frame_class = None
     if getattr(native, "_prefetch", None) == 0:
-      # 1.14/1.15 wait for a new timestamp. The batch API in 1.17
+      # 1.14/1.15 wait for a new timestamp. The batch API in 1.17+
       # already releases marked pictures and must retain its list result.
       from aiortc.jitterbuffer import JitterFrame
       self.frame_class = JitterFrame
@@ -306,7 +327,7 @@ class H264JitterRecovery:
         self.contiguous_gap = gap
         if gap >= JITTER.contiguous_gap_s:
           self.gap_timestamps = self.last_packet_pts, packet.timestamp
-    self.last_packet_seq, self.last_packet_pts = packet.sequence_number, packet.timestamp
+    self.last_packet_seq, self.last_packet_pts, self.last_packet_ssrc = packet.sequence_number, packet.timestamp, packet.ssrc
     self.last_packet_at = now
     retained = self.complete_marker
     if self.native._origin is None:
@@ -324,8 +345,25 @@ class H264JitterRecovery:
           self.complete_marker = retained
         if self.complete_marker is not None or (self.frame_class and ring[self.native._origin % len(ring)] is not None):
           # Let aiortc enqueue its own picture before draining any more.
-          self._timer = self.loop.call_soon(self._flush, packet)
+          self._schedule_flush(packet)
     return pli, frames
+
+  def give_up(self, timestamp):
+    """Handle aiortc 1.18's feedback tick when no new RTP drives the buffer."""
+    origin = self.native._origin
+    if origin is None:  # _start may still be waiting for the first header.
+      return False, []
+    pli, frames = self.native.give_up(timestamp)
+    if not pli:
+      return pli, frames
+    now = self.clock()
+    skipped = (self.native._origin - origin) & 0xffff
+    # A late duplicate may have arrived last. Use the feedback clock that
+    # actually expired the gap, so its delayed original cannot reset the ring.
+    self._remember_discard(now, origin, skipped, self.last_packet_ssrc, timestamp, frames)
+    self._cancel_timer()
+    self.pending_marker = self.complete_marker = self.missing_seq = None
+    return pli, self._check_references(now, pli, frames)
 
   def _check_references(self, now, pli, frames):
     if pli:
@@ -376,9 +414,12 @@ class H264JitterRecovery:
     if self.loop is None:
       return
     self._cancel_timer()
-    self._timer = self.loop.call_later(max(JITTER.timer_floor_s, self._repair_deadline() - now), self._flush, marker)
+    self._timer = self.loop.call_later(max(JITTER.timer_floor_s, self._repair_deadline() - now), self._schedule_flush, marker)
 
-  def _flush(self, packet):
+  def _schedule_flush(self, packet):
+    self._timer = self.loop.create_task(self._flush(packet))
+
+  async def _flush(self, packet):
     """Release ready pictures on the receiver loop, even if the radio goes quiet."""
     self._timer = None
     receiver = self.receiver
@@ -410,6 +451,11 @@ class H264JitterRecovery:
     frames = self._check_references(now, pli, frames)
     if frames:
       self.deadline_releases += 1
+      # 1.18 gates decoding on a keyframe after loss or decoder errors.
+      # Hand off the IDR in this same task before a later RTP can overtake it.
+      if hasattr(receiver, "_handle_encoded_frames"):
+        await receiver._handle_encoded_frames(codec, marker.ssrc, frames, pli_flag=pli)
+        return
       for frame in frames if isinstance(frames, list) else (frames,):
         enqueue(frame)
       self._drain_ready(marker, enqueue)
@@ -547,8 +593,8 @@ class H264JitterRecovery:
       return False
     return now < self._repair_deadline()
 
-  def _remember_discard(self, now, origin, length, packet, frames):
-    self.discarded.append((now + JITTER.discard_ttl_s, origin, length, packet.ssrc, packet.timestamp, isinstance(frames, list)))
+  def _remember_discard(self, now, origin, length, ssrc, timestamp, frames):
+    self.discarded.append((now + JITTER.discard_ttl_s, origin, length, ssrc, timestamp, isinstance(frames, list)))
 
   def _add(self, packet, now, **kwargs):
     # A delayed original can be more than 100 packets behind even after
@@ -577,7 +623,7 @@ class H264JitterRecovery:
       # Only a forward skip defines a retired range in this stream.
       skipped = (self.native._origin - before) & 0xffff
       if 0 < skipped < 0x8000:
-        self._remember_discard(now, before, skipped, packet, frames)
+        self._remember_discard(now, before, skipped, packet.ssrc, packet.timestamp, frames)
       else:
         self.discarded.clear()
         self._received = [None] * JITTER.recent_packets
@@ -670,8 +716,8 @@ class H264JitterRecovery:
             self.newer_idrs += 1
 
     # Native reassembly owns the verified frame and all following packets.
-    # Its add API returns a list in 1.17 and a single frame or None in 1.14/1.15.
-    self._remember_discard(now, origin, end + 1, marker, frames)
+    # Its add API returns a list in 1.17+ and a single frame or None in 1.14/1.15.
+    self._remember_discard(now, origin, end + 1, marker.ssrc, marker.timestamp, frames)
     self.native.remove(start)
     self.resyncs += 1
     if (self.last_picture_at is not None and now < min(self.missing_since + JITTER.repair_grace_s, self.last_picture_at + JITTER.stale_frame_s)
@@ -697,7 +743,26 @@ def install_h264_jitter_recovery(receiver):
   native = getattr(receiver, "_RTCRtpReceiver__jitter_buffer", None)
   if (__version__ not in JITTER.supported_versions or type(native) is not JitterBuffer or not getattr(native, "_is_video", False)
       or getattr(native, "_origin", False) is not None or not isinstance(getattr(native, "_packets", None), list)
-      or len(native._packets) != getattr(native, "capacity", 0) or not callable(getattr(native, "remove", None))):
+      or len(native._packets) != getattr(native, "capacity", 0) or not callable(getattr(native, "remove", None))
+      or not callable(getattr(native, "add", None))
+      or (getattr(native, "_prefetch", None) != 0 and getattr(native, "_keep", None) != 0)):
+    return None
+
+  # A new pin alone cannot guarantee compatibility with aiortc's private
+  # receiver API. Check the hooks before replacing either native object.
+  nack = getattr(receiver, "_RTCRtpReceiver__nack_generator", None)
+  nack_ready = (type(nack) is NackGenerator and getattr(nack, "max_seq", False) is None
+                and isinstance(getattr(nack, "missing", None), (set, dict)) and not nack.missing and callable(getattr(nack, "add", None)))
+  if type(receiver) is RTCRtpReceiver and not (
+    nack_ready and isinstance(getattr(receiver, "_RTCRtpReceiver__codecs", None), dict)
+    and callable(getattr(getattr(receiver, "_RTCRtpReceiver__timestamp_mapper", None), "map", None))
+    and getattr(getattr(receiver, "_RTCRtpReceiver__decoder_queue", None), "maxsize", None) == 0
+    and hasattr(receiver, "_RTCRtpReceiver__decoder_thread") and callable(getattr(receiver, "_send_rtcp_nack", None))
+  ):
+    return None
+  if hasattr(receiver, "_retry_feedback") and not (
+    callable(getattr(native, "give_up", None)) and callable(getattr(receiver, "_handle_encoded_frames", None))
+  ):
     return None
   if native.capacity == 128 and getattr(native, "_prefetch", None) == 0:
     # Replace only an empty legacy ring. Capacity limits reordering, not playout.
@@ -708,14 +773,10 @@ def install_h264_jitter_recovery(receiver):
   except RuntimeError:
     loop = None
   adapter.arrival = getattr(loop, "rtp_arrival", None)
-  if (type(receiver) is RTCRtpReceiver and isinstance(getattr(receiver, '_RTCRtpReceiver__codecs', None), dict)
-      and callable(getattr(getattr(receiver, '_RTCRtpReceiver__timestamp_mapper', None), 'map', None))
-      and getattr(getattr(receiver, '_RTCRtpReceiver__decoder_queue', None), 'maxsize', None) == 0
-      and hasattr(receiver, '_RTCRtpReceiver__decoder_thread') and loop is not None):
+  if type(receiver) is RTCRtpReceiver and loop is not None:
     adapter.loop = loop
     adapter.receiver = receiver
-  nack = getattr(receiver, "_RTCRtpReceiver__nack_generator", None)
-  if type(nack) is NackGenerator and nack.max_seq is None and not nack.missing:
+  if nack_ready:
     receiver._RTCRtpReceiver__nack_generator = adapter.nack = _NackRetry(nack, adapter)
   receiver._RTCRtpReceiver__jitter_buffer = adapter
   return adapter

@@ -1081,8 +1081,8 @@ def test_fan_boot_preparation_keeps_current_receiver_running(update_sandbox):
   assert calls.count("fan install") == 1
 
 
-@pytest.mark.parametrize("has_h264", [True, False])
-def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox, has_h264):
+@pytest.mark.parametrize("failure", [None, "codec", "jitter"])
+def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox, failure):
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_dependencies as deps
   for module in deps.PACKAGE.modules.values():
     pytest.importorskip(module)
@@ -1094,18 +1094,26 @@ def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox,
   apt = bin_dir / "apt-get"
   apt.write_text("#!/bin/bash\necho called >> deps.log\nexit 1\n", encoding="utf-8", newline="\n")
   apt.chmod(0o755)
-  if not has_h264:
+  if failure == "codec":
     # This installation imports normally but cannot negotiate H.264.
     (scripts.parent / "aiortc.py").write_text(
       f"__version__ = {versions['aiortc']!r}\n"
       + "from types import SimpleNamespace\nRTCRtpSender = SimpleNamespace(getCapabilities=lambda _: SimpleNamespace(codecs=[]))\n",
       encoding="ascii",
     )
+  elif failure == "jitter":
+    # Matching installed versions and a usable H.264 codec are not enough.
+    with (scripts.parent / "h264_jitter.py").open("a", encoding="utf-8") as f:
+      f.write("\ndef install_h264_jitter_recovery(receiver):\n  return None\n")
   result = _run_script(script_sandbox, "prepare_h264.sh", "--check", extra_env={"CLUSTER_OS_PYTHON": Path(sys.executable).as_posix()})
-  assert (result.returncode == 0) == has_h264, result.stderr
+  assert (result.returncode == 0) == (failure is None), result.stderr
   assert not (bin_dir.parent / "deps.log").exists()
-  if not has_h264:
+  if failure == "codec":
     assert "aiortc does not advertise H.264" in result.stderr
+  elif failure == "jitter":
+    assert "complete_idr unavailable" in result.stderr
+  else:
+    assert "recovery=complete_idr decode=ok" in result.stdout
 
 
 def test_required_dependency_installer_fails_without_mutating_service(script_sandbox):
