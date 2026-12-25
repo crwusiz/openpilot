@@ -6,9 +6,9 @@ from opendbc.car import Bus
 from opendbc.car.hyundai.canfd_signals import LAMP_MAX_AGE_NS, STALK_MAX_AGE_NS
 from opendbc.car.hyundai.spas import STALK, stalk_pressed
 from opendbc.car.hyundai.values import HyundaiExFlags, HyundaiFlags
+from openpilot.selfdrive.controls.lib.atc_checks import LANE_LINE
 
 LANE = SimpleNamespace(
-  max_age_ns=350_000_000,
   fields=tuple(f"{side}_LANE_{suffix}" for side in ("LEFT", "RIGHT") for suffix in ("TYPE", "COLOR", "PROB")),
 )
 
@@ -50,6 +50,7 @@ class AtcSensors:
     self.stamps = {}
     self.corners = {}
     self.lane = None
+    self.lane_stamp = self.lane_mono_time = 0
     cp, cs = ci.CP, ci.CS
     if cp.passive or cp.brand != "hyundai" or not cp.flags & HyundaiFlags.CANFD or not cp.exFlags & HyundaiExFlags.CCNC:
       return
@@ -109,11 +110,19 @@ class AtcSensors:
     name = "BLINKERS" if primary and 0 <= pt.last_update_nanos - primary <= BLINKER.lamp_max_age_ns else "BLINKERS_ALT"
     return self._fresh(name, BLINKER.lamp_fields, now_ns, BLINKER.lamp_max_age_ns) is not None
 
-  def snapshot(self, cs, now_ns):
-    status = {"laneValid": False, "signalsValid": False, "rearValid": False, "leftBlocked": True, "rightBlocked": True}
+  def snapshot(self, cs, now_ns, *, mono_ns=None):
+    status = {"laneValid": False, "laneMonoTime": 0, "signalsValid": False, "rearValid": False, "leftBlocked": True, "rightBlocked": True}
     if not cs.canValid or cs.canTimeout:
       return status
-    status["laneValid"] = self._fresh(self.lane, LANE.fields, now_ns, LANE.max_age_ns) is not None
+    if self._fresh(self.lane, LANE.fields, now_ns, LANE_LINE.max_age_ns) is not None:
+      # CAN uses CLOCK_BOOTTIME. Convert once per receipt so republishing
+      # the same frame cannot advance or rewind its monotonic timestamp.
+      stamp = self.stamps[self.lane]
+      if stamp != self.lane_stamp:
+        self.lane_stamp = stamp
+        self.lane_mono_time = (now_ns if mono_ns is None else mono_ns) - (now_ns - stamp)
+      if self.lane_mono_time > 0:
+        status.update(laneValid=True, laneMonoTime=self.lane_mono_time)
     status["signalsValid"] = self._signals_valid(now_ns)
     bsd = self._fresh(BSD.message, BSD.left_fields + BSD.right_fields, now_ns, REAR.max_age_ns)
     if bsd is None or not self.corners:

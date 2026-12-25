@@ -13,7 +13,7 @@ NOW = 8_000_000_000
 MS = 1_000_000
 BSD = "BLINDSPOTS_REAR_CORNERS"
 DBC_NAME = DBC[CAR.KIA_EV6][Bus.pt]
-BLOCKED = {"laneValid": False, "signalsValid": False, "rearValid": False, "leftBlocked": True, "rightBlocked": True}
+BLOCKED = {"laneValid": False, "laneMonoTime": 0, "signalsValid": False, "rearValid": False, "leftBlocked": True, "rightBlocked": True}
 
 
 class Sensors:
@@ -34,7 +34,7 @@ class Sensors:
                     for i, (bus, names) in enumerate(messages.items())}
     self.sensors = AtcSensors(SimpleNamespace(CP=cp, CS=cs, can_parsers=self.parsers))
 
-  def receive(self, now=NOW, *, skip=(), extra=(), **changes):
+  def receive(self, now=NOW, *, skip=(), extra=(), mono_ns=None, **changes):
     frames: list[tuple[int, bytes, int]] = list(extra)
     for parser in self.parsers.values():
       for name in parser.ts_nanos:
@@ -48,7 +48,7 @@ class Sensors:
     self.sensors.observe(packets)
     for parser in self.parsers.values():
       parser.update(packets)
-    return self.sensors.snapshot(self.cs, now)
+    return self.sensors.snapshot(self.cs, now, mono_ns=mono_ns)
 
 
 @pytest.mark.parametrize("config", [{}, {"alt_lane": True}, {"camera_bsm": True}, {"ccnc": False, "adrv": True}])
@@ -56,11 +56,29 @@ def test_each_fingerprinted_source_and_serialization(config):
   case = Sensors(**config)
   assert case.sensors.snapshot(case.cs, NOW) == BLOCKED
   fields = case.receive()
-  assert fields == {"laneValid": True, "signalsValid": True, "rearValid": True, "leftBlocked": False, "rightBlocked": False}
+  assert fields == {"laneValid": True, "laneMonoTime": NOW, "signalsValid": True, "rearValid": True, "leftBlocked": False, "rightBlocked": False}
   msg = log.Event.new_message(valid=True, atcSensors=fields)
   msg.atcSensors.signalActive = True
   with log.Event.from_bytes(msg.to_bytes()) as event:
-    assert event.atcSensors.to_dict() == fields | {"signalActive": True}
+    assert event.atcSensors.to_dict() == fields | {"signalActive": True, "cancelButtonCount": 0}
+
+
+@pytest.mark.parametrize("alt_lane", [False, True])
+def test_lane_stamp_follows_camera_not_snapshot_time(alt_lane):
+  case = Sensors(alt_lane=alt_lane)
+  lane = "CAM_0x2a4" if alt_lane else "CAM_0x362"
+  assert case.receive()["laneMonoTime"] == NOW
+  assert case.receive(NOW + 200 * MS, skip=(lane,))["laneMonoTime"] == NOW
+  assert case.receive(NOW + 350 * MS, skip=(lane,))["laneMonoTime"] == 0
+  assert case.receive(NOW + 400 * MS)["laneMonoTime"] == NOW + 400 * MS
+
+
+def test_lane_timestamp_uses_model_clock_and_is_stable_across_republication():
+  case = Sensors()
+  mono = NOW - 3_000 * MS
+  assert case.receive(mono_ns=mono)["laneMonoTime"] == mono
+  assert case.sensors.snapshot(case.cs, NOW + 50 * MS, mono_ns=mono + 50 * MS - 80)["laneMonoTime"] == mono
+  assert case.receive(NOW + 100 * MS, mono_ns=mono + 100 * MS)["laneMonoTime"] == mono + 100 * MS
 
 
 @pytest.mark.parametrize("config", [{"brand": "other"}, {"exFlags": 0}, {"flags": 0}, {"passive": True}])

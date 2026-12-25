@@ -11,6 +11,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
 from openpilot.common.realtime import DT_CTRL
+from openpilot.selfdrive.controls.lib.atc_checks import COMMAND
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
 
@@ -399,9 +400,9 @@ def turning_indicator_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.S
   meta = sm['modelV2'].meta
   text = "Steer Unavailable while Turning"
   if sm.valid['modelV2'] and sm.alive['modelV2'] and meta.navModel and meta.navMapValid:
-    if meta.atcDirection == log.LaneChangeDirection.left and meta.navCommand == 15:
+    if meta.atcDirection == log.LaneChangeDirection.left and meta.navCommand == COMMAND.turn_left:
       text = "ATC left turn · Check traffic"
-    elif meta.atcDirection == log.LaneChangeDirection.right and meta.navCommand == 10:
+    elif meta.atcDirection == log.LaneChangeDirection.right and meta.navCommand == COMMAND.turn_right:
       text = "ATC right turn · Check traffic"
   return Alert(text, "", AlertStatus.userPrompt, AlertSize.small, Priority.LOW, VisualAlert.steerRequired, AudibleAlert.none, .2)
 

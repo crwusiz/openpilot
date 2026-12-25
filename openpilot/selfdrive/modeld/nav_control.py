@@ -8,7 +8,7 @@ from openpilot.selfdrive.navigation.model_input import Guidance, NavigationInput
 
 
 class DesireHistory:
-  """Mirror N16's FIFO without automatic pulses for use when ATC is switched off."""
+  """Mirror N16's FIFO without automatic pulses for cancellation or switch-off."""
   def __init__(self, shape, dtype):
     self.driver = np.zeros(shape, dtype)
     self.atc_frames_left = 0
@@ -37,6 +37,10 @@ class NavControl:
     self.cue: Guidance | None = None
     self.map_valid = False
     self.last_model = None
+
+  @property
+  def clear_atc(self) -> bool:
+    return not self.atc_enabled or (self.atc is not None and self.atc.withdraw_desire)
 
   def update(self, sm, speed: float, now_ns: int):
     enabled = self.params.get_bool("NavigationEnabled") and self.params.get_bool("NavModelEnabled")

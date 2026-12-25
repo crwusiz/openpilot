@@ -6,6 +6,7 @@ LABEL = SimpleNamespace(
   status={
     "idle": "대기", "excluded": "제외", "observe": "관찰", "blocked": "차단",
     "unknown": "미확인", "canceled": "취소", "manual": "수동",
+    "automatic": "자동",
   },
   title={
     "none": "안내 대기", "forkRight": "우측 분기", "exitRight": "우측 출구",
@@ -28,6 +29,7 @@ REASON = SimpleNamespace(
   freshness="센서 시각 미확인", clock="시각 불일치", waiting="안내 수신 대기",
   approach="접근 전", prior="같은 지점 재진입", lag="안내 수신 지연", line_hold="직전 실선",
   control_cancel="제어 취소 요청",
+  signal_request="방향등 요청", change_request="차로변경 요청", turn_request="회전 요청",
 )
 
 WIRE = SimpleNamespace(

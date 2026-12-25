@@ -14,7 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
-from openpilot.selfdrive.controls.lib.atc_observer import SAMPLE_TIMEOUT_NS, SERVICES as ATC_SERVICES, ATCObserver
+from openpilot.selfdrive.controls.lib.atc_observer import OBSERVER as ATC_OBSERVER, ATCObserver
 from openpilot.selfdrive.controls.radard import RADAR_TO_CAMERA
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import GUARD, parse_comm_issue
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import parse_modeld_failure
@@ -58,6 +58,7 @@ DIAGNOSTICS = SimpleNamespace(
   manager_processes=frozenset({'modeld', 'locationd', 'selfdrived', 'controlsd', 'camerad', 'stream_encoderd', 'plannerd', 'radard'}),
   pid_processes=('modeld', 'locationd', 'selfdrived'),
   panda_tx_interval_s=1.0,
+  atc_check_interval_s=1.0,
   can_counter_fields=(
     ('rx', 'totalRxCnt'), ('fwd_attempts', 'totalFwdCnt'), ('tx_fifo', 'totalTxCnt'),
     ('tx_lost', 'totalTxLostCnt'), ('errors', 'totalErrorCnt'), ('core_resets', 'canCoreResetCnt'),
@@ -244,14 +245,14 @@ class ClusterModels:
     # Stalk edges can be shorter than one rendered frame.
     now = time.monotonic()
     if now >= self._next_atc_check:
-      self._next_atc_check = now + 1.
+      self._next_atc_check = now + DIAGNOSTICS.atc_check_interval_s
       if self._params.get("ClusterShowAtc") is not True:
         self._atc = self._atc_result = None
       elif self._atc is None:
         self._atc = ATCObserver()
     if self._atc is not None:
       sm = self.sm
-      messages = {name: sm[name] for name in ATC_SERVICES if sm.alive[name] and sm.valid[name]}
+      messages = {name: sm[name] for name in ATC_OBSERVER.services if sm.alive[name] and sm.valid[name]}
       self._atc_result = None
       self._atc_result = self._atc.update(int(now * 1e9), messages, sm.logMonoTime, sm.valid)
 
@@ -847,7 +848,7 @@ class ClusterModels:
       )
       if navi_tbt.naviType in (0, 1) and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
         hud["navdy_remaining_seconds"] = navi_tbt.remainingSeconds
-    if self._atc_result is not None and self._atc is not None and 0 <= int(now * 1e9) - self._atc.last_ns < SAMPLE_TIMEOUT_NS:
+    if self._atc_result is not None and self._atc is not None and 0 <= int(now * 1e9) - self._atc.last_ns < ATC_OBSERVER.sample_timeout_ns:
       hud["atc"] = self._atc_result.hud()
     return hud
 

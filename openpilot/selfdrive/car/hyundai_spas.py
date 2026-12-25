@@ -1,15 +1,25 @@
 """Route confirmed CAN-FD lane-change indications through an APRK session."""
 
 from math import inf, isfinite
+from types import SimpleNamespace
 
 from opendbc.car import structs
 from opendbc.car.hyundai.hyundaicanfd import BlinkerHold, CanBus
 from opendbc.car.hyundai.spas import STALK, Session, stalk_pressed
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
 from openpilot.cereal import log
+from openpilot.selfdrive.controls.lib.atc_checks import COMMAND, SIGNAL
 
-LANE_CHANGING = (log.LaneChangeState.laneChangeStarting, log.LaneChangeState.laneChangeFinishing)
-STALK_TIMEOUT = 0.5
+SPAS = SimpleNamespace(
+  lane_changing=(log.LaneChangeState.laneChangeStarting, log.LaneChangeState.laneChangeFinishing),
+  left_commands=(COMMAND.turn_left,),
+  right_commands=(COMMAND.turn_right, COMMAND.exit_right, COMMAND.fork_right),
+  stalk_timeout_s=0.5,
+  min_stalk_frames=3,
+  max_can_age_s=0.1,
+  max_request_age_s=0.1,
+  max_service_age_s=0.35,
+)
 
 
 class SpasSignals:
@@ -30,6 +40,7 @@ class SpasSignals:
     self.stalk_frames = 0
     self.stalk_active = False
     self.driver_override = False
+    self.cancel_button_count = 0
     self.blinker_hold = BlinkerHold()
     self.tx_blocked = None
 
@@ -43,7 +54,7 @@ class SpasSignals:
       return
     for stamp, packets in can_list:
       age = (can_clock_nanos - stamp) * 1e-9
-      if not 0 <= age < 0.1:
+      if not 0 <= age < SPAS.max_can_age_s:
         continue
       received = now - age
       for address, data, bus in packets:
@@ -56,8 +67,8 @@ class SpasSignals:
             self.stalk_frames = 0
             self.driver_override = True
           else:
-            consecutive = 0 <= received - self.stalk_time < STALK_TIMEOUT
-            self.stalk_frames = min(3, self.stalk_frames + 1) if consecutive else 1
+            consecutive = 0 <= received - self.stalk_time < SPAS.stalk_timeout_s
+            self.stalk_frames = min(SPAS.min_stalk_frames, self.stalk_frames + 1) if consecutive else 1
             self.stalk_time = received
             self.stalk_active = pressed
             self.driver_override |= pressed
@@ -80,10 +91,14 @@ class SpasSignals:
       return []
 
     cc, model = sm["carControl"], sm["modelV2"]
+    # carState button events last one CAN tick and can be missed by modeld.
+    cancel = any(event.pressed and event.type == structs.CarState.ButtonEvent.Type.cancel for event in cs.buttonEvents)
+    if cancel:
+      self.cancel_button_count = (self.cancel_button_count + 1) % SIGNAL.counter_modulus
     desire = 0
     # An ATC frame vetoed by a live toggle must never become a manual lane change.
     atc = model.meta.atcDirection != log.LaneChangeDirection.none
-    if not atc and cc.latActive and not cc.cruiseControl.cancel and model.meta.laneChangeState in LANE_CHANGING:
+    if not atc and cc.latActive and not cc.cruiseControl.cancel and model.meta.laneChangeState in SPAS.lane_changing:
       if cc.leftBlinker != cc.rightBlinker:
         requested = 3 if cc.leftBlinker else 4
         if model.meta.desire.raw == requested:
@@ -91,21 +106,23 @@ class SpasSignals:
     hold = self.blinker_hold.update(model, desire)
     direction = {0: None, 3: "left", 4: "right"}[hold]
     if (atc and atc_allowed and model.meta.navModel and model.meta.navMapValid and cc.enabled and cc.latActive and not cc.cruiseControl.cancel
-        and cc.leftBlinker != cc.rightBlinker and not (cs.steeringPressed or cs.brakePressed or cs.gasPressed)
-        and 0 <= now - sm.recv_time["modelV2"] < .1 and 0 <= now - sm.recv_time["carControl"] < .1):
+        and cc.leftBlinker != cc.rightBlinker and not (cancel or cs.blinkerLever or cs.steeringPressed or cs.steeringDisengage
+                                                       or cs.brakePressed or cs.gasPressed or cs.steerFaultTemporary or cs.steerFaultPermanent)
+        and 0 <= now - sm.recv_time["modelV2"] < SPAS.max_request_age_s and 0 <= now - sm.recv_time["carControl"] < SPAS.max_request_age_s):
       left = model.meta.atcDirection == log.LaneChangeDirection.left
       opposite = cs.rightBlinker if left else cs.leftBlinker
-      if (not cs.canTimeout and not opposite and cs.blinkerLamp in (0, 1 if left else 2)
-          and cc.leftBlinker == left and model.meta.navCommand in ((15,) if left else (10, 20, 23))):
+      blocked = cs.leftBlindspot if left else cs.rightBlindspot
+      if (not cs.canTimeout and not blocked and not opposite and cs.blinkerLamp in (0, SIGNAL.left_lamp if left else SIGNAL.right_lamp)
+          and cc.leftBlinker == left and model.meta.navCommand in (SPAS.left_commands if left else SPAS.right_commands)):
         direction = "left" if left else "right"
 
     if direction is None and session.state == "idle" and not self.stalk_active:
       self.driver_override = False
     override = self.driver_override or (cs.leftBlinker and cs.rightBlinker)
     healthy = (initialized and cs.canValid and isfinite(cs.vEgo) and cs.gearShifter == structs.CarState.GearShifter.drive and
-               self.stalk_frames >= 3 and 0 <= now - self.stalk_time < STALK_TIMEOUT and
+               self.stalk_frames >= SPAS.min_stalk_frames and 0 <= now - self.stalk_time < SPAS.stalk_timeout_s and
                sm.all_checks(["carControl", "modelV2", "pandaStates"]) and
-               all(0 <= now - sm.recv_time[service] < 0.35 for service in ("carControl", "modelV2", "pandaStates")) and
+               all(0 <= now - sm.recv_time[service] < SPAS.max_service_age_s for service in ("carControl", "modelV2", "pandaStates")) and
                self._panda_ready(sm))
     request = f"atc-{direction}" if atc and direction else direction
     return session.update(now, healthy=healthy, request=request, direction=direction, driver_override=override)

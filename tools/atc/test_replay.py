@@ -106,6 +106,21 @@ def test_full_schema_multiframe_and_raw_paths_match(tmp_path):
   assert [row["t"] for row in rows if row["lever"]] == [.04]
 
 
+def test_automatic_request_has_its_own_timing_and_no_manual_start(tmp_path):
+  path = tmp_path / "rlog"
+  meta = {"navModel": True, "navMapValid": True, "navCommand": 23, "atcDirection": "right"}
+  path.write_bytes(guidance(0) + event(20, "modelV2", meta=meta) +
+                   event(80, "modelV2", meta=dict(meta, laneChangeState="laneChangeStarting", laneChangeDirection="right",
+                                                  desire="laneChangeRight")))
+  rows, summary = replay.replay(path)
+  point, = summary["points"]
+  assert point["first_atc_signal"]["t"] == .02
+  assert point["first_atc_request"]["t"] == .08
+  assert point["first_atc_request"]["phase"] == "change"
+  assert point["first_manual_start"] is None and point["candidate_to_start_s"] is None
+  assert not any(row["manual_start"] for row in rows)
+
+
 def test_cli_jsonl_debounces_and_preserves_korean(tmp_path, capsys):
   path = tmp_path / "rlog"
   path.write_bytes(guidance(0, turn=13) + b"".join(event(ms, "carState") for ms in range(10, 601, 10)))

@@ -297,9 +297,10 @@ class Car:
       self.atc_allowed = requested and all(self.params.get_bool(k) for k in ("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
     spas_sends = self.spas_signals.update(CS, self.sm, time.monotonic(), ready and self.initialized_prev, atc_allowed=self.atc_allowed)
     if self.atc_sensors is not None and self.sm.frame % 5 == 0:
-      now_ns = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else time.monotonic_ns()
       sensors = messaging.new_message('atcSensors', valid=ready and CS.canValid and not CS.canTimeout)
-      sensors.atcSensors = self.atc_sensors.snapshot(CS, now_ns)
+      now_ns = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else sensors.logMonoTime
+      sensors.atcSensors = self.atc_sensors.snapshot(CS, now_ns, mono_ns=sensors.logMonoTime)
+      sensors.atcSensors.cancelButtonCount = self.spas_signals.cancel_button_count
       session = self.spas_signals.session
       sensors.atcSensors.signalActive = session is not None and session.state == 'active'
       self.pm.send('atcSensors', sensors)

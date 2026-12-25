@@ -36,6 +36,10 @@ def test_fingerprint_admits_aprk_spas_only_when_opted_in(monkeypatch, setting, d
 
 
 class Inputs(dict):
+  seen: dict[str, bool]
+  updated: dict[str, bool]
+  frame: int
+
   def __init__(self):
     self.control = structs.CarControl(latActive=True, leftBlinker=True)
     self.model = log.ModelDataV2.new_message()
@@ -137,6 +141,7 @@ def test_atc_confirmation_execution_and_release(session, command, desire):
   sm = session.sm
   left = command == 15
   sm.cs.leftBlinker, sm.cs.rightBlinker = left, not left
+  sm.cs.leftBlindspot, sm.cs.rightBlindspot = not left, left  # Only the opposite side is occupied.
   sm.cs.blinkerLamp = 1 if left else 2
   sm.model.meta.desire = desire
   if desire == "laneChangeRight":
@@ -199,13 +204,19 @@ def test_atc_cancellation_precedes_ecu_ack_and_first_lamp_frame(session, phase):
 
 
 @pytest.mark.parametrize("condition", ["steeringPressed", "brakePressed", "gasPressed", "leftBlinker", "canTimeout",
+                                      "steerFaultPermanent", "steerFaultTemporary", "steeringDisengage", "rightBlindspot", "lever", "button",
                                       "invalid_can", "stalk", "stalk_crc", "map_loss", "cancel", "modelV2", "carControl", "manual", "toggle"])
 def test_atc_cancels_active_spas_without_sending_another_indicator(session, condition):
   activate_atc(session)
   sm = session.sm
   frames = []
-  if condition in ("steeringPressed", "brakePressed", "gasPressed", "leftBlinker", "canTimeout"):
+  if condition in ("steeringPressed", "brakePressed", "gasPressed", "leftBlinker", "canTimeout",
+                   "steerFaultPermanent", "steerFaultTemporary", "steeringDisengage", "rightBlindspot"):
     setattr(sm.cs, condition, True)
+  elif condition == "lever":
+    sm.cs.blinkerLever = 1
+  elif condition == "button":
+    sm.cs.buttonEvents = [structs.CarState.ButtonEvent(pressed=True, type=structs.CarState.ButtonEvent.Type.cancel)]
   elif condition == "invalid_can":
     sm.cs.canValid = False
   elif condition in ("stalk", "stalk_crc"):
@@ -223,6 +234,7 @@ def test_atc_cancels_active_spas_without_sending_another_indicator(session, cond
   stale = condition if condition in ("modelV2", "carControl") else None
   assert session.step(1.42, *frames, stale=stale, atc_allowed=condition != "toggle") == [(APRK, ENABLE, 0)]
   assert session.signals.session.state == "restore_enable"
+  assert session.signals.cancel_button_count == int(condition == "button")
 
 
 @pytest.fixture
@@ -306,6 +318,23 @@ def test_card_atc_live_switches_from_disabled_boot(make_car, key, monkeypatch):
   car.step()
   assert car.controls_update.call_args.args[-1] == [(APRK, ENABLE, 0)]
   assert car.spas_signals.session.state == "restore_enable"
+
+
+def test_card_publishes_one_tick_cancel_between_sensor_snapshots(make_car):
+  car, _ = make_car()
+  car.sm = sm = Inputs()
+  sm["onroadEvents"] = []
+  sm.seen, sm.updated = {"onroadEvents": True}, {"modelV2": False}
+  car.state_update = lambda: (sm.cs, None)
+  car.state_publish = car.controls_update = Mock()
+  car.spas_signals.cancel_button_count = 255
+  for i in range(6):
+    sm.frame = i
+    sm.cs.buttonEvents = ([structs.CarState.ButtonEvent(pressed=i == 2, type=structs.CarState.ButtonEvent.Type.cancel)]
+                          if i in (2, 3) else [])
+    car.step()
+  counts = [args[1].atcSensors.cancelButtonCount for args, _ in car.pm.send.call_args_list if args[0] == "atcSensors"]
+  assert counts == [255, 0]
 
 
 def test_card_passes_spas_hud_override_to_hyundai_controller_as_reader(session, monkeypatch):

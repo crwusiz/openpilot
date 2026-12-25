@@ -3,8 +3,8 @@
 Run from the repository root with python -m tools.atc.replay rlog.zst -o trace.jsonl --summary points.json
 Times in seconds are relative to the first monitored service in this segment.
 A candidate is the first matching right fork or exit, including distant or
-blocked instructions. A recorded lane change is an independent observation
-and does not establish who initiated it. Missing timings are null.
+blocked instructions. ATC requests require explicit model attribution.
+Missing timings are null.
 """
 
 import argparse
@@ -13,14 +13,18 @@ import sys
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 
 import capnp
 import zstandard as zstd
 
 from openpilot.cereal import log
-from openpilot.selfdrive.controls.lib.atc_observer import RIGHT_CANDIDATES, SERVICES, ATCObserver, ATCResult
+from openpilot.selfdrive.controls.lib.atc_observer import OBSERVER, ROUTE, ATCObserver, ATCResult
 
-TRACE_INTERVAL_NS = 500_000_000
+TRACE = SimpleNamespace(
+  interval_ns=500_000_000,
+  time_precision=9,
+)
 
 
 def read_log(path: Path) -> bytes:
@@ -47,20 +51,25 @@ def record_point(point: dict, result: ATCResult, t: float) -> None:
   if not point:
     point.update(point_id=result.point_id, turn_type=result.turn_type, kind=result.kind, title=result.title, direction=result.direction,
                  first_seen=marker, first_candidate=None, first_observe=None, first_lever=None, first_manual_start=None,
+                 first_atc_signal=None, first_atc_request=None,
                  candidate_to_lever_s=None, candidate_to_start_s=None, first_canceled=None, reasons=[], unknowns=[])
   point["last_seen"] = marker
-  if result.kind in RIGHT_CANDIDATES and point["first_candidate"] is None:
+  if result.kind in ROUTE.right_candidates and point["first_candidate"] is None:
     point["first_candidate"] = marker
   if result.state == "observe" and point["first_observe"] is None:
     point["first_observe"] = marker
+  if result.atc_phase:
+    key = "first_atc_signal" if result.atc_phase == "signal" else "first_atc_request"
+    if point[key] is None:
+      point[key] = {**marker, "phase": result.atc_phase, "direction": result.direction}
   if result.lever and point["first_lever"] is None:
     point["first_lever"] = {**marker, "direction": result.lever}
     if point["first_candidate"]:
-      point["candidate_to_lever_s"] = round(t - point["first_candidate"]["t"], 9)
+      point["candidate_to_lever_s"] = round(t - point["first_candidate"]["t"], TRACE.time_precision)
   if result.manual_start and point["first_manual_start"] is None:
     point["first_manual_start"] = {**marker, "direction": result.manual_direction}
     if point["first_candidate"]:
-      point["candidate_to_start_s"] = round(t - point["first_candidate"]["t"], 9)
+      point["candidate_to_start_s"] = round(t - point["first_candidate"]["t"], TRACE.time_precision)
   if result.state == "canceled" and point["first_canceled"] is None:
     point["first_canceled"] = marker
   for key, values in (("reasons", result.reasons), ("unknowns", result.unknowns)):
@@ -79,7 +88,7 @@ def replay(path: Path) -> tuple[list[dict], dict]:
     except capnp.KjException:
       # More recent schemas can include unrelated, unknown union members.
       continue
-    if name in SERVICES:
+    if name in OBSERVER.services:
       events.append((event.logMonoTime, name, event.valid, getattr(event, name)))
   if not events:
     raise ValueError("No monitored services in the log")
@@ -102,7 +111,7 @@ def replay(path: Path) -> tuple[list[dict], dict]:
     if result.point_id:
       record_point(points.setdefault(result.point_id, {}), result, t)
     signature = (result.point_id, result.state, result.kind, result.turn_type, result.reasons, result.unknowns, result.lamp)
-    periodic = result.point_id and now - last_emit >= TRACE_INTERVAL_NS
+    periodic = result.point_id and now - last_emit >= TRACE.interval_ns
     if signature == previous and not (periodic or result.lever or result.manual_start):
       continue
     previous, last_emit = signature, now
@@ -110,7 +119,7 @@ def replay(path: Path) -> tuple[list[dict], dict]:
 
   return rows, {
     "origin_ns": origin,
-    "services": {name: {"messages": counts[name], "invalid": invalid[name]} for name in SERVICES},
+    "services": {name: {"messages": counts[name], "invalid": invalid[name]} for name in OBSERVER.services},
     "trace_rows": len(rows),
     "points": list(points.values()),
   }

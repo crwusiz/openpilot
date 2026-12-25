@@ -494,7 +494,7 @@ def main(demo=False):
                        run_count % round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None,
                                automatic_desire=atc is not None and bool(atc.desire),
-                               clear_atc=nav is not None and not nav.atc_enabled)
+                               clear_atc=nav is not None and nav.clear_atc)
     except Exception:
       if not model.chestnut:
         raise

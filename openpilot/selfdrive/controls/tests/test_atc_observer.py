@@ -7,7 +7,7 @@ from openpilot.cereal import log
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.atc_labels import REASON as R, decode_atc, encode_atc
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND
 from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
-from openpilot.selfdrive.controls.lib.atc_observer import ATCObserver, SERVICES
+from openpilot.selfdrive.controls.lib.atc_observer import OBSERVER, ATCObserver
 
 NOW = 30_000_000_000
 MS = 1_000_000
@@ -16,10 +16,10 @@ MS = 1_000_000
 class Frame:
   def __init__(self):
     self.observer = ATCObserver()
-    self.messages = {name: log.Event.new_message().init(name) for name in SERVICES}
-    self.valid = dict.fromkeys(SERVICES, True)
-    self.stamps = dict.fromkeys(SERVICES, NOW)
-    self.nav, self.car, self.cc, self.model, self.radar = (self.messages[name] for name in SERVICES)
+    self.messages = {name: log.Event.new_message().init(name) for name in OBSERVER.services}
+    self.valid = dict.fromkeys(OBSERVER.services, True)
+    self.stamps = dict.fromkeys(OBSERVER.services, NOW)
+    self.nav, self.car, self.cc, self.model, self.radar = (self.messages[name] for name in OBSERVER.services)
     self.nav.connected = self.nav.active = self.nav.guidanceValid = True
     self.nav.sessionId = self.nav.routeEpoch = self.nav.guidanceSeq = self.nav.naviType = 1
     self.nav.guidanceMonoTime, self.nav.guidanceAge = NOW, 0.
@@ -32,7 +32,7 @@ class Frame:
   def observe(self, ms=0, *, sensors=True, fix=False):
     now = NOW + ms * MS
     if sensors:
-      self.stamps.update(dict.fromkeys(SERVICES[1:], now))
+      self.stamps.update(dict.fromkeys(OBSERVER.services[1:], now))
     if fix:
       self.stamps["naviTbt"] = self.nav.guidanceMonoTime = now
       self.nav.guidanceSeq += 1
@@ -261,12 +261,13 @@ def test_vehicle_evidence_without_control_writes(frame, field, value, reason):
   assert before == {k: v.to_dict() for k, v in frame.messages.items()}
 
 
-def test_solid_line_hold_and_no_authorization_from_existing_flag(frame):
-  frame.car.rightLaneLine = 11
+@pytest.mark.parametrize("line", [11, 14])
+def test_recent_solid_and_no_authorization_from_existing_flag(frame, line):
+  frame.car.rightLaneLine = line
   assert frame.observe().reasons == (R.solid,)
   frame.car.rightLaneLine = 10
   assert frame.observe(50).reasons == (R.line_hold,)
-  assert not frame.observe(1000).reasons
+  assert not frame.observe(250).reasons
   frame.car.rightLaneLine = -1
   assert R.missing_line in frame.observe(1010).unknowns
   frame.model.roadEdgeStds = [1., .3]
@@ -312,3 +313,55 @@ def test_opposite_lever_and_torque_priority(frame):
   assert frame.observe(10).reasons[0] == R.lever
   frame.car.steeringPressed = False
   assert frame.observe(20).state == "canceled"
+
+
+@pytest.mark.parametrize(("turn", "command", "direction", "desire", "phase"), [
+  (104, 20, "right", "laneChangeRight", "change"), (6, 23, "right", "laneChangeRight", "change"),
+  (12, 15, "left", "turnLeft", "turn"), (13, 10, "right", "turnRight", "turn"),
+])
+def test_atc_request_is_not_a_manual_start(frame, turn, command, direction, desire, phase):
+  frame.nav.turnType = turn
+  meta = frame.model.meta
+  meta.navModel = meta.navMapValid = True
+  meta.navCommand, meta.atcDirection = command, direction
+  result = frame.observe()
+  assert (result.state, result.atc_phase, result.reasons) == ("automatic", "signal", (R.signal_request,))
+  meta.desire = desire
+  if phase == "change":
+    meta.laneChangeState, meta.laneChangeDirection = "laneChangeStarting", direction
+  frame.car.blinkerLamp = 1 if direction == "left" else 2
+  result = frame.observe(50)
+  assert (result.state, result.atc_phase) == ("automatic", phase)
+  assert not result.manual_start and not result.manual_direction
+  assert frame.observe(160, sensors=False).state not in ("automatic", "manual")
+  meta.atcDirection, meta.laneChangeState, meta.desire = "none", "off", "none"
+  frame.car.blinkerLamp = 0
+  assert frame.observe(200).state not in ("automatic", "manual")
+
+
+@pytest.mark.parametrize("condition", ["no_map", "wrong_command", "wrong_direction", "wrong_desire", "wrong_lane", "not_started"])
+def test_inconsistent_atc_request_does_not_imply_a_manual_lane_change(frame, condition):
+  meta = frame.model.meta
+  meta.navModel, meta.navMapValid = True, condition != "no_map"
+  meta.navCommand = 10 if condition == "wrong_command" else 20
+  meta.atcDirection = "left" if condition == "wrong_direction" else "right"
+  meta.desire = "turnRight" if condition == "wrong_desire" else "laneChangeRight"
+  meta.laneChangeState = "off" if condition == "not_started" else "laneChangeStarting"
+  meta.laneChangeDirection = "left" if condition == "wrong_lane" else "right"
+  result = frame.observe()
+  assert not result.manual_start and not result.atc_phase and result.state == "unknown"
+
+
+@pytest.mark.parametrize(("turn", "command", "direction", "torque"), [(104, 20, "right", 1.), (12, 15, "left", -1.)])
+def test_countersteer_wins_over_previous_atc_frame(frame, turn, command, direction, torque):
+  frame.nav.turnType = turn
+  meta = frame.model.meta
+  meta.navModel = meta.navMapValid = True
+  meta.navCommand, meta.atcDirection = command, direction
+  assert frame.observe().state == "automatic"
+  frame.car.steeringPressed, frame.car.steeringTorque = True, torque
+  frame.stamps["carState"] += 10 * MS
+  result = frame.observe(10, sensors=False)
+  assert result.state == "canceled" and result.reasons[0] == R.counter
+  frame.car.steeringPressed, meta.atcDirection = False, "none"
+  assert frame.observe(50).state == "canceled"

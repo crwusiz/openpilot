@@ -31,12 +31,13 @@ class Approach(dict):
     self.tail = 1500
     self.route = 1
 
-  def step(self, frames=1, *, move=True, map_ok=True, stale='', fix=None, enabled=True):
+  def step(self, frames=1, *, move=True, map_ok=True, stale='', fix=None, enabled=True, lane_stamp=None):
     for _ in range(frames):
       self.now += 50_000_000
       if move:
         self.distance -= .05 * self.cs.vEgo
       self.logMonoTime = dict.fromkeys(self, self.now)
+      self.sensors.laneMonoTime = self.now if lane_stamp is None else lane_stamp
       if stale:
         self.logMonoTime[stale] -= 200_000_000
       cue = Guidance(self.route, self.command, self.distance, self.tail, fix or self.now)
@@ -213,11 +214,115 @@ def test_junction_evidence_and_right_only_policy():
   assert a.step(24, move=False) == Desire.none and not a.atc.direction
   a = Approach()
   assert a.step(20, fix=a.now) == Desire.none and not a.atc.direction
+
+
+def test_confirm_fresh_dashes_immediately_after_solid():
   a = Approach()
   a.cs.rightLaneLine = 11
-  a.step()
+  a.step(10)
   a.cs.rightLaneLine = 10
-  assert a.step(20) == Desire.none and not a.atc.direction
-  a.step(7)
+  assert a.step(4) == Desire.none and not a.atc.direction
+  a.step()
   assert a.atc.direction == Direction.right
   assert a.step(14, move=False) == Desire.none and not a.atc.direction
+
+
+@pytest.mark.parametrize('reason', ['solid', 'inner_solid', 'unknown', 'other_color', 'bsd', 'space', 'gap'])
+def test_dashed_confirmation_restarts_after_interruption(reason):
+  a = Approach()
+  a.step(6)
+  assert a.atc.clear_since and not a.atc.direction
+  if reason == 'gap':
+    a.now += 200_000_000
+  elif reason == 'bsd':
+    a.sensors.rightBlocked = True
+  elif reason == 'space':
+    a.model.meta.laneChangeAvailableRight = False
+  else:
+    a.cs.rightLaneLine = {'solid': 11, 'inner_solid': 14, 'unknown': -1, 'other_color': 20}[reason]
+  a.step()
+  assert not a.atc.direction and not a.atc.clear_since
+  a.cs.rightLaneLine = 10
+  a.sensors.rightBlocked = False
+  a.model.meta.laneChangeAvailableRight = True
+  a.step(4)
+  assert not a.atc.direction
+  a.step()
+  assert a.atc.direction == Direction.right
+
+
+@pytest.mark.parametrize('stamp', [0, 100_150_000_000, 101_000_000_000])
+def test_republishing_a_single_lane_sample_cannot_confirm_dashes(stamp):
+  a = Approach()
+  a.step(10, lane_stamp=stamp)
+  assert not a.atc.used and not a.atc.direction
+
+
+def test_five_samples_required_even_if_the_clock_advances_faster():
+  a = Approach()
+  a.step(3)
+  for _ in range(3):
+    a.now += 50_000_000
+    a.step()
+    assert not a.atc.direction
+  a.step()
+  assert a.atc.direction == Direction.right
+
+
+@pytest.mark.parametrize('reason', ['stale', 'rewind', 'solid', 'inner_solid', 'cancel'])
+def test_live_veto_while_changing_lanes(reason):
+  a = Approach()
+  a.signal()
+  assert a.step(25) == Desire.laneChangeRight
+  if reason == 'cancel':
+    a.sensors.cancelButtonCount += 1
+  elif reason in ('solid', 'inner_solid'):
+    a.cs.rightLaneLine = 11 if reason == 'solid' else 14
+  stamp = {'stale': a.now - 300_000_000, 'rewind': a.now - 1}.get(reason)
+  assert a.step(lane_stamp=stamp) == Desire.none and not a.atc.direction
+  assert a.atc.withdraw_desire and a.atc.owns_signal
+
+
+@pytest.mark.parametrize('command', [10, 15, 20, 23])
+@pytest.mark.parametrize('multiple', [True, False])
+def test_projected_target_front_gap(command, multiple):
+  a = Approach(command)
+  side = 'Left' if command == 15 else 'Right'
+  lead = {'present': True, 'dRel': 32., 'vRel': -10.}
+  radar = a['radarState']
+  if multiple:
+    setattr(radar, 'leads' + side, [{'present': True, 'dRel': 55.}, lead])
+  else:
+    setattr(radar, 'lead' + side, lead)
+  assert a.step(17) == Desire.none and not a.atc.direction
+  setattr(radar, 'leads' + side, [])
+  setattr(radar, 'lead' + side, {'present': True, 'dRel': 32., 'vRel': -8.})
+  setattr(radar, 'leadRight' if command == 15 else 'leadLeft', lead)
+  a.signal()
+  setattr(radar, 'lead' + side, lead)
+  assert a.step() == Desire.none and not a.atc.direction
+
+
+@pytest.mark.parametrize('command', [10, 15, 20, 23])
+@pytest.mark.parametrize('reason', ['cancel', 'between_frames', 'stalk', 'countersteer'])
+def test_driver_veto_while_confirming_prevents_same_point_retry(command, reason):
+  a = Approach(command)
+  a.sensors.cancelButtonCount = 255
+  a.step(10 if a.turn else 5)
+  assert a.atc.clear_since and not a.atc.direction
+  if reason == 'cancel':
+    a.cs.buttonEvents = [{'type': 'cancel', 'pressed': True}]
+  elif reason == 'between_frames':
+    a.sensors.cancelButtonCount = 0
+  elif reason == 'stalk':
+    a.cs.rightBlinkerStalkCount += 1
+  else:
+    a.cs.steeringPressed = True
+    a.cs.steeringTorque = -2. if command == 15 else 2.
+  a.step(map_ok=False)
+  a.cs.buttonEvents = []
+  a.cs.steeringPressed = False
+  assert a.step(20) == Desire.none and not a.atc.direction
+  a.tail -= 150
+  a.distance = 30. if a.turn else 190.
+  a.signal()
