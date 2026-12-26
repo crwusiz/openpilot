@@ -5,11 +5,12 @@ Override holds until engaged for OVERRIDE_HOLD, so flapping shows a steady overr
 """
 import numpy as np
 import raylib_nb as rl
-from opendbc.car.structs import car
-from openpilot.cereal import log
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
+
+from opendbc.car.structs import car
+from openpilot.cereal import log
 
 OVERRIDE_HOLD = 0.3
 STATUSES = tuple(UIStatus)

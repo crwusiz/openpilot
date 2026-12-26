@@ -1,8 +1,8 @@
-import math
 import time
-from typing import Any
 
+import math
 import numpy as np
+from typing import Any
 
 
 def latest_gps_source(sm) -> str | None:

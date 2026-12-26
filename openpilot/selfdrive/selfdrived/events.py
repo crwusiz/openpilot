@@ -4,16 +4,17 @@ import math
 import os
 from enum import IntEnum
 from collections.abc import Callable
-
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
 from openpilot.common.realtime import DT_CTRL
-from openpilot.selfdrive.controls.lib.atc_checks import COMMAND
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
+
+from openpilot.selfdrive.controls.lib.atc_checks import COMMAND
+
 
 AlertSize = log.SelfdriveState.AlertSize
 AlertStatus = log.SelfdriveState.AlertStatus

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import os
-import time
 
 import numpy as np
 import requests
@@ -12,7 +11,10 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.route import RouteTracker, along_path, local_meters
+
+import time
 from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_maneuver, tbt_route_id
+
 
 REROUTE_DISTANCE = 25
 MANEUVER_TRANSITION_THRESHOLD = 10

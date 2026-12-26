@@ -18,6 +18,7 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import gui_label
 
+
 PANEL_WIDTH = 261
 LAYOUT = SimpleNamespace(next_width=86, marker_margin=28, header_height=72, trip_height=56, next_height=68, max_caption_glyphs=96)
 BACKGROUND = rl.Color(10, 19, 27, 255)

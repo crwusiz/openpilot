@@ -1,12 +1,14 @@
 import raylib_nb as rl
-from openpilot.cereal import log
 from openpilot.common.filter_simple import FirstOrderFilter
-from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import RIGHT_ICON_CENTER_OFFSET
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
+
+from openpilot.cereal import log
+from openpilot.selfdrive import hud_render_support
+
 
 class LongIndicator(Widget):
   def __init__(self, scale: float = 1.0):

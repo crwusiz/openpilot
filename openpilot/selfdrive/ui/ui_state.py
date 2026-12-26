@@ -5,12 +5,10 @@ from collections.abc import Callable
 from enum import Enum
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
-from openpilot.common.cluster_connection import is_cluster_connected
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
-from openpilot.selfdrive.hud_render_support import UIStatus, get_hud_status
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
 from openpilot.selfdrive.ui.lib.notifications import Notifications
 from openpilot.system.ui.lib.application import gui_app
@@ -20,6 +18,8 @@ from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 from opendbc.car import structs
+from openpilot.common.cluster_connection import is_cluster_connected
+from openpilot.selfdrive.hud_render_support import UIStatus, get_hud_status
 
 BACKLIGHT_OFFROAD = 65 if HARDWARE.get_device_type() == "mici" else 50
 BACKLIGHT_MIN = 30  # the lowest backlight the display shows properly
@@ -97,7 +97,6 @@ class UIState:
     self.is_release = self.params.get_bool("IsReleaseBranch")
     self.always_on_dm: bool = self.params.get_bool("AlwaysOnDM")
     self.navigation_enabled: bool = self.params.get_bool("NavigationEnabled")
-    self.nav_model_enabled: bool = self.params.get_bool("NavModelEnabled")
     self.nav_destination_set: bool = self.params.get("NavDestination") is not None
     self.chestnut_present: bool = False
     self.chestnut_compiled: bool = chestnut_compiled()
@@ -122,16 +121,17 @@ class UIState:
 
     self._params_thread: threading.Thread | None = None
 
+    # Callbacks
+    self._offroad_transition_callbacks: list[Callable[[], None]] = []
+    self._engaged_transition_callbacks: list[Callable[[], None]] = []
+    self._on_body_changed_callbacks: list[Callable[[], None]] = []
+
     #add
     self.enabled: bool = False
     self.steeringPressed: bool = False
     self.cluster_enabled: bool = self.params.get_bool("ClusterEnable")
     self.cluster_connected: bool = False
-
-    # Callbacks
-    self._offroad_transition_callbacks: list[Callable[[], None]] = []
-    self._engaged_transition_callbacks: list[Callable[[], None]] = []
-    self._on_body_changed_callbacks: list[Callable[[], None]] = []
+    self.nav_model_enabled: bool = self.params.get_bool("NavModelEnabled")
 
   def add_offroad_transition_callback(self, callback: Callable[[], None]):
     self._offroad_transition_callbacks.append(callback)
@@ -279,7 +279,6 @@ class UIState:
     self.always_on_dm = self.params.get_bool("AlwaysOnDM")
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
-    self.nav_model_enabled = self.params.get_bool("NavModelEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
@@ -287,6 +286,8 @@ class UIState:
 
     self.cluster_enabled = self.params.get_bool("ClusterEnable")
     self.cluster_connected = self.cluster_enabled and is_cluster_connected(self.params.get("ClusterDisplayTransport") or "usb")
+    self.nav_model_enabled = self.params.get_bool("NavModelEnabled")
+
     now = time.monotonic()
     if cable_connected():
       self.usb_disconnected_ts = None
