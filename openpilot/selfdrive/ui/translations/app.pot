@@ -7,6 +7,7 @@ msgstr ""
 msgid "OK"
 msgstr ""
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 #: openpilot/system/ui/widgets/confirm_dialog.py
 #: openpilot/system/ui/widgets/keyboard.py
 #: openpilot/system/ui/widgets/network.py
@@ -409,6 +410,7 @@ msgid "Enable"
 msgstr ""
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "checking..."
 msgstr ""
 
@@ -471,6 +473,7 @@ msgid "Current Version"
 msgstr ""
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "Download"
 msgstr ""
 
@@ -794,5 +797,114 @@ msgstr ""
 
 #: openpilot/selfdrive/ui/onroad/cabin_camera_dialog.py
 msgid "camera starting"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Arrival"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Bridge"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelled"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelling..."
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Check network"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Distance"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download failed"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download the South Korea road map while parked. Use Wi-Fi. You can leave settings during the download."
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Free up space"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Installed"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Invalid map"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Korea map"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Map busy"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Navigation"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "P-turn"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Retry"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Then"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Time left"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Up to date"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Update"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Verifying..."
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Via {}"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for GPS"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for route"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{} min"
+msgstr ""
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{}h {}m"
+msgstr ""
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "© OpenStreetMap contributors (ODbL)"
 msgstr ""
 

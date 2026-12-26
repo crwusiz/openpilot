@@ -55,6 +55,8 @@ from openpilot.selfdrive.addon.dashboard.dashboard_mount import MountAdjustment
 from openpilot.selfdrive.addon.dashboard.dashboard_mount_stream import MountSensorStream, get_mount_sensor_stream
 from openpilot.selfdrive.addon.dashboard.drive_video import DriveVideoLibrary, create_drive_video_router
 from openpilot.selfdrive.modeld.nav_model_status import preparation_label
+from openpilot.selfdrive.navigation.offline_download import DOWNLOAD
+from openpilot.selfdrive.navigation.offline_job import MapJob, MapStatus
 
 # ── 환경 설정 및 유틸리티 ───────────────────────────────────────
 SERVER = SimpleNamespace(
@@ -78,6 +80,22 @@ SETTINGS = SimpleNamespace(
   manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
   pi_status_interval_s=1.0,
   nav_status_interval_s=1.0,
+  map_status={
+    "checking": ("Checking for updates…", "업데이트 확인 중…"),
+    "downloading": ("Downloading · {}%", "다운로드 중 · {}%"),
+    "verifying": ("Verifying map…", "지도 검증 중…"),
+    "cancelling": ("Cancelling…", "취소 중…"),
+    "installed": ("Map installed", "지도 설치 완료"),
+    "current": ("Up to date", "최신 지도입니다."),
+  },
+  map_errors={
+    "forbidden": ("Map server denied the download (HTTP 403). Try again later.", "지도 서버가 다운로드를 거부했습니다(HTTP 403). 잠시 후 다시 시도하세요."),
+    "network": ("Check your connection and try again.", "네트워크 연결을 확인하고 다시 시도하세요."),
+    "storage": ("Free up storage and try again.", "저장 공간을 확보하고 다시 시도하세요."),
+    "invalid": ("Map verification failed.", "지도 파일을 검증하지 못했습니다."),
+    "busy": ("Another download is in progress.", "다른 다운로드가 진행 중입니다."),
+    "cancelled": ("Download cancelled.", "다운로드를 취소했습니다."),
+  },
   toggle_groups={
     "Default": (
       ("PcmCruiseEnable", "PcmCruise",
@@ -404,6 +422,7 @@ def _create_params() -> _ParamsBackend:
 
 
 params: _ParamsBackend = _create_params()
+SETTINGS.map_job = MapJob(lambda: params.get_bool("IsOffroad"))
 
 def get_list_from_file(path: str | Path) -> list[str]:
   try:
@@ -1150,6 +1169,76 @@ def nav_preparation_text(korean):
   return "N16 · " + preparation_label(get_param_text("NavModelPrepState"), korean)
 
 
+def _map_status_text(status: MapStatus, korean: bool, offroad: bool) -> str:
+  if not offroad and not status.active:
+    return "주차 후 시동을 끈 상태에서 다운로드할 수 있습니다." if korean else "Downloads are available when parked with the ignition off."
+  if status.state == "error":
+    return SETTINGS.map_errors.get(status.error, ("Download failed.", "다운로드에 실패했습니다."))[int(korean)]
+  if status.backup and status.state == "current":
+    return "BBBike 지도 확인 완료 · 설치된 지도를 유지합니다." if korean else "Checked BBBike. Keeping the installed map."
+  message = SETTINGS.map_status.get(status.state, ("", ""))[int(korean)].format(status.percent)
+  return f"BBBike · {message}" if status.backup and message else message
+
+
+def _render_offline_map(korean: bool, tabs):
+  job = SETTINGS.map_job
+
+  def refresh():
+    if panel.is_deleted:
+      return
+    status = job.status()
+    offroad = params.get_bool("IsOffroad")
+    version.set_text(status.version or ("미설치" if korean else "Not installed"))
+    message = _map_status_text(status, korean, offroad)
+    notice.set_text(message)
+    notice.set_visibility(bool(message))
+    notice.props('data-state="error"' if status.state == "error" and status.error != "cancelled" and offroad else 'data-state="info"')
+    progress.set_value(status.percent / 100)
+    progress.set_visibility(status.state in ("downloading", "verifying"))
+    if status.state == "error":
+      start.set_text("재시도" if korean else "Retry")
+    elif status.version:
+      start.set_text("업데이트" if korean else "Update")
+    else:
+      start.set_text("다운로드" if korean else "Download")
+    start.set_visibility(not status.active)
+    start.set_enabled(offroad and not status.active)
+    cancel.set_visibility(status.active)
+    cancel.set_enabled(status.active and status.state != "cancelling")
+
+  def download():
+    # The car may have started since the last timer tick.
+    if start.enabled and params.get_bool("IsOffroad"):
+      job.start()
+    refresh()
+
+  def stop():
+    if cancel.enabled:
+      job.cancel()
+    refresh()
+
+  with ui.element("section").classes("nav-map-panel") as panel:
+    with ui.column().classes("nav-map-copy"):
+      with ui.row().classes("nav-map-heading"):
+        ui.icon("map")
+        ui.label("한국 오프라인 지도" if korean else "South Korea offline map").classes("toggle-name")
+        version = ui.label().classes("nav-map-version")
+      size = f"{DOWNLOAD.backup_mb}–{DOWNLOAD.approx_mb} MB"
+      ui.label(f"TBT 화면 표시용입니다. N16과 ATC는 별도 지도를 사용합니다. 약 {size} · Wi-Fi 권장" if korean else
+               f"For TBT display only. N16 and ATC use a separate map. ~{size} · Wi-Fi recommended").classes("toggle-description")
+      notice = ui.label().props('role="status"').classes("nav-map-status")
+      progress = ui.linear_progress(show_value=False, size="6px").props('rounded').classes("nav-map-progress")
+      with ui.row().classes("nav-map-credits"):
+        ui.link("© OpenStreetMap 기여자 (ODbL)" if korean else "© OpenStreetMap contributors (ODbL)",
+                "https://www.openstreetmap.org/copyright", new_tab=True)
+        ui.link("Geofabrik", "https://download.geofabrik.de/", new_tab=True)
+        ui.link("BBBike", "https://data.bbbike.org/osm/region/asia/south-korea/", new_tab=True)
+    start = ui.button(on_click=download, color=None).classes("custom-btn btn-pull")
+    cancel = ui.button("취소" if korean else "Cancel", on_click=stop, color=None).classes("custom-btn btn-stop")
+  refresh()
+  ui.timer(SETTINGS.nav_status_interval_s, lambda: refresh() if tabs is None or tabs.value == "TOGGLES" else None)
+
+
 def render_tab_toggles(tabs=None):
   groups = list(SETTINGS.toggle_groups)
   group = ui.toggle(groups, value=groups[0]).props('unelevated aria-label="Toggle groups"').classes('toggle-groups')
@@ -1238,6 +1327,9 @@ def render_tab_toggles(tabs=None):
               status_label.set_text(get_orange_pi_status_text(korean=korean))
 
           ui.timer(SETTINGS.pi_status_interval_s, refresh_pi_status)
+
+      if group.value == "Navigation":
+        _render_offline_map(korean, tabs)
 
   group.on_value_change(toggles_content)
   toggles_content()

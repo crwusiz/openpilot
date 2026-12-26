@@ -10,10 +10,11 @@ POT_FILE = os.path.join(str(TRANSLATIONS_DIR), "app.pot")
 
 
 def update_translations():
-  files = []
+  files = [os.path.relpath(os.path.join(str(UI_DIR), "mici", "layouts", "settings", "offline_maps.py"), BASEDIR)]
   for root, _, filenames in chain(os.walk(SYSTEM_UI_DIR),
                                   os.walk(os.path.join(str(UI_DIR), "widgets")),
                                   os.walk(os.path.join(str(UI_DIR), "layouts")),
+                                  os.walk(os.path.join(str(UI_DIR), "mici", "onroad")),
                                   os.walk(os.path.join(str(UI_DIR), "onroad"))):
     for filename in filenames:
       if filename.endswith(".py"):

@@ -242,6 +242,22 @@ body { background-color: var(--dash-background); color: var(--dash-text); }
 .toggle-description { line-height: 1.375; }
 .toggle-hint { margin-top: -0.75rem; margin-left: 0.25rem; }
 .pi-status { width: 100%; font-size: 0.875rem; line-height: 1.25rem; color: var(--dash-label); overflow-wrap: break-word; }
+.nav-map-panel {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 0.8rem 1rem;
+  width: 100%; padding: 1rem; border-radius: 12px; border: 1px solid var(--dash-border); background: var(--dash-panel);
+}
+.nav-map-copy { width: 100%; min-width: 0; gap: 0.4rem; }
+.nav-map-heading { gap: 0.4rem 0.6rem; align-items: center; color: var(--dash-info); font-size: 1.25rem; }
+.nav-map-version { font-size: 0.8rem; color: var(--dash-secondary); font-variant-numeric: tabular-nums; }
+.nav-map-status { color: var(--dash-label); font-size: 0.875rem; font-weight: 600; }
+.nav-map-status[data-state="error"] { color: var(--dash-error-text); }
+.nav-map-progress { max-width: 32rem; }
+.nav-map-credits { gap: 0.15rem 0.9rem; font-size: 0.75rem; }
+.nav-map-credits a { color: var(--dash-info); text-underline-offset: 2px; }
+.nav-map-panel button { min-width: 10rem; }
+@media (max-width: 560px) {
+  .nav-map-panel { grid-template-columns: minmax(0, 1fr); padding: 0.8rem; }
+}
 @media (min-width: 768px) {
   .toggle-name { font-size: 1.125rem; }
   .toggle-description, .toggle-hint { font-size: 0.875rem; }

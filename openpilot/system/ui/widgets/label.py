@@ -34,9 +34,12 @@ def gui_label(
   font_weight: FontWeight = FontWeight.NORMAL,
   alignment: int = TextAlignment.LEFT,
   alignment_vertical: int = TextAlignmentVertical.MIDDLE,
-  elide_right: bool = True
+  elide_right: bool = True,
+  *,
+  font: Union[rl.Font, None] = None,
 ):
-  font = gui_app.font(font_weight)
+  if font is None:
+    font = gui_app.font(font_weight)
   text_size = measure_text_cached(font, text, font_size)
   display_text = text
 

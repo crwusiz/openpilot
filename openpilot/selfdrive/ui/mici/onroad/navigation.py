@@ -1,136 +1,295 @@
-import itertools
 import time
+from importlib.resources import as_file
+from types import SimpleNamespace
+
 import numpy as np
 import raylib_nb as rl
 
-from msgq.visionipc import VisionIpcClient
-from openpilot.cereal.visionipc import VisionStreamType
-from openpilot.common.constants import CV
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.renderer import EGO, ROUTE_INTENSITY, SIZE
-from openpilot.selfdrive.ui.onroad.cameraview import CONNECTION_RETRY_INTERVAL
+from openpilot.selfdrive.navigation.offline_display import DISPLAY, DisplayMapClient
+from openpilot.selfdrive.navigation.offline_map import MapLabels
+from openpilot.selfdrive.navigation.offline_render import INK
+from openpilot.selfdrive.navigation.renderer import EGO, SIZE
+from openpilot.selfdrive.ui.onroad.nav_guidance import GUIDANCE, Guidance, Turn, format_distance, get_guidance, trip_summary
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.application import FontWeight, TextAlignmentVertical
+from openpilot.system.ui.lib.application import FONT_DIR, NOTO_FONTS, FontWeight, TextAlignment, gui_app
+from openpilot.system.ui.lib.multilang import multilang, tr
+from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
-from openpilot.system.ui.widgets.label import UnifiedLabel, gui_label
+from openpilot.system.ui.widgets.label import gui_label
 
 PANEL_WIDTH = 261
-STALE_SECONDS = 3
-MARKER_MARGIN = 18  # pixels kept below the ego so its marker stays visible
+LAYOUT = SimpleNamespace(next_width=86, marker_margin=28, header_height=72, trip_height=56, next_height=68, max_caption_glyphs=96)
+BACKGROUND = rl.Color(10, 19, 27, 255)
+HEADER = rl.Color(15, 52, 57, 255)
+ACCENT = rl.Color(115, 242, 183, 255)
+MUTED = rl.Color(173, 197, 210, 255)
 
-# Recolor the model's grayscale frame for people: dim the white roads and make the grey route pop. Only the route's
-# exact level (and its neighbors) is recolored, so antialiased road edges passing through that grey stay grey.
-MAP_COLORS = np.repeat(np.round(np.arange(256) * 0.45).astype(np.uint8)[:, None], 3, axis=1)
-MAP_COLORS[ROUTE_INTENSITY - 1:ROUTE_INTENSITY + 2] = (72, 235, 132)
+THEME = SimpleNamespace(day_above=45., night_below=25., delay_s=1.5)
+# Night and day colors for the same indexed display frame. Keep the route distinct from motorways and parks.
+PALETTE = np.zeros((2, 16, 3), dtype=np.uint16)
+for index, pair in {
+  INK.ground: ('172735', 'dee5e8'), INK.green: ('214d40', 'a6d5af'), INK.water: ('16527b', '79bde9'),
+  INK.building: ('2a3d4b', 'c1cdd5'), INK.stream: ('277db4', '58abe0'), INK.edge: ('0b1a27', '9daeb9'),
+  INK.tunnel: ('495361', 'a0aeb6'), INK.service: ('526574', 'f4f7fa'), INK.street: ('8094a1', 'ffffff'),
+  INK.ramp: ('c7ad7c', 'ffdd95'), INK.secondary: ('b5bec1', 'fff5d6'), INK.primary: ('e4c477', 'ffce64'),
+  INK.trunk: ('f5a94c', 'ffa73f'), INK.motorway: ('ff8047', 'f87835'),
+  INK.route_edge: ('064339', '005245'), INK.route: ('4df6aa', '0ace8a'),
+}.items():
+  PALETTE[:, index] = [list(bytes.fromhex(color)) for color in pair]
+# Each byte encodes a pair of 4-bit samples. Blend the palette once, outside the render loop.
+MAP_COLORS = ((PALETTE[:, :, None] + PALETTE[:, None, :]) // 2).astype(np.uint8).reshape(2, 256, 3)
 
 
-def format_distance(meters: float) -> str:
-  """m / ft under 1000 m / 300 m, km / mi beyond."""
-  if ui_state.is_metric:
-    return f'{round(meters / 10) * 10} m' if meters < 1000 else f'{meters / 1000:.1f} km'
-  return f'{round(meters * CV.METER_TO_FOOT / 50) * 50} ft' if meters < 300 else f'{meters * CV.METER_TO_MILE:.1f} mi'
+def _value(rect: rl.Rectangle, text: str, size: int, color=rl.WHITE):
+  """Keep the unit visible even on long distances."""
+  width = measure_text_cached(gui_app.font(FontWeight.BOLD), text, size).x
+  if width > rect.width:
+    size = max(12, int(size * rect.width / width))
+  gui_label(rect, text, size, color, FontWeight.BOLD, TextAlignment.CENTER)
+
+
+def _draw_symbol(symbol: str | None, x: float, y: float, size: int):
+  if symbol and not symbol.endswith('.png'):
+    _value(rl.Rectangle(x - size / 2, y - size / 2, size, size), symbol, size // 3)
+    return
+  # An unclassified point has a map pin, never an inferred maneuver.
+  texture = gui_app.texture(symbol or 'icons/map.png', size, size)
+  rl.draw_texture_ex(texture, rl.Vector2(x - texture.width / 2, y - texture.height / 2), 0, 1, rl.WHITE if symbol else MUTED)
+
+
+def _model_status() -> str:
+  sm = ui_state.sm
+  meta = sm['modelV2'].meta
+  if sm.alive['modelV2'] and sm.valid['modelV2'] and meta.navModel:
+    return 'ATC' if meta.atcDirection.raw else 'NOO' if meta.navCommand or meta.navMapValid else 'N16'
+  return 'NOO off' if ui_state.nav_model_enabled else ''
 
 
 class NavigationPanel(Widget):
-  """Turn instructions around the map frames mapsd publishes for the model."""
+  """Turn instructions and a locally rendered road map, independent of the model's map input."""
 
   def __init__(self):
     super().__init__()
-    self._client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
-    self._last_connect = 0.0
+    self._client = DisplayMapClient()
     self._frame_time = 0.0
     self._route_id = 0
     self._texture = None
-    self._eta_label = UnifiedLabel('', 34, FontWeight.BOLD, rl.WHITE, scroll=True)
-    self._accent = rl.Color(155, 230, 185, 255)
-    self._muted = rl.Color(162, 175, 185, 255)
+    self._labels = MapLabels()
+    self._fonts: dict[str, tuple[str, set[int], rl.Font]] = {}
+    self._day: bool | None = None
+    self._theme_since = 0.
+
+  def _daylight(self, light: float, now: float) -> bool:
+    # Use the same camera exposure as display brightness. Ignore brief shadows and sensor dropouts.
+    if self._day is None:
+      if light >= 0:
+        self._day = light >= THEME.day_above
+    elif light < 0 or (light > THEME.night_below if self._day else light < THEME.day_above):
+      self._theme_since = 0.
+    elif not self._theme_since:
+      self._theme_since = now
+    elif now - self._theme_since >= THEME.delay_s:
+      self._day = not self._day
+      self._theme_since = 0.
+    return bool(self._day)
 
   def _update_state(self):
-    if not self._client.is_connected():
+    if not self.routing:
       self._route_id = 0
-      self._frame_time = 0.
-      if rl.get_time() - self._last_connect < CONNECTION_RETRY_INTERVAL:
-        return
-      self._last_connect = rl.get_time()
-      if not self._client.connect(False) or not self._client.num_buffers:
-        return
-      self._unload_texture()
+      return
+    frame = self._client.poll()
+    if frame is None:
+      return
+    self._route_id, self._frame_time, data, self._labels = frame
+    if not self._route_id or len(data) != SIZE * SIZE:
+      self._route_id = 0
+      return
+    if self._texture is None:
       self._texture = rl.load_texture_from_image(rl.Image(None, SIZE, SIZE, 1, rl.PixelFormat.PIXELFORMAT_UNCOMPRESSED_R8G8B8))
-    frame = self._client.recv(timeout_ms=0)
-    if frame is not None and self._texture is not None:
-      if (frame.width, frame.height) != (SIZE, SIZE) or len(frame.data) < SIZE * SIZE:
-        self._route_id = 0
-        return
-      gray = np.frombuffer(frame.data, dtype=np.uint8, count=SIZE * SIZE)
-      rl.update_texture(self._texture, MAP_COLORS[gray])
-      # Without a usable map, mapsd publishes black frames with a zero timestamp.
-      self._route_id = self._client.timestamp_sof
-      self._frame_time = self._client.timestamp_eof * 1e-9
+      rl.set_texture_filter(self._texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+    day = self._daylight(ui_state.light_sensor, time.monotonic())
+    rl.update_texture(self._texture, MAP_COLORS[int(day), np.frombuffer(data, dtype=np.uint8)])
 
   @property
   def routing(self):
-    return ui_state.sm.valid['navInstruction'] and 0 <= time.monotonic() - ui_state.sm.logMonoTime['navInstruction'] * 1e-9 < 2
+    sm = ui_state.sm
+    return sm.valid['navInstruction'] and 0 <= time.monotonic_ns() - sm.logMonoTime['navInstruction'] < GUIDANCE.max_age_s * 1e9
 
   @property
   def map_ready(self):
     return (self.routing and self._texture is not None and self._route_id and self._route_id == ui_state.sm['navInstruction'].routeId
-            and 0 <= time.monotonic() - self._frame_time < STALE_SECONDS)
+            and 0 <= time.monotonic() - self._frame_time < DISPLAY.max_age_s)
 
-  def _draw_status(self, rect):
-    """What the map is waiting on, in place of the map."""
-    statuses = (
-      ('GPS fix', latest_gps_source(ui_state.sm) is not None),
-      ('Route', self.routing),
-      ('Map frames', self.map_ready),
-    )
-    for i, (name, ok) in enumerate(statuses):
-      gui_label(rl.Rectangle(rect.x + 10, rect.y + 12 + i * 28, rect.width - 20, 26), f'{name}: {"yes" if ok else "no"}', 22,
-                self._accent if ok else self._muted, FontWeight.MEDIUM, alignment_vertical=TextAlignmentVertical.TOP)
+  def _draw_map(self, rect: rl.Rectangle):
+    # Center the route horizontally with the car near the bottom edge.
+    scale = max(rect.width, rect.height) / SIZE
+    width, height = rect.width / scale, rect.height / scale
+    top = min(SIZE - height, max(0, EGO[1] - (rect.height - LAYOUT.marker_margin) / scale))
+    source = rl.Rectangle((SIZE - width) / 2, top, width, height)
+    rl.draw_texture_pro(self._texture, source, rect, rl.Vector2(0, 0), 0, rl.WHITE)
+    if self._labels.junction or self._labels.exit_ref:
+      self._draw_junction(rect, source, scale)
+    credit = rl.Rectangle(rect.x, rect.y + rect.height - 16, 103, 16)
+    rl.draw_rectangle_rec(credit, rl.Color(8, 15, 22, 205))
+    _value(credit, '© OpenStreetMap', 12, MUTED)
+    # Keep the vehicle marker the same size at every zoom level.
+    cx, cy = rect.x + rect.width / 2, rect.y + (EGO[1] - top) * scale
+    for size, color in ((12, rl.WHITE), (8, rl.Color(25, 126, 240, 255))):
+      points = [rl.Vector2(cx + dx * size, cy + dy * size) for dx, dy in ((0, -1.2), (-1, 0.9), (0, 0.45), (1, 0.9))]
+      rl.draw_triangle_fan(points, len(points), color)
 
-  def _render(self, rect):
-    x, y = rect.x, rect.y
-    rl.draw_rectangle_rec(rect, rl.Color(7, 13, 18, 255))
-    instruction = ui_state.sm['navInstruction']
-    if self.routing and instruction.external and not instruction.maneuverType:
-      gui_label(rl.Rectangle(x+12, y+18, rect.width-24, 30), 'Navdy', 26, rl.WHITE, FontWeight.BOLD,
-                alignment_vertical=TextAlignmentVertical.TOP)
-    elif self.routing:
-      direction = instruction.maneuverModifier
-      flip = -1 if 'left' in direction else 1
-      # The maneuver arrow on a 1.4x grid, centered in the header's icon box, with round joins for the thick stroke.
-      if direction in ('straight', ''):
-        shape = [(0, 14), (0, -12), (-6, -5), (0, -12), (6, -5)]
-      else:
-        shape = [(-flip*9, 14), (-flip*9, -4), (-flip*2, -9), (flip*9, -9), (flip*3, -15), (flip*9, -9), (flip*3, -3)]
-      points = [rl.Vector2(x + 31 + 1.4*px, y + 30 + 1.4*py) for px, py in shape]
-      for a, b in itertools.pairwise(points):
-        rl.draw_line_ex(a, b, 7, self._accent)
-      for point in points:
-        rl.draw_circle_v(point, 3.5, self._accent)
-      gui_label(rl.Rectangle(x+64, y+11, rect.width-72, 40), format_distance(max(0, instruction.maneuverDistance)), 34, rl.WHITE, FontWeight.BOLD,
-                alignment_vertical=TextAlignmentVertical.TOP)
+  def _draw_junction(self, rect: rl.Rectangle, source: rl.Rectangle, scale: float):
+    x = (self._labels.x - source.x) * scale
+    y = (self._labels.y - source.y) * scale
+    if not (4 <= x <= rect.width - 4 and 3 <= y <= rect.height - LAYOUT.marker_margin - 13):
+      return
+    # Keep the center clear. A junction on a nearly straight route should not
+    # alternate between the two sides as the heading changes by a few degrees.
+    name, number = self._labels.junction, self._labels.exit_ref
+    width = min(105., rect.width / 2 - 9)
+    number_width = min(width - 6, max(20, 7 + 8 * len(number))) if number else 0
+    stacked = bool(name and number and measure_text_cached(self._title_font(name, 'junction'), name, 15).x + number_width + 8 > width)
+    height = 42 if stacked else 24
+    left = 4 if x <= rect.width * .6 else rect.width - width - 4
+    top = max(4., min(y - height - 5, rect.height - height - 32))
+    badge = rl.Rectangle(rect.x + left, rect.y + top, width, height)
+    anchor = rl.Vector2(rect.x + x, rect.y + y)
+    sign = rl.Color(7, 93, 80, 255)
+    rl.draw_line_ex(anchor, rl.Vector2(badge.x + width / 2, badge.y + height / 2), 2, sign)
+    rl.draw_circle_v(anchor, 4, rl.WHITE)
+    rl.draw_circle_v(anchor, 2.5, sign)
+    rl.draw_rectangle_rounded(badge, .32, 5, sign)
+    if number:
+      offset = (width - number_width) / 2 if stacked or not name else 3
+      code = rl.Rectangle(badge.x + offset, badge.y + height - 21, number_width, 18)
+      rl.draw_rectangle_rounded(code, .32, 4, rl.WHITE)
+      _value(code, number, 14, sign)
+    if name:
+      inset = number_width + 4 if number and not stacked else 2
+      title = rl.Rectangle(badge.x + inset, badge.y, width - inset - 2, 21 if stacked else height)
+      self._draw_title(title, name, 15, rl.WHITE, 'junction')
+
+  def _title_font(self, title: str, slot: str) -> rl.Font:
+    # Road names can contain characters outside the translated UI's glyph set.
+    # Keep a separate small glyph atlas for each visible caption, independent of the UI language.
+    language = 'ko' if any('가' <= c <= '힣' for c in title) else multilang.language
+    if title.isascii() or language not in NOTO_FONTS:
+      return gui_app.font(FontWeight.MEDIUM)
+    codes = set(map(ord, title + '.? '))
+    if previous := self._fonts.get(slot):
+      previous_language, cached, font = previous
+      if previous_language == language:
+        if codes <= cached:
+          return font
+        # A road can briefly disappear at a junction. Keep its glyphs without growing an unbounded atlas.
+        if len(codes | cached) <= LAYOUT.max_caption_glyphs:
+          codes |= cached
+      rl.unload_font(font)
+    with as_file(FONT_DIR.joinpath(NOTO_FONTS[language])) as path:
+      font = rl.load_font_ex(path.as_posix(), 36, sorted(codes), len(codes))
+    rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
+    self._fonts[slot] = language, codes, font
+    return font
+
+  def _draw_title(self, rect: rl.Rectangle, title: str, size: int, color=ACCENT, slot: str = 'guide'):
+    gui_label(rect, title, size, color, FontWeight.MEDIUM, TextAlignment.CENTER, font=self._title_font(title, slot))
+
+  def _draw_road(self, rect: rl.Rectangle):
+    road, ref = self._labels.road, self._labels.ref
+    size = 18
+    title_width = 0.
+    shield = max(28, min(55, 11 + len(ref) * 9)) if ref else 0
+    gap = 6 if ref and road else 0
+    if road:
+      font = self._title_font(road, 'guide')
+      available = rect.width - shield - gap
+      measured = measure_text_cached(font, road, size).x
+      if measured > available:
+        size = max(14, int(size * available / measured))
+      title_width = min(available, measure_text_cached(font, road, size).x + 2)
+    left = rect.x + (rect.width - shield - gap - title_width) / 2
+    if ref:
+      badge = rl.Rectangle(left, rect.y + (rect.height - 20) / 2, shield, 20)
+      rl.draw_rectangle_rounded(badge, .65, 6, rl.Color(29, 105, 179, 255))
+      _value(badge, ref, 16)
+    if road:
+      self._draw_title(rl.Rectangle(left + shield + gap, rect.y, title_width, rect.height), road, size)
+
+  def _draw_current(self, rect: rl.Rectangle, guide: Guidance, compact: bool):
+    x, y, w, h = rect.x, rect.y, rect.width, rect.height
+    rl.draw_rectangle_rec(rect, HEADER)
+    size = 64 if compact else 92
+    _draw_symbol(guide.current.symbol if guide.current else None, x + size / 2 + 10, y + h / 2, size)
+    left, width = x + size + 16, w - size - 26
+    external = ui_state.sm['navInstruction'].external
+    show_road = compact and (external or not guide.title) and bool(self._labels.road or self._labels.ref)
+    if guide.current is None and show_road:
+      self._draw_road(rl.Rectangle(left, y, width, h))
+      return
+    if guide.current is None:
+      self._draw_title(rl.Rectangle(left, y, width, h), guide.title or tr("Navigation"), 23)
+      return
+    title = guide.title if not compact or not external else ''
+    if show_road:
+      self._draw_road(rl.Rectangle(left, y + 3, width, 22))
+    elif title:
+      top = y + h / 2 - (34 if compact else 28)
+      self._draw_title(rl.Rectangle(left, top, width, 22), title, 18)
+    distance = format_distance(guide.current.distance, ui_state.is_metric)
+    offset = (10 if compact else 16) if title or show_road else 0
+    _value(rl.Rectangle(left, y + offset, width, h), distance, 40 if compact and offset else 50)
+
+  def _draw_following(self, rect: rl.Rectangle, turn: Turn, compact: bool):
+    x, y, w, h = rect.x, rect.y, rect.width, rect.height
+    distance = format_distance(turn.distance, ui_state.is_metric)
+    if compact:
+      _value(rl.Rectangle(x, y + 5, w, 22), tr("Then"), 16, MUTED)
+      _draw_symbol(turn.symbol, x + w / 2, y + h / 2 - 2, 46)
+      _value(rl.Rectangle(x + 3, y + h - 35, w - 6, 28), distance, 22)
     else:
-      gui_label(rl.Rectangle(x+12, y+18, rect.width-24, 30), 'Waiting for route', 26, rl.WHITE, FontWeight.BOLD,
-                alignment_vertical=TextAlignmentVertical.TOP)
-    map_rect = rl.Rectangle(x+8, y+61, rect.width-16, rect.height-111)
-    rl.draw_rectangle_rec(map_rect, rl.BLACK)
-    if self._texture is not None and self.map_ready:
-      # A 1:1 crop of the model's frame, centered horizontally with the ego near the bottom.
-      width, height = min(map_rect.width, SIZE), min(map_rect.height, SIZE)
-      source = rl.Rectangle((SIZE - width) // 2, min(SIZE - height, max(0, EGO[1] + MARKER_MARGIN - height)), width, height)
-      target = rl.Rectangle(map_rect.x + (map_rect.width - width) / 2, map_rect.y + map_rect.height - height, width, height)
-      rl.draw_texture_pro(self._texture, source, target, rl.Vector2(0, 0), 0, rl.WHITE)
-    else:
-      self._draw_status(map_rect)
-    if self.routing:
-      meta = ui_state.sm['modelV2'].meta
-      status = 'NOO off' if ui_state.nav_model_enabled else ''
-      if ui_state.sm.alive['modelV2'] and ui_state.sm.valid['modelV2'] and meta.navModel:
-        status = 'ATC' if meta.atcDirection.raw else 'NOO' if meta.navCommand or meta.navMapValid else 'N16'
-      eta = f'{max(1, round(instruction.timeRemaining / 60))} min' if instruction.timeRemaining >= 0 else ''
-      remaining = format_distance(instruction.distanceRemaining) if instruction.distanceRemaining >= 0 else ''
-      self._eta_label.set_text(' / '.join(filter(None, (status, eta, remaining))))
-      self._eta_label.render(rl.Rectangle(x+9, y+rect.height-45, rect.width-18, 40))
+      _draw_symbol(turn.symbol, x + 56, y + h / 2, 50)
+      _value(rl.Rectangle(x + 96, y, 47, h), tr("Then"), 18, MUTED)
+      _value(rl.Rectangle(x + 148, y, w - 158, h), distance, 29)
+
+  def _draw_trip(self, rect: rl.Rectangle, fields: list[tuple[str, str]]):
+    rl.draw_rectangle_rec(rect, rl.Color(17, 32, 43, 255))
+    width = rect.width / len(fields)
+    for i, (label, value) in enumerate(fields):
+      x, y = rect.x + width * i, rect.y
+      if i:
+        rl.draw_rectangle_rec(rl.Rectangle(x, y + 12, 1, rect.height - 24), rl.Color(56, 74, 86, 255))
+      _value(rl.Rectangle(x, y + 3, width, 21), label, 15, MUTED)
+      _value(rl.Rectangle(x + 4, y + 21, width - 8, 30), value, 22, ACCENT if label == tr("Arrival") else rl.WHITE)
+
+  def _render(self, rect: rl.Rectangle):
+    x, y, w, h = rect.x, rect.y, rect.width, rect.height
+    rl.draw_rectangle_rec(rect, BACKGROUND)
+    guide = get_guidance(ui_state.sm, time.monotonic_ns()) if self.routing else None
+    if guide is None:
+      _draw_symbol(None, x + w / 2, y + h / 2 - 22, 68)
+      waiting = tr("Waiting for GPS") if latest_gps_source(ui_state.sm) is None else tr("Waiting for route")
+      _value(rl.Rectangle(x + 10, y + h / 2 + 26, w - 20, 35), waiting, 23, MUTED)
+      return
+
+    fields = trip_summary(guide, ui_state.is_metric)
+    if fields:
+      h -= LAYOUT.trip_height
+      self._draw_trip(rl.Rectangle(x, y + h, w, LAYOUT.trip_height), fields)
+
+    show_map = bool(self.map_ready)
+    header = LAYOUT.header_height if show_map else h - (LAYOUT.next_height if guide.following else 0)
+    self._draw_current(rl.Rectangle(x, y, w, header), guide, show_map)
+    next_width = 0
+    if guide.following:
+      next_width = LAYOUT.next_width if show_map else w
+      self._draw_following(rl.Rectangle(x, y + header, next_width, h - header), guide.following, show_map)
+    if show_map:
+      self._draw_map(rl.Rectangle(x + next_width, y + header, w - next_width, h - header))
+    if status := _model_status():
+      badge = rl.Rectangle(x + w - 69, y + h - 29 if show_map else y + 5, 62, 23)
+      rl.draw_rectangle_rounded(badge, 0.5, 6, BACKGROUND)
+      _value(badge, status, 15, MUTED if status == 'NOO off' else ACCENT)
 
   def _unload_texture(self):
     if self._texture:
@@ -138,4 +297,8 @@ class NavigationPanel(Widget):
       self._texture = None
 
   def close(self):
+    self._client.close()
     self._unload_texture()
+    for _, _, font in self._fonts.values():
+      rl.unload_font(font)
+    self._fonts.clear()

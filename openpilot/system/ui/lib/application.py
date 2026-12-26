@@ -107,8 +107,8 @@ class TextAlignmentVertical(IntEnum):
 
 
 def font_fallback(font: rl.Font) -> rl.Font:
-  """Use a Noto fallback for the UI language unless a fallback font is already selected."""
-  if multilang.requires_font_fallback() and all(font is not fallback for fallback in gui_app._fallback_fonts.values()):
+  """Apply the UI language to standard fonts, preserving explicitly loaded glyph sets."""
+  if multilang.requires_font_fallback() and any(font is base for base in gui_app._fonts.values()):
     return gui_app.fallback_font()
   return font
 

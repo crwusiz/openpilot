@@ -70,6 +70,7 @@ class UIState:
         "gpsLocationExternal",
         "gpsLocation",
         "navInstruction",
+        "naviTbt",
         "carOutput",
         "carControl",
         "vehicleParameters",

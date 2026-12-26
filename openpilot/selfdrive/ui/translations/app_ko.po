@@ -96,6 +96,11 @@ msgstr "정말 보정을 재설정하시겠습니까?"
 msgid "Are you sure you want to uninstall?"
 msgstr "정말 제거하시겠습니까?"
 
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Arrival"
+msgstr "도착 예정"
+
 #: openpilot/selfdrive/ui/layouts/settings/common.py
 msgid "Auto Turn Control"
 msgstr "자동 회전 제어 (ATC)"
@@ -124,6 +129,10 @@ msgstr "브랜치"
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Branch list not found"
 msgstr "브랜치 목록이 없습니다"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Bridge"
+msgstr "교량"
 
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "CAN missing Log"
@@ -179,12 +188,21 @@ msgstr "CameraSCC"
 msgid "Cabin Camera"
 msgstr "운전자 카메라"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 #: openpilot/system/ui/widgets/confirm_dialog.py
 #: openpilot/system/ui/widgets/keyboard.py
 #: openpilot/system/ui/widgets/network.py
 #: openpilot/system/ui/widgets/option_dialog.py
 msgid "Cancel"
 msgstr "취소"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelled"
+msgstr "취소됨"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelling..."
+msgstr "취소 중..."
 
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Car"
@@ -205,6 +223,10 @@ msgstr "언어 변경"
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
 msgid "Changing this setting will restart openpilot if the car is powered on."
 msgstr "차량 전원이 켜져 있으면 이 설정을 변경할 때 오픈파일럿이 재시작됩니다."
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Check network"
+msgstr "네트워크 확인"
 
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Clear DTC"
@@ -281,11 +303,24 @@ msgstr "해제 후 캘리브레이션 재설정"
 msgid "Display speed in km/h instead of mph."
 msgstr "속도를 mph 대신 km/h로 표시합니다."
 
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Distance"
+msgstr "남은 거리"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Dongle ID"
 msgstr "동글 ID"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download failed"
+msgstr "다운로드 실패"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download the South Korea road map while parked. Use Wi-Fi. You can leave settings during the download."
+msgstr "주차 중 Wi-Fi에 연결해 한국 도로 지도를 받으세요. 설정을 닫아도 다운로드가 계속됩니다."
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "Download"
 msgstr "다운로드"
 
@@ -467,6 +502,10 @@ msgstr "삭제"
 msgid "Forget Wi-Fi Network \"{}\"?"
 msgstr "Wi‑Fi 네트워크 \"{}\"를 삭제하시겠습니까?"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Free up space"
+msgstr "공간 부족"
+
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Function"
 msgstr "기능"
@@ -540,9 +579,21 @@ msgstr ""
 msgid "Install Update"
 msgstr "업데이트 설치"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Installed"
+msgstr "지도 버전"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Invalid map"
+msgstr "지도 파일 오류"
+
 #: openpilot/selfdrive/ui/layouts/settings/developer.py
 msgid "Joystick Debug Mode"
 msgstr "조이스틱 디버그 모드"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Korea map"
+msgstr "한국 지도"
 
 #: openpilot/selfdrive/ui/widgets/ssh_key.py
 msgid "LOADING"
@@ -576,6 +627,10 @@ msgstr "최대"
 msgid "Manufacturer"
 msgstr "제조사"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Map busy"
+msgstr "설치 진행 중"
+
 #: openpilot/selfdrive/ui/widgets/setup.py
 msgid "Maximize your training data uploads to improve openpilot's driving models."
 msgstr "학습 데이터 업로드를 최대화하여 openpilot의 주행 모델을 개선하세요."
@@ -601,6 +656,7 @@ msgid "NOO · N16"
 msgstr "NOO · N16"
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
 msgid "Navigation"
 msgstr "내비게이션"
 
@@ -641,6 +697,10 @@ msgstr "열기"
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Openpilot controls the cruise state (on/off) and set speed."
 msgstr "오픈파일럿이 크루즈 상태를 컨트롤 합니다"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "P-turn"
+msgstr "P턴"
 
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "PAIR"
@@ -817,6 +877,10 @@ msgstr "재설정"
 msgid "Reset Calibration"
 msgstr "캘리브레이션 재설정"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Retry"
+msgstr "재시도"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Review Training Guide"
 msgstr "학습 가이드 검토"
@@ -912,6 +976,14 @@ msgstr "대상 브랜치"
 msgid "Tethering Password"
 msgstr "테더링 비밀번호"
 
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Then"
+msgstr "다음"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Time left"
+msgstr "남은 시간"
+
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "Tmux Console"
 msgstr "Tmux 콘솔"
@@ -957,6 +1029,14 @@ msgstr "제거"
 msgid "Unknown"
 msgstr "알수없음"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Up to date"
+msgstr "최신 지도"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Update"
+msgstr "업데이트"
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "Updates are only downloaded while the car is off."
 msgstr "업데이트는 차량 전원이 꺼져 있을 때만 다운로드됩니다."
@@ -997,6 +1077,14 @@ msgstr "차량"
 msgid "VIEW"
 msgstr "보기"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Verifying..."
+msgstr "검증 중..."
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Via {}"
+msgstr "경유{}"
+
 #: openpilot/selfdrive/ui/layouts/settings/community.py
 msgid "View"
 msgstr "보기"
@@ -1004,6 +1092,14 @@ msgstr "보기"
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "WAIT"
 msgstr "대기"
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for GPS"
+msgstr "GPS 수신 대기 중"
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for route"
+msgstr "경로 대기 중"
 
 #: openpilot/selfdrive/ui/onroad/alert_renderer.py
 msgid "Waiting to start"
@@ -1057,6 +1153,7 @@ msgid "check"
 msgstr "체크"
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "checking..."
 msgstr "확인 중..."
 
@@ -1191,6 +1288,10 @@ msgid "{} hour ago"
 msgid_plural "{} hours ago"
 msgstr[0] "{}시간 전"
 
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{} min"
+msgstr "{}분"
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "{} minute ago"
 msgid_plural "{} minutes ago"
@@ -1200,6 +1301,14 @@ msgstr[0] "{}분 전"
 msgid "{} segment of your driving is in the training dataset so far."
 msgid_plural "{} segments of your driving is in the training dataset so far."
 msgstr[0] "현재까지 귀하의 주행 {}구간이 학습 데이터셋에 포함되었습니다."
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{}h {}m"
+msgstr "{}시간 {}분"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "© OpenStreetMap contributors (ODbL)"
+msgstr "© OpenStreetMap 기여자 (ODbL)"
 
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "✓ SUBSCRIBED"

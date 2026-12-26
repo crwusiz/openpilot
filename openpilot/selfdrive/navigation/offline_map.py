@@ -1,0 +1,271 @@
+"""Read-only Korean Shortbread vector tiles for the MICI display."""
+import math
+import sqlite3
+import zlib
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from openpilot.selfdrive.navigation.offline_render import INK, paint
+from openpilot.selfdrive.navigation.renderer import EARTH_CIRCUMFERENCE, EGO, MAX_ROAD_DISTANCE, SIZE, mercator, project
+from openpilot.selfdrive.navigation.route import nearest_segment
+from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_value, fields, integers, unzigzag
+
+SHORTBREAD = SimpleNamespace(
+  zoom=14, extent=4096, cache_tiles=8, max_tile_bytes=4 * 1024 * 1024,
+  layers={b'streets': 2, b'street_labels': 2, b'street_labels_points': 1, b'water_lines': 2, b'water_polygons': 3,
+          b'land': 3, b'buildings': 3},
+  green=frozenset(('forest', 'wood', 'grass', 'grassland', 'meadow', 'garden', 'park', 'recreation_ground',
+                   'playground', 'scrub', 'village_green', 'golf_course', 'orchard', 'cemetery', 'allotments')),
+)
+# Only vehicle streets can establish coverage. Railways, paths and runways share the same layer.
+STYLES = {
+  'motorway': INK.motorway, 'trunk': INK.trunk, 'primary': INK.primary, 'secondary': INK.secondary, 'tertiary': INK.secondary,
+  'residential': INK.street, 'living_street': INK.street, 'unclassified': INK.street, 'service': INK.service, 'track': INK.service,
+}
+LABEL = SimpleNamespace(street=-1, junction=-2, road_distance_m=18., junction_distance_m=20., max_length=32)
+
+
+@dataclass(frozen=True, slots=True)
+class MapLabels:
+  road: str = ''
+  ref: str = ''
+  junction: str = ''
+  exit_ref: str = ''
+  x: int = 0
+  y: int = 0
+
+
+def decode_tile(blob: bytes) -> bytes:
+  """Read a single gzip member without trusting the expanded size in the archive."""
+  decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+  try:
+    tile = decoder.decompress(blob, SHORTBREAD.max_tile_bytes)
+  except zlib.error as exc:
+    raise ValueError("Corrupt Shortbread tile") from exc
+  if not decoder.eof or decoder.unused_data:
+    raise ValueError("Oversized or malformed Shortbread tile")
+  return tile
+
+
+def _features(tile: bytes, *, streets_only: bool = False):
+  for number, wire, layer in fields(tile):
+    if (number, wire) != (3, 2):
+      continue
+    name = next((v for n, w, v in fields(layer) if (n, w) == (1, 2)), None)
+    if name not in SHORTBREAD.layers or (streets_only and name != b'streets'):
+      continue
+    entries = list(fields(layer))
+    extent = next((v for n, w, v in entries if (n, w) == (5, 0)), SHORTBREAD.extent)
+    if not extent:
+      raise ValueError("Invalid MVT extent")
+    keys = [v for n, w, v in entries if (n, w) == (3, 2)]
+    values = [decode_value(v) for n, w, v in entries if (n, w) == (4, 2)]
+    for n, w, feature in entries:
+      if (n, w) != (2, 2):
+        continue
+      parts = {(k, wire_type): v for k, wire_type, v in fields(feature)}
+      if parts.get((3, 0)) != SHORTBREAD.layers[name]:
+        continue
+      props = {}
+      if name not in (b'buildings', b'water_polygons'):
+        tags = integers(parts.get((2, 2), b''))
+        try:
+          props = {keys[key]: values[value] for key, value in zip(tags[::2], tags[1::2], strict=True)}
+        except IndexError as exc:
+          raise ValueError("Invalid Shortbread tag index") from exc
+      yield name, props, parts.get((4, 2), b''), extent
+
+
+def _rings(commands: list[int]):
+  # A ClosePath closes the ring without resetting the MVT delta cursor.
+  x = y = pos = 0
+  while pos < len(commands):
+    if commands[pos] != 9 or pos + 3 >= len(commands):
+      raise ValueError("Invalid polygon MoveTo")
+    x += unzigzag(commands[pos + 1])
+    y += unzigzag(commands[pos + 2])
+    ring = [(x, y)]
+    pos += 3
+    while pos < len(commands) and commands[pos] & 7 == 2:
+      count = commands[pos] >> 3
+      pos += 1
+      if not count or pos + 2 * count > len(commands):
+        raise ValueError("Invalid polygon LineTo")
+      for _ in range(count):
+        x += unzigzag(commands[pos])
+        y += unzigzag(commands[pos + 1])
+        ring.append((x, y))
+        pos += 2
+    if len(ring) < 3 or pos >= len(commands) or commands[pos] != 15:
+      raise ValueError("Unclosed polygon")
+    pos += 1
+    ring.append(ring[0])
+    yield np.asarray(ring, dtype=np.float64)
+
+
+def _streets(props: dict, geometry: bytes):
+  style = STYLES.get(props.get(b'kind'))
+  if style is None or props.get(b'rail'):
+    return
+  if props.get(b'link'):
+    style = INK.ramp if style >= INK.primary else INK.street
+  level = 1 if props.get(b'bridge') else -1 if props.get(b'tunnel') else 0
+  for line in decode_lines(integers(geometry)):
+    yield line, style, level
+
+
+def street_lines(tile: bytes):
+  """Check a downloaded archive without parsing building, water or label geometry."""
+  for _, props, geometry, extent in _features(tile, streets_only=True):
+    for line, style, level in _streets(props, geometry):
+      yield line / extent, style, level
+
+
+def _text(value) -> str:
+  return ' '.join(value.split())[:LABEL.max_length] if isinstance(value, str) else ''
+
+
+def _shapes(tile: bytes):
+  for name, props, geometry, extent in _features(tile):
+    kind = props.get(b'kind')
+    if name == b'streets':
+      for line, style, level in _streets(props, geometry):
+        yield line / extent, style, level, None
+    elif name == b'water_lines':
+      if not props.get(b'tunnel') and kind in ('canal', 'river', 'stream'):
+        for line in decode_lines(integers(geometry)):
+          yield line / extent, INK.stream, -2, None
+    elif name in (b'street_labels', b'street_labels_points'):
+      road = _text(props.get(b'name')) or _text(props.get(b'name_en'))
+      ref = _text(props.get(b'ref')).replace(';', '/')
+      if not (road or ref):
+        continue
+      if name == b'street_labels' and kind in STYLES:
+        for line in decode_lines(integers(geometry)):
+          yield line / extent, LABEL.street, 0, (road, ref)
+      elif name == b'street_labels_points' and kind == 'motorway_junction':
+        point = integers(geometry)
+        if len(point) == 3 and point[0] == 9:
+          xy = (unzigzag(point[1]), unzigzag(point[2]))
+          yield np.array([xy, xy], dtype=np.float64) / extent, LABEL.junction, 0, (road, ref)
+    else:
+      if name == b'land' and kind not in SHORTBREAD.green:
+        continue
+      color = INK.green if name == b'land' else INK.water if name == b'water_polygons' else INK.building
+      for ring in _rings(integers(geometry)):
+        yield ring / extent, color, 0, None
+
+
+class _Tile:
+  """Cache spatial bounds per path so a moving view only projects nearby geometry."""
+  def __init__(self, tile: bytes, x: int, y: int):
+    paths, colors, levels = [], [], []
+    self.names: dict[int, tuple[str, str]] = {}
+    for line, color, level, label in _shapes(tile):
+      if label is not None:
+        self.names[len(paths)] = label
+      paths.append(line)
+      colors.append(color)
+      levels.append(level)
+    self.colors = np.asarray(colors, dtype=np.int8)
+    self.levels = np.asarray(levels, dtype=np.int8)
+    self.points = (np.concatenate(paths + [np.empty((0, 2))]) + (x, y)) / (1 << SHORTBREAD.zoom)
+    lengths = np.array([len(line) for line in paths], dtype=int)
+    self.offsets = lengths.cumsum() - lengths
+    self.counts = lengths - 1
+    self.low = np.minimum.reduceat(self.points, self.offsets, axis=0)
+    self.high = np.maximum.reduceat(self.points, self.offsets, axis=0)
+
+  def visible(self, center: np.ndarray, radius: float):
+    # Cull entire rings, never individual edges. An offscreen edge can enclose the whole view.
+    x, y = center
+    visible = np.flatnonzero((self.low[:, 0] <= x + radius) & (self.high[:, 0] >= x - radius) &
+                             (self.low[:, 1] <= y + radius) & (self.high[:, 1] >= y - radius))
+    counts = self.counts[visible]
+    owner = np.repeat(visible, counts)
+    idx = np.repeat(self.offsets[visible] + counts - counts.cumsum(), counts) + np.arange(len(owner))
+    names = [self.names[i] for i in owner[self.colors[owner] < 0]]
+    return self.points[idx], self.points[idx + 1], self.colors[owner], self.levels[owner], names
+
+
+def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[tuple[str, str]], route: np.ndarray, scale: float) -> MapLabels:
+  # Do not borrow a cross street's name at an intersection. Prefer segments aligned with travel.
+  road = ref = junction = exit_ref = ''
+  x = y = 0
+  streets = np.flatnonzero(kinds == LABEL.street)
+  if len(streets):
+    a = start[streets]
+    v = end[streets] - a
+    length2 = (v * v).sum(axis=1)
+    t = np.clip(((EGO - a) * v).sum(axis=1) / np.maximum(length2, 1e-12), 0, 1)
+    distance = np.linalg.norm(a + t[:, None] * v - EGO, axis=1) * scale
+    lateral = np.abs(v[:, 0]) / np.sqrt(np.maximum(length2, 1e-12))
+    usable = (length2 > 0) & (lateral < .82) & (distance <= LABEL.road_distance_m)
+    if usable.any():
+      score = np.where(usable, distance + 9 * lateral, np.inf)
+      road, ref = names[streets[score.argmin()]]
+
+  nearest = math.inf
+  for i in np.flatnonzero(kinds == LABEL.junction):
+    a = start[i]
+    if 0 <= a[0] < SIZE and 0 <= a[1] < EGO[1] - 8:
+      # This is a map landmark, never an instruction to take this exit.
+      distance = math.hypot(*(a - EGO))
+      if distance < nearest and nearest_segment(route[:-1], route[1:], a)[2] * scale <= LABEL.junction_distance_m:
+        name, exit_ref = names[i]
+        junction = name.replace('분기점', 'JC').replace('나들목', 'IC')
+        x, y, nearest = int(a[0]), int(a[1]), distance
+  return MapLabels(road, ref, junction, exit_ref, x, y)
+
+
+class OfflineMap:
+  """The local database is an immutable snapshot until the private display worker exits."""
+  def __init__(self, path: Path):
+    self.db = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro&immutable=1', uri=True)
+    self.db.execute('PRAGMA trusted_schema = OFF')
+    self.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SHORTBREAD.max_tile_bytes)
+    self.tiles = lru_cache(maxsize=SHORTBREAD.cache_tiles)(self._load_tile)
+
+  def close(self):
+    self.tiles.cache_clear()
+    self.db.close()
+
+  def _load_tile(self, x: int, y: int) -> _Tile | None:
+    # MBTiles uses TMS (south to north). The projection uses XYZ (north to south).
+    row = self.db.execute('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?',
+                          (SHORTBREAD.zoom, x, (1 << SHORTBREAD.zoom) - 1 - y)).fetchone()
+    return None if row is None else _Tile(decode_tile(row[0]), x, y)
+
+  def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray, meters_per_pixel: float = 1.) -> tuple[np.ndarray, bool, MapLabels]:
+    image = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    center = mercator(np.array([[longitude, latitude]]))[0]
+    radius = (math.hypot(*EGO) + 12) * meters_per_pixel / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
+    count = 1 << SHORTBREAD.zoom
+    left, top = np.floor((center - radius) * count).astype(int)
+    right, bottom = np.floor((center + radius) * count).astype(int)
+    batches = []
+    for x in range(left, right + 1):
+      for y in range(top, bottom + 1):
+        tile = self.tiles(x, y)
+        if tile is None:
+          return image, False, MapLabels()
+        batches.append(tile.visible(center, radius))
+    points, ends, colors, levels, names = zip(*batches, strict=True)
+
+    def pixels(coords):
+      return EGO + (project(coords, longitude, latitude, bearing) - EGO) / meters_per_pixel
+
+    start, end = pixels(np.concatenate(points)), pixels(np.concatenate(ends))
+    ink, z = np.concatenate(colors), np.concatenate(levels)
+    streets = ink >= INK.service
+    if not streets.any() or nearest_segment(start[streets], end[streets], EGO)[2] * meters_per_pixel > MAX_ROAD_DISTANCE:
+      return image, False, MapLabels()
+    path = pixels(mercator(route))
+    text = ink < 0
+    labels = _labels(start[text], end[text], ink[text], [name for group in names for name in group], path, meters_per_pixel)
+    paint(image, start, end, ink, z, path, meters_per_pixel)
+    return image, True, labels

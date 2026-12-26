@@ -18,6 +18,7 @@ from nicegui import Client, core, ui
 from starlette.requests import Request
 
 from openpilot.selfdrive.addon.dashboard import dashboard
+from openpilot.selfdrive.navigation.offline_job import MapStatus
 
 
 def select_toggle_group(client, name):
@@ -344,6 +345,104 @@ class TestDashboardHelpers(unittest.TestCase):
           switch.set_value(not saved)
           self.assertEqual(params.get_bool(key), not saved)
         self.assertFalse(params.get_bool('CanfdBlinkerControl'))
+
+  def test_offline_map_actions_recheck_ignition_without_changing_navigation(self):
+    client = Client(ui.page('/test-korea-map-actions'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put('LanguageSetting', 'main_ko')
+    params.put_bool('IsOffroad', True)
+    saved = params.data.copy()
+
+    def click(button):
+      next(listener for listener in button._event_listeners.values() if listener.type == 'click').handler(None)
+
+    with client, patch.object(dashboard, 'params', params), patch.object(dashboard.SETTINGS, 'map_job') as job, patch.object(ui, 'timer') as timer:
+      job.status.return_value = MapStatus()
+      dashboard.render_tab_toggles()
+      job.status.assert_not_called()
+      select_toggle_group(client, 'Navigation')
+      refresh = timer.call_args.args[1]
+      start = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == '다운로드')
+      cancel = next(e for e in client.elements.values() if isinstance(e, ui.button) and e.text == '취소')
+      progress = next(e for e in client.elements.values() if isinstance(e, ui.linear_progress))
+      notice = next(e for e in client.elements.values() if 'nav-map-status' in e.classes)
+      self.assertTrue(start.visible and start.enabled)
+      self.assertFalse(cancel.visible or progress.visible)
+      self.assertTrue(any(isinstance(e, ui.label) and '254–483 MB' in e.text for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.link) and 'openstreetmap.org/copyright' in e.props['href'] for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.link) and 'data.bbbike.org' in e.props['href'] for e in client.elements.values()))
+
+      # Onroad transition between a browser refresh and the click.
+      params.put_bool('IsOffroad', False)
+      click(start)
+      job.start.assert_not_called()
+      self.assertFalse(start.enabled)
+      self.assertIn('시동', notice.text)
+      params.put_bool('IsOffroad', True)
+      refresh()
+      job.status.return_value = MapStatus('checking')
+      click(start)
+      job.start.assert_called_once()
+      self.assertTrue(cancel.visible and cancel.enabled)
+      self.assertFalse(start.visible or start.enabled)
+      job.status.return_value = MapStatus('downloading', 42, backup=True)
+      refresh()
+      self.assertTrue(progress.visible)
+      self.assertEqual(progress.value, 0.42)
+      self.assertIn('42%', notice.text)
+      self.assertIn('BBBike', notice.text)
+      job.status.return_value = MapStatus('current', version='2026-12-21', backup=True)
+      refresh()
+      self.assertIn('유지', notice.text)
+      job.status.return_value = MapStatus('error', error='forbidden', backup=True)
+      refresh()
+      self.assertIn('HTTP 403', notice.text)
+      job.status.return_value = MapStatus('verifying', 100)
+      refresh()
+      self.assertIn('검증', notice.text)
+      job.status.return_value = MapStatus('cancelling')
+      click(cancel)
+      job.cancel.assert_called_once()
+      self.assertFalse(cancel.enabled)
+      job.status.return_value = MapStatus('error', error='cancelled')
+      refresh()
+      self.assertEqual(start.text, '재시도')
+      self.assertTrue(start.visible and start.enabled)
+      self.assertFalse(cancel.visible or progress.visible)
+      click(start)
+      self.assertEqual(job.start.call_count, 2)
+      self.assertEqual(params.data, saved)
+
+  def test_offline_map_shows_shared_progress_and_installed_version_on_return(self):
+    client = Client(ui.page('/test-korea-map-status'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put_bool('IsOffroad', True)
+    tabs = SimpleNamespace(value='TOGGLES')
+    with client, patch.object(dashboard, 'params', params), patch.object(dashboard.SETTINGS, 'map_job') as job, patch.object(ui, 'timer') as timer:
+      job.status.return_value = MapStatus('downloading', 63)
+      dashboard.render_tab_toggles(tabs)
+      select_toggle_group(client, 'Navigation')
+      self.assertTrue(any(isinstance(e, ui.label) and 'Downloading · 63%' in e.text for e in client.elements.values()))
+      refresh = timer.call_args.args[1]
+      job.status.reset_mock()
+      tabs.value = 'DEVICE'
+      refresh()
+      tabs.value = 'TOGGLES'
+      select_toggle_group(client, 'Hardware')
+      refresh()
+      job.status.assert_not_called()
+      job.status.return_value = MapStatus('installed', 100, '2026-12-25')
+      select_toggle_group(client, 'Navigation')
+      self.assertTrue(any(isinstance(e, ui.label) and '2026-12-25' in e.text for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.text == 'Update' for e in client.elements.values()))
+      job.status.return_value = MapStatus('error', version='2026-12-25', error='storage')
+      timer.call_args.args[1]()
+      self.assertTrue(any(isinstance(e, ui.label) and 'storage' in e.text for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.text == 'Retry' for e in client.elements.values()))
+      job.start.assert_not_called()
+      job.cancel.assert_not_called()
 
   def test_transport_change_persists_and_reports_restart(self):
     async def exercise():

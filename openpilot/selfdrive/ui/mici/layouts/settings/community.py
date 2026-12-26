@@ -4,6 +4,7 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import NAVIGATION_TOGGLES, restart_needed_callback
+from openpilot.selfdrive.ui.mici.layouts.settings.offline_maps import KoreaMapButton
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 def execute_script(script_path: str, *args) -> int:
@@ -35,6 +36,7 @@ class CommunityLayoutMici(NavScroller):
       camera_scc,
       canfd_blinkers,
       *navigation_toggles.values(),
+      KoreaMapButton(),
       radar_track,
       driver_cam_missing,
       prebuilt_enable,

@@ -92,6 +92,11 @@ msgstr "Are you sure you want to reset calibration?"
 msgid "Are you sure you want to uninstall?"
 msgstr "Are you sure you want to uninstall?"
 
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Arrival"
+msgstr "Arrival"
+
 #: openpilot/selfdrive/ui/layouts/onboarding.py
 #: openpilot/system/ui/widgets/network.py
 msgid "Back"
@@ -104,6 +109,10 @@ msgstr "Become a comma prime member at connect.comma.ai"
 #: openpilot/selfdrive/ui/widgets/pairing_dialog.py
 msgid "Bookmark connect.comma.ai to your home screen to use it like an app"
 msgstr "Bookmark connect.comma.ai to your home screen to use it like an app"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Bridge"
+msgstr "Bridge"
 
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "CHANGE"
@@ -126,12 +135,21 @@ msgstr "CONNECTING..."
 msgid "Cabin Camera"
 msgstr ""
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 #: openpilot/system/ui/widgets/confirm_dialog.py
 #: openpilot/system/ui/widgets/keyboard.py
 #: openpilot/system/ui/widgets/network.py
 #: openpilot/system/ui/widgets/option_dialog.py
 msgid "Cancel"
 msgstr "Cancel"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelled"
+msgstr "Cancelled"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Cancelling..."
+msgstr "Cancelling..."
 
 #: openpilot/system/ui/widgets/network.py
 msgid "Cellular Metered"
@@ -144,6 +162,10 @@ msgstr "Change Language"
 #: openpilot/selfdrive/ui/layouts/settings/toggles.py
 msgid "Changing this setting will restart openpilot if the car is powered on."
 msgstr "Changing this setting will restart openpilot if the car is powered on."
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Check network"
+msgstr "Check network"
 
 #: openpilot/selfdrive/ui/widgets/pairing_dialog.py
 msgid "Click \"add new device\" and scan the QR code on the right"
@@ -197,11 +219,24 @@ msgstr "Disengage to Reset Calibration"
 msgid "Display speed in km/h instead of mph."
 msgstr "Display speed in km/h instead of mph."
 
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Distance"
+msgstr "Distance"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Dongle ID"
 msgstr "Dongle ID"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download failed"
+msgstr "Download failed"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Download the South Korea road map while parked. Use Wi-Fi. You can leave settings during the download."
+msgstr "Download the South Korea road map while parked. Use Wi-Fi. You can leave settings during the download."
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "Download"
 msgstr "Download"
 
@@ -302,6 +337,10 @@ msgstr "Forget"
 msgid "Forget Wi-Fi Network \"{}\"?"
 msgstr "Forget Wi-Fi Network \"{}\"?"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Free up space"
+msgstr "Free up space"
+
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "GOOD"
 msgstr "GOOD"
@@ -334,9 +373,21 @@ msgstr ""
 msgid "Install Update"
 msgstr "Install Update"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Installed"
+msgstr "Installed"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Invalid map"
+msgstr "Invalid map"
+
 #: openpilot/selfdrive/ui/layouts/settings/developer.py
 msgid "Joystick Debug Mode"
 msgstr "Joystick Debug Mode"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Korea map"
+msgstr "Korea map"
 
 #: openpilot/selfdrive/ui/widgets/ssh_key.py
 msgid "LOADING"
@@ -358,6 +409,10 @@ msgstr "Longitudinal Maneuver Mode"
 msgid "MAX"
 msgstr "MAX"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Map busy"
+msgstr "Map busy"
+
 #: openpilot/selfdrive/ui/widgets/setup.py
 msgid "Maximize your training data uploads to improve openpilot's driving models."
 msgstr "Maximize your training data uploads to improve openpilot's driving models."
@@ -369,6 +424,10 @@ msgstr "N/A"
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "NO"
 msgstr "NO"
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Navigation"
+msgstr "Navigation"
 
 #: openpilot/selfdrive/ui/layouts/settings/settings.py
 msgid "Network"
@@ -398,6 +457,10 @@ msgstr "ONLINE"
 #: openpilot/selfdrive/ui/widgets/setup.py
 msgid "Open"
 msgstr "Open"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "P-turn"
+msgstr "P-turn"
 
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "PAIR"
@@ -520,6 +583,10 @@ msgstr "Reset"
 msgid "Reset Calibration"
 msgstr "Reset Calibration"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Retry"
+msgstr "Retry"
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Review Training Guide"
 msgstr "Review Training Guide"
@@ -588,6 +655,14 @@ msgstr "Target Branch"
 msgid "Tethering Password"
 msgstr "Tethering Password"
 
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Then"
+msgstr "Then"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Time left"
+msgstr "Time left"
+
 #: openpilot/selfdrive/ui/layouts/settings/settings.py
 msgid "Toggles"
 msgstr "Toggles"
@@ -612,6 +687,14 @@ msgstr "Uninstall"
 msgid "Unknown"
 msgstr "Unknown"
 
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Up to date"
+msgstr "Up to date"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Update"
+msgstr "Update"
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "Updates are only downloaded while the car is off."
 msgstr "Updates are only downloaded while the car is off."
@@ -635,6 +718,22 @@ msgstr "VEHICLE"
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "VIEW"
 msgstr "VIEW"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "Verifying..."
+msgstr "Verifying..."
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "Via {}"
+msgstr "Via {}"
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for GPS"
+msgstr "Waiting for GPS"
+
+#: openpilot/selfdrive/ui/mici/onroad/navigation.py
+msgid "Waiting for route"
+msgstr "Waiting for route"
 
 #: openpilot/selfdrive/ui/onroad/alert_renderer.py
 msgid "Waiting to start"
@@ -673,6 +772,7 @@ msgid "camera starting"
 msgstr "camera starting"
 
 #: openpilot/selfdrive/ui/layouts/settings/software.py
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
 msgid "checking..."
 msgstr "checking..."
 
@@ -788,11 +888,23 @@ msgid_plural "{} hours ago"
 msgstr[0] "{} hour ago"
 msgstr[1] "{} hours ago"
 
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{} min"
+msgstr "{} min"
+
 #: openpilot/selfdrive/ui/layouts/settings/software.py
 msgid "{} minute ago"
 msgid_plural "{} minutes ago"
 msgstr[0] "{} minute ago"
 msgstr[1] "{} minutes ago"
+
+#: openpilot/selfdrive/ui/onroad/nav_guidance.py
+msgid "{}h {}m"
+msgstr "{}h {}m"
+
+#: openpilot/selfdrive/ui/mici/layouts/settings/offline_maps.py
+msgid "© OpenStreetMap contributors (ODbL)"
+msgstr "© OpenStreetMap contributors (ODbL)"
 
 #: openpilot/selfdrive/ui/widgets/prime.py
 msgid "✓ SUBSCRIBED"
