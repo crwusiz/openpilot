@@ -29,6 +29,29 @@ class FakeDisplay:
     return True
 
 
+def test_stalled_wifi_session_only_expires_on_a_confirmed_address_change(monkeypatch):
+  local = str(WIFI.ip)
+  current = [local]
+  def lookup(_sock, name, command):
+    assert name == b"wlan0" and command == 0x8915
+    if current[0] is None:
+      raise OSError("no IPv4 lease")
+    return socket.inet_aton(current[0])
+
+  monkeypatch.setattr(control_socket, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(control_socket, "interface_ipv4", lookup)
+  sock = SimpleNamespace(getsockname=lambda: (local, 39000))
+  check = control_socket.watch_wifi_address(sock, "wlan0")
+  assert check is not None
+  for address in (local, None, "0.0.0.0", "169.254.0.12", local):
+    current[0] = address
+    assert not check()
+  current[0] = "10.0.1.15"
+  assert check()
+  assert control_socket.watch_wifi_address(sock, "wlan0") is None
+  assert control_socket.watch_wifi_address(sock, None) is None
+
+
 def test_interface_network_uses_wifi_prefix(monkeypatch):
   monkeypatch.setattr(cluster_receiver, "_run_ip_json", lambda *_args: [{
     "ifname": "wlan0",

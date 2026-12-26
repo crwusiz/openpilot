@@ -54,6 +54,7 @@ from openpilot.selfdrive.addon.dashboard.dashboard_drives import render_tab_driv
 from openpilot.selfdrive.addon.dashboard.dashboard_mount import MountAdjustment
 from openpilot.selfdrive.addon.dashboard.dashboard_mount_stream import MountSensorStream, get_mount_sensor_stream
 from openpilot.selfdrive.addon.dashboard.drive_video import DriveVideoLibrary, create_drive_video_router
+from openpilot.selfdrive.modeld.nav_model_status import preparation_label
 
 # ── 환경 설정 및 유틸리티 ───────────────────────────────────────
 SERVER = SimpleNamespace(
@@ -76,23 +77,7 @@ SETTINGS = SimpleNamespace(
   no_selection="[ Not Selected ]",
   manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
   pi_status_interval_s=1.0,
-  nav_status_interval_s=3.0,
-  nav_preparation={
-    "offroad": ("Waiting for ignition off", "시동 끄기 대기"),
-    "chestnut": ("Connect and power Chestnut", "Chestnut 연결과 전원 확인"),
-    "stock_models": ("Check the stock Chestnut and warp files", "기본 Chestnut·warp 파일 확인"),
-    "cooling": ("Waiting for cooling", "온도 하강 대기"),
-    "space": ("Low free space", "저장 공간 부족"),
-    "network": ("Waiting for unmetered Wi-Fi or Ethernet", "비과금 Wi-Fi 또는 유선 연결 대기"),
-    "checking": ("Verifying files", "파일 확인 중"),
-    "busy": ("Another build is running", "다른 빌드 진행 중"),
-    "downloading": ("Downloading and verifying", "다운로드 및 검증 중"),
-    "compiling": ("Compiling on Chestnut", "Chestnut에서 컴파일 중"),
-    "installing": ("Installing", "설치 중"),
-    "ready": ("Prepared for next model start", "준비 완료, 다음 모델 시작 시 로드"),
-    "interrupted": ("Paused until offroad", "중단됨, 다음 오프로드에서 다시 시도"),
-    "failed": ("Preparation failed, will retry offroad", "준비 실패, 오프로드에서 다시 시도"),
-  },
+  nav_status_interval_s=1.0,
   toggle_groups={
     "Default": (
       ("PcmCruiseEnable", "PcmCruise",
@@ -132,13 +117,11 @@ SETTINGS = SimpleNamespace(
     ),
     "Navigation": (
       ("NavigationEnabled", "Navigation",
-       "Show directions from Navdy or a route to the destination set in comma connect.",
-       "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 표시합니다."),
+       "Show Navdy or comma connect directions. Reboot to build N16 on Chestnut from the bundled ONNX. Later boots reuse the verified model.",
+       "Navdy 또는 comma connect 경로를 표시합니다. 재부팅 시 Chestnut에서 동봉된 ONNX로 N16을 빌드하고, 이후에는 검증된 모델을 재사용합니다."),
       ("NavModelEnabled", "NOO · N16",
-       "With Navigation on, prepare N16 offroad on a powered Chestnut. An uncached download uses 815 MB and may use hotspot data. "
-       + "Turning off stops route input and ATC.",
-       "Navigation과 함께 켜면 오프로드에서 전원이 연결된 Chestnut으로 자동 준비합니다. "
-       + "캐시가 없으면 약 815 MB를 받으며 테더링 데이터를 쓸 수 있습니다. 끄면 경로 입력과 ATC가 중단됩니다."),
+       "Pass route guidance to the loaded N16 model. Turning off stops route input and ATC.",
+       "불러온 N16 모델에 경로 안내를 전달합니다. 끄면 경로 입력과 ATC가 중단됩니다."),
       ("CanfdBlinkerControl", "CANFD SPAS Blinkers",
        "Control turn signals during lane changes on supported vehicles. Changes take effect the next time you start the vehicle.",
        "지원 차량에서 차로 변경 시 방향지시등을 제어합니다. 다음 시동부터 적용됩니다."),
@@ -1162,11 +1145,9 @@ def render_tab_device(tabs):
 
 
 def nav_preparation_text(korean):
-  if not (params.get_bool("NavigationEnabled") and params.get_bool("NavModelEnabled")):
+  if not params.get_bool("NavigationEnabled"):
     return ""
-  state = get_param_text("NavModelPrepState")
-  labels = SETTINGS.nav_preparation.get(state, ("Waiting for offroad checks", "오프로드 확인 대기"))
-  return "N16 · " + labels[int(korean)]
+  return "N16 · " + preparation_label(get_param_text("NavModelPrepState"), korean)
 
 
 def render_tab_toggles(tabs=None):
@@ -1203,7 +1184,7 @@ def render_tab_toggles(tabs=None):
             ui.label(toggle_label).classes('toggle-name')
             ui.label(ko if korean else en).classes('toggle-description')
 
-        if key == "NavModelEnabled":
+        if key == "NavigationEnabled":
           preparation = ui.label(nav_preparation_text(korean)).classes('toggle-hint')
           ui.timer(SETTINGS.nav_status_interval_s, lambda label=preparation: label.set_text(nav_preparation_text(korean)))
 

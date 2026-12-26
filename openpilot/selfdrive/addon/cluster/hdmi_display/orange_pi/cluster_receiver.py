@@ -19,15 +19,21 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import POLL, ReceiveStats, interface_ipv4, recv_exact
+elif __package__:
+  from .control_socket import POLL, ReceiveStats, interface_ipv4, recv_exact
+else:
+  from control_socket import POLL, ReceiveStats, interface_ipv4, recv_exact
 
 try:
-  from .control_socket import POLL, ReceiveStats, recv_exact
   from .h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from .h264_receiver import receive_h264_session, validate_hello
   from .hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
   from .receiver_build import source_fingerprint
 except ImportError:
-  from control_socket import POLL, ReceiveStats, recv_exact
   from h264_protocol import CONTROL, KIND, decode_payload, discovery_query, discovery_reply, unpack_control_header
   from h264_receiver import receive_h264_session, validate_hello
   from hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
@@ -137,22 +143,14 @@ def get_interface_network(interface: str) -> tuple[ipaddress.IPv4Address, ipaddr
   return local_ip, network
 
 
-def _interface_ipv4(sock, name: bytes, command: int) -> bytes:
-  import fcntl
-  # Linux ifreq has a 16-byte name followed by sockaddr_in with IPv4 at offset 20.
-  if not 0 < len(name) < 16 or b"\0" in name:
-    raise ValueError("Invalid interface name")
-  return fcntl.ioctl(sock, command, name.ljust(40, b"\x00"))[20:24]
-
-
 def _wifi_interface(interface: str) -> ipaddress.IPv4Interface:
   # Use one fresh DHCP snapshot for both the cached IP check and the broadcast.
   if sys.platform == "linux":
     try:
       name = os.fsencode(interface)
       with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        local = ipaddress.IPv4Address(_interface_ipv4(sock, name, 0x8915))  # SIOCGIFADDR
-        mask = socket.inet_ntoa(_interface_ipv4(sock, name, 0x891B))  # SIOCGIFNETMASK
+        local = ipaddress.IPv4Address(interface_ipv4(sock, name, 0x8915))  # SIOCGIFADDR
+        mask = socket.inet_ntoa(interface_ipv4(sock, name, 0x891B))  # SIOCGIFNETMASK
       return ipaddress.IPv4Interface((local, mask))
     except (OSError, ValueError, ImportError):
       pass
@@ -183,7 +181,7 @@ def wifi_unavailable_reason(interface: str) -> str | None:
 
   try:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-      address = _interface_ipv4(sock, name, 0x8915)
+      address = interface_ipv4(sock, name, 0x8915)
   except (ImportError, ValueError):
     return None
   except OSError as error:

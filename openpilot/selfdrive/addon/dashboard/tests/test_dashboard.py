@@ -315,15 +315,16 @@ class TestDashboardHelpers(unittest.TestCase):
   def test_n16_readiness_only_for_requested_navigation(self):
     params = dashboard.MockParams()
     with patch.object(dashboard, 'params', params):
-      params.put('NavModelPrepState', 'compiling')
-      params.put_bool('NavModelEnabled', True)
+      params.put('NavModelPrepState', 'compiling:65')
+      params.put_bool('NavModelEnabled', False)
       self.assertEqual(dashboard.nav_preparation_text(True), "")
       params.put_bool('NavigationEnabled', True)
-      self.assertIn("컴파일", dashboard.nav_preparation_text(True))
-      params.put('NavModelPrepState', 'network')
-      self.assertIn("Wi-Fi", dashboard.nav_preparation_text(False))
+      self.assertIn("2/4 tinygrad 빌드 · 65초", dashboard.nav_preparation_text(True))
+      self.assertIn("65s", dashboard.nav_preparation_text(False))
+      params.put('NavModelPrepState', 'source_invalid')
+      self.assertIn("Git LFS", dashboard.nav_preparation_text(False))
       params.put('NavModelPrepState', 'ready')
-      self.assertIn("준비 완료", dashboard.nav_preparation_text(True))
+      self.assertIn("로드 완료", dashboard.nav_preparation_text(True))
 
   def test_navigation_toggles_are_editable_onroad_and_reload_independent_settings(self):
     params = dashboard.MockParams()

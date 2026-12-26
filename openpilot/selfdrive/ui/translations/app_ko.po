@@ -423,8 +423,8 @@ msgid "Experimental mode is currently unavailable on this car since the car's st
 msgstr "이 차량은 롱컨 제어에 순정 ACC를 사용하므로 현재 실험 모드를 사용할 수 없습니다."
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
-msgid "Experimental route input. With Navigation on, N16 prepares offroad on a powered Chestnut. The initial 815 MB download may use hotspot data."
-msgstr "실험적 경로 입력입니다. 내비게이션과 함께 켜면 오프로드에서 전원이 연결된 Chestnut으로 N16을 자동 준비합니다. 최초 약 815 MB 다운로드에 테더링 데이터를 쓸 수 있습니다."
+msgid "Experimental route input to N16. Requires Navigation and a loaded model. Turning off stops route input and ATC."
+msgstr "실험적 경로 입력입니다. 내비게이션과 로드된 N16 모델이 필요합니다. 끄면 경로 입력과 ATC가 중단됩니다."
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
 msgid "Experimental turns and right lane changes. Requires NOO, Navdy, a map and CAN-FD SPAS Blinkers. Applies immediately. Be ready to steer or brake."
@@ -986,8 +986,8 @@ msgid "Use Metric System"
 msgstr "미터법 사용"
 
 #: openpilot/selfdrive/ui/layouts/settings/common.py
-msgid "Use Navdy guidance or a destination from comma connect."
-msgstr "Navdy 길안내 또는 comma connect에서 설정한 목적지까지의 경로를 사용합니다."
+msgid "Use Navdy or comma connect directions. At boot, build N16 from the bundled ONNX when needed. Requires Chestnut."
+msgstr "Navdy 또는 comma connect 길안내를 사용합니다. 부팅 시 필요한 경우 동봉된 ONNX로 N16을 빌드합니다. Chestnut이 필요합니다."
 
 #: openpilot/selfdrive/ui/layouts/sidebar.py
 msgid "VEHICLE"

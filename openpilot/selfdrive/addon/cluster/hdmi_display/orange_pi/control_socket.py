@@ -1,12 +1,51 @@
 """Deadline-bounded signaling reads that keep SDL touch events responsive."""
 
+from collections.abc import Callable
+import ipaddress
+import os
 import select
+import sys
 import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
 
-POLL = SimpleNamespace(interval_s=0.05)
+POLL = SimpleNamespace(interval_s=0.05, address_interval_s=0.5)
+
+
+def interface_ipv4(sock, name: bytes, command: int) -> bytes:
+  import fcntl
+  # Linux ifreq has a 16-byte name followed by sockaddr_in with IPv4 at offset 20.
+  if not 0 < len(name) < 16 or b"\0" in name:
+    raise ValueError("Invalid interface name")
+  return fcntl.ioctl(sock, command, name.ljust(40, b"\x00"))[20:24]
+
+
+def watch_wifi_address(sock, interface: str | None) -> Callable[[], bool] | None:
+  """Only track a session originally bound to this interface. No shell commands or network probes."""
+  if sys.platform != "linux" or not interface or sock is None:
+    return None
+  name = os.fsencode(interface)
+
+  def address():
+    try:
+      return ipaddress.IPv4Address(interface_ipv4(sock, name, 0x8915))  # SIOCGIFADDR
+    except (AttributeError, ImportError, OSError, ValueError):
+      return None
+
+  try:
+    original = ipaddress.IPv4Address(sock.getsockname()[0])
+  except (AttributeError, IndexError, OSError, TypeError, ValueError):
+    return None
+  if original != address():
+    return None
+
+  def changed() -> bool:
+    current = address()
+    # An absent address during a short roam does not prove DHCP replaced the lease.
+    return current is not None and current != original and not current.is_unspecified and not current.is_link_local
+
+  return changed
 
 
 @dataclass

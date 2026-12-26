@@ -51,6 +51,12 @@ get_param() {
 ftp_upload_file() {
   printf '%s\\n' "$2" >> "$MOCK_UPLOAD_NAMES"
   printf '%s\\n' "${*:3}" >> "$MOCK_UPLOAD_OPTIONS"
+  if [[ ${MOCK_PARTIAL_C4:-} && ${1##*/} == cluster_debug.log ]]; then
+    if [[ ! -f $MOCK_UPLOADED_DIR/cluster_debug.log || ${MOCK_ALWAYS_FAIL:-} == 1 ]]; then
+      printf 'C4 dri' > "$MOCK_UPLOADED_DIR/cluster_debug.log"
+      return "$MOCK_PARTIAL_C4"
+    fi
+  fi
   if [[ -n ${MOCK_LIVE_LOG:-} ]]; then
     local initial_bytes
     initial_bytes=$(wc -c < "$1")
@@ -1011,6 +1017,31 @@ def test_c4_settings_upload_preserves_pi_warning_in_completion_dialog(returncode
   dialogs[0].callback(1)
   assert dialogs[-1].message == expected
   runner.assert_called_once()
+
+
+@pytest.mark.parametrize("error", ["18", "55", "56"])
+def test_interrupted_primary_restarts_the_same_snapshot_before_uploading_companions(sandbox, error):
+  original = (sandbox.parent / "cluster_debug.log").read_bytes()
+  result = _upload(sandbox, MOCK_PARTIAL_C4=error)
+  assert result.returncode == 0, result.stdout + result.stderr
+  names = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  assert names[0] == names[1] and names[0].endswith("_cluster_debug.log")
+  assert sum(name.endswith("_cluster_debug.log") for name in names) == 2
+  assert any(name.endswith("_cluster_pi_debug.log") for name in names)
+  assert (sandbox.parent / "uploaded/cluster_debug.log").read_bytes() == original
+  assert "--retry 0" in (sandbox.parent / "upload-options.txt").read_text().splitlines()[1]
+  assert not list((sandbox.parent / ".cluster-pi-pending").glob("pending.*"))
+
+
+def test_repeated_interruption_keeps_original_and_defers_rest_of_batch(sandbox):
+  original = (sandbox.parent / "cluster_debug.log").read_bytes()
+  result = _upload(sandbox, MOCK_PARTIAL_C4="55", MOCK_ALWAYS_FAIL="1")
+  assert result.returncode == 1 and "CLUSTER_LOG_WARNING:" in result.stdout
+  first, second = (sandbox.parent / "upload-names.txt").read_text().splitlines()
+  assert first == second
+  assert not (sandbox.parent / "collector-call.txt").exists()
+  saved, = (sandbox.parent / ".cluster-pi-pending").glob("pending.*/cluster_debug.log")
+  assert saved.read_bytes() == original
 
 
 def test_failed_c4_upload_does_not_start_pi_collection(sandbox):

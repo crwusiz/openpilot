@@ -1667,6 +1667,34 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
     await server.close()
 
 
+@pytest.mark.parametrize("moving", [False, True])
+@asyncio_test
+async def test_stalled_scene_drain_rechecks_address_without_cutting_live_video(monkeypatch, moving):
+  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.001)
+  monkeypatch.setattr(network.POLL, "address_interval_s", 0.005)
+  released, done = asyncio.Event(), asyncio.Event()
+  async def stalled():
+    try:
+      await released.wait()
+    finally:
+      done.set()
+
+  def peer_progress(_since):
+    if moving:
+      released.set()
+    return moving
+
+  writer = SimpleNamespace(drain=stalled, transport=SimpleNamespace(get_write_buffer_size=lambda: 2048))
+  check = Mock(side_effect=[False, True])
+  task = network.drain_state(writer, peer_progress=peer_progress, address_changed=check)
+  if moving:
+    await asyncio.wait_for(task, 0.5)
+  else:
+    with pytest.raises(ConnectionError, match="IPv4 changed"):
+      await asyncio.wait_for(task, 0.5)
+  assert check.call_count == 2 and done.is_set()
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 @asyncio_test
 async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(monkeypatch, cancel):

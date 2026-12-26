@@ -16,6 +16,13 @@ from time import thread_time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import POLL, watch_wifi_address
+elif __package__:
+  from .control_socket import POLL, watch_wifi_address
+else:
+  from control_socket import POLL, watch_wifi_address
+
 if TYPE_CHECKING or __package__:
   from .camera_frame import YuvCameraFrame
   from .h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
@@ -1217,6 +1224,8 @@ class H264Receiver:
     # waiting for scheduling/GIL. Neither identifies the cause by itself.
     previous_at, previous_cpu = time.monotonic(), thread_time()
     grace_state_at = None
+    address_changed = watch_wifi_address(self.sock, self._resources.network_interface)
+    next_address_check = started
     while True:
       await asyncio.sleep(STREAM.loop_heartbeat_s)
       now, cpu_now = time.monotonic(), thread_time()
@@ -1230,6 +1239,10 @@ class H264Receiver:
           self._stats["loop_cpu"] += cpu_elapsed
         video_at, state_at = self.last_video_at, self.last_state_at
         parked = state_at is not None and state_at <= now <= self._park_state_deadline
+      if address_changed is not None and now >= next_address_check and now - max(video_at or started, state_at or started) >= POLL.address_interval_s:
+        next_address_check = now + POLL.address_interval_s
+        if address_changed():
+          raise ConnectionError("Wi-Fi IPv4 changed while video and metadata were stalled")
       if not parked:
         if video_at is None:
           if now - started >= STREAM.negotiation_timeout_s:

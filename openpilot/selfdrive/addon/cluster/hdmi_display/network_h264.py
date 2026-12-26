@@ -25,6 +25,7 @@ from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRun
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_bitrate import BITRATE, ClusterBitrateController
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import write_network_status
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_wifi import StreamWifiPower
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import POLL, watch_wifi_address
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import GapInterfaceSampler
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
@@ -137,13 +138,19 @@ async def wait_for_state_slot(writer, started, hz, packet_size):
   return now - ready
 
 
-async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage):
+async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage, *, address_changed=None):
   since = started
   for window in range(SESSION.control_grace_windows + 1):
-    remaining = max(0.0, started + timeout_s - time.monotonic())
-    done, _ = await asyncio.wait({task}, timeout=remaining)
-    if done:
-      return task.result()
+    while True:
+      remaining = max(0.0, started + timeout_s - time.monotonic())
+      delay = min(remaining, POLL.address_interval_s) if address_changed is not None else remaining
+      done, _ = await asyncio.wait({task}, timeout=delay)
+      if done:
+        return task.result()
+      if address_changed is not None and address_changed() and (progressing is None or not progressing(since)):
+        raise ConnectionError(f"Wi-Fi IPv4 changed during {stage}")
+      if delay >= remaining:
+        break
     if window == SESSION.control_grace_windows or progressing is None or not progressing(since):
       break
     # Keep one framed operation. A second extension requires new peer progress
@@ -154,7 +161,7 @@ async def wait_for_control_progress(task, started, timeout_s, grace_s, progressi
   raise TimeoutError(f"{stage} stalled for {timeout_s:g} seconds")
 
 
-async def drain_state(writer, *, on_backpressure=None, peer_progress=None):
+async def drain_state(writer, *, on_backpressure=None, peer_progress=None, address_changed=None):
   """Wait on one write without queuing obsolete states or resetting video."""
   started = time.monotonic()
   pending = asyncio.create_task(writer.drain())
@@ -165,7 +172,8 @@ async def drain_state(writer, *, on_backpressure=None, peer_progress=None):
         on_backpressure(time.monotonic())
       flog(f"[CLUSTER_H264_STATE_BACKPRESSURE] action=keep_video | queued_bytes={writer.transport.get_write_buffer_size()}"
            + _state_tcp_fields(writer))
-      await wait_for_control_progress(pending, started, STATE.drain_timeout_s, STATE.drain_grace_s, peer_progress, "Scene TCP write")
+      await wait_for_control_progress(pending, started, STATE.drain_timeout_s, STATE.drain_grace_s, peer_progress, "Scene TCP write",
+                                      address_changed=address_changed)
       flog(f"[CLUSTER_H264_STATE_RECOVERED] wait_ms={(time.monotonic() - started) * 1000:.1f} | next=latest_state"
            + _state_tcp_fields(writer))
     else:
@@ -1033,6 +1041,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     return packet, time.thread_time() - cpu_before, rejected
 
   async def _states(self, writer, track, stream, compression=None):
+    address_changed = watch_wifi_address(writer.get_extra_info("socket"), "wlan0") if self.wifi_power is not None else None
     dictionary = SceneDictionary() if compression in (SCENE.dictionary_encoding, SCENE.delta_encoding) else None
     sequence, total_bytes = 0, 0
     started = time.monotonic()
@@ -1070,7 +1079,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       writer.write(packet)
       self.state_drain_started = time.monotonic()
       try:
-        drain_s = await drain_state(writer, on_backpressure=self._request_bitrate_sample, peer_progress=self._state_peer_progress)
+        drain_s = await drain_state(writer, on_backpressure=self._request_bitrate_sample, peer_progress=self._state_peer_progress,
+                                    address_changed=address_changed)
         self.last_state_drained_at = time.monotonic()
         max_drain_s = max(max_drain_s, drain_s)
         if drain_s >= BITRATE.video_tcp_pressure_s and not self.degraded and not self.screen_off:

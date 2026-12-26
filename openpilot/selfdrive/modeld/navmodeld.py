@@ -1,101 +1,147 @@
-"""Manager-owned, offroad-only N16 preparation. Never replace a running model."""
-from http.client import HTTPException
+"""One-shot C4 boot preparation, after the base build and before manager starts any driving processes."""
+from pathlib import Path
 import shutil
 import subprocess
 import time
 from types import SimpleNamespace
 
-from openpilot.cereal import log
+from openpilot.common.spinner import Spinner
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled, chestnut_present
-from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT, ONNX_SIZE, prepare_nav_model
+from openpilot.selfdrive.modeld.nav_model_status import preparation_label
+from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT, ONNX_SIZE, InvalidSource, prepare_nav_model
 
 PREP = SimpleNamespace(
-  check_s=0.5, retry_s=15, failure_retry_s=300,
-  networks=(log.DeviceState.NetworkType.wifi, log.DeviceState.NetworkType.ethernet),
-  # Leave the logger's free-space reserve intact when downloading or staging a new artifact.
+  enumerate_s=10., timeout_s=900., check_s=0.2, heartbeat_s=5.,
   reserve_bytes=5 * 1024**3, reserve_fraction=0.1,
 )
 
 
 class Pending(Exception):
-  """A prerequisite is temporarily missing."""
+  """Skip this build and allow normal startup to continue."""
+
+
+def report(params, state: str, elapsed: int | None = None) -> None:
+  # Keep terminal states as plain strings for the existing ATC log.
+  value = state if elapsed is None else f"{state}:{elapsed}"
+  params.put("NavModelPrepState", value, block=True)
+  print(f"[N16] {preparation_label(value, False)}", flush=True)
 
 
 class Preparation:
-  def __init__(self, params, sm):
+  def __init__(self, params, *, manual=False):
     self.params = params
-    self.sm = sm
+    self.manual = manual
+    self.korean = str(params.get("LanguageSetting")).removeprefix("main_") == "ko"
+    self.spinner: Spinner | None = None
     self.state = ""
-    self.next_check = 0.
+    self.started = time.monotonic()
+    self.next_check = self.next_report = 0.
 
-  def report(self, state):
-    if state != self.state:
-      self.params.put("NavModelPrepState", state, block=True)
-      self.state = state
-
-  def check(self, stage):
+  def _show(self, stage: str) -> None:
     now = time.monotonic()
-    if stage == "downloading" and self.state == stage and now < self.next_check:
-      return
-    self.next_check = now + PREP.check_s
-    self.sm.update(0)
-    device, pandas = self.sm["deviceState"], self.sm["pandaStates"]
-    if (not self.sm.all_alive() or not self.sm.all_valid() or not len(pandas)
-        or any(p.pandaType == log.PandaState.PandaType.unknown or p.ignitionLine or p.ignitionCan for p in pandas)
-        or device.started or not all(self.params.get_bool(k) for k in ("IsOffroad", "NavigationEnabled", "NavModelEnabled"))):
-      raise Pending("offroad")
-    if device.thermalStatus != log.DeviceState.ThermalStatus.ok:
-      raise Pending("cooling")
-    if not chestnut_present():
-      raise Pending("chestnut")
+    if stage != self.state or now >= self.next_report:
+      elapsed = int(now - self.started)
+      report(self.params, stage, elapsed)
+      if self.spinner is not None:
+        self.spinner.update("N16 " + preparation_label(f"{stage}:{elapsed}", self.korean))
+      self.state = stage
+      self.next_report = now + PREP.heartbeat_s
+
+  def _begin_build(self) -> None:
+    if not self.manual:
+      self.spinner = Spinner()
     if not chestnut_compiled():
       raise Pending("stock_models")
-    if stage == "downloading" and (device.networkMetered or device.networkType not in PREP.networks):
-      raise Pending("network")
-    if stage != self.state and stage in ("downloading", "compiling"):
-      disk = shutil.disk_usage(DEFAULT_OUTPUT.parent)
-      needed = ONNX_SIZE * (2 if stage == "downloading" else 1)
-      if disk.free - needed < max(PREP.reserve_bytes, disk.total * PREP.reserve_fraction):
-        raise Pending("space")
-    if stage != "checking" or not self.state:
-      self.report(stage)
+    disk = shutil.disk_usage(DEFAULT_OUTPUT.parent)
+    if disk.free - ONNX_SIZE < max(PREP.reserve_bytes, disk.total * PREP.reserve_fraction):
+      raise Pending("space")
 
-  def attempt(self) -> int:
-    # A failed build must not affect the stock model or cause a rapid download loop.
+  def check(self, stage: str) -> None:
+    now = time.monotonic()
+    if stage == self.state and now < self.next_check:
+      return
+    if now - self.started >= PREP.timeout_s:
+      raise Pending("timeout")
+    if self.manual and (self.params.get_bool("ChestnutLoading") or self.params.get_bool("ChestnutActive")):
+      raise Pending("busy")
+    if not self.params.get_bool("NavigationEnabled"):
+      raise Pending("disabled")
+    if stage == "source" and self.state != stage:
+      self._begin_build()
+    if stage == "compiling" and self.state == "source":
+      # A USB cable can be detected before the Chestnut finishes enumeration.
+      deadline = now + PREP.enumerate_s
+      while not chestnut_present():
+        self._show("connecting")
+        if not self.params.get_bool("NavigationEnabled"):
+          raise Pending("disabled")
+        if time.monotonic() >= deadline:
+          raise Pending("chestnut")
+        time.sleep(0.1)
+    elif stage in ("compiling", "testing") and not chestnut_present():
+      raise Pending("chestnut")
+    self.next_check = time.monotonic() + PREP.check_s
+    self._show(stage)
+
+  def attempt(self, onnx: Path | None = None) -> Path | None:
     try:
-      self.check("checking")
-      prepare_nav_model(progress=self.check)
-      self.report("ready")
-      return 0
+      path = prepare_nav_model(onnx, progress=self.check)
+      report(self.params, "prepared")
+      return path
     except Pending as exc:
-      self.report(str(exc))
-      return PREP.retry_s
+      report(self.params, str(exc))
     except BlockingIOError:
-      self.report("busy")
-      return PREP.retry_s
-    except (OSError, HTTPException, ValueError, RuntimeError, subprocess.CalledProcessError):
-      self.report("failed")
-      return PREP.failure_retry_s
+      report(self.params, "busy")
+    except InvalidSource as exc:
+      print(f"[N16] {exc}", flush=True)
+      report(self.params, "source_invalid")
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+      print(f"[N16] {self.state} failed ({exc})", flush=True)
+      report(self.params, "failed")
+    except KeyboardInterrupt:
+      report(self.params, "interrupted")
+      raise
+    finally:
+      if self.spinner is not None:
+        self.spinner.close()
+    return None
 
 
-def main():
-  from openpilot.cereal import messaging
+def prepare_at_boot(params) -> None:
+  if params.get_bool("NavigationEnabled"):
+    try:
+      Preparation(params).attempt()
+    except Exception:
+      # An optional model must never prevent the rest of manager from starting.
+      from openpilot.common.swaglog import cloudlog
+      cloudlog.exception("N16 boot preparation failed")
+
+
+def prepare_from_terminal(onnx: Path | None) -> None:
   from openpilot.common.params import Params
-  from openpilot.common.swaglog import cloudlog
-  sm = messaging.SubMaster(["deviceState", "pandaStates"], poll="deviceState")
-  prep = Preparation(Params(), sm)
-  try:
+  if not Path("/AGNOS").is_file():
+    raise SystemExit("Run on C4 with a powered Chestnut, or use --verify to check the ONNX")
+  params = Params()
+  if not params.get_bool("NavigationEnabled"):
+    raise SystemExit("Enable Navigation and reboot")
+  # A boot-time terminal follows the existing job. Never compile alongside an active GPU model.
+  state = params.get("NavModelPrepState") or ""
+  if ":" in state or params.get_bool("ChestnutLoading") or params.get_bool("ChestnutActive"):
+    previous = None
+    deadline = time.monotonic() + PREP.timeout_s
     while True:
-      sm.update(1000)
-      previous = prep.state
-      delay = prep.attempt()
-      if previous != prep.state:
-        cloudlog.event("navmodeld.preparation", state=prep.state)
-      if not delay:
-        # Manager stops us on ignition or toggle-off. Do not repeatedly hash the installed model.
-        while True:
-          time.sleep(60)
-      time.sleep(delay)
-  except KeyboardInterrupt:
-    if prep.state in ("checking", "downloading", "compiling", "installing"):
-      prep.report("interrupted")
+      if state != previous:
+        print(f"[N16] {preparation_label(state, False)}", flush=True)
+        previous = state
+      if ":" not in state and not params.get_bool("ChestnutLoading"):
+        if state in ("prepared", "ready"):
+          return
+        raise SystemExit(1)
+      if time.monotonic() >= deadline:
+        raise SystemExit("Timed out waiting for N16 preparation")
+      time.sleep(0.5)
+      state = params.get("NavModelPrepState") or ""
+  path = Preparation(params, manual=True).attempt(onnx)
+  if path is None:
+    raise SystemExit(1)
+  print(f"[N16] Prepared {path}", flush=True)

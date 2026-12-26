@@ -11,7 +11,7 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.utils import atomic_write
 from openpilot.common.params import Params, ParamKeyFlag
 from openpilot.common.text_window import TextWindow
-from openpilot.common.hardware import HARDWARE
+from openpilot.common.hardware import AGNOS, HARDWARE
 from openpilot.system.manager.helpers import unblock_stdout, save_bootlog
 from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
@@ -50,6 +50,11 @@ def manager_init() -> None:
     default_value = params.get_default_value(k)
     if default_value is not None and params.get(k) is None:
       params.put(k, default_value, block=True)
+
+  # Both SCons and prebuilt boots reach here, before modeld can own the Chestnut.
+  if AGNOS and os.getenv("PREPAREONLY") is None:
+    from openpilot.selfdrive.modeld.navmodeld import prepare_at_boot
+    prepare_at_boot(params)
 
   # Create folders needed for msgq
   try:

@@ -40,16 +40,13 @@ ftp_upload_file() {
 
   local ftp_url="ftp://${FTP_HOST}:${FTP_PORT}${remote_path}"
 
-  if curl -sS \
-          --ftp-create-dirs \
-          --connect-timeout 30 \
-          --retry 3 \
-          -T "$local_path" \
-          -u "${FTP_USER}:${FTP_PASS}" \
-          "${@:3}" \
-          "$ftp_url"; then
-    return 0
-  else
-    return 1
-  fi
+  # Preserve curl's exit status so a caller can distinguish an interrupted data transfer.
+  curl -sS \
+       --ftp-create-dirs \
+       --connect-timeout 30 \
+       --retry 3 \
+       -T "$local_path" \
+       -u "${FTP_USER}:${FTP_PASS}" \
+       "${@:3}" \
+       "$ftp_url"
 }

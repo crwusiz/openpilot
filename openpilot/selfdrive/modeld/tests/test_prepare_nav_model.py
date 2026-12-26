@@ -1,12 +1,10 @@
 import hashlib
-import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import call, patch
-from urllib.error import URLError
+from unittest.mock import patch
 
 from openpilot.selfdrive.modeld import prepare_nav_model as nav
 
@@ -14,162 +12,123 @@ from openpilot.selfdrive.modeld import prepare_nav_model as nav
 class TestPrepareNavModel(unittest.TestCase):
   def setUp(self):
     self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-    self.source = self.root / "model.onnx"
+    self.source = self.root / nav.DEFAULT_SOURCE.name
     self.source.write_bytes(b"pinned model")
-    self.cache = self.root / "models" / "big_nav_driving_supercombo.onnx"
     self.output = self.root / nav.DEFAULT_OUTPUT.name
     self.output.write_bytes(b"previous")
-    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, ONNX_CACHE=self.cache,
+    self.stages = []
+    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, DEFAULT_SOURCE=self.source,
                                      ONNX_SIZE=self.source.stat().st_size, ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
-    self.download = self.enterContext(patch.object(nav.urllib.request, "urlopen", side_effect=AssertionError("Unexpected network request")))
-    self.device = self.enterContext(patch.object(nav, "_check_device"))
     self.compiler = self.root / "examples/openpilot/compile_onnx.py"
     self.compiler.parent.mkdir(parents=True)
     self.compiler.write_text("""
-import os, sys
+import os, sys, json
 from pathlib import Path
 assert os.environ["DEV"] == "USB+AMD:LLVM" and os.environ["GMMU"] == "0"
+assert sys.stdout.write_through
 assert Path(sys.argv[2]).name == "big_nav_driving_tinygrad.safetensors"
 assert sys.argv[3:] == ["--retargetable", "--benchmark-runs", "1"]
 assert Path(sys.argv[1]).read_bytes() == b"pinned model"
-Path(sys.argv[2]).write_bytes(b"compiled" * 200)
-""")
+metadata = {"metadata": {"model_checkpoint": "test_checkpoint"}}
+specs = {"nav_map": [[1, 1, 256, 256], "float32", "AMD"], "navigation": [[1, 47], "float32", "AMD"]}
+header = json.dumps({"__metadata__": {"jit": "jit", "metadata": json.dumps(metadata), "input_specs": json.dumps(specs)}}).encode()
+Path(sys.argv[2]).write_bytes(len(header).to_bytes(8, "little") + header + bytes(2048))
+""".replace("test_checkpoint", nav.CHECKPOINT))
 
-  def test_local_build_and_invalidation(self):
-    self.assertEqual(nav.prepare_nav_model(self.source), self.output)
-    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
-    self.source.unlink()
+  def build(self, source=None):
+    return nav.prepare_nav_model(source, progress=self.stages.append)
+
+  def test_offline_build_and_reuse(self):
+    with patch("urllib.request.urlopen", side_effect=AssertionError("N16 must be usable offline")):
+      self.assertEqual(self.build(), self.output)
+    self.assertEqual(list(dict.fromkeys(stage for stage in self.stages if stage != "testing")),
+                     ["checking", "source", "compiling", "verifying", "installing"])
+    self.assertEqual(self.source.read_bytes(), b"pinned model")
     self.assertEqual(nav.verified_nav_model_path(), self.output)
     self.assertTrue(self.output.with_suffix(".safetensors.json").is_file())
-    self.output.write_bytes(b"tampered" * 200)
+    self.source.unlink()
+    self.stages.clear()
+    with patch.object(nav, "_compile", side_effect=AssertionError("Unnecessary rebuild")):
+      self.assertEqual(self.build(), self.output)
+    self.assertEqual(self.stages, ["checking"])
+
+  def test_local_build_and_invalidation(self):
+    self.build()
+    good = self.output.read_bytes()
+    self.output.write_bytes(good[:-1] + b"!")
     with self.assertRaisesRegex(ValueError, "checksum"):
       nav.verified_nav_model_path()
-    self.output.write_bytes(b"compiled" * 200)
+    self.build()
+    self.assertEqual(self.output.read_bytes(), good)
     self.compiler.write_text(self.compiler.read_text() + "\n# updated compiler\n")
     with self.assertRaisesRegex(ValueError, "tinygrad"):
       nav.verified_nav_model_path()
-    nav.prepare_nav_model()
+    self.build()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
-    self.download.assert_not_called()
+    self.assertEqual(self.stages.count("installing"), 3)
 
   def test_legacy_manifest_cannot_validate_new_build(self):
-    nav.prepare_nav_model(self.source)
+    self.build()
     self.output.with_suffix(".safetensors.json").rename(self.output.with_suffix(".pkl.json"))
     with self.assertRaises(FileNotFoundError):
       nav.verified_nav_model_path()
-
-  def test_download_once_and_rebuild_from_cache(self):
-    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
-    nav.prepare_nav_model()
-    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
-    self.output.unlink()
-    nav.prepare_nav_model()
-    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
+    self.build()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
 
-  def test_corrupt_cache_is_replaced_only_after_verification(self):
-    self.cache.parent.mkdir()
-    self.cache.write_bytes(b"wrong model!")  # Same size as the pinned file.
-    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
-    nav.prepare_nav_model()
-    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
-    self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
-    self.assertEqual(nav.verified_nav_model_path(), self.output)
-
-  def test_release_failure_falls_back_to_pinned_hugging_face_model(self):
-    for failure in (URLError("unavailable"), io.BytesIO(b"wrong model!")):
-      with self.subTest(failure=failure):
-        self.cache.unlink(missing_ok=True)
-        self.download.reset_mock()
-        self.download.side_effect = [failure, io.BytesIO(self.source.read_bytes())]
-        nav.prepare_nav_model()
-        self.assertEqual(self.download.call_args_list, [call(nav.ONNX_URL, timeout=60), call(nav.HF_URL, timeout=60)])
-        self.assertEqual(self.cache.read_bytes(), self.source.read_bytes())
-        self.assertEqual(nav.verified_nav_model_path(), self.output)
-
-  def test_failed_downloads_leave_cache_and_build_untouched(self):
-    self.cache.parent.mkdir()
-    self.cache.write_bytes(b"older model")
-    self.download.side_effect = [io.BytesIO(b"partial"), io.BytesIO(b"wrong model!")]
-    with patch.object(nav, "_compile") as compile_model, self.assertRaises((RuntimeError, ValueError, OSError)):
-      nav.prepare_nav_model()
-    self.assertEqual(self.download.call_args_list, [call(nav.ONNX_URL, timeout=60), call(nav.HF_URL, timeout=60)])
-    compile_model.assert_not_called()
-    self.assertEqual(self.cache.read_bytes(), b"older model")
-    self.assertEqual(list(self.cache.parent.iterdir()), [self.cache])
-    self.assertEqual(self.output.read_bytes(), b"previous")
-    self.assertFalse(list(self.root.glob(".nav-*")))
-
-  def test_bad_source_preserves_existing_build(self):
-    self.cache.parent.mkdir()
-    self.cache.write_bytes(self.source.read_bytes())
-    for data in (b"bad", b"wrong model!", b"pinned model plus extra"):
+  def test_missing_or_bad_bundled_onnx_never_starts_compiler(self):
+    self.source.unlink()
+    for data in (None, b"version https://git-lfs.github.com/spec/v1\n", b"bad", b"wrong model!", b"pinned model plus extra"):
       with self.subTest(data=data), patch.object(nav, "_compile") as compile_model:
-        self.source.write_bytes(data)
-        with self.assertRaises(ValueError):
-          nav.prepare_nav_model(self.source)
+        if data:
+          self.source.write_bytes(data)
+        with self.assertRaisesRegex(nav.InvalidSource, "Git LFS"):
+          self.build()
         compile_model.assert_not_called()
-        self.assertEqual(self.cache.read_bytes(), b"pinned model")
         self.assertEqual(self.output.read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".nav-*")))
-    self.download.assert_not_called()
 
-  def test_failed_compile_preserves_existing_build(self):
+  def test_explicit_source_is_verified_in_place(self):
+    source = self.source.rename(self.root / "other.onnx")
+    self.assertEqual(self.build(source), self.output)
+    self.assertFalse(self.source.exists())
+    self.assertEqual(source.read_bytes(), b"pinned model")
+
+  def test_compile_failure_preserves_existing_build(self):
     compiler = self.compiler.read_text()
-    self.compiler.write_text("raise SystemExit(2)")
-    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
-    with self.assertRaises(subprocess.CalledProcessError):
-      nav.prepare_nav_model()
-    self.assertEqual(self.output.read_bytes(), b"previous")
-    self.compiler.write_text(compiler)
-    nav.prepare_nav_model()
-    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
-    self.assertEqual(nav.verified_nav_model_path(), self.output)
+    for code in ("raise SystemExit(2)", compiler.replace(nav.CHECKPOINT, "wrong"), compiler.replace("json.dumps(specs)", "None"),
+                 compiler + "\nPath(sys.argv[2]).write_bytes(b'x' * 2000)"):
+      with self.subTest(code=code[:32]):
+        self.compiler.write_text(code)
+        with self.assertRaises((subprocess.CalledProcessError, ValueError)):
+          self.build()
+        self.assertEqual(self.output.read_bytes(), b"previous")
+        self.assertFalse(list(self.root.glob(".nav-*")))
+        self.assertFalse(self.output.with_suffix(".safetensors.json").exists())
 
-  def test_no_download_onroad(self):
-    self.device.side_effect = RuntimeError("onroad")
-    with self.assertRaisesRegex(RuntimeError, "onroad"):
-      nav.prepare_nav_model()
-    self.download.assert_not_called()
-
-  def test_auto_only_builds_once_and_reuses_cache_after_runtime_update(self):
-    self.download.side_effect = [io.BytesIO(self.source.read_bytes())]
-    stages = []
-    self.assertEqual(nav.prepare_nav_model(progress=stages.append), self.output)
-    self.assertEqual(set(stages), {"checking", "downloading", "compiling", "installing"})
-    stages.clear()
-    with patch.object(nav, "_compile") as compiler:
-      self.assertEqual(nav.prepare_nav_model(progress=stages.append), self.output)
-      self.assertEqual(stages, ["checking"])
-      compiler.assert_not_called()
-    self.compiler.write_text(self.compiler.read_text() + "\n# updated compiler\n")
-    self.assertEqual(nav.prepare_nav_model(progress=stages.append), nav.verified_nav_model_path())
-    self.assertIn("compiling", stages)
-    self.download.assert_called_once_with(nav.ONNX_URL, timeout=60)
-
-  def test_auto_interrupted_during_transfer_or_before_install(self):
-    self.download.side_effect = [io.BytesIO(self.source.read_bytes()) for _ in range(2)]
-    for stage in ("downloading", "installing"):
-      stages = []
-      def interrupt(current, stage=stage, stages=stages):
-        stages.append(current)
-        if current == stage and (current != "downloading" or stages.count("downloading") == 2):
+  def test_interruption_before_publish_preserves_installed_files(self):
+    for stage in ("source", "compiling", "verifying", "installing"):
+      def interrupt(current, stage=stage):
+        if current == stage:
           raise RuntimeError("interrupted")
 
-      with self.assertRaisesRegex(RuntimeError, "interrupted"):
+      with self.subTest(stage=stage), self.assertRaisesRegex(RuntimeError, "interrupted"):
         nav.prepare_nav_model(progress=interrupt)
       self.assertEqual(self.output.read_bytes(), b"previous")
-      self.assertEqual(self.cache.exists(), stage == "installing")
       self.assertFalse(list(self.root.rglob(".nav-*")))
 
-  def test_onroad_stops_compiler(self):
-    self.device.side_effect = [None, None, RuntimeError("onroad")]
+  def test_cancel_during_compilation_kills_child(self):
+    def interrupt(stage):
+      if stage == "compiling":
+        if self.stages:
+          raise RuntimeError("power lost")
+        self.stages.append(stage)
+
     with patch.object(subprocess, "Popen") as popen:
       worker = popen.return_value.__enter__.return_value
       worker.poll.return_value = None
-      worker.wait.side_effect = subprocess.TimeoutExpired("compiler", 0.5)
-      with self.assertRaisesRegex(RuntimeError, "onroad"):
-        nav.prepare_nav_model(self.source)
+      worker.wait.side_effect = subprocess.TimeoutExpired("compiler", 0.25)
+      with self.assertRaisesRegex(RuntimeError, "power lost"):
+        nav.prepare_nav_model(progress=interrupt)
       worker.kill.assert_called_once()
     self.assertEqual(self.output.read_bytes(), b"previous")
 

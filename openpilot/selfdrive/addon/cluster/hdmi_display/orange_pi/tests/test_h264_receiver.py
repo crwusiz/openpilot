@@ -979,6 +979,34 @@ def test_camera_keeps_partial_state_packet_through_metadata_grace(monkeypatch, c
   asyncio.run(run())
 
 
+@pytest.mark.parametrize("live", ["video", "metadata"])
+def test_watchdog_only_checks_readdressing_when_both_paths_are_stale(monkeypatch, live):
+  receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
+  receiver.last_video_at = receiver.last_state_at = 10.
+  now = [10.]
+  checks = []
+
+  async def tick(_interval):
+    now[0] += 0.25
+    assert now[0] < 13
+    if now[0] <= 11:
+      if live == "video":
+        receiver.last_video_at = now[0]
+      else:
+        receiver.last_state_at = now[0]
+
+  def changed():
+    checks.append(now[0])
+    return len(checks) == 2
+
+  monkeypatch.setattr(h264_receiver, "watch_wifi_address", lambda *_args: changed)
+  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  with pytest.raises(ConnectionError, match="IPv4 changed"):
+    asyncio.run(receiver._watchdog(started=10.))
+  assert checks == [11.5, 12.0]
+
+
 def test_receive_watchdog_keeps_video_that_recovers_after_more_than_two_seconds(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   now = [10.0]

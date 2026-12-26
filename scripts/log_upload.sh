@@ -149,11 +149,25 @@ upload_file() {
   elif [[ ${3:-} == retry ]]; then
     limits=(--connect-timeout 5 --max-time "${4:-10}" --retry 0)
   fi
-  if ftp_upload_file "$local_file_path" "$remote_path" "${limits[@]}"; then
+  local status=0 deadline=$((SECONDS + 60)) remaining
+  ftp_upload_file "$local_file_path" "$remote_path" "${limits[@]}" || status=$?
+  # A broken FTP data connection can leave a truncated primary under the final name.
+  # Retry the immutable snapshot from byte zero, once, within the original retry budget.
+  if [[ ${3:-} == primary && $status =~ ^(18|55|56)$ ]] && (( deadline - SECONDS > 5 )); then
+    log "INFO" "Transfer interrupted (curl $status), retrying the same snapshot."
+    sleep 2
+    remaining=$((deadline - SECONDS))
+    (( remaining <= 30 )) || remaining=30
+    if (( remaining > 0 )); then
+      status=0
+      ftp_upload_file "$local_file_path" "$remote_path" --connect-timeout 5 --max-time "$remaining" --retry 0 || status=$?
+    fi
+  fi
+  if (( status == 0 )); then
     log "SUCCESS" "Upload completed successfully."
     return 0
   else
-    log "ERROR" "Upload failed."
+    log "ERROR" "Upload failed (curl $status)."
     return 1
   fi
 }
@@ -489,8 +503,9 @@ upload_cluster() (
   chmod 400 "$directory/prefix"
   exec 8>&-
   trace_upload "$outbox" "$directory" c4_upload_started
-  if ! upload_file "$directory/$primary" "$prefix"; then
+  if ! upload_file "$directory/$primary" "$prefix" primary; then
     trace_upload "$outbox" "$directory" c4_upload_failed_saved
+    printf 'CLUSTER_LOG_WARNING: %s 전송이 중단되어 원본을 보관했습니다. 다음 로그 업로드에서 다시 전송합니다.\n' "$primary"
     return 1
   fi
   touch "$directory/c4_uploaded"

@@ -42,6 +42,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
+from openpilot.selfdrive.modeld.navmodeld import report
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT as NAV_MODEL_PATH, verified_nav_model_path, validate_nav_model
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -274,6 +275,46 @@ class ModelState:
     self.prev_desire[:] = 0
 
 
+def load_chestnut(params, cam_w: int, cam_h: int, navigation: bool) -> tuple[ModelState | None, str]:
+  # The manager finishes any required N16 build before starting driving processes.
+  state = "missing" if navigation else "disabled"
+  use_nav = navigation and NAV_MODEL_PATH.is_file()
+  # A failed rebuild leaves the rejected file in place. Keep the actual cause visible in the ATC log.
+  if use_nav and params.get("NavModelPrepState") in ("source_invalid", "space", "failed", "timeout", "interrupted"):
+    use_nav = False
+    state = "load_failed"
+  if use_nav:
+    report(params, "loading")
+  big_model = None
+  def load_big():
+    nonlocal big_model
+    try:
+      wait_for_chestnut()
+      if use_nav:
+        try:
+          m = ModelState(cam_w, cam_h, True, navigation=True)
+          m.warmup()
+          big_model = m
+          return
+        except Exception:
+          cloudlog.exception("N16 unavailable, loading standard Chestnut model")
+      m = ModelState(cam_w, cam_h, True)
+      m.warmup()
+      big_model = m
+    except Exception:
+      cloudlog.exception("big model load failed")
+
+  loader = threading.Thread(target=load_big, daemon=True)
+  loader.start()
+  loader.join(BIG_MODEL_TIMEOUT)
+  model = big_model
+  if use_nav:
+    loaded = model is not None and model.navigation
+    report(params, "ready" if loaded else "load_failed")
+    state = "loaded" if loaded else "load_failed"
+  return model, state
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -283,8 +324,11 @@ def main(demo=False):
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
   params = Params()
-  params.put_bool("ChestnutLoading", CHESTNUT)
+  navigation = not demo and params.get_bool("NavigationEnabled")
+  params.put_bool("ChestnutLoading", CHESTNUT, block=True)
   params.remove("ChestnutActive")
+  if navigation and not CHESTNUT:
+    report(params, "chestnut" if chestnut_compiled() else "stock_models")
 
   gc.disable()
 
@@ -318,33 +362,7 @@ def main(demo=False):
   model = None
   nav_model_state = "no_chestnut"
   if CHESTNUT:
-    big_model = None
-    def load_big():
-      nonlocal big_model, nav_model_state
-      try:
-        wait_for_chestnut()
-        nav_model_state = "missing"
-        # Keep one checkpoint for the whole drive. NOO gates route inputs per frame.
-        if NAV_MODEL_PATH.is_file():
-          try:
-            m = ModelState(cam_w, cam_h, True, navigation=True)
-            m.warmup()
-            nav_model_state = "loaded"
-            big_model = m
-            cloudlog.info("Chestnut N16 navigation model ready")
-            return
-          except Exception:
-            nav_model_state = "load_failed"
-            cloudlog.exception("N16 unavailable, loading standard Chestnut model")
-        m = ModelState(cam_w, cam_h, True)
-        m.warmup()
-        big_model = m
-      except Exception:
-        cloudlog.exception("big model load failed")
-    loader = threading.Thread(target=load_big, daemon=True)
-    loader.start()
-    loader.join(BIG_MODEL_TIMEOUT)
-    model = big_model
+    model, nav_model_state = load_chestnut(params, cam_w, cam_h, navigation)
     if model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")

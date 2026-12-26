@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 
 if [ -n "$INCLUDE_BIG_MODEL" ]; then
-  echo 'openpilot/selfdrive/modeld/models/big_*_tinygrad.safetensors filter=lfs diff=lfs merge=lfs -text' > .gitattributes
+  python3 -m openpilot.selfdrive.modeld.prepare_nav_model --verify
+  cat > .gitattributes <<'EOF'
+openpilot/selfdrive/modeld/models/big_*_tinygrad.safetensors filter=lfs diff=lfs merge=lfs -text
+openpilot/selfdrive/modeld/models/big_nav_driving_supercombo.onnx filter=lfs diff=lfs merge=lfs -text
+EOF
 fi
 
 # Reset filters and hooks for the release checkout.

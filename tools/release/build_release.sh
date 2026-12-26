@@ -80,7 +80,8 @@ find . -name '*.os' -delete
 find . -name '*.pyc' -delete
 find . -name '__pycache__' -delete
 rm -rf .sconsign.dblite tools/release/ alfred.toml
-rm -f openpilot/selfdrive/modeld/models/*.onnx*
+# N16 is compiled on the powered Chestnut at startup. Keep its LFS source in big-model releases.
+find openpilot/selfdrive/modeld/models -maxdepth 1 -name '*.onnx*' ! -name 'big_nav_driving_supercombo.onnx' -delete
 
 # Mark as prebuilt release
 touch prebuilt
