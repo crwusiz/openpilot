@@ -21,8 +21,8 @@ BASH = str(GIT_BASH) if os.name == 'nt' and GIT_BASH.exists() else shutil.which(
 def log_directory(tmp_path, monkeypatch):
   directory = tmp_path / 'log'
   directory.mkdir()
-  monkeypatch.setattr(log_paths, 'LOG_DIR', directory)
-  monkeypatch.setattr(log_paths, 'CLUSTER_PULL_STATE', tmp_path / 'cluster-pull-state')
+  monkeypatch.setattr(log_paths.LOG_PATHS, 'log_dir', directory)
+  monkeypatch.setattr(log_paths.LOG_PATHS, 'cluster_pull_state', tmp_path / 'cluster-pull-state')
   calls = []
 
   @contextmanager
@@ -46,7 +46,7 @@ def test_update_reset_removes_hidden_outbox_and_keeps_directory(log_directory):
   log_paths.clear_all_logs()
   assert directory.is_dir() and list(directory.iterdir()) == []
   assert directory.stat().st_mode == permissions
-  assert calls == [(log_paths.CRASH_UPLOAD_LOCK, True), (log_paths.LOG_UPLOAD_LOCK, True),
+  assert calls == [(log_paths.LOG_PATHS.crash_upload_lock, True), (log_paths.LOG_PATHS.log_upload_lock, True),
                    (directory / '.cluster-pi-pending/reservation.lock', True), (job / 'lock', False)]
 
 
@@ -65,7 +65,7 @@ def test_normal_restart_keeps_pending_uploads(log_directory):
 @pytest.mark.parametrize('stage', ['pull', 'pi', 'reboot'])
 def test_cluster_pull_clears_outbox_only_after_requested_device_reboot(log_directory, monkeypatch, stage):
   directory, calls = log_directory
-  state = log_paths.CLUSTER_PULL_STATE
+  state = log_paths.LOG_PATHS.cluster_pull_state
   state.write_text(f"first-boot 192.168.0.84 {'a' * 40} {stage}\n")
   outbox = directory / '.cluster-pi-pending'
   outbox.mkdir()
@@ -90,7 +90,7 @@ def test_cluster_pull_clears_outbox_only_after_requested_device_reboot(log_direc
 
 def test_failed_post_reboot_log_reset_retries_next_manager_start(log_directory, monkeypatch):
   directory, _ = log_directory
-  state = log_paths.CLUSTER_PULL_STATE
+  state = log_paths.LOG_PATHS.cluster_pull_state
   state.write_text(f"old-boot 192.168.0.84 {'a' * 40} reboot\n")
   log = directory / 'previous.log'
   log.write_text('outstanding upload')
@@ -120,7 +120,7 @@ def test_reset_never_follows_symlinks(log_directory, tmp_path, monkeypatch, syml
   except OSError:
     pytest.skip('Directory symlinks require Windows developer mode or elevated privileges')
   if symlink_root:
-    monkeypatch.setattr(log_paths, 'LOG_DIR', link)
+    monkeypatch.setattr(log_paths.LOG_PATHS, 'log_dir', link)
     with pytest.raises(RuntimeError, match='symlinked log directory'):
       log_paths.clear_all_logs()
   else:
@@ -137,7 +137,7 @@ def test_active_upload_timeout_keeps_all_logs(log_directory, monkeypatch, blocke
   job.mkdir(parents=True)
   (job / 'lock').touch()
   (job / 'saved.log').write_text('old original')
-  paths = {'crash': log_paths.CRASH_UPLOAD_LOCK, 'upload': log_paths.LOG_UPLOAD_LOCK,
+  paths = {'crash': log_paths.LOG_PATHS.crash_upload_lock, 'upload': log_paths.LOG_PATHS.log_upload_lock,
            'reservation': job.parent / 'reservation.lock', 'job': job / 'lock'}
 
   @contextmanager

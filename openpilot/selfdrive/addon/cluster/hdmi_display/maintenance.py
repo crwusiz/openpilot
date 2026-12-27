@@ -12,7 +12,7 @@ import time
 import uuid
 from types import SimpleNamespace
 
-from openpilot.common.log_paths import CLUSTER_PULL_STATE, current_boot_id, read_cluster_pull_state
+from openpilot.common.log_paths import LOG_PATHS, current_boot_id, read_cluster_pull_state
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import package_digest
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
@@ -140,7 +140,7 @@ class ClusterActions:
   def __init__(self, scripts="/data/openpilot/scripts", runner=run_command,
                commit_file="/data/params/d/CommitCompare", package_reader=None,
                log_file="/data/log/cluster_debug.log", park_check=car_is_parked, segment_targets=current_route_log_targets,
-               pull_state=CLUSTER_PULL_STATE, boot_id=current_boot_id, reboot=request_device_reboot, reboot_check=reboot_block_reason):
+               pull_state=LOG_PATHS.cluster_pull_state, boot_id=current_boot_id, reboot=request_device_reboot, reboot_check=reboot_block_reason):
     self.scripts = Path(scripts)
     self.log_file = Path(log_file)
     self.park_check = park_check

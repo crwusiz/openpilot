@@ -21,10 +21,11 @@ class TestCrash(unittest.TestCase):
     self.locationd_path = self.log_dir / 'tmux_locationd.log'
     self.locationd_flag = self.log_dir / 'tmux_locationd.log.uploaded'
     self.lock_path = Path(self.temp_dir.name) / 'tmux_error.log.lock'
-    self.enterContext(patch.object(log_paths, 'LOG_DIR', self.log_dir))
-    self.enterContext(patch.object(crash, 'CRASH_LOG_PATH', str(self.log_path)))
-    self.enterContext(patch.object(crash, 'CRASH_UPLOAD_FLAG', str(self.flag_path)))
-    self.enterContext(patch.object(crash, 'CRASH_UPLOAD_LOCK', str(self.lock_path)))
+    self.enterContext(patch.object(log_paths.LOG_PATHS, 'log_dir', self.log_dir))
+    self.enterContext(patch.object(log_paths.LOG_PATHS, 'cluster_pull_state', self.log_dir.parent / 'cluster-pull-state'))
+    self.enterContext(patch.object(crash.CRASH, 'log_path', self.log_path))
+    self.enterContext(patch.object(crash.CRASH, 'upload_flag', self.flag_path))
+    self.enterContext(patch.object(log_paths.LOG_PATHS, 'crash_upload_lock', self.lock_path))
     self.enterContext(patch.object(crash, '_upload_process', None))
     self.cloudlog = self.enterContext(patch.object(crash, 'cloudlog'))
     self.popen = self.enterContext(patch.object(crash.subprocess, 'Popen'))

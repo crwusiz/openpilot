@@ -3,20 +3,13 @@ import math
 from types import SimpleNamespace
 
 from opendbc.car import Bus
-from opendbc.car.hyundai.canfd_signals import LAMP_MAX_AGE_NS, STALK_MAX_AGE_NS
+from opendbc.car.hyundai.canfd_signals import BLINKER
 from opendbc.car.hyundai.spas import STALK, stalk_pressed
 from opendbc.car.hyundai.values import HyundaiExFlags, HyundaiFlags
 from openpilot.selfdrive.controls.lib.atc_checks import LANE_LINE
 
 LANE = SimpleNamespace(
   fields=tuple(f"{side}_LANE_{suffix}" for side in ("LEFT", "RIGHT") for suffix in ("TYPE", "COLOR", "PROB")),
-)
-
-BLINKER = SimpleNamespace(
-  lamp_max_age_ns=LAMP_MAX_AGE_NS,
-  lamp_fields=("LEFT_LAMP", "RIGHT_LAMP", "LEFT_LAMP_ALT", "RIGHT_LAMP_ALT"),
-  stalk_max_age_ns=STALK_MAX_AGE_NS,
-  stalk_fields=("LEFT_BLINKER", "RIGHT_BLINKER", "LEFT_BLINKER_TAP", "RIGHT_BLINKER_TAP"),
 )
 
 BSD = SimpleNamespace(
@@ -63,7 +56,7 @@ class AtcSensors:
         self.frames[parser.bus, msg.address] = (name, msg.size)
         self.parsers[name] = parser
 
-    for name in ("BLINKERS", "BLINKERS_ALT", "BLINKER_STALKS"):
+    for name in BLINKER.messages:
       bind(Bus.pt, name)
     if cp.flags & HyundaiFlags.CAMERA_SCC:
       self.lane = "CAM_0x362" if cs.has_cam_0x362 else "CAM_0x2a4" if cs.has_cam_0x2a4 else None
@@ -87,7 +80,7 @@ class AtcSensors:
         source = self.frames.get((bus, address))
         if source is not None:
           name, size = source
-          good = len(data) == size and (address != STALK or stalk_pressed(data) is not None)
+          good = len(data) == size and (address != STALK.addr or stalk_pressed(data) is not None)
           self.stamps[name] = stamp if good else 0
 
   def _fresh(self, name, fields, now_ns, max_age_ns):
@@ -101,13 +94,13 @@ class AtcSensors:
     return values
 
   def _signals_valid(self, now_ns):
-    if self._fresh("BLINKER_STALKS", BLINKER.stalk_fields, now_ns, BLINKER.stalk_max_age_ns) is None:
+    if self._fresh(BLINKER.stalk_msg, BLINKER.stalk_fields, now_ns, BLINKER.stalk_max_age_ns) is None:
       return False
     # Respect CarState's preference for the primary lamp message even if
     # another source has newer data.
-    pt = self.parsers["BLINKER_STALKS"]
-    primary = pt.ts_nanos.get("BLINKERS", {}).get("LEFT_LAMP", 0)
-    name = "BLINKERS" if primary and 0 <= pt.last_update_nanos - primary <= BLINKER.lamp_max_age_ns else "BLINKERS_ALT"
+    pt = self.parsers[BLINKER.stalk_msg]
+    primary = pt.ts_nanos.get(BLINKER.lamp_msg, {}).get("LEFT_LAMP", 0)
+    name = BLINKER.lamp_msg if primary and 0 <= pt.last_update_nanos - primary <= BLINKER.lamp_max_age_ns else BLINKER.alt_lamp_msg
     return self._fresh(name, BLINKER.lamp_fields, now_ns, BLINKER.lamp_max_age_ns) is not None
 
   def snapshot(self, cs, now_ns, *, mono_ns=None):

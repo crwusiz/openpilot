@@ -61,7 +61,7 @@ class SpasSignals:
         if bus != session.bus:
           continue
         session.observe(address, bus, data, received)
-        if address == STALK:
+        if address == STALK.addr:
           pressed = stalk_pressed(data)
           if pressed is None:
             self.stalk_frames = 0

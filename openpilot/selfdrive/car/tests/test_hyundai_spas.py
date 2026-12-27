@@ -5,7 +5,7 @@ import pytest
 
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.hyundai import interface
-from opendbc.car.hyundai.spas import APRK, DISABLE, ENABLE, EXTENDED, RESPONSE, SPAS, STALK, frame
+from opendbc.car.hyundai.spas import APRK, SPAS, STALK, frame
 from opendbc.car.hyundai.values import CAR, HyundaiExFlags, HyundaiFlags, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.car.hyundai_spas import SpasSignals
@@ -29,7 +29,7 @@ def car_params():
 def test_fingerprint_admits_aprk_spas_only_when_opted_in(monkeypatch, setting, docs, stalk_length, bus, expected):
   monkeypatch.setattr(interface, "Params", lambda: SimpleNamespace(get_bool=lambda key: setting and key == "CanfdBlinkerControl"))
   fingerprint = gen_empty_fingerprint()
-  fingerprint[bus] = {0x165: 24, 0x16A: 32, STALK: stalk_length, 0x1CF: 8}
+  fingerprint[bus] = {0x165: 24, 0x16A: 32, STALK.addr: stalk_length, 0x1CF: 8}
   cp = interface.CarInterface.get_params(CAR.KIA_EV6, fingerprint, [], False, False, docs)
   assert bool(cp.flags & HyundaiFlags.CANFD_SPAS_BLINKERS) == expected
   assert bool(cp.safetyConfigs[-1].safetyParam & HyundaiSafetyFlags.CANFD_SPAS_BLINKERS) == expected
@@ -79,8 +79,8 @@ def make_session(signals):
 
   def ready():
     for i in range(11):
-      stalk = [(STALK, b"\x65" + bytes(7), 0)] if i % 4 == 0 else []
-      step(1 + i * 0.02, *[frame(a, i, None, 0) for a in SPAS], *stalk)
+      stalk = [(STALK.addr, b"\x65" + bytes(7), 0)] if i % 4 == 0 else []
+      step(1 + i * 0.02, *[frame(a, i, None, 0) for a in SPAS.sizes], *stalk)
 
   return SimpleNamespace(signals=signals, sm=sm, step=step, ready=ready)
 
@@ -106,16 +106,16 @@ def test_confirmed_lane_change_and_two_ecu_acks_required(session):
   session.ready()
   assert not session.signals.owns_blinker
   session.sm.request()
-  assert session.step(1.22, atc_allowed=False) == [(APRK, EXTENDED, 0)]
+  assert session.step(1.22, atc_allowed=False) == [(APRK.request_addr, APRK.extended, 0)]
   assert session.signals.owns_blinker
-  extended_ack = (RESPONSE, b"\x02\x50\x03" + bytes(5), 0)
-  assert session.step(1.24, extended_ack) == [(APRK, DISABLE, 0)]
+  extended_ack = (APRK.response_addr, b"\x02\x50\x03" + bytes(5), 0)
+  assert session.step(1.24, extended_ack) == [(APRK.request_addr, APRK.disable, 0)]
   assert session.step(1.26) == []
-  disable_ack = (RESPONSE, b"\x02\x68\x03" + bytes(5), 0)
+  disable_ack = (APRK.response_addr, b"\x02\x68\x03" + bytes(5), 0)
   assert session.step(1.28, disable_ack) == []
-  assert [msg[0] for msg in session.step(1.39)] == list(SPAS)
+  assert [msg[0] for msg in session.step(1.39)] == list(SPAS.sizes)
   session.sm.panda.safetyTxBlocked = 1
-  assert session.step(1.41) == [(APRK, ENABLE, 0)]
+  assert session.step(1.41) == [(APRK.request_addr, APRK.enable, 0)]
   assert session.signals.owns_blinker
 
 
@@ -126,12 +126,12 @@ def activate_atc(session, command=20):
   # Indicate before assigning a model desire, and wait for both ECU replies.
   assert session.sm.model.meta.desire == log.Desire.none
   assert session.sm.model.meta.laneChangeState == log.LaneChangeState.off
-  assert session.step(1.22) == [(APRK, EXTENDED, 0)]
-  assert session.step(1.24, (RESPONSE, b"\x02\x50\x03" + bytes(5), 0)) == [(APRK, DISABLE, 0)]
-  assert session.step(1.26, (RESPONSE, b"\x02\x68\x03" + bytes(5), 0)) == []
+  assert session.step(1.22) == [(APRK.request_addr, APRK.extended, 0)]
+  assert session.step(1.24, (APRK.response_addr, b"\x02\x50\x03" + bytes(5), 0)) == [(APRK.request_addr, APRK.disable, 0)]
+  assert session.step(1.26, (APRK.response_addr, b"\x02\x68\x03" + bytes(5), 0)) == []
   assert session.step(1.32) == []
   assert session.signals.session.state == "quiet"
-  assert session.step(1.39) == [frame(address, 11, direction, 0) for address in SPAS]
+  assert session.step(1.39) == [frame(address, 11, direction, 0) for address in SPAS.sizes]
   assert session.signals.session.state == "active"
 
 
@@ -146,11 +146,11 @@ def test_atc_confirmation_execution_and_release(session, command, desire):
   sm.model.meta.desire = desire
   if desire == "laneChangeRight":
     sm.model.meta.laneChangeState = "laneChangeStarting"
-  assert session.step(1.42) == [frame(address, 12, "left" if left else "right", 0) for address in SPAS]
+  assert session.step(1.42) == [frame(address, 12, "left" if left else "right", 0) for address in SPAS.sizes]
   sm.model.meta.atcDirection = "none"
   sm.model.meta.desire = "none"
   sm.model.meta.laneChangeState = "off"
-  assert session.step(1.44) == [(APRK, ENABLE, 0)]
+  assert session.step(1.44) == [(APRK.request_addr, APRK.enable, 0)]
   assert session.signals.session.state == "restore_enable"
 
 
@@ -188,18 +188,18 @@ def test_atc_refuses_conflicting_request(session, condition):
 def test_atc_cancellation_precedes_ecu_ack_and_first_lamp_frame(session, phase):
   session.ready()
   session.sm.request_atc()
-  assert session.step(1.22) == [(APRK, EXTENDED, 0)]
-  extended_ack = (RESPONSE, b"\x02\x50\x03" + bytes(5), 0)
-  disable_ack = (RESPONSE, b"\x02\x68\x03" + bytes(5), 0)
+  assert session.step(1.22) == [(APRK.request_addr, APRK.extended, 0)]
+  extended_ack = (APRK.response_addr, b"\x02\x50\x03" + bytes(5), 0)
+  disable_ack = (APRK.response_addr, b"\x02\x68\x03" + bytes(5), 0)
   if phase != "extended":
-    assert session.step(1.24, extended_ack) == [(APRK, DISABLE, 0)]
+    assert session.step(1.24, extended_ack) == [(APRK.request_addr, APRK.disable, 0)]
   if phase == "quiet":
     assert session.step(1.26, disable_ack) == []
   assert session.signals.session.state == phase
   session.sm.model.meta.navMapValid = False
   ack = extended_ack if phase == "extended" else disable_ack
   now = {"extended": 1.24, "disable": 1.26, "quiet": 1.39}[phase]
-  assert session.step(now, ack) == [(APRK, ENABLE, 0)]
+  assert session.step(now, ack) == [(APRK.request_addr, APRK.enable, 0)]
   assert session.signals.session.state == "restore_enable"
 
 
@@ -220,7 +220,7 @@ def test_atc_cancels_active_spas_without_sending_another_indicator(session, cond
   elif condition == "invalid_can":
     sm.cs.canValid = False
   elif condition in ("stalk", "stalk_crc"):
-    frames.append((STALK, b"\xfa\x00\x00\x40" + bytes(4) if condition == "stalk" else bytes(8), 0))
+    frames.append((STALK.addr, b"\xfa\x00\x00\x40" + bytes(4) if condition == "stalk" else bytes(8), 0))
   elif condition == "map_loss":
     sm.model.meta.navMapValid = False
   elif condition == "cancel":
@@ -232,7 +232,7 @@ def test_atc_cancels_active_spas_without_sending_another_indicator(session, cond
     sm.model.meta.laneChangeState = "laneChangeStarting"
     sm.model.meta.desire = "laneChangeRight"
   stale = condition if condition in ("modelV2", "carControl") else None
-  assert session.step(1.42, *frames, stale=stale, atc_allowed=condition != "toggle") == [(APRK, ENABLE, 0)]
+  assert session.step(1.42, *frames, stale=stale, atc_allowed=condition != "toggle") == [(APRK.request_addr, APRK.enable, 0)]
   assert session.signals.session.state == "restore_enable"
   assert session.signals.cancel_button_count == int(condition == "button")
 
@@ -307,7 +307,7 @@ def test_card_atc_live_switches_from_disabled_boot(make_car, key, monkeypatch):
   sm.model.meta.desire = "none"
   enabled.update(("AutoTurnControl", "NavModelEnabled", "NavigationEnabled"))
   car.step()
-  assert car.controls_update.call_args.args[-1] == [(APRK, EXTENDED, 0)]
+  assert car.controls_update.call_args.args[-1] == [(APRK.request_addr, APRK.extended, 0)]
   sm.updated["modelV2"] = False
   car.params.get_bool.reset_mock()
   car.step()
@@ -316,7 +316,7 @@ def test_card_atc_live_switches_from_disabled_boot(make_car, key, monkeypatch):
   sm.updated["modelV2"] = True
   enabled.remove(key)
   car.step()
-  assert car.controls_update.call_args.args[-1] == [(APRK, ENABLE, 0)]
+  assert car.controls_update.call_args.args[-1] == [(APRK.request_addr, APRK.enable, 0)]
   assert car.spas_signals.session.state == "restore_enable"
 
 

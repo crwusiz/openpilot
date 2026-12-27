@@ -8,24 +8,30 @@ import sys
 import tempfile
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 from openpilot.common.basedir import BASEDIR
-from openpilot.common.log_paths import CRASH_UPLOAD_LOCK as _CRASH_UPLOAD_LOCK, LOG_DIR
+from openpilot.common.log_paths import LOG_PATHS
 from openpilot.common.swaglog import cloudlog
 
-CRASH_LOG_PATH = str(LOG_DIR / 'tmux_error.log')
-CRASH_UPLOAD_FLAG = str(LOG_DIR / 'tmux_error.log.uploaded')
-# Keep the lock outside the directory cleared on restart, so a detached uploader
-# and the new manager continue to lock the same inode.
-CRASH_UPLOAD_LOCK = str(_CRASH_UPLOAD_LOCK)
-UPLOAD_RETRY_INTERVAL = 60
+CRASH = SimpleNamespace(
+  log_path=LOG_PATHS.log_dir / 'tmux_error.log',
+  upload_flag=LOG_PATHS.log_dir / 'tmux_error.log.uploaded',
+  upload_script=os.path.join(BASEDIR, 'scripts', 'log_upload.sh'),
+  upload_retry_interval_s=60,
+  upload_timeout_s=120,
+  timestamp_format='[%Y-%m-%d %H:%M:%S]',
+  token_time_format='%y-%m-%d-%H:%M:%S',
+  token_hash_length=16,
+)
+
 _upload_process: subprocess.Popen | None = None
 
 
 def log_version(path: str | None = None) -> str | None:
   """Identify contents, so touching or replacing an unchanged log cannot resend it."""
   try:
-    with open(CRASH_LOG_PATH if path is None else path, 'rb') as log_file:
+    with open(CRASH.log_path if path is None else path, 'rb') as log_file:
       if not log_file.read(1):
         return None
       log_file.seek(0)
@@ -36,7 +42,7 @@ def log_version(path: str | None = None) -> str | None:
 
 def is_uploaded(version: str) -> bool:
   try:
-    return Path(CRASH_UPLOAD_FLAG).read_text(encoding='utf-8') == version
+    return CRASH.upload_flag.read_text(encoding='utf-8') == version
   except FileNotFoundError:
     return False
 
@@ -46,18 +52,18 @@ def upload_token(snapshot: str, version: str) -> str:
   with open(snapshot, encoding='utf-8', errors='replace') as log_file:
     first_line = log_file.readline().strip()
   try:
-    captured_at = datetime.datetime.strptime(first_line, '[%Y-%m-%d %H:%M:%S]').strftime('%y-%m-%d-%H:%M:%S')
+    captured_at = datetime.datetime.strptime(first_line, CRASH.timestamp_format).strftime(CRASH.token_time_format)
   except ValueError:
     captured_at = 'crash'
-  return f'{captured_at}-{version.removeprefix("sha256:")[:16]}'
+  return f'{captured_at}-{version.removeprefix("sha256:")[:CRASH.token_hash_length]}'
 
 
 def mark_uploaded(version: str) -> None:
   # A failed/interrupted flag write must not leave a partial success marker.
-  with tempfile.TemporaryDirectory(dir=os.path.dirname(CRASH_UPLOAD_FLAG), prefix='crash-sent-') as tmp:
+  with tempfile.TemporaryDirectory(dir=CRASH.upload_flag.parent, prefix='crash-sent-') as tmp:
     flag = Path(tmp) / 'uploaded'
     flag.write_text(version, encoding='utf-8')
-    os.replace(flag, CRASH_UPLOAD_FLAG)
+    os.replace(flag, CRASH.upload_flag)
 
 
 def start_upload() -> None:
@@ -70,7 +76,7 @@ def start_upload() -> None:
     if version is None or is_uploaded(version):
       return
     _upload_process = subprocess.Popen(
-      ['flock', '-n', CRASH_UPLOAD_LOCK, sys.executable, '-m', 'openpilot.system.crash'],
+      ['flock', '-n', str(LOG_PATHS.crash_upload_lock), sys.executable, '-m', 'openpilot.system.crash'],
       cwd=BASEDIR, stdin=subprocess.DEVNULL, start_new_session=True,
     )
   except Exception:
@@ -85,13 +91,13 @@ def upload_pending_log() -> None:
       return
     # Upload a stable snapshot even if another process reports a new crash.
     with tempfile.TemporaryDirectory(prefix='crash-upload-') as tmp:
-      snapshot = os.path.join(tmp, os.path.basename(CRASH_LOG_PATH))
-      shutil.copyfile(CRASH_LOG_PATH, snapshot)
+      snapshot = os.path.join(tmp, CRASH.log_path.name)
+      shutil.copyfile(CRASH.log_path, snapshot)
       if log_version(snapshot) != version or log_version() != version:
         return
       result = subprocess.run(
-        ['bash', os.path.join(BASEDIR, 'scripts', 'log_upload.sh'), snapshot],
-        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
+        ['bash', CRASH.upload_script, snapshot],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CRASH.upload_timeout_s,
         env={**os.environ, 'LOG_UPLOAD_PREFIX': upload_token(snapshot, version)},
       )
     if result.returncode != 0:
@@ -115,11 +121,11 @@ def capture_exception() -> None:
 
   try:
     # Atomic replacement prevents the uploader from reading a partial traceback.
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(CRASH_LOG_PATH), prefix='crash-save-') as tmp:
-      tmp_path = Path(tmp) / 'tmux_error.log'
+    with tempfile.TemporaryDirectory(dir=CRASH.log_path.parent, prefix='crash-save-') as tmp:
+      tmp_path = Path(tmp) / CRASH.log_path.name
       now = datetime.datetime.now()
-      tmp_path.write_text(now.strftime('[%Y-%m-%d %H:%M:%S]') + "\n\n" + traceback.format_exc(), encoding='utf-8')
-      os.replace(tmp_path, CRASH_LOG_PATH)
+      tmp_path.write_text(now.strftime(CRASH.timestamp_format) + "\n\n" + traceback.format_exc(), encoding='utf-8')
+      os.replace(tmp_path, CRASH.log_path)
   except Exception:
     cloudlog.exception("Failed to save crash log")
     return
