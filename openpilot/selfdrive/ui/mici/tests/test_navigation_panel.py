@@ -181,6 +181,73 @@ class TestNavigationPanel(unittest.TestCase):
     self.assertTrue(widget._daylight(-1., 18.))
     self.assertFalse((panel.MAP_COLORS[0] == panel.MAP_COLORS[1]).all())
 
+  def test_map_credit_has_no_backdrop_and_stays_in_lower_right(self):
+    self.enterContext(patch.object(rl, 'draw_texture_pro'))
+    self.enterContext(patch.object(rl, 'draw_triangle_fan'))
+    background = self.enterContext(patch.object(rl, 'draw_rectangle_rec'))
+    label = self.enterContext(patch.object(panel, 'gui_label'))
+    widget = panel.NavigationPanel()
+    widget._texture = rl.Texture()
+    for day, width in ((True, panel.PANEL_WIDTH), (False, panel.PANEL_WIDTH - panel.LAYOUT.next_width)):
+      widget._day = day
+      rect = rl.Rectangle(536 - width, 72, width, 112)
+      widget._draw_map(rect)
+      area, text, size, color, _, horizontal, vertical = label.call_args.args
+      self.assertEqual(text, '© OpenStreetMap')
+      self.assertLess(size, 12)
+      self.assertTrue(0 < color.a < 255)
+      self.assertEqual(color.r < 128, day)
+      self.assertEqual((horizontal, vertical), (panel.TextAlignment.RIGHT, panel.TextAlignmentVertical.BOTTOM))
+      self.assertEqual(area.x + area.width, rect.x + rect.width - panel.MAP_CREDIT.right)
+      self.assertEqual(area.y + area.height, rect.y + rect.height - panel.MAP_CREDIT.bottom)
+    background.assert_not_called()
+
+  def test_credit_expires_five_seconds_after_first_visible_map(self):
+    state = SimpleNamespace(sm=self.sm, is_metric=True, navigation_enabled=True, nav_destination_set=False, nav_model_enabled=False, light_sensor=80.)
+    self.enterContext(patch.object(panel, 'ui_state', state))
+    clock = self.enterContext(patch.object(time, 'monotonic'))
+    self.enterContext(patch.object(time, 'monotonic_ns', return_value=NOW))
+    client = self.enterContext(patch.object(panel, 'DisplayMapClient')).return_value
+    for name in ('draw_rectangle_rec', 'draw_texture_pro', 'draw_triangle_fan', 'update_texture', 'unload_texture'):
+      self.enterContext(patch.object(rl, name))
+    label = self.enterContext(patch.object(panel, 'gui_label'))
+    widget = panel.NavigationPanel()
+    for name in ('_draw_current', '_draw_following', '_draw_trip'):
+      self.enterContext(patch.object(widget, name))
+    widget._texture = rl.Texture()
+    rect = rl.Rectangle(275, 0, panel.PANEL_WIDTH, panel.LAYOUT.height)
+    data = bytes(panel.FRAME.pixels)
+
+    def draw(now, ready=True):
+      clock.return_value = now
+      client.poll.return_value = (self.instruction.routeId if ready else 0, now, data, panel.MapLabels())
+      label.reset_mock()
+      widget._update_state()
+      widget._render(rect)
+      self.assertEqual(widget.map_ready, ready)
+      return any(call.args[1] == '© OpenStreetMap' for call in label.call_args_list)
+
+    self.assertFalse(draw(0., ready=False))
+    self.assertTrue(draw(10.))
+    self.assertFalse(draw(13., ready=False))
+    self.assertTrue(draw(14.999))
+    self.assertFalse(draw(15.))
+    self.assertFalse(draw(16., ready=False))
+    self.assertFalse(draw(17.))  # Recovering the same map must not restart the timer.
+
+    self.phone.routeEpoch += 1
+    self.instruction.routeId = tbt_route_id(self.phone)
+    self.assertTrue(draw(20.))
+    self.assertFalse(draw(25.))
+    state.navigation_enabled = False
+    self.assertFalse(widget.update_active())
+    state.navigation_enabled = True
+    self.assertTrue(widget.update_active())
+    self.assertTrue(draw(30.))
+    widget.close()
+    widget._texture = rl.Texture()
+    self.assertTrue(draw(40.))
+
   def test_model_status_comes_from_model_only(self):
     self.enterContext(patch.object(panel, 'ui_state', SimpleNamespace(sm=self.sm, nav_model_enabled=True)))
     meta = self.sm['modelV2'].meta
@@ -222,7 +289,10 @@ class TestNavigationPanel(unittest.TestCase):
     self.enterContext(patch.object(time, 'monotonic', return_value=10.))
     self.enterContext(patch.object(time, 'monotonic_ns', return_value=NOW))
     self.enterContext(patch.object(rl, 'draw_rectangle_rec'))
+    self.sm['modelV2'].meta.navModel = True
+    badge = self.enterContext(patch.object(rl, 'draw_rectangle_rounded'))
     widget = panel.NavigationPanel.__new__(panel.NavigationPanel)
+    self.enterContext(patch.object(widget, '_value'))
     draws = {name: self.enterContext(patch.object(widget, '_draw_' + name)) for name in ('current', 'following', 'map', 'trip')}
     widget._texture = rl.Texture()
     rect = rl.Rectangle(275, 0, panel.PANEL_WIDTH, 240)
@@ -232,11 +302,15 @@ class TestNavigationPanel(unittest.TestCase):
       widget._render(rect)
       self.assertEqual(draws['map'].called, visible)
       next_rect = draws['following'].call_args.args[0]
+      status = badge.call_args.args[0]
       if visible:
         map_rect = draws['map'].call_args.args[0]
         self.assertEqual(next_rect.x + next_rect.width, map_rect.x)
         self.assertEqual(map_rect.x + map_rect.width, rect.x + rect.width)
+        self.assertGreaterEqual(status.x, map_rect.x)
+        self.assertLess(status.x + status.width, map_rect.x + map_rect.width / 2)
       else:
         self.assertEqual(next_rect.width, rect.width)
+        self.assertGreater(status.x, rect.x + rect.width / 2)
     self.sm.logMonoTime['navInstruction'] = NOW - 3_000_000_000
     self.assertFalse(widget.routing)

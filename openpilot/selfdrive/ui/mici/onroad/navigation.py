@@ -13,7 +13,7 @@ from openpilot.selfdrive.navigation.offline_render import INK
 from openpilot.selfdrive.navigation.renderer import VIEW
 from openpilot.selfdrive.ui.onroad.nav_guidance import GUIDANCE, Guidance, Turn, format_distance, get_guidance, trip_summary
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.system.ui.lib.application import FONT_DIR, NOTO_FONTS, FontWeight, TextAlignment, gui_app
+from openpilot.system.ui.lib.application import FONT_DIR, NOTO_FONTS, FontWeight, TextAlignment, TextAlignmentVertical, gui_app
 from openpilot.system.ui.lib.multilang import multilang, tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
@@ -28,6 +28,10 @@ ACCENT = rl.Color(115, 242, 183, 255)
 MUTED = rl.Color(173, 197, 210, 255)
 
 THEME = SimpleNamespace(day_above=45., night_below=25., delay_s=1.5)
+MAP_CREDIT = SimpleNamespace(
+  text='© OpenStreetMap', size=8, right=8, bottom=3, duration_s=5.,
+  day=rl.Color(9, 24, 37, 205), night=rl.Color(240, 247, 252, 210),
+)
 # Night and day colors for the same indexed display frame. Keep the route distinct from motorways and parks.
 PALETTE = np.zeros((2, 16, 3), dtype=np.uint16)
 for index, pair in {
@@ -61,6 +65,8 @@ class NavigationPanel(Widget):
     self._client = DisplayMapClient()
     self._frame_time = 0.0
     self._route_id = 0
+    self._credit_route_id: int | None = None
+    self._credit_until = 0.
     self._texture = None
     self._labels = MapLabels()
     self._fonts: dict[str, tuple[str, set[int], rl.Font]] = {}
@@ -103,9 +109,11 @@ class NavigationPanel(Widget):
     sm = ui_state.sm
     return sm.valid['navInstruction'] and 0 <= time.monotonic_ns() - sm.logMonoTime['navInstruction'] < GUIDANCE.max_age_s * 1e9
 
-  @property
-  def active(self) -> bool:
-    return ui_state.navigation_enabled and (ui_state.nav_destination_set or self.routing)
+  def update_active(self) -> bool:
+    active = ui_state.navigation_enabled and (ui_state.nav_destination_set or self.routing)
+    if not active:
+      self._credit_route_id = None
+    return active
 
   @property
   def map_ready(self) -> bool:
@@ -123,9 +131,15 @@ class NavigationPanel(Widget):
     rl.draw_texture_pro(self._texture, source, rect, rl.Vector2(0, 0), 0, rl.WHITE)
     if self._labels.junction or self._labels.exit_ref:
       self._draw_junction(rect, source, scale)
-    credit = rl.Rectangle(rect.x, rect.y + rect.height - 16, 103, 16)
-    rl.draw_rectangle_rec(credit, rl.Color(8, 15, 22, 205))
-    self._value(credit, '© OpenStreetMap', 12, MUTED, min_size=10)
+    # Start on the first visible map for this route. Tile and GPS updates keep the same deadline.
+    now = time.monotonic()
+    if self._credit_route_id != self._route_id:
+      self._credit_route_id = self._route_id
+      self._credit_until = now + MAP_CREDIT.duration_s
+    if now < self._credit_until:
+      credit = rl.Rectangle(rect.x, rect.y, rect.width - MAP_CREDIT.right, rect.height - MAP_CREDIT.bottom)
+      gui_label(credit, MAP_CREDIT.text, MAP_CREDIT.size, MAP_CREDIT.day if self._day else MAP_CREDIT.night,
+                FontWeight.MEDIUM, TextAlignment.RIGHT, TextAlignmentVertical.BOTTOM, elide_right=False)
     # Keep the vehicle marker the same size at every zoom level.
     cx, cy = rect.x + rect.width / 2, rect.y + (VIEW.ego[1] - top) * scale
     for size, color in ((12, rl.WHITE), (8, rl.Color(25, 126, 240, 255))):
@@ -191,12 +205,12 @@ class NavigationPanel(Widget):
   def _value_font(self, text: str) -> rl.Font:
     return gui_app.font(FontWeight.BOLD)
 
-  def _value(self, rect: rl.Rectangle, text: str, size: int, color=rl.WHITE, *, min_size: int = 12):
+  def _value(self, rect: rl.Rectangle, text: str, size: int, color=rl.WHITE):
     """Keep the unit visible even on long distances."""
     font = self._value_font(text)
     width = measure_text_cached(font, text, size).x
     if width > rect.width:
-      size = max(min_size, int(size * rect.width / width))
+      size = max(12, int(size * rect.width / width))
     gui_label(rect, text, size, color, FontWeight.BOLD, TextAlignment.CENTER, font=font)
 
   def _draw_title(self, rect: rl.Rectangle, title: str, size: int, color=ACCENT, slot: str = 'guide'):
@@ -305,7 +319,9 @@ class NavigationPanel(Widget):
     if show_map:
       self._draw_map(rl.Rectangle(x + next_width, y + header, w - next_width, h - header))
     if status := _model_status():
-      badge = rl.Rectangle(x + w - 69, y + h - 29 if show_map else y + 5, 62, 23)
+      # Keep the map's bottom right clear for attribution, even with a second turn on the left.
+      badge_x = x + next_width + 7 if show_map else x + w - 69
+      badge = rl.Rectangle(badge_x, y + h - 29 if show_map else y + 5, 62, 23)
       rl.draw_rectangle_rounded(badge, 0.5, 6, BACKGROUND)
       self._value(badge, status, 15, MUTED if status == 'NOO off' else ACCENT)
 
@@ -318,6 +334,7 @@ class NavigationPanel(Widget):
     self._client.close()
     self._unload_texture()
     self._route_id = 0
+    self._credit_route_id = None
     self._labels = MapLabels()
     for _, _, font in self._fonts.values():
       rl.unload_font(font)

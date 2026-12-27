@@ -57,7 +57,7 @@ MICI와 대화면(`big_ui`)에서 **Navigation**을 켜고 Navdy 안내를 시�
 - 휴대폰 안내 중에는 진행 방향과 가까운 도로의 이름과 노선번호를 상단에 표시한다. 자체 내비게이션의 안내 문구가 있으면 그 문구를 우선한다. 지도 위 초록색 표지는 전방 경로 부근의 IC·JC 이름과 출구번호다. 실제 회전·진출 안내는 상단 아이콘과 거리를 따른다. OSM에 이름이나 번호가 없으면 해당 항목은 생략한다.
 - GPS 속도가 높을수록 넓게 보고, 안내 지점이 가까워지면 확대한다. 카메라로 측정한 주변 밝기에 맞춰 주간·야간 색상을 전환한다.
 
-지도 데이터는 [© OpenStreetMap 기여자](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)이다. C4의 한국 지도 버튼을 길게 누르면 출처를 확인할 수 있다.
+새 경로의 지도가 처음 보이면 오른쪽 아래에 `© OpenStreetMap`이 5초간 표시된다. 이후에도 MICI에서는 **한국 지도** 버튼을 길게 누르고, 대화면에서는 **Community → Toggle → Navigation** 항목의 제목을 눌러 출처를 확인할 수 있다. 지도 데이터는 [© OpenStreetMap 기여자](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)이다.
 
 화면용 렌더러는 안내 패널이 보일 때만 동작한다. 별도 프로세스에서 지도를 읽고 초당 최대 4장의 화면을 UI 전용 소켓으로 전달한다. N16과 ATC는 기존 `mapsd` 지도와 유효성 판단을 그대로 사용한다. 화면에 OSM 지도가 보여도 모델의 지도 입력이 유효하다는 뜻은 아니다. 아래 `[MAPSD]` 로그는 모델 측 지도 상태를 나타낸다.
 

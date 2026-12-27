@@ -355,10 +355,16 @@ class CommunityLayout(Widget):
             rect.y <= y <= rect.y + rect.height)
 
   def _build_toggle_items(self):
+    def navigation_description(key: str, description: str) -> str:
+      text = tr(description)
+      if key == "NavigationEnabled":
+        text += f"<br>{tr('© OpenStreetMap contributors (ODbL)')}<br>openstreetmap.org/copyright"
+      return text
+
     self._navigation_toggles = {
       key: toggle_item(
         lambda title=title: tr(title),
-        description=lambda description=description: tr(description),
+        description=lambda key=key, description=description: navigation_description(key, description),
         initial_state=self._params.get_bool(key),
         callback=lambda state, key=key: self._params.put_bool(key, state, block=True),
       )

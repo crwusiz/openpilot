@@ -55,7 +55,7 @@ class AugmentedRoadView(CameraView):
     self._update_calibration()
 
     # Give alerts the entire onroad area, including startup and communication timeouts.
-    show_navigation = self._navigation.active and get_alert(ui_state.sm) is None
+    show_navigation = self._navigation.update_active() and get_alert(ui_state.sm) is None
     inner_width = rect.width - 2 * UI_BORDER_SIZE
     panel_width = int(inner_width * SPLIT.panel_fraction) if show_navigation else 0
     self._content_rect = rl.Rectangle(
