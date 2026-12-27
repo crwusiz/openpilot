@@ -6,15 +6,16 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, MapLabels, OfflineMap, decode_tile, street_lines
 from openpilot.selfdrive.navigation.offline_render import INK
-from openpilot.selfdrive.navigation.renderer import EGO, SIZE
+from openpilot.selfdrive.navigation.renderer import VIEW
 
 # Center of a single z14 tile in Seoul, away from tile boundaries.
 SEOUL = SimpleNamespace(x=13970, y=6344, count=1 << 14)
-LON = 360 * (SEOUL.x + 0.5) / SEOUL.count - 180
-LAT = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (SEOUL.y + 0.5) / SEOUL.count))))
-ROUTE = np.array([[LON, LAT], [LON + 0.002, LAT]])
+SEOUL.lon = 360 * (SEOUL.x + 0.5) / SEOUL.count - 180
+SEOUL.lat = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (SEOUL.y + 0.5) / SEOUL.count))))
+SEOUL.route = np.array([[SEOUL.lon, SEOUL.lat], [SEOUL.lon + 0.002, SEOUL.lat]])
 
 
 def tile(kind=b'primary', flag=b'bridge', layer=b'streets'):
@@ -74,22 +75,22 @@ def test_streets(flag, style, level):
 
 def test_tms_map_and_cache(tmp_path):
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(tile()))) as offline:
-    frame, valid, labels = offline.render(LON, LAT, 0., ROUTE)
-    assert valid and frame.shape == (SIZE, SIZE) and frame.dtype == np.uint8
+    frame, valid, labels = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)
+    assert valid and frame.shape == FRAME.shape and frame.dtype == np.uint8
     assert labels == MapLabels()
-    x, y = EGO.astype(int)
+    x, y = VIEW.ego.astype(int)
     assert frame[y - 50, x] == INK.primary * 17 and frame[y, x + 50] == INK.route * 17
-    rotated, valid, _ = offline.render(LON, LAT, 90., ROUTE)
+    rotated, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 90., SEOUL.route)
     assert valid and rotated[y - 50, x] == INK.route * 17 and rotated[y, x + 50] == INK.primary * 17
     assert offline.tiles.cache_info().hits == 1
-    assert not offline.render(LON + 1, LAT, 0., ROUTE)[1]
+    assert not offline.render(SEOUL.lon + 1, SEOUL.lat, 0., SEOUL.route)[1]
 
 
 @pytest.mark.parametrize(('kind', 'ink'), [(b'motorway', INK.motorway), (b'trunk', INK.trunk), (b'primary', INK.primary),
                                          (b'secondary', INK.secondary), (b'residential', INK.street), (b'service', INK.service)])
 def test_road_classes_keep_their_own_color(tmp_path, kind, ink):
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(tile(kind)))) as offline:
-    frame, valid, _ = offline.render(LON, LAT, 0., ROUTE)
+    frame, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)
     assert valid and frame[120, 128] == ink * 17
 
 
@@ -102,7 +103,7 @@ def test_area_rings_water_stream_and_buildings_at_two_scales(tmp_path):
           + feature(b'water_polygons', [water]) + feature(b'water_lines', [[(45, -200), (205, -200)]], kind='stream'))
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(data))) as offline:
     for scale in (1., 2.):
-      image, valid, _ = offline.render(LON, LAT, 0., ROUTE, scale)
+      image, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route, scale)
       assert valid
       for x, y, color in [(-66, -60, INK.green), (-66, -125, INK.ground), (60, -65, INK.building), (60, -130, INK.water)]:
         assert image[192 + int(y / scale), 128 + int(x / scale)] == color * 17
@@ -116,13 +117,13 @@ def test_label_direction_junction_proximity_and_road_number(tmp_path):
           + feature(b'street_labels_points', [[(100, -95)]], kind='motorway_junction', name='옆 도로', ref='33')
           + feature(b'street_labels_points', [[(0, 50)]], kind='motorway_junction', name='지난 출구', ref='34'))
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(data))) as offline:
-    north = np.array([[LON, LAT], [LON, LAT + .003]])
-    _, valid, labels = offline.render(LON, LAT, 0., north)
+    north = np.array([[SEOUL.lon, SEOUL.lat], [SEOUL.lon, SEOUL.lat + .003]])
+    _, valid, labels = offline.render(SEOUL.lon, SEOUL.lat, 0., north)
     assert valid and (labels.road, labels.ref, labels.junction, labels.exit_ref) == ('경부고속도로', '1', '학의JC', '32')
     assert labels.x == 128 and 100 <= labels.y <= 110
-    _, _, east = offline.render(LON, LAT, 90., ROUTE)
+    _, _, east = offline.render(SEOUL.lon, SEOUL.lat, 90., SEOUL.route)
     assert east == MapLabels('교차도로')
-    _, _, away = offline.render(LON + .0004, LAT, 0., north)
+    _, _, away = offline.render(SEOUL.lon + .0004, SEOUL.lat, 0., north)
     assert not away.road
 
 
@@ -131,39 +132,39 @@ def test_non_road_details_cannot_establish_coverage(tmp_path):
   stream = feature(b'water_lines', [[(0, -50), (0, 200)]], kind='river')
   name = feature(b'street_labels', [[(0, -50), (0, 200)]], kind='primary', name='세종대로')
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(park + stream + name))) as offline:
-    assert not offline.render(LON, LAT, 0., ROUTE)[1]
+    assert not offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)[1]
 
 
 def test_zoom_hides_parking_aisles_but_keeps_the_only_street(tmp_path):
   aisle = feature(b'streets', [[(120, -500), (120, 500)]], kind='service')
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(tile() + aisle))) as offline:
-    local, valid, _ = offline.render(LON, LAT, 0., ROUTE)
+    local, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)
     assert valid and INK.service in local % 16
-    wide, valid, _ = offline.render(LON, LAT, 0., ROUTE, 3.)
+    wide, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route, 3.)
     assert valid and INK.service not in wide % 16
   with closing(archive(tmp_path / 'parking.mbtiles', gzip.compress(aisle))) as offline:
-    only, valid, _ = offline.render(LON, LAT, 0., ROUTE, 3.)
+    only, valid, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route, 3.)
     assert valid and INK.service in only % 16
 
 
 def test_subdividing_dense_strokes_does_not_change_colors(tmp_path):
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(tile()))) as offline:
-    frame, _, _ = offline.render(LON, LAT, 0., ROUTE)
-    repeated = np.repeat(ROUTE, 1024, axis=0)
-    dense, _, _ = offline.render(LON, LAT, 0., repeated)
+    frame, _, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)
+    repeated = np.repeat(SEOUL.route, 1024, axis=0)
+    dense, _, _ = offline.render(SEOUL.lon, SEOUL.lat, 0., repeated)
     np.testing.assert_equal(frame, dense)
 
 
 @pytest.mark.parametrize('data', [tile(b'footway'), tile(flag=b'rail'), tile(layer=b'street_labels')])
 def test_non_roads_cannot_validate_a_map(tmp_path, data):
   with closing(archive(tmp_path / 'korea.mbtiles', gzip.compress(data))) as offline:
-    assert not offline.render(LON, LAT, 0., ROUTE)[1]
+    assert not offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)[1]
 
 
 @pytest.mark.parametrize('data', [b'not gzip', gzip.compress(tile())[:-5], gzip.compress(tile()) + b'junk', gzip.compress(tile()[:-3])])
 def test_bad_tiles(tmp_path, data):
   with closing(archive(tmp_path / 'korea.mbtiles', data)) as offline, pytest.raises(ValueError):
-    offline.render(LON, LAT, 0., ROUTE)
+    offline.render(SEOUL.lon, SEOUL.lat, 0., SEOUL.route)
 
 
 def test_tile_expansion_is_bounded():

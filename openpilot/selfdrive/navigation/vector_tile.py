@@ -1,9 +1,12 @@
 """Decode road polylines from Protomaps MVT tiles without a protobuf runtime."""
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import numpy as np
 
 from openpilot.selfdrive.navigation.pmtiles import read_varint
+
+MVT = SimpleNamespace(extent=4096, versions=(1, 2), road_kinds=('highway', 'major_road', 'minor_road', 'other'))
 
 
 @dataclass
@@ -99,8 +102,8 @@ def decode_roads(data: bytes) -> list[Road]:
     if name != 'roads':
       continue
     version = next((v for n, w, v in layer_fields if n == 15 and w == 0), 1)
-    extent = next((v for n, w, v in layer_fields if n == 5 and w == 0), 4096)
-    if version not in (1, 2) or extent <= 0:
+    extent = next((v for n, w, v in layer_fields if n == 5 and w == 0), MVT.extent)
+    if version not in MVT.versions or extent <= 0:
       raise ValueError("Unsupported MVT roads layer")
     keys = [v.decode('utf-8') for n, w, v in layer_fields if n == 3 and w == 2]
     values = [decode_value(v) for n, w, v in layer_fields if n == 4 and w == 2]
@@ -127,7 +130,7 @@ def decode_roads(data: bytes) -> list[Road]:
           raise ValueError("MVT tag index out of bounds")
         properties[keys[tags[i]]] = values[tags[i + 1]]
       kind = properties.get('kind', '')
-      if kind in ('highway', 'major_road', 'minor_road', 'other'):
+      if kind in MVT.road_kinds:
         roads.extend(Road(points / extent, kind, properties.get('kind_detail', ''), properties.get('is_tunnel') is True,
                           properties.get('is_bridge') is True) for points in decode_lines(geometry))
   return roads

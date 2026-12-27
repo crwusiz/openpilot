@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from openpilot.selfdrive.controls.lib.atc_labels import LABEL, REASON as R
 from openpilot.selfdrive.controls.lib.atc_checks import CLEARANCE, COMMAND, LANE_LINE, SIGNAL, front_gap_blocked
-from openpilot.selfdrive.navigation.tbt import MANEUVERS, TMAP_MANEUVERS
+from openpilot.selfdrive.navigation.tbt import TBT
 
 # Diagnostic windows only. A status update can repeat an earlier guidance fix.
 OBSERVER = SimpleNamespace(
@@ -24,7 +24,7 @@ ROUTE = SimpleNamespace(
   progress_tolerance_m=15.,
   point_tolerance_m=50.,
   right_candidates=("forkRight", "exitRight"),
-  maneuvers_by_source={0: TMAP_MANEUVERS, 1: MANEUVERS},
+  maneuvers_by_source={0: TBT.tmap, 1: TBT.naver},
   commands={
     "turnRight": COMMAND.turn_right, "turnLeft": COMMAND.turn_left,
     "exitRight": COMMAND.exit_right, "forkRight": COMMAND.fork_right,
@@ -84,7 +84,7 @@ def _enum(value, names):
 
 def _point_key(source, turn):
   # Old and current Naver codes can describe the same instruction.
-  return (source, MANEUVERS.get(turn, turn) if source == 1 else turn)
+  return (source, TBT.naver.get(turn, turn) if source == 1 else turn)
 
 
 def _atc_direction(meta):

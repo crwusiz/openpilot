@@ -8,10 +8,10 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.navigation.mapsd import MAX_ROUTE_POINTS, PREFETCH_M, MapInputStatus, MapsD
+from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation.mapsd import MAPSD, MapInputStatus, MapsD
 from openpilot.selfdrive.navigation.pmtiles import TileFetchError
-from openpilot.selfdrive.navigation.renderer import SIZE
-from openpilot.selfdrive.navigation.route import METERS_PER_DEGREE, cumulative_distance
+from openpilot.selfdrive.navigation.route import TRACKING, cumulative_distance
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
 
@@ -42,7 +42,7 @@ def frame(monkeypatch):
   sm['navInstruction'].routeId = tbt_route_id(phone)
   mapsd = MapsD()
   mapsd.renderer = MagicMock()
-  mapsd.renderer.render.return_value = np.ones((SIZE, SIZE), dtype=np.uint8), True
+  mapsd.renderer.render.return_value = np.ones(FRAME.shape, dtype=np.uint8), True
   return sm, mapsd
 
 
@@ -82,7 +82,7 @@ def test_instruction_selects_cached_route_and_compensates_for_gps_age(frame):
   assert mapsd.route_id == 2**64 - 1
   lon, lat, bearing, _ = mapsd.renderer.render.call_args.args
   assert lon == 127. and bearing == 0.
-  assert (lat - 37.) * METERS_PER_DEGREE == pytest.approx(10.)
+  assert (lat - 37.) * TRACKING.meters_per_degree == pytest.approx(10.)
   tracker = mapsd.tracker
   mapsd.update(sm)
   assert mapsd.tracker is tracker
@@ -117,7 +117,7 @@ def test_route_replacement_waits_for_a_fresh_matching_instruction(frame):
 
 
 @pytest.mark.parametrize('points', [
-  b'', b'partial', struct.pack('!ff', 37., 127.) * (MAX_ROUTE_POINTS + 1),
+  b'', b'partial', struct.pack('!ff', 37., 127.) * (MAPSD.max_route_points + 1),
   struct.pack('!ffff', 37., 127., 37., 127.), struct.pack('!ffff', 37., 127., 37., float('nan')),
   struct.pack('!ffff', 37., 127., 90., 127.), struct.pack('!ffff', 37., 127., 37., 181.),
 ], ids=['empty', 'partial', 'oversize', 'degenerate', 'nan', 'polar', 'invalid_longitude'])
@@ -143,7 +143,7 @@ def test_off_route_and_stale_gps_cannot_move_or_reuse_previous_map(frame):
   assert_blank(sm, mapsd)
   mapsd.renderer.render.assert_called_once()
   gps.speed = 20.
-  mapsd.renderer.render.return_value = np.ones((SIZE, SIZE), dtype=np.uint8), False
+  mapsd.renderer.render.return_value = np.ones(FRAME.shape, dtype=np.uint8), False
   assert_blank(sm, mapsd)
 
 
@@ -154,7 +154,7 @@ def test_prefetch_is_bounded_by_distance_even_for_sparse_routes(frame):
     sm['gpsLocationExternal'].latitude = latitude
     assert mapsd.update(sm)[1]
     points = mapsd.renderer.prefetch.call_args.args[0]
-    assert cumulative_distance(points)[-1] == pytest.approx(PREFETCH_M)
+    assert cumulative_distance(points)[-1] == pytest.approx(MAPSD.prefetch_m)
   assert mapsd.renderer.prefetch.call_count == 2
 
 
@@ -183,7 +183,7 @@ def test_fetch_backoff_starts_after_failure_and_resets_after_recovery(frame, mon
     assert render.call_count == logger.event.call_count == index
     now[0] = mapsd.retry_at
   render.side_effect = None
-  render.return_value = np.ones((SIZE, SIZE), dtype=np.uint8)
+  render.return_value = np.ones(FRAME.shape, dtype=np.uint8)
   assert mapsd.update(sm)[1]
   render.side_effect = timeout
   assert_blank(sm, mapsd)

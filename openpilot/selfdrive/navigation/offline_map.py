@@ -1,4 +1,4 @@
-"""Read-only Korean Shortbread vector tiles for the MICI display."""
+"""Read-only Korean Shortbread vector tiles for the navigation panel."""
 import math
 import sqlite3
 import zlib
@@ -9,23 +9,24 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.offline_render import INK, paint
-from openpilot.selfdrive.navigation.renderer import EARTH_CIRCUMFERENCE, EGO, MAX_ROAD_DISTANCE, SIZE, mercator, project
+from openpilot.selfdrive.navigation.renderer import VIEW, mercator, project
 from openpilot.selfdrive.navigation.route import nearest_segment
-from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_value, fields, integers, unzigzag
+from openpilot.selfdrive.navigation.vector_tile import MVT, decode_lines, decode_value, fields, integers, unzigzag
 
 SHORTBREAD = SimpleNamespace(
-  zoom=14, extent=4096, cache_tiles=8, max_tile_bytes=4 * 1024 * 1024,
+  zoom=14, extent=MVT.extent, cache_tiles=8, max_tile_bytes=4 * 1024 * 1024,
   layers={b'streets': 2, b'street_labels': 2, b'street_labels_points': 1, b'water_lines': 2, b'water_polygons': 3,
           b'land': 3, b'buildings': 3},
   green=frozenset(('forest', 'wood', 'grass', 'grassland', 'meadow', 'garden', 'park', 'recreation_ground',
                    'playground', 'scrub', 'village_green', 'golf_course', 'orchard', 'cemetery', 'allotments')),
+  # Only vehicle streets can establish coverage. Railways, paths and runways share the same layer.
+  styles={
+    'motorway': INK.motorway, 'trunk': INK.trunk, 'primary': INK.primary, 'secondary': INK.secondary, 'tertiary': INK.secondary,
+    'residential': INK.street, 'living_street': INK.street, 'unclassified': INK.street, 'service': INK.service, 'track': INK.service,
+  },
 )
-# Only vehicle streets can establish coverage. Railways, paths and runways share the same layer.
-STYLES = {
-  'motorway': INK.motorway, 'trunk': INK.trunk, 'primary': INK.primary, 'secondary': INK.secondary, 'tertiary': INK.secondary,
-  'residential': INK.street, 'living_street': INK.street, 'unclassified': INK.street, 'service': INK.service, 'track': INK.service,
-}
 LABEL = SimpleNamespace(street=-1, junction=-2, road_distance_m=18., junction_distance_m=20., max_length=32)
 
 
@@ -108,7 +109,7 @@ def _rings(commands: list[int]):
 
 
 def _streets(props: dict, geometry: bytes):
-  style = STYLES.get(props.get(b'kind'))
+  style = SHORTBREAD.styles.get(props.get(b'kind'))
   if style is None or props.get(b'rail'):
     return
   if props.get(b'link'):
@@ -144,7 +145,7 @@ def _shapes(tile: bytes):
       ref = _text(props.get(b'ref')).replace(';', '/')
       if not (road or ref):
         continue
-      if name == b'street_labels' and kind in STYLES:
+      if name == b'street_labels' and kind in SHORTBREAD.styles:
         for line in decode_lines(integers(geometry)):
           yield line / extent, LABEL.street, 0, (road, ref)
       elif name == b'street_labels_points' and kind == 'motorway_junction':
@@ -201,8 +202,8 @@ def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[t
     a = start[streets]
     v = end[streets] - a
     length2 = (v * v).sum(axis=1)
-    t = np.clip(((EGO - a) * v).sum(axis=1) / np.maximum(length2, 1e-12), 0, 1)
-    distance = np.linalg.norm(a + t[:, None] * v - EGO, axis=1) * scale
+    t = np.clip(((VIEW.ego - a) * v).sum(axis=1) / np.maximum(length2, 1e-12), 0, 1)
+    distance = np.linalg.norm(a + t[:, None] * v - VIEW.ego, axis=1) * scale
     lateral = np.abs(v[:, 0]) / np.sqrt(np.maximum(length2, 1e-12))
     usable = (length2 > 0) & (lateral < .82) & (distance <= LABEL.road_distance_m)
     if usable.any():
@@ -212,9 +213,9 @@ def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[t
   nearest = math.inf
   for i in np.flatnonzero(kinds == LABEL.junction):
     a = start[i]
-    if 0 <= a[0] < SIZE and 0 <= a[1] < EGO[1] - 8:
+    if 0 <= a[0] < FRAME.size and 0 <= a[1] < VIEW.ego[1] - 8:
       # This is a map landmark, never an instruction to take this exit.
-      distance = math.hypot(*(a - EGO))
+      distance = math.hypot(*(a - VIEW.ego))
       if distance < nearest and nearest_segment(route[:-1], route[1:], a)[2] * scale <= LABEL.junction_distance_m:
         name, exit_ref = names[i]
         junction = name.replace('분기점', 'JC').replace('나들목', 'IC')
@@ -241,9 +242,9 @@ class OfflineMap:
     return None if row is None else _Tile(decode_tile(row[0]), x, y)
 
   def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray, meters_per_pixel: float = 1.) -> tuple[np.ndarray, bool, MapLabels]:
-    image = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    image = np.zeros(FRAME.shape, dtype=np.uint8)
     center = mercator(np.array([[longitude, latitude]]))[0]
-    radius = (math.hypot(*EGO) + 12) * meters_per_pixel / (EARTH_CIRCUMFERENCE * math.cos(math.radians(latitude)))
+    radius = (math.hypot(*VIEW.ego) + 12) * meters_per_pixel / (VIEW.earth_circumference_m * math.cos(math.radians(latitude)))
     count = 1 << SHORTBREAD.zoom
     left, top = np.floor((center - radius) * count).astype(int)
     right, bottom = np.floor((center + radius) * count).astype(int)
@@ -257,12 +258,12 @@ class OfflineMap:
     points, ends, colors, levels, names = zip(*batches, strict=True)
 
     def pixels(coords):
-      return EGO + (project(coords, longitude, latitude, bearing) - EGO) / meters_per_pixel
+      return VIEW.ego + (project(coords, longitude, latitude, bearing) - VIEW.ego) / meters_per_pixel
 
     start, end = pixels(np.concatenate(points)), pixels(np.concatenate(ends))
     ink, z = np.concatenate(colors), np.concatenate(levels)
     streets = ink >= INK.service
-    if not streets.any() or nearest_segment(start[streets], end[streets], EGO)[2] * meters_per_pixel > MAX_ROAD_DISTANCE:
+    if not streets.any() or nearest_segment(start[streets], end[streets], VIEW.ego)[2] * meters_per_pixel > VIEW.max_road_distance_m:
       return image, False, MapLabels()
     path = pixels(mercator(route))
     text = ink < 0

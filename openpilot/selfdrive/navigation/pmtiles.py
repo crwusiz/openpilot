@@ -3,8 +3,9 @@ import gzip
 import struct
 from bisect import bisect_right
 from functools import lru_cache
+from types import SimpleNamespace
 
-HEADER_LENGTH = 127
+PMTILES = SimpleNamespace(header_length=127, max_zoom=26, directory_cache=32, directory_columns=4, max_depth=4)
 
 
 class TileFetchError(OSError):
@@ -29,7 +30,7 @@ def read_varint(data: bytes, offset: int) -> tuple[int, int]:
 
 def tile_id(z: int, x: int, y: int) -> int:
   """PMTiles orders each zoom level along a Hilbert curve."""
-  if not 0 <= z <= 26 or not 0 <= x < 1 << z or not 0 <= y < 1 << z:
+  if not 0 <= z <= PMTILES.max_zoom or not 0 <= x < 1 << z or not 0 <= y < 1 << z:
     raise ValueError("Invalid tile coordinates")
   distance = 0
   size = (1 << z) // 2
@@ -49,7 +50,7 @@ def decode_directory(data: bytes) -> tuple[list[int], list[tuple[int, int, int]]
   if count > len(data):
     raise ValueError("Invalid directory entry count")
   columns = []
-  for _ in range(4):
+  for _ in range(PMTILES.directory_columns):
     column = []
     for _ in range(count):
       value, offset = read_varint(data, offset)
@@ -78,19 +79,19 @@ class PMTiles:
     self.source = source
     self.size = source.size
     try:
-      header = self.read(0, HEADER_LENGTH)
+      header = self.read(0, PMTILES.header_length)
       if header[:8] != b'PMTiles\x03':
         raise ValueError("Expected a PMTiles v3 archive")
       self.root_offset, self.root_length, _, _, self.leaf_offset, self.leaf_length, self.data_offset, self.data_length = struct.unpack_from('<8Q', header, 8)
       compression, tile_type, self.min_zoom, self.max_zoom = header[97:99], header[99], header[100], header[101]
       if compression != b'\x02\x02' or tile_type != 1:
         raise ValueError("Expected gzip-compressed MVT vector tiles")
-      if not 0 <= self.min_zoom <= self.max_zoom <= 26:
+      if not 0 <= self.min_zoom <= self.max_zoom <= PMTILES.max_zoom:
         raise ValueError("Unsupported PMTiles zoom range")
       for offset, length in ((self.root_offset, self.root_length), (self.leaf_offset, self.leaf_length), (self.data_offset, self.data_length)):
         if offset + length > self.size:
           raise ValueError("PMTiles section outside archive")
-      self.directory = lru_cache(maxsize=32)(self._read_directory)
+      self.directory = lru_cache(maxsize=PMTILES.directory_cache)(self._read_directory)
       self.directory(self.root_offset, self.root_length)
     except Exception:
       self.source.close()
@@ -113,7 +114,7 @@ class PMTiles:
       return None
     target = tile_id(z, x, y)
     offset, length = self.root_offset, self.root_length
-    for _ in range(4):
+    for _ in range(PMTILES.max_depth):
       ids, entries = self.directory(offset, length)
       index = bisect_right(ids, target) - 1
       if index < 0:

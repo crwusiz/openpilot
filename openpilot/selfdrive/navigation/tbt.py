@@ -1,24 +1,27 @@
 """Navdy wire codes. Do not use display icons to infer a driving instruction."""
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 
-MANEUVERS = {
-  6: "forkRight", 1070: "forkRight", 104: "exitRight", 1067: "exitRight",
-  7: "forkLeft", 1061: "forkLeft", 105: "exitLeft", 1058: "exitLeft",
-  12: "turnLeft", 1002: "turnLeft", 1008: "unprotectedLeft", 13: "turnRight", 1003: "turnRight",
-}
-
-# TMAP's direct nTBTTurnType identifiers have no Naver 1000-series aliases.
-TMAP_MANEUVERS = {
-  12: "turnLeft", 13: "turnRight", 104: "exitRight", 105: "exitLeft", 114: "exitRight", 115: "exitLeft",
-}
+TBT = SimpleNamespace(
+  max_age_s=2., route_flag=1 << 63, session_mask=0x7fffffff, epoch_bits=32,
+  naver={
+    6: "forkRight", 1070: "forkRight", 104: "exitRight", 1067: "exitRight",
+    7: "forkLeft", 1061: "forkLeft", 105: "exitLeft", 1058: "exitLeft",
+    12: "turnLeft", 1002: "turnLeft", 1008: "unprotectedLeft", 13: "turnRight", 1003: "turnRight",
+  },
+  # TMAP's direct nTBTTurnType identifiers have no Naver 1000-series aliases.
+  tmap={
+    12: "turnLeft", 13: "turnRight", 104: "exitRight", 105: "exitLeft", 114: "exitRight", 115: "exitLeft",
+  },
+)
 
 
 def tbt_route_id(nav) -> int:
   # Reserve the high bit for Navdy. A session has a random ID, an epoch advances on every route boundary.
   if not nav.sessionId or not nav.routeEpoch:
     return 0
-  return (1 << 63) | ((nav.sessionId & 0x7fffffff) << 32) | nav.routeEpoch
+  return TBT.route_flag | ((nav.sessionId & TBT.session_mask) << TBT.epoch_bits) | nav.routeEpoch
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,7 +41,7 @@ def guidance_age(nav, stamp: int, now: int) -> float:
 def tbt_maneuver(nav) -> Maneuver | None:
   if nav.naviType not in (0, 1) or nav.distance <= 0 or (nav.destinationDistance >= 0 and nav.destinationDistance < nav.distance):
     return None
-  kind = (MANEUVERS if nav.naviType == 1 else TMAP_MANEUVERS).get(nav.turnType)
+  kind = (TBT.naver if nav.naviType == 1 else TBT.tmap).get(nav.turnType)
   if kind is None or kind == 'unprotectedLeft' or nav.unprotectedLeft:
     return None
   action = 'off ramp' if kind.startswith('exit') else 'fork' if kind.startswith('fork') else 'turn'

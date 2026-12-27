@@ -1,11 +1,15 @@
 """Fresh navigation inputs for N16. A missing input is zero-filled by ModelState on every frame."""
 from dataclasses import dataclass
 import math
+from types import SimpleNamespace
 
 import numpy as np
 
-from openpilot.selfdrive.navigation.helpers import navigation_input
-from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_maneuver, tbt_route_id
+from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation.helpers import VALHALLA, navigation_input
+from openpilot.selfdrive.navigation.tbt import TBT, guidance_age, tbt_maneuver, tbt_route_id
+
+N16_INPUT = SimpleNamespace(retry_ns=1_000_000_000, instruction_age_ns=2_000_000_000, map_age_ns=500_000_000)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +46,7 @@ class NavigationInput:
       self.image = None
       if now < self.retry_at:
         return
-      self.retry_at = now + 1_000_000_000
+      self.retry_at = now + N16_INPUT.retry_ns
       if not self.client.connect(False):
         return
     frame = self.client.recv(0)
@@ -50,19 +54,19 @@ class NavigationInput:
       self.image = None
       self.route_id = self.client.timestamp_sof
       self.image_time = self.client.timestamp_eof
-      if self.route_id and (frame.width, frame.height) == (256, 256) and len(frame.data) >= 65536:
-        self.image = np.frombuffer(frame.data, dtype=np.uint8, count=65536).reshape(256, 256).copy()
+      if self.route_id and (frame.width, frame.height) == FRAME.shape and len(frame.data) >= FRAME.pixels:
+        self.image = np.frombuffer(frame.data, dtype=np.uint8, count=FRAME.pixels).reshape(FRAME.shape).copy()
 
   def update(self, sm, speed: float, now: int) -> tuple[dict[str, np.ndarray], Guidance | None]:
     try:
       self.poll_map(now)
     except (OSError, RuntimeError, ValueError):
       self.image = None
-      self.retry_at = now + 1_000_000_000
+      self.retry_at = now + N16_INPUT.retry_ns
 
     instruction, nav = sm['navInstruction'], sm['naviTbt']
     route_id = instruction.routeId
-    if not route_id or not fresh(sm, 'navInstruction', now, 2_000_000_000) or not math.isfinite(speed):
+    if not route_id or not fresh(sm, 'navInstruction', now, N16_INPUT.instruction_age_ns) or not math.isfinite(speed):
       return {}, None
 
     tail, fix = -1, 0
@@ -71,7 +75,7 @@ class NavigationInput:
       age = guidance_age(nav, sm.logMonoTime['naviTbt'], now)
       step = tbt_maneuver(nav)
       if (not sm.valid['naviTbt'] or not instruction.external or tbt_route_id(nav) != route_id
-          or age >= 2 or step is None or step.distance <= max(0., speed) * age):
+          or age >= TBT.max_age_s or step is None or step.distance <= max(0., speed) * age):
         return {}, None
       maneuvers = [step]
       tail = nav.destinationDistance - nav.distance if nav.destinationDistance >= nav.distance else -1
@@ -85,6 +89,6 @@ class NavigationInput:
     vector = navigation_input(maneuvers, max(0., speed) * age)
     command = int(vector[:-1].argmax())
     inputs = {'navigation': vector}
-    if self.image is not None and self.route_id == route_id and 0 <= now - self.image_time < 500_000_000:
+    if self.image is not None and self.route_id == route_id and 0 <= now - self.image_time < N16_INPUT.map_age_ns:
       inputs['nav_map'] = self.image
-    return inputs, Guidance(route_id, command, float(vector[-1]) * 100., tail, fix)
+    return inputs, Guidance(route_id, command, float(vector[-1]) * VALHALLA.distance_unit_m, tail, fix)

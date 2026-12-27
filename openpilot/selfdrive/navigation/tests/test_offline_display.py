@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.navigation import offline_display as display
+from openpilot.selfdrive.navigation import FRAME, offline_display as display
 from openpilot.selfdrive.navigation import offline_download
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.navigation.offline_map import MapLabels
@@ -42,7 +42,7 @@ def inputs(monkeypatch):
   route.points = struct.pack('!ffff', FIX.lat, FIX.lon, FIX.lat + .01, FIX.lon)
   sm['navInstruction'].routeId = tbt_route_id(route)
   renderer = Mock()
-  renderer.render.return_value = np.full((display.SIZE, display.SIZE), 42, dtype=np.uint8), True, FIX.labels
+  renderer.render.return_value = np.full(FRAME.shape, 42, dtype=np.uint8), True, FIX.labels
   return sm, renderer
 
 
@@ -50,36 +50,36 @@ def test_frame_uses_original_fix_and_switches_routes(inputs):
   sm, renderer = inputs
   view = display.DisplayRoute(renderer)
   data = view.frame(sm)
-  assert display.HEADER.unpack_from(data)[:2] == (2**64 - 1, FIX.stamp)
+  assert display.PACKET.header.unpack_from(data)[:2] == (2**64 - 1, FIX.stamp)
   assert display.unpack_frame(data).labels == FIX.labels
-  assert data[display.HEADER.size:] == bytes([42]) * display.SIZE**2
+  assert data[display.PACKET.header.size:] == bytes([42]) * FRAME.pixels
   assert renderer.render.call_args.args[:3] == pytest.approx((FIX.lon, FIX.lat, 0.))
   tracker = view.tracker
   assert view.frame(sm) == data and view.tracker is tracker
   sm['navInstruction'].routeId = 17
-  assert view.frame(sm) == display.BLANK
+  assert view.frame(sm) == display.PACKET.blank
   native = sm['navRoute']
   native.routeId = 17
   native.coordinates = [{'longitude': FIX.lon, 'latitude': FIX.lat}, {'longitude': FIX.lon + .01, 'latitude': FIX.lat}]
-  assert display.HEADER.unpack_from(view.frame(sm))[:2] == (17, FIX.stamp)
+  assert display.PACKET.header.unpack_from(view.frame(sm))[:2] == (17, FIX.stamp)
   assert renderer.render.call_args.args[2] == pytest.approx(90.)
 
 
 def test_invalid_inputs_clear_the_display(inputs):
   sm, renderer = inputs
   view = display.DisplayRoute(renderer)
-  assert view.frame(sm) != display.BLANK
+  assert view.frame(sm) != display.PACKET.blank
   sm['gpsLocation'].longitude += .01
-  assert view.frame(sm) == display.BLANK
+  assert view.frame(sm) == display.PACKET.blank
   sm['gpsLocation'].longitude = FIX.lon
   sm.logMonoTime['gpsLocation'] -= 2_000_000_000
-  assert view.frame(sm) == display.BLANK
+  assert view.frame(sm) == display.PACKET.blank
   sm.logMonoTime['gpsLocation'] = FIX.stamp
   sm['gpsLocation'].hasFix = False
-  assert view.frame(sm) == display.BLANK
+  assert view.frame(sm) == display.PACKET.blank
   sm['gpsLocation'].hasFix = True
   sm['naviTbtRoute'].points = b'invalid'
-  assert view.frame(sm) == display.BLANK
+  assert view.frame(sm) == display.PACKET.blank
   renderer.render.assert_called_once()
 
 
@@ -131,9 +131,9 @@ def test_invalid_map_sends_no_stale_labels(inputs):
   view = display.DisplayRoute(renderer)
   frame = display.unpack_frame(view.frame(sm))
   assert frame.labels == FIX.labels
-  renderer.render.return_value = np.zeros((display.SIZE, display.SIZE), np.uint8), False, FIX.labels
-  assert view.frame(sm) == display.BLANK
-  assert display.unpack_frame(display.BLANK).labels == MapLabels()
+  renderer.render.return_value = np.zeros(FRAME.shape, np.uint8), False, FIX.labels
+  assert view.frame(sm) == display.PACKET.blank
+  assert display.unpack_frame(display.PACKET.blank).labels == MapLabels()
 
 
 def test_private_socket_cannot_supply_model_input(inputs, tmp_path, monkeypatch):
@@ -157,7 +157,7 @@ def test_private_socket_cannot_supply_model_input(inputs, tmp_path, monkeypatch)
     while (frame := client.poll()) is None:
       assert time.perf_counter() < deadline
       time.sleep(.001)
-    assert frame == display.DisplayFrame(2**64 - 1, 99.5, bytes([42]) * display.SIZE**2, FIX.labels)
+    assert frame == display.DisplayFrame(2**64 - 1, 99.5, bytes([42]) * FRAME.pixels, FIX.labels)
     assert client.poll() is None
     sm.update.assert_called_once_with(0)
     model.poll_map(int(FIX.now * 1e9))

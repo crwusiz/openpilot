@@ -4,10 +4,11 @@ from openpilot.cereal import log
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import Colors, UI_BORDER_SIZE
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer
+from openpilot.selfdrive.ui.onroad.alert_renderer import AlertRenderer, get_alert
 from openpilot.selfdrive.ui.onroad.driver_state import DriverStateRenderer
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer
+from openpilot.selfdrive.ui.onroad.navigation import SPLIT, NavigationPanel, scaled_viewport
 from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
@@ -27,13 +28,14 @@ INF_POINT = np.array([1000.0, 0.0, 0.0])
 class AugmentedRoadView(CameraView):
   def __init__(self, stream_type: VisionStreamType = VisionStreamType.VISION_STREAM_NARROW_ROAD):
     super().__init__("camerad", stream_type)
+    self._navigation = NavigationPanel()
     self._set_placeholder_color(Colors.Border.DISENGAGED)
 
     self.device_camera: DeviceCameraConfig | None = None
     self.view_from_calib = view_frame_from_device_frame.copy()
     self.view_from_wide_calib = view_frame_from_device_frame.copy()
 
-    self._matrix_cache_key = (0, 0.0, 0.0, stream_type)
+    self._matrix_cache_key = None
     self._cached_matrix: np.ndarray | None = None
     self._content_rect = rl.Rectangle()
 
@@ -52,40 +54,53 @@ class AugmentedRoadView(CameraView):
     # Update calibration before rendering
     self._update_calibration()
 
-    # Create inner content area with border padding
+    # Give alerts the entire onroad area, including startup and communication timeouts.
+    show_navigation = self._navigation.active and get_alert(ui_state.sm) is None
+    inner_width = rect.width - 2 * UI_BORDER_SIZE
+    panel_width = int(inner_width * SPLIT.panel_fraction) if show_navigation else 0
     self._content_rect = rl.Rectangle(
       rect.x + UI_BORDER_SIZE,
       rect.y + UI_BORDER_SIZE,
-      rect.width - 2 * UI_BORDER_SIZE,
+      inner_width - panel_width,
       rect.height - 2 * UI_BORDER_SIZE,
     )
 
-    # Enable scissor mode to clip all rendering within content rectangle boundaries
-    # This creates a rendering viewport that prevents graphics from drawing outside the border
-    rl.begin_scissor_mode(
-      int(self._content_rect.x),
-      int(self._content_rect.y),
-      int(self._content_rect.width),
-      int(self._content_rect.height)
-    )
+    camera = self._content_rect
+    rl.begin_scissor_mode(int(camera.x), int(camera.y), int(camera.width), int(camera.height))
+    try:
+      # Keep the camera and model projection in the same physical viewport.
+      super()._render(camera)
+      self.model_renderer.render(camera)
+      if show_navigation:
+        # The speed, signs and driver indicators are positioned for a full-width HUD.
+        with scaled_viewport(camera, camera.width / inner_width) as hud:
+          self._hud_renderer.render(hud)
+          self.driver_state_renderer.render(hud)
+      else:
+        self._hud_renderer.render(camera)
+        self.alert_renderer.render(camera)
+        self.driver_state_renderer.render(camera)
+    finally:
+      rl.end_scissor_mode()
 
-    # Render the base camera view
-    super()._render(self._content_rect)
-
-    # Draw all UI overlays
-    self.model_renderer.render(self._content_rect)
-    self._hud_renderer.render(self._content_rect)
-    self.alert_renderer.render(self._content_rect)
-    self.driver_state_renderer.render(self._content_rect)
-
-    # Custom UI extension point - add custom overlays here
-    # Use self._content_rect for positioning within camera bounds
-
-    # End clipping region
-    rl.end_scissor_mode()
+    if show_navigation:
+      panel = rl.Rectangle(camera.x + camera.width, camera.y, panel_width, camera.height)
+      rl.begin_scissor_mode(int(panel.x), int(panel.y), int(panel.width), int(panel.height))
+      try:
+        self._navigation.render(panel)
+      finally:
+        rl.end_scissor_mode()
 
     # Draw colored border based on driving state
     self._draw_border(rect)
+
+  def hide_event(self):
+    self._navigation.close()
+    super().hide_event()
+
+  def close(self):
+    self._navigation.close()
+    super().close()
 
   def _handle_mouse_press(self, _):
     if self._click_callback is not None:
@@ -148,8 +163,7 @@ class AugmentedRoadView(CameraView):
     # Check if we can use cached matrix
     cache_key = (
       ui_state.sm.recv_frame['extrinsicsCalibration'],
-      self._content_rect.width,
-      self._content_rect.height,
+      rect.x, rect.y, rect.width, rect.height,
       self.stream_type
     )
     if cache_key == self._matrix_cache_key and self._cached_matrix is not None:
@@ -167,8 +181,8 @@ class AugmentedRoadView(CameraView):
     kep = calib_transform @ INF_POINT
 
     # Calculate center points and dimensions
-    x, y = self._content_rect.x, self._content_rect.y
-    w, h = self._content_rect.width, self._content_rect.height
+    x, y = rect.x, rect.y
+    w, h = rect.width, rect.height
     cx, cy = intrinsic[0, 2], intrinsic[1, 2]
 
     # Ensure zoom views the whole area

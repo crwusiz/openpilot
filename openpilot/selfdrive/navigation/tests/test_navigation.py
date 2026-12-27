@@ -19,17 +19,18 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND
 from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
+from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.mapsd import MapsD
-from openpilot.selfdrive.navigation.navd import REROUTE_COUNTER_MIN, ROUTE_RESEND_PERIOD, RouteEngine, set_banner
+from openpilot.selfdrive.navigation.navd import NAVD, RouteEngine, set_banner
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError, decode_directory, tile_id
-from openpilot.selfdrive.navigation.renderer import MAJOR, MEDIUM, MINOR, SIZE, STREET, TRACK, MapRenderer, draw_segments, mercator, project, stroke_widths
+from openpilot.selfdrive.navigation.renderer import ROAD, MapRenderer, draw_segments, mercator, project, stroke_widths
 from openpilot.selfdrive.navigation.route import RouteTracker
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
-from openpilot.selfdrive.navigation.tiles import RemoteTiles
+from openpilot.selfdrive.navigation.tiles import TILES, RemoteTiles
 from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_roads
 
-METER = 1 / 111319.49079327358  # degrees of latitude
+GEO = SimpleNamespace(degrees_per_meter=1 / 111319.49079327358)
 
 
 def draw_line(image, points, intensity, width, **kwargs):
@@ -331,12 +332,12 @@ class TestRemoteTiles(TileServerCase):
       self.assertEqual(archive.get(0, 0, 0), road_tile())
     # A second reader revalidates only the header; directories and tiles are shared on disk.
     self.assertEqual(len(self.server.requests), count + 1)
-    with patch('openpilot.selfdrive.navigation.tiles.CACHE_LIMIT', 1), closing(RemoteTiles()) as source:
+    with patch.object(TILES, 'cache_bytes', 1), closing(RemoteTiles()) as source:
       source.read(1, 2)  # an uncached range is downloaded, then the cache is trimmed to the limit
     self.assertEqual([p.name for p in self.cache.iterdir()], ['version'])
 
   def test_prefetch_merges_nearby_ranges(self):
-    with patch('openpilot.selfdrive.navigation.tiles.MERGE_GAP', 16), closing(RemoteTiles()) as source:
+    with patch.object(TILES, 'merge_gap_bytes', 16), closing(RemoteTiles()) as source:
       count = len(self.server.requests)
       source.prefetch([(20, 10), (0, 10), (60, 10), (20, 10)])
       self.assertEqual(len(self.server.requests), count + 2)  # 0-29 in one request, 60-69 in another
@@ -461,14 +462,14 @@ class TestRouteEngine(unittest.TestCase):
       self.engine.update()  # the route to a new destination is sent once
       self.engine.update()
     self.assertEqual(sent(), 1)
-    self.sm.frame = ROUTE_RESEND_PERIOD  # and again periodically, for a mapsd that started after it
+    self.sm.frame = NAVD.route_resend_period  # and again periodically, for a mapsd that started after it
     self.engine.update()
     self.assertEqual(sent(), 2)
 
   def test_maneuvers_and_rerouting(self):
     self.load_route()
     self.engine.last_position = (0, 0.001)  # 111 m off route: reroute after a few consecutive misses
-    for _ in range(REROUTE_COUNTER_MIN):
+    for _ in range(NAVD.reroute_counter_min):
       self.assertFalse(self.engine.should_recompute())
     self.assertTrue(self.engine.should_recompute())
     with patch('requests.get') as get:
@@ -476,7 +477,7 @@ class TestRouteEngine(unittest.TestCase):
       get.assert_not_called()
     with patch('requests.get', return_value=self.response) as get:
       self.engine.recompute_route(gps_ok=True)
-      self.engine.reroute_counter = REROUTE_COUNTER_MIN  # still off route, but an immediate second recompute is held back
+      self.engine.reroute_counter = NAVD.reroute_counter_min  # still off route, but an immediate second recompute is held back
       self.engine.recompute_route(gps_ok=True)
       self.assertEqual(get.call_count, 1)
     self.engine.last_position = (0.0012, 0)  # past the first maneuver
@@ -571,14 +572,14 @@ class TestTiles(unittest.TestCase):
 class TestRendering(unittest.TestCase):
   def test_projection(self):
     # At the equator, 64m ahead is the image center and the car is 64px below it, at 1m per pixel.
-    points = mercator(np.array([[0, 0], [0, 64 * METER], [64 * METER, 0]]))
+    points = mercator(np.array([[0, 0], [0, 64 * GEO.degrees_per_meter], [64 * GEO.degrees_per_meter, 0]]))
     np.testing.assert_allclose(project(points, 0, 0, 0), [[128, 192], [128, 128], [192, 192]], atol=1e-5)
     np.testing.assert_allclose(project(points, 0, 0, 90), [[128, 192], [64, 192], [128, 128]], atol=1e-5)
     pixels = project(mercator(np.array([[-179.999, 0]])), 179.999, 0, 90)  # across the antimeridian
     self.assertAlmostEqual(pixels[0, 1], 192 - 222.6389816, places=5)
 
   def test_strokes(self):
-    image = np.zeros((SIZE, SIZE), dtype=np.uint8)
+    image = np.zeros(FRAME.shape, dtype=np.uint8)
     draw_line(image, np.array([[-1000, 128], [1000, 128]]), 255, 8)
     self.assertTrue(np.all(image[128] == 255))
     draw_line(image, np.array([[128, 0], [128, 256]]), 128, 5, overlay=True)  # the grey route replaces the white road
@@ -594,7 +595,7 @@ class TestRendering(unittest.TestCase):
     images = {}
     for crossing in ('bridge', 'tunnel'):
       with local_archive(make_archive(road_tile(crossing))) as archive:
-        images[crossing] = MapRenderer(archive).render(0, -40 * METER, 0, route)[0]  # the crossing 40m ahead
+        images[crossing] = MapRenderer(archive).render(0, -40 * GEO.degrees_per_meter, 0, route)[0]  # the crossing 40m ahead
     # The horizontal road crosses the vertical one 40px above the ego, at row 152. A bridge severs the road beneath
     # just outside its own stroke; a tunnel passes underneath untouched. The cut has butt caps, so the
     # bridge's own end is not wrapped in black.
@@ -605,7 +606,7 @@ class TestRendering(unittest.TestCase):
 
   def test_road_widths(self):
     # Pinned at the style zoom of 1 m per pixel: 16.26 at the equator and 15.26 at 60 degrees. Tunnels have no casing.
-    styles, levels = np.array([MAJOR, MEDIUM, STREET, MINOR, TRACK, STREET]), np.array([0, 0, 0, 0, 0, -1])
+    styles, levels = np.array([ROAD.major, ROAD.medium, ROAD.street, ROAD.minor, ROAD.track, ROAD.street]), np.array([0, 0, 0, 0, 0, -1])
     np.testing.assert_allclose(stroke_widths(16.256, styles, levels), [19.02, 15.48, 9.86, 6.70, 7.02, 7.89], atol=0.01)
     np.testing.assert_allclose(stroke_widths(15.256, styles, levels), [13.52, 10.78, 6.39, 4.16, 4.58, 4.62], atol=0.01)
 
@@ -634,7 +635,7 @@ class TestRendering(unittest.TestCase):
 
 class TestRouteTracking(unittest.TestCase):
   def test_snap_heading_and_window(self):
-    m = METER
+    m = GEO.degrees_per_meter
     tracker = RouteTracker(np.array([[0, 0], [0, 200 * m], [200 * m, 200 * m]]))  # north 200m, then east 200m
     longitude, latitude, bearing = tracker.snap(3 * m, 100 * m)  # 3m right of the first leg
     self.assertAlmostEqual(tracker.progress, 100, delta=0.5)

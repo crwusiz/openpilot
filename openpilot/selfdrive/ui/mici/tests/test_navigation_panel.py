@@ -201,8 +201,8 @@ class TestNavigationPanel(unittest.TestCase):
     client = self.enterContext(patch.object(panel, 'DisplayMapClient')).return_value
     update = self.enterContext(patch.object(rl, 'update_texture'))
     widget = panel.NavigationPanel()
-    widget._texture = object()
-    data = bytes(panel.SIZE * panel.SIZE)
+    widget._texture = rl.Texture()
+    data = bytes(panel.FRAME.pixels)
     captions = panel.MapLabels('강남대로', '41')
     client.poll.return_value = self.instruction.routeId, 9., data, captions
     widget._update_state()
@@ -224,7 +224,7 @@ class TestNavigationPanel(unittest.TestCase):
     self.enterContext(patch.object(rl, 'draw_rectangle_rec'))
     widget = panel.NavigationPanel.__new__(panel.NavigationPanel)
     draws = {name: self.enterContext(patch.object(widget, '_draw_' + name)) for name in ('current', 'following', 'map', 'trip')}
-    widget._texture = object()
+    widget._texture = rl.Texture()
     rect = rl.Rectangle(275, 0, panel.PANEL_WIDTH, 240)
     for route, stamp, visible in ((self.instruction.routeId, 9., True), (1, 9., False), (self.instruction.routeId, 6., False)):
       widget._route_id, widget._frame_time = route, stamp

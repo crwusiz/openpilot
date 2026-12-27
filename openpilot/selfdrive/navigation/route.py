@@ -1,18 +1,21 @@
 """Planar geometry for routes, and route-relative map pose and progress tracking."""
+from types import SimpleNamespace
+
 import numpy as np
 
-METERS_PER_DEGREE = 2 * np.pi * 6371008.8 / 360  # mean Earth radius, as Mapbox measures distances
-
-# Training renders the map on the route rather than at the measured position:
-# the ego is projected onto the route, the frame is centered there and headed along the route's tangent.
-PROJECTION_WINDOW = (-30.0, 100.0)  # meters around the previous progress to search; a loop cannot capture the ego
-HEADING_HALF_WINDOW = 50.0  # meters; the heading is the chord of the route this far behind and ahead
+# Model training uses the projection of the ego onto the route and the route's tangent.
+TRACKING = SimpleNamespace(
+  coordinate_limits=(180., 85.),  # absolute longitude and latitude bounds for Web Mercator
+  meters_per_degree=2 * np.pi * 6371008.8 / 360,  # mean Earth radius used by Mapbox
+  projection_window_m=(-30., 100.),  # around the previous progress so a loop cannot capture the ego
+  heading_half_window_m=50.,  # heading is the chord between points this far behind and ahead
+)
 
 
 def local_meters(points, origin) -> np.ndarray:
   """Equirectangular east/north meters of (longitude, latitude) points around an origin."""
   origin = np.asarray(origin, dtype=np.float64)
-  scale = np.array([METERS_PER_DEGREE * np.cos(np.radians(origin[1])), METERS_PER_DEGREE])
+  scale = np.array([TRACKING.meters_per_degree * np.cos(np.radians(origin[1])), TRACKING.meters_per_degree])
   return (np.asarray(points, dtype=np.float64) - origin) * scale
 
 
@@ -28,7 +31,7 @@ def nearest_segment(starts: np.ndarray, ends: np.ndarray, point) -> tuple[int, f
 def cumulative_distance(route: np.ndarray) -> np.ndarray:
   """Meters along [(longitude, latitude), ...]."""
   (lon1, lat1), (lon2, lat2) = route[:-1].T, route[1:].T
-  steps = np.hypot((lon2 - lon1) * np.cos(np.radians((lat1 + lat2) / 2)), lat2 - lat1) * METERS_PER_DEGREE
+  steps = np.hypot((lon2 - lon1) * np.cos(np.radians((lat1 + lat2) / 2)), lat2 - lat1) * TRACKING.meters_per_degree
   return np.r_[0.0, np.cumsum(steps)]
 
 
@@ -51,7 +54,8 @@ class RouteTracker:
 
   def project(self, longitude: float, latitude: float) -> float:
     """Advance to the nearest spot on the route within the window ahead of the previous progress."""
-    near = np.flatnonzero((self.distance[1:] >= self.progress + PROJECTION_WINDOW[0]) & (self.distance[:-1] <= self.progress + PROJECTION_WINDOW[1]))
+    behind, ahead = TRACKING.projection_window_m
+    near = np.flatnonzero((self.distance[1:] >= self.progress + behind) & (self.distance[:-1] <= self.progress + ahead))
     if not len(near):  # only before the first fix, when the progress is still -inf
       near = np.arange(len(self.path) - 1)
     point = local_meters([longitude, latitude], self.route[0])
@@ -62,7 +66,7 @@ class RouteTracker:
 
   def pose(self, progress: float) -> tuple[float, float, float]:
     """(longitude, latitude, bearing) on the route at a progress, headed along the +-50m chord."""
-    ends = np.clip([progress - HEADING_HALF_WINDOW, progress, progress + HEADING_HALF_WINDOW], 0, self.distance[-1])
+    ends = np.clip([progress - TRACKING.heading_half_window_m, progress, progress + TRACKING.heading_half_window_m], 0, self.distance[-1])
     (lon0, lon, lon1), (lat0, lat, lat1) = (np.interp(ends, self.distance, self.route[:, axis]) for axis in (0, 1))
     bearing = np.degrees(np.arctan2((lon1 - lon0) * np.cos(np.radians(lat0)), lat1 - lat0)) % 360
     return float(lon), float(lat), float(bearing)

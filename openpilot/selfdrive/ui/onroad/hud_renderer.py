@@ -26,11 +26,11 @@ BLINK_PERIOD_MS = 900.0
 class UIConfig:
   header_height: int = 300
   border_size: int = 30
-  button_size: int = 192 * 0.8
+  button_size: int = round(192 * 0.8)
   # set_speed_width_metric: int = 200
   # set_speed_width_imperial: int = 172
   # set_speed_height: int = 204
-  icon_size: int = 144 * 0.8
+  icon_size: int = round(144 * 0.8)
 
 
 @dataclass(frozen=True)
@@ -51,7 +51,6 @@ class HudRenderer(Widget):
     self.is_cruise_set: bool = False
     self.is_cruise_available: bool = True
     self.set_speed: float = hud_render_support.SET_SPEED_NA
-    self.cruise_speed: float = 0.0
     self.apply_speed: float = 0.0
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
@@ -226,11 +225,6 @@ class HudRenderer(Widget):
     self.set_speed = car_state.vCruiseCluster
     self.is_cruise_set = hud_render_support.is_cruise_speed_set(self.set_speed)
     self.is_cruise_available = self.set_speed != -1
-
-    if self.is_cruise_set and not ui_state.is_metric:
-      self.set_speed *= hud_render_support.KM_TO_MILE
-      self.cruise_speed *= hud_render_support.KM_TO_MILE
-      self.apply_speed *= hud_render_support.KM_TO_MILE
 
     # Current speed
     v_ego, self.v_ego_cluster_seen = hud_render_support.select_vehicle_speed(
@@ -472,7 +466,7 @@ class HudRenderer(Widget):
 
       # Color based on speed limit
       if limit_speed > 0 and ui_state.status != UIStatus.DISENGAGED and ui_state.status != UIStatus.OVERRIDE:
-        warning = hud_render_support.speed_limit_warning_level(self.cruise_speed, limit_speed)
+        warning = hud_render_support.speed_limit_warning_level(self.set_speed, limit_speed)
         speed_color = (rl.WHITE, Colors.AMBER, Colors.ORANGE, Colors.RED)[warning]
 
     # Max speed box with background
@@ -492,8 +486,9 @@ class HudRenderer(Widget):
       max_color
     )
 
-    # MAX speed value
-    max_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.cruise_speed))
+    # Keep the speed comparison in km/h and convert only the displayed MAX and SET values.
+    speed_unit = 1.0 if ui_state.is_metric else hud_render_support.KM_TO_MILE
+    max_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.set_speed * speed_unit))
     self._draw_text(
       max_speed_box.x + max_speed_box.width / 2,
       max_speed_box.y + 100,
@@ -521,7 +516,7 @@ class HudRenderer(Widget):
       )
 
       # SET speed value (apply_speed)
-      set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.apply_speed))
+      set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.apply_speed * speed_unit))
       self._draw_text(
         set_speed_box.x + set_speed_box.width / 2,
         set_speed_box.y + 100,

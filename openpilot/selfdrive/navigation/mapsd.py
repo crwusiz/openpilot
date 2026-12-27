@@ -4,17 +4,18 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError
-from openpilot.selfdrive.navigation.renderer import SIZE, MapRenderer
-from openpilot.selfdrive.navigation.route import RouteTracker, local_meters
+from openpilot.selfdrive.navigation.renderer import MapRenderer
+from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
-RETRY_SECONDS = 10
-MAX_RETRY_SECONDS = 60
-MAX_ROUTE_POINTS = 65536
-MAX_OFF_ROUTE_M = 25.
-PREFETCH_M = 2000.
+MAPSD = SimpleNamespace(
+  retry_s=10, max_retry_s=60, max_route_points=65536, max_off_route_m=25.,
+  prefetch_m=2000., sample_step_m=100., route_radius_m=500., reset_after_s=2., instruction_age_s=2.,
+  frequency_hz=20., buffer_count=4,
+)
 STATUS = SimpleNamespace(sample_s=1., heartbeat_s=30.)
 
 
@@ -41,7 +42,7 @@ def selected_route(sm, now: float) -> tuple[str | None, int]:
   # Older replays without an instruction stream can only supply the native route.
   if 'navInstruction' not in sm.valid:
     return 'navRoute', 0
-  if sm.valid['navInstruction'] and 0 <= now - sm.recv_time['navInstruction'] < 2:
+  if sm.valid['navInstruction'] and 0 <= now - sm.recv_time['navInstruction'] < MAPSD.instruction_age_s:
     route_id = sm['navInstruction'].routeId
     if route_id and sm.valid.get('naviTbtRoute') and route_id == tbt_route_id(sm['naviTbtRoute']):
       return 'naviTbtRoute', route_id
@@ -53,16 +54,16 @@ def selected_route(sm, now: float) -> tuple[str | None, int]:
 def route_points(service: str, msg) -> np.ndarray | None:
   if service == 'naviTbtRoute':
     points = msg.points
-    if len(points) % 8 or not 2 <= len(points) // 8 <= MAX_ROUTE_POINTS:
+    if len(points) % 8 or not 2 <= len(points) // 8 <= MAPSD.max_route_points:
       return None
     # Navdy sends network-order (latitude, longitude) pairs.
     route = np.frombuffer(points, dtype='>f4').reshape((-1, 2))[:, ::-1].astype(np.float64)
   else:
-    if not 2 <= len(msg.coordinates) <= MAX_ROUTE_POINTS:
+    if not 2 <= len(msg.coordinates) <= MAPSD.max_route_points:
       return None
     route = np.array([(c.longitude, c.latitude) for c in msg.coordinates], dtype=np.float64)
   # The renderer uses Web Mercator. Reject non-finite, polar and zero-length paths.
-  if not np.all(np.abs(route) <= [180., 85.]) or not np.any(route != route[0]):
+  if not np.all(np.abs(route) <= TRACKING.coordinate_limits) or not np.any(route != route[0]):
     return None
   return route
 
@@ -76,7 +77,7 @@ class MapsD:
     self.prefetch_at = 0.
     self.last_render = 0.
     self.retry_at = 0.0
-    self.tile_retry_seconds = RETRY_SECONDS
+    self.tile_retry_seconds = MAPSD.retry_s
 
   def _update_route(self, sm, now: float):
     service, route_id = selected_route(sm, now)
@@ -92,11 +93,11 @@ class MapsD:
 
   def _render(self, tracker: RouteTracker, gps, age: float):
     position = gps.longitude, gps.latitude
-    if not np.isfinite(gps.speed) or not np.all(np.abs(position) <= [180., 85.]):
+    if not np.isfinite(gps.speed) or not np.all(np.abs(position) <= TRACKING.coordinate_limits):
       return None
     previous = tracker.progress
     progress = tracker.project(*position)
-    if np.linalg.norm(local_meters(position, tracker.pose(progress)[:2])) > MAX_OFF_ROUTE_M:
+    if np.linalg.norm(local_meters(position, tracker.pose(progress)[:2])) > MAPSD.max_off_route_m:
       tracker.progress = previous  # a bad fix must not advance the search window
       return None
 
@@ -107,12 +108,12 @@ class MapsD:
       self.renderer = MapRenderer(PMTiles(RemoteTiles()))
     if progress >= self.prefetch_at:
       # Bound tile requests even for sparse, long-distance phone routes.
-      end = min(progress + PREFETCH_M, tracker.distance[-1])
-      samples = np.r_[np.arange(progress, end, 100.), end]
+      end = min(progress + MAPSD.prefetch_m, tracker.distance[-1])
+      samples = np.r_[np.arange(progress, end, MAPSD.sample_step_m), end]
       ahead = np.column_stack([np.interp(samples, tracker.distance, axis) for axis in tracker.route.T])
       self.renderer.prefetch(ahead)
-      self.prefetch_at = progress + PREFETCH_M / 2
-    first, last = np.searchsorted(tracker.distance, [progress - 500., progress + 500.])
+      self.prefetch_at = progress + MAPSD.prefetch_m / 2
+    first, last = np.searchsorted(tracker.distance, [progress - MAPSD.route_radius_m, progress + MAPSD.route_radius_m])
     image, valid = self.renderer.render(*tracker.pose(progress), tracker.route[max(0, first - 1):last + 1])
     return image if valid else None
 
@@ -124,14 +125,14 @@ class MapsD:
     self.gps_fix = source is not None
     try:
       if self.tracker is not None and source is not None and now >= self.retry_at:
-        if now - self.last_render > 2.:
+        if now - self.last_render > MAPSD.reset_after_s:
           # The car can move beyond the 100 m projection window during a tile or GPS outage.
           self.tracker.progress = -np.inf
           self.prefetch_at = 0.
         self.last_render = now
         image = self._render(self.tracker, sm[source], now - sm.recv_time[source])
         if image is not None:
-          self.tile_retry_seconds = RETRY_SECONDS
+          self.tile_retry_seconds = MAPSD.retry_s
           return image, sm.logMonoTime[source]
     except TileFetchError as error:
       from openpilot.common.swaglog import cloudlog
@@ -140,15 +141,15 @@ class MapsD:
       # from its completion and never publish the last successful image.
       delay = self.tile_retry_seconds
       self.retry_at = time.monotonic() + delay
-      self.tile_retry_seconds = min(delay * 2, MAX_RETRY_SECONDS)
+      self.tile_retry_seconds = min(delay * 2, MAPSD.max_retry_s)
       cloudlog.event('mapsd.tiles_unavailable', error=True, stage=error.stage, reason=error.reason,
                      http_status=error.status, retry_seconds=delay)
     except Exception:  # a failed fetch, or a corrupt cached tile
       from openpilot.common.swaglog import cloudlog
       cloudlog.exception('mapsd.render_failed')
       self.close()  # a changed archive needs a fresh reader
-      self.retry_at = time.monotonic() + RETRY_SECONDS
-    return np.zeros((SIZE, SIZE), dtype=np.uint8), 0
+      self.retry_at = time.monotonic() + MAPSD.retry_s
+    return np.zeros(FRAME.shape, dtype=np.uint8), 0
 
   def close(self):
     if self.renderer is not None:
@@ -164,10 +165,11 @@ def main():
   from openpilot.common.realtime import Ratekeeper
   from openpilot.common.swaglog import cloudlog
 
-  rk = Ratekeeper(20.0)
+  rk = Ratekeeper(MAPSD.frequency_hz)
   sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute', 'naviTbtRoute', 'navInstruction'])
   server = VisionIpcServer('mapsd')
-  server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, 4, SIZE, SIZE, SIZE * SIZE, SIZE, SIZE * SIZE)
+  server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, MAPSD.buffer_count, FRAME.size, FRAME.size,
+                                   FRAME.pixels, FRAME.size, FRAME.pixels)
   server.start_listener()
   mapsd = MapsD()
   status = MapInputStatus(cloudlog.event)

@@ -1,4 +1,4 @@
-"""MICI's private, on-demand map renderer. Only the panel has the other end of this socket."""
+"""The navigation panel's private, on-demand map renderer. Only the panel has the other end of this socket."""
 import math
 import os
 import socket
@@ -12,19 +12,19 @@ from typing import NamedTuple
 
 import numpy as np
 
+from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
-from openpilot.selfdrive.navigation.mapsd import MAX_OFF_ROUTE_M, route_points, selected_route
+from openpilot.selfdrive.navigation.mapsd import MAPSD, route_points, selected_route
 from openpilot.selfdrive.navigation.offline_map import MapLabels
-from openpilot.selfdrive.navigation.renderer import SIZE
-from openpilot.selfdrive.navigation.route import RouteTracker, local_meters
+from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
 from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_route_id
 
 DISPLAY = SimpleNamespace(interval_s=0.25, retry_s=5., idle_s=15., max_age_s=2., nice=10)
 ZOOM = SimpleNamespace(close=0.9, urban=1.2, highway=3., full_speed=28., turn_pixels=70., smoothing_s=0.45, deadband=0.04)
 # One fixed-length message ties labels to the exact same route ID, GPS timestamp and pixels.
-HEADER = struct.Struct('!QQBB96s32s96s32s')
-FRAME_SIZE = HEADER.size + SIZE * SIZE
-BLANK = bytes(FRAME_SIZE)
+PACKET = SimpleNamespace(header=struct.Struct('!QQBB96s32s96s32s'))
+PACKET.size = PACKET.header.size + FRAME.pixels
+PACKET.blank = bytes(PACKET.size)
 
 
 class DisplayFrame(NamedTuple):
@@ -35,9 +35,9 @@ class DisplayFrame(NamedTuple):
 
 
 def unpack_frame(data: bytes | bytearray) -> DisplayFrame:
-  route_id, stamp, x, y, *titles = HEADER.unpack_from(data)
+  route_id, stamp, x, y, *titles = PACKET.header.unpack_from(data)
   road, ref, junction, exit_ref = (s.rstrip(b'\0').decode('utf-8', errors='ignore') for s in titles)
-  return DisplayFrame(route_id, stamp * 1e-9, bytes(data[HEADER.size:]), MapLabels(road, ref, junction, exit_ref, x, y))
+  return DisplayFrame(route_id, stamp * 1e-9, bytes(data[PACKET.header.size:]), MapLabels(road, ref, junction, exit_ref, x, y))
 
 
 def _turn_distance(sm, now: int) -> float:
@@ -73,7 +73,7 @@ class DisplayRoute:
     service, route_id = selected_route(sm, now)
     if not service or not route_id:
       self.route_id, self.tracker = 0, None
-      return BLANK
+      return PACKET.blank
     if route_id != self.route_id or sm.updated[service]:
       points = route_points(service, sm[service])
       if points is None:
@@ -86,32 +86,32 @@ class DisplayRoute:
     source = latest_gps_source(sm)
     tracker = self.tracker
     if tracker is None or source is None or not 0 <= start - sm.logMonoTime[source] < DISPLAY.max_age_s * 1e9:
-      return BLANK
+      return PACKET.blank
     fix = sm[source]
     position = fix.longitude, fix.latitude
-    if not np.all(np.abs(position) <= [180., 85.]):
-      return BLANK
+    if not np.all(np.abs(position) <= TRACKING.coordinate_limits):
+      return PACKET.blank
     if now - self.last_fix >= DISPLAY.max_age_s:
       tracker.progress = -np.inf
     previous = tracker.progress
     progress = tracker.project(*position)
     pose = tracker.pose(progress)
-    if np.linalg.norm(local_meters(position, pose[:2])) > MAX_OFF_ROUTE_M:
+    if np.linalg.norm(local_meters(position, pose[:2])) > MAPSD.max_off_route_m:
       tracker.progress = previous
-      return BLANK
+      return PACKET.blank
     target = _target_scale(fix.speed, _turn_distance(sm, start))
     if not self.last_fix or now - self.last_fix >= DISPLAY.max_age_s:
       self.scale = target
     elif abs(target - self.scale) > ZOOM.deadband:
       self.scale += (target - self.scale) * (1 - math.exp(-(now - self.last_fix) / ZOOM.smoothing_s))
     self.last_fix = now
-    radius = SIZE * self.scale
+    radius = FRAME.size * self.scale
     first, last = np.searchsorted(tracker.distance, [progress - radius, progress + radius])
     image, valid, labels = self.renderer.render(*pose, tracker.route[max(0, first - 1):last + 1], self.scale)
     if not valid:
-      return BLANK
-    header = HEADER.pack(route_id, sm.logMonoTime[source], labels.x, labels.y, labels.road.encode(), labels.ref.encode(),
-                         labels.junction.encode(), labels.exit_ref.encode())
+      return PACKET.blank
+    header = PACKET.header.pack(route_id, sm.logMonoTime[source], labels.x, labels.y, labels.road.encode(), labels.ref.encode(),
+                                labels.junction.encode(), labels.exit_ref.encode())
     return header + image.tobytes()
 
 
@@ -165,11 +165,11 @@ class DisplayMapClient:
         self.sock.send(b'.')
         self.pending = True
         self.next_request = now + DISPLAY.interval_s
-      chunk = self.sock.recv(FRAME_SIZE - len(self.buffer))
+      chunk = self.sock.recv(PACKET.size - len(self.buffer))
       if not chunk:
         raise EOFError
       self.buffer.extend(chunk)
-      if len(self.buffer) < FRAME_SIZE:
+      if len(self.buffer) < PACKET.size:
         return None
       frame = unpack_frame(self.buffer)
       self.buffer.clear()

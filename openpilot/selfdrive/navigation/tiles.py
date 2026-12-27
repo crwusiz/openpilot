@@ -3,6 +3,7 @@ import math
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import requests
 
@@ -10,10 +11,13 @@ from openpilot.common.api import Api
 from openpilot.common.hardware import PC
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
-from openpilot.selfdrive.navigation.pmtiles import HEADER_LENGTH, TileFetchError
+from openpilot.selfdrive.navigation.pmtiles import PMTILES, TileFetchError
 
-CACHE_LIMIT = 64 * 1024 * 1024
-MERGE_GAP = 256 * 1024  # tiles this close together in the archive are fetched in one range request
+TILES = SimpleNamespace(
+  cache_bytes=64 * 1024 * 1024,
+  merge_gap_bytes=256 * 1024,  # combine nearby tiles in one range request
+  expiry_margin_s=60, timeout_s=10, chunk_bytes=65536,
+)
 
 
 class RemoteTiles:
@@ -28,7 +32,7 @@ class RemoteTiles:
     self.size = 0
     version = self.cache / 'version'
     try:
-      header = self._fetch(0, HEADER_LENGTH)  # learns the archive's ETag and size
+      header = self._fetch(0, PMTILES.header_length)  # learns the archive's ETag and size
       if not version.exists() or version.read_text() != f'{self.etag} {self.size}':
         for cached in self.cache.iterdir():  # a new archive has new offsets
           cached.unlink()
@@ -41,11 +45,11 @@ class RemoteTiles:
   def _fetch(self, offset: int, length: int) -> bytes:
     stage = 'metadata'
     try:
-      if time.time() >= self.expires - 60:  # noqa: TID251 - SAS expiry is a Unix timestamp
+      if time.time() >= self.expires - TILES.expiry_margin_s:  # noqa: TID251 - SAS expiry is a Unix timestamp
         stage = 'token'
         token = self.api.get_token()
         stage = 'metadata'
-        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=token, timeout=10)
+        response = self.api.get(f'v1/{self.api.dongle_id}/nav/tiles', access_token=token, timeout=TILES.timeout_s)
         response.raise_for_status()
         metadata = response.json()
         url, expires = metadata['url'], metadata['expires']
@@ -56,7 +60,7 @@ class RemoteTiles:
       headers = {'Range': f'bytes={offset}-{offset + length - 1}', 'Accept-Encoding': 'identity'}
       if self.etag is not None:
         headers['If-Match'] = self.etag
-      with self.session.get(self.url, headers=headers, timeout=10, stream=True) as response:
+      with self.session.get(self.url, headers=headers, timeout=TILES.timeout_s, stream=True) as response:
         if response.status_code != 412:  # A changed ETag needs a new archive reader.
           response.raise_for_status()
         if response.status_code != 206:
@@ -69,7 +73,7 @@ class RemoteTiles:
         if not etag or (self.etag is not None and (etag != self.etag or size != self.size)):
           raise OSError('Map archive changed during read')
         data = bytearray()
-        for chunk in response.iter_content(chunk_size=min(length + 1, 65536)):
+        for chunk in response.iter_content(chunk_size=min(length + 1, TILES.chunk_bytes)):
           data.extend(chunk)
           if len(data) > length:
             raise OSError('Oversized map tile range response')
@@ -96,7 +100,7 @@ class RemoteTiles:
     files = [(cached.stat().st_mtime, cached.stat().st_size, cached) for cached in self.cache.iterdir() if re.fullmatch(r'\d+-\d+', cached.name)]
     size = sum(cached_size for _, cached_size, _ in files)
     for _, cached_size, cached in sorted(files):
-      if size <= CACHE_LIMIT:
+      if size <= TILES.cache_bytes:
         break
       cached.unlink(missing_ok=True)
       size -= cached_size
@@ -121,7 +125,7 @@ class RemoteTiles:
     groups = [[missing[0]]]
     for offset, length in missing[1:]:
       last_offset, last_length = groups[-1][-1]
-      if offset - (last_offset + last_length) <= MERGE_GAP:
+      if offset - (last_offset + last_length) <= TILES.merge_gap_bytes:
         groups[-1].append((offset, length))
       else:
         groups.append([(offset, length)])
