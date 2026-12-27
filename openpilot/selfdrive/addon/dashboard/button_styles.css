@@ -54,13 +54,14 @@ button.custom-btn:enabled:hover { transform: translateY(-2px); box-shadow: 0 8px
 button.custom-btn:enabled:active { transform: translateY(0); filter: brightness(0.95); }
 
 /* FUNCTIONS */
-.btn-check, .btn-pull, .btn-camera {
+.btn-check, .btn-pull, .btn-camera, .btn-view {
   --btn-colors: #1e3a8a, #3b82f6;
   --btn-glow: rgb(59 130 246 / 50%);
 }
 .btn-check { --btn-icon: '🔍'; }
 .btn-pull { --btn-icon: '⬇'; }
-.btn-camera { --btn-icon: '📷'; }
+.btn-camera, .btn-camera-web { --btn-icon: '📷'; }
+.btn-view { --btn-icon: '👁'; }
 
 /* Stack the two actions in the same column as CHECK UPDATES. */
 .power-actions button { grid-column: 1; }
@@ -76,7 +77,7 @@ button.custom-btn:enabled:active { transform: translateY(0); filter: brightness(
 }
 
 /* LOGS, CAMERA and DRIVES */
-.btn-upload, .btn-route, .btn-play {
+.btn-camera-web, .btn-upload, .btn-route, .btn-play {
   --btn-colors: #065f46, #10b981;
   --btn-glow: rgb(16 185 129 / 45%);
 }
@@ -87,10 +88,6 @@ button.custom-btn:enabled:active { transform: translateY(0); filter: brightness(
   --btn-colors: #7f1d1d, #ef4444;
   --btn-glow: rgb(239 68 68 / 50%);
   --btn-icon: '⏹';
-}
-.btn-view {
-  --btn-colors: #2a3348, #3a4a6b;
-  --btn-icon: '👁';
 }
 .btn-drives-refresh {
   --btn-colors: #78350f, #f59e0b;

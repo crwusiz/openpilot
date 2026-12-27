@@ -238,6 +238,33 @@ class TestDashboardHelpers(unittest.TestCase):
       language.set_value(True)
       self.assertEqual(params.get('LanguageSetting'), 'ko')
 
+  def test_language_switch_updates_camera_drives_and_logs_without_reloading(self):
+    client = Client(ui.page('/test-dashboard-button-languages'))
+    self.addCleanup(client.delete)
+    params = dashboard.MockParams()
+    params.put('LanguageSetting', 'main_ko')
+    with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(ui, 'notify'), \
+         patch.object(ui, 'run_javascript'), patch.object(dashboard, 'get_list_from_file', return_value=[]):
+      dashboard.main_page()
+      select_toggle_group(client, 'Hardware')
+      toggles = next(e for e in client.elements.values() if isinstance(e, ui.tab) and e.props['name'] == 'TOGGLES')
+      self.assertEqual(toggles.icon, 'toggle_on')
+      buttons = [e for e in client.elements.values() if isinstance(e, ui.button) and
+                 any(c in e.parent_slot.parent.classes for c in ('camera-controls', 'log-controls'))]
+      self.assertIn('btn-camera-web', buttons[0].classes)
+      self.assertIn('btn-camera', buttons[1].classes)
+      self.assertIn('btn-view', buttons[4].classes)
+      drives = next(e for e in client.elements.values() if isinstance(e, ui.html) and 'drives-panel' in e.classes)
+      for korean in (True, False, True):
+        switch = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props['aria-label'] == 'Language (en/ko)')
+        switch.set_value(korean)
+        expected = (['카메라 보기 (웹)', '카메라 보기 (장치)', '중지', '주행 데이터 업로드', '보기', '업로드'] if korean else
+                    ['CAMERA VIEW (WEB)', 'CAMERA VIEW (DEVICE)', 'STOP', 'ROUTE UPLOAD', 'VIEW', 'UPLOAD'])
+        self.assertEqual([button.text for button in buttons], expected)
+        self.assertIn('lang="ko"' if korean else 'lang="en"', drives.content)
+        for label in (['새로고침', '재생', '중지'] if korean else ['REFRESH', 'PLAY', 'STOP']):
+          self.assertIn(f'>{label}</button>', drives.content)
+
   def test_orange_pi_label_updates_after_reconnect_and_disconnect(self):
     client = Client(ui.page('/test-orange-pi-status'))
     self.addCleanup(client.delete)
@@ -885,9 +912,10 @@ class TestDashboardCameraJavascript(unittest.TestCase):
           videos.road.onplaying();
           assert.equal(statuses.road.dataset.state, 'active');
         }
-        if (scenario === 'failed') {
+        if (scenario === 'failed' || scenario === 'failed_ko') {
           pc.connectionState = 'failed'; pc.onconnectionstatechange();
-          for (const status of Object.values(statuses)) assert.match(status.innerText, /Connection failed/);
+          const prompt = scenario === 'failed_ko' ? '카메라 보기 (웹)' : 'Connection failed';
+          for (const status of Object.values(statuses)) assert.ok(status.innerText.includes(prompt));
           for (const status of Object.values(statuses)) assert.equal(status.dataset.state, 'error');
           assert.equal(pc.closed, true);
         }
@@ -953,7 +981,7 @@ class TestDashboardCameraJavascript(unittest.TestCase):
         assert.equal(timers.size, 0);
       })().catch(error => {console.error(error); process.exitCode = 1;});
     '''
-    code = harness + '\nconst SCRIPT = ' + json.dumps(dashboard._camera_start_javascript()) + ';\n'
+    code = harness + '\nconst SCRIPT = ' + json.dumps(dashboard._camera_start_javascript(korean=scenario == 'failed_ko')) + ';\n'
     code += 'const STOP = ' + json.dumps(dashboard.CAMERA.stop_javascript) + ';\n' + checks
     result = subprocess.run([shutil.which('node'), '-e', code, scenario], capture_output=True, text=True, timeout=10)
     self.assertEqual(result.returncode, 0, result.stderr)
@@ -969,6 +997,7 @@ class TestDashboardCameraJavascript(unittest.TestCase):
 
   def test_connection_failure_clears_active_state_and_closes_peer(self):
     self.run_browser('failed')
+    self.run_browser('failed_ko')
 
   def test_stop_during_ice_gathering_cancels_pending_start(self):
     self.run_browser('stop')
@@ -1151,7 +1180,8 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
            patch.object(ui.button, 'on_click', capture), patch.object(ui, 'notify') as notify, \
            patch.object(dashboard, 'CLUSTER_ACTIONS', actions), patch.object(dashboard, 'get_param_text') as get_param, \
            patch.object(dashboard, 'run_script_async', AsyncMock(side_effect=record_upload)) as run_script:
-        dashboard.render_tab_logs(ui.tabs())
+        language = dashboard.DashboardLanguage(korean=False)
+        dashboard.render_tab_logs(ui.tabs(), language)
         selection = next(element for element in client.elements.values() if isinstance(element, ui.select) and 'CAN Missing' in element.options)
         self.assertTrue({'Navi Debug', 'Cruise Debug', 'Traffic Debug'}.isdisjoint(selection.options))
         self.assertEqual(selection.value, dashboard.LOGS.driving_debug)
@@ -1161,6 +1191,8 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
 
         viewer = next(element for element in client.elements.values() if isinstance(element, ui.html) and '[NAVI]' in element.content)
         displayed = viewer.content
+        language.korean = True
+        self.assertEqual(viewer.content, displayed)
         self.assertIn('road &lt;limit&gt; changed', displayed)
         tags = [displayed.index(tag) for tag in ('[NAVI]', '[CRUISE]', '[TRAFFIC]', '[SELFDRIVED]')]
         self.assertEqual(tags, sorted(tags))
@@ -1177,6 +1209,10 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(snapshot.parent.exists())
 
         selection.set_value('CAN Missing')
+        await callbacks['VIEW']()
+        self.assertEqual(viewer.content, '')
+        hint = next(e for e in client.elements.values() if isinstance(e, ui.label) and '보기 버튼' in e.text)
+        self.assertFalse(hint.visible)
         await callbacks['UPLOAD']()
         run_script.assert_awaited_with('Log Upload', f'{dashboard.PATHS.scripts}/log_upload.sh', args=[str(can_missing)])
         run_upload.assert_awaited_once()

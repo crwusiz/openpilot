@@ -43,7 +43,7 @@ import requests
 from ansi2html import Ansi2HTMLConverter
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from nicegui import app, ui
+from nicegui import app, binding, ui
 
 from openpilot.common.linux import LinuxSystemStats
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions
@@ -134,8 +134,8 @@ class SettingsConfig:
        "Use only if the cabin camera is missing or faulty. This turns off camera-based driver monitoring.",
        "실내 카메라가 없거나 고장 난 경우에만 사용하세요. 카메라를 이용한 운전자 모니터링이 중단됩니다."),
       ("LanguageSetting", "Language (en/ko)",
-       "Turn off for English descriptions or on for Korean. Toggle names stay in English.",
-       "끄면 설명이 영어로, 켜면 한국어로 표시됩니다. 토글 이름은 항상 영어입니다."),
+       "Turn off for English or on for Korean in toggle descriptions and Camera, Drives and Logs buttons. Toggle names stay in English.",
+       "끄면 토글 설명과 카메라·주행영상·로그 버튼이 영어로, 켜면 한국어로 표시됩니다. 토글 이름은 항상 영어입니다."),
     ),
     "Cluster": (
       ("ClusterEnable", "Cluster",
@@ -471,6 +471,20 @@ def get_param_text(key: str, default: str = "") -> str:
   if isinstance(value, bytes):
     value = value.decode('utf-8', errors='replace')
   return str(value) if value else default
+
+
+def _is_korean() -> bool:
+  return get_param_text("LanguageSetting", "en").removeprefix("main_") == "ko"
+
+
+@binding.bindable_dataclass
+class DashboardLanguage:
+  korean: bool = field(default_factory=_is_korean)
+
+  def button(self, en: str, ko: str, on_click: Callable, css_class: str):
+    button = ui.button(color=None).classes(f'custom-btn {css_class}')
+    button.bind_text_from(self, 'korean', lambda korean: ko if korean else en)
+    return button.on_click(on_click)
 
 
 def _select_manufacturer(manufacturer: str | None):
@@ -1274,13 +1288,15 @@ def _render_offline_map(korean: bool, tabs):
   ui.timer(SETTINGS.nav_status_interval_s, lambda: refresh() if tabs is None or tabs.value == "TOGGLES" else None)
 
 
-def render_tab_toggles(tabs=None):
+def render_tab_toggles(tabs=None, language: DashboardLanguage | None = None):
   groups = list(SETTINGS.toggle_groups)
   group = ui.toggle(groups, value=groups[0]).props('unelevated aria-label="Toggle groups"').classes('toggle-groups')
   content = ui.column().classes('toggle-list')
 
   def toggles_content():
-    korean = get_param_text("LanguageSetting", "en").removeprefix("main_") == "ko"
+    korean = _is_korean()
+    if language is not None:
+      language.korean = korean
     content.clear()
     with content:
       for key, toggle_label, en, ko in SETTINGS.toggle_groups[group.value]:
@@ -1383,7 +1399,8 @@ def _read_log_preview(path: Path) -> tuple[str, bool]:
   return data.decode('utf-8', errors='replace'), bool(start)
 
 
-def render_tab_logs(tabs):
+def render_tab_logs(tabs, language: DashboardLanguage | None = None):
+  language = language or DashboardLanguage()
   converter = Ansi2HTMLConverter(inline=True, dark_bg=True)
   log_read_lock = asyncio.Lock()
   driving_snapshot: str | None = None
@@ -1425,7 +1442,7 @@ def render_tab_logs(tabs):
             if not upload_button.is_deleted:
               upload_button.enable()
 
-        upload_button = ui.button('ROUTE UPLOAD', on_click=upload_route, color=None).classes('custom-btn btn-route')
+        upload_button = language.button('ROUTE UPLOAD', '주행 데이터 업로드', upload_route, 'btn-route')
       route_controls.set_visibility(False)
       route_scan = asyncio.Lock()
 
@@ -1485,7 +1502,8 @@ def render_tab_logs(tabs):
               if not viewer_container.is_deleted and name == sel_log.value:
                 driving_snapshot = None
                 viewer_container.content = f'<div class="log-error-message">❌ {html_lib.escape(str(log_read_error))}</div>'
-                status_container.content = '<div class="log-statusbar log-error">⚠️ 파일을 불러오지 못했습니다.</div>'
+                message = '파일을 불러오지 못했습니다.' if language.korean else 'Could not load the file.'
+                status_container.content = f'<div class="log-statusbar log-error">⚠️ {message}</div>'
               return
             if viewer_container.is_deleted or name != sel_log.value:
               return content
@@ -1530,8 +1548,8 @@ def render_tab_logs(tabs):
             return
           await run_script_async("Log Upload", f"{PATHS.scripts}/log_upload.sh", args=[str(path)])
 
-        ui.button('VIEW', on_click=view_log, color=None).classes('custom-btn btn-view')
-        log_upload_button = ui.button('UPLOAD', on_click=upload_log, color=None).classes('custom-btn btn-upload')
+        language.button('VIEW', '보기', view_log, 'btn-view')
+        log_upload_button = language.button('UPLOAD', '업로드', upload_log, 'btn-upload')
 
         def change_log():
           nonlocal driving_snapshot
@@ -1540,8 +1558,13 @@ def render_tab_logs(tabs):
         sel_log.on_value_change(change_log)
 
       with ui.element('div').classes('log-viewer').props('id="logContainer"'):
-        viewer_container = ui.html('파일을 선택한 후 View 버튼을 눌러주세요.')
-      status_container = ui.html('<div class="log-statusbar">📂 대기 중...</div>').classes('log-status')
+        viewer_container = ui.html()
+        hint = ui.label().bind_text_from(language, 'korean', lambda ko: '파일을 선택한 후 보기 버튼을 눌러주세요.' if ko else 'Select a file and press View.')
+      with ui.element('div').classes('log-status'):
+        status_container = ui.html()
+        idle = ui.label().classes('log-statusbar').bind_text_from(language, 'korean', lambda ko: '📂 대기 중...' if ko else '📂 Waiting...')
+      hint.bind_visibility_from(status_container, 'content', value='')
+      idle.bind_visibility_from(status_container, 'content', value='')
 
 def render_tab_terminal(tabs):
   conv = Ansi2HTMLConverter(inline=True, dark_bg=True)
@@ -1607,11 +1630,12 @@ def render_tab_terminal(tabs):
 
   ui.timer(LOGS.terminal_interval_s, update_terminal)
 
-def _camera_start_javascript() -> str:
-  return r'''
+def _camera_start_javascript(korean: bool = False) -> str:
+  script = r'''
     (async () => {
       if (window.dashboardCameraSession) window.dashboardCameraSession.stop();
       const cameras = __CAMERAS__;
+      const korean = __KOREAN__;
       const session = {pc: null, stopped: false, controller: new AbortController(), panels: new Map()};
       window.dashboardCameraSession = session;
       const current = () => window.dashboardCameraSession === session && !session.stopped;
@@ -1676,12 +1700,14 @@ def _camera_start_javascript() -> str:
         pc.onconnectionstatechange = () => {
           if (!current()) return;
           if (pc.connectionState === 'failed') {
-            updateAll('Connection failed. Check the network and press CAMERA VIEW (WEB) again.', 'error');
+            updateAll(korean ? '연결에 실패했습니다. 네트워크를 확인한 후 카메라 보기 (웹) 버튼을 다시 누르세요.'
+              : 'Connection failed. Check the network and press CAMERA VIEW (WEB) again.', 'error');
             session.stop(null);
           } else if (pc.connectionState === 'disconnected') {
             updateAll('Connection interrupted. Waiting to reconnect...', 'disconnected');
           } else if (pc.connectionState === 'closed') {
-            updateAll('Stream ended. Press CAMERA VIEW (WEB) to reconnect.');
+            updateAll(korean ? '영상이 종료되었습니다. 카메라 보기 (웹) 버튼을 눌러 다시 연결하세요.'
+              : 'Stream ended. Press CAMERA VIEW (WEB) to reconnect.');
           }
         };
         const offer = await pc.createOffer();
@@ -1726,14 +1752,21 @@ def _camera_start_javascript() -> str:
         await pc.setRemoteDescription(answer);
       } catch (error) {
         if (!current()) return;
-        updateAll(error.name === 'AbortError' ? 'Camera request timed out. Press CAMERA VIEW (WEB) to retry.' : error.message, 'error');
+        const timeout = korean ? '카메라 요청 시간이 초과되었습니다. 카메라 보기 (웹) 버튼을 다시 누르세요.'
+          : 'Camera request timed out. Press CAMERA VIEW (WEB) to retry.';
+        updateAll(error.name === 'AbortError' ? timeout : error.message, 'error');
         session.stop(null);
       }
     })();
-  '''.replace('__CAMERAS__', json.dumps(list(CAMERA.options.values()))).replace('__STREAM_PATH__', CAMERA.stream_path)
+  '''
+  return (script.replace('__CAMERAS__', json.dumps(list(CAMERA.options.values())))
+                .replace('__STREAM_PATH__', CAMERA.stream_path)
+                .replace('__KOREAN__', json.dumps(korean)))
 
 
-def render_tab_camera(tabs):
+def render_tab_camera(tabs, language: DashboardLanguage | None = None):
+  language = language or DashboardLanguage()
+
   def change_tab(event):
     if event.previous_value == 'CAMERA':
       _ = ui.run_javascript(CAMERA.stop_javascript)
@@ -1742,20 +1775,21 @@ def render_tab_camera(tabs):
 
   with ui.column().classes('camera-panel'):
     def start_stream():
-      _ = ui.run_javascript(_camera_start_javascript())
+      _ = ui.run_javascript(_camera_start_javascript(language.korean))
 
     def show_device():
       params.put_bool("CameraPreview", True, block=True)
-      ui.notify("장치 화면에 카메라 보기(watch3)를 요청했습니다. STOP 또는 장치의 Close 버튼으로 종료할 수 있습니다.", type='info', position='top')
+      ui.notify("장치 화면에 카메라 보기를 요청했습니다. 중지 또는 장치의 Close 버튼으로 종료할 수 있습니다." if language.korean else
+                "Camera preview requested. Press STOP here or Close on the device to exit.", type='info', position='top')
 
     def stop_stream():
       _ = ui.run_javascript(CAMERA.stop_javascript)
       params.put_bool("CameraPreview", False, block=True)
 
     with ui.element('div').classes('camera-controls'):
-      ui.button('CAMERA VIEW (WEB)', on_click=start_stream, color=None).classes('custom-btn btn-camera')
-      ui.button('CAMERA VIEW (DEVICE)', on_click=show_device, color=None).classes('custom-btn btn-camera')
-      ui.button('STOP', on_click=stop_stream, color=None).classes('custom-btn btn-stop')
+      language.button('CAMERA VIEW (WEB)', '카메라 보기 (웹)', start_stream, 'btn-camera-web')
+      language.button('CAMERA VIEW (DEVICE)', '카메라 보기 (장치)', show_device, 'btn-camera')
+      language.button('STOP', '중지', stop_stream, 'btn-stop')
 
     cards = ''.join(
       f'<div class="camera-card camera-card-{camera}">'
@@ -1773,6 +1807,7 @@ def render_tab_camera(tabs):
 def main_page():
   ui.dark_mode().enable()
   apply_styles()
+  language = DashboardLanguage()
 
   with ui.row().classes('dashboard-header'):
     with ui.row().classes('dashboard-brand'):
@@ -1782,7 +1817,7 @@ def main_page():
     with ui.tabs().props('align="right"').classes('tabs-custom') as tabs:
       ui.tab('FUNCTIONS', icon='rocket')
       ui.tab('DEVICE', icon='devices')
-      ui.tab('TOGGLES', icon='settings')
+      ui.tab('TOGGLES', icon='toggle_on')
       ui.tab('CAMERA', icon='photo_camera')
       ui.tab('DRIVES', icon='video_library')
       ui.tab('LOGS', icon='list_alt')
@@ -1794,13 +1829,13 @@ def main_page():
     with ui.tab_panel('DEVICE'):
       render_tab_device(tabs)
     with ui.tab_panel('TOGGLES'):
-      render_tab_toggles(tabs)
+      render_tab_toggles(tabs, language)
     with ui.tab_panel('CAMERA'):
-      render_tab_camera(tabs)
+      render_tab_camera(tabs, language)
     with ui.tab_panel('DRIVES'):
-      render_tab_drives(tabs)
+      render_tab_drives(tabs, language)
     with ui.tab_panel('LOGS'):
-      render_tab_logs(tabs)
+      render_tab_logs(tabs, language)
     with ui.tab_panel('TERMINAL'):
       render_tab_terminal(tabs)
 

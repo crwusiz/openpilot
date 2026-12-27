@@ -68,23 +68,20 @@ body { background-color: var(--dash-background); color: var(--dash-text); }
 .q-field__append i { color: var(--dash-muted) !important; }
 
 /* FUNCTIONS */
-.functions-panel { width: 100%; gap: 0.75rem; margin-top: 1rem; }
+.functions-panel, .functions-grid { width: 100%; gap: 0.75rem; }
+.functions-panel { margin-top: 1rem; }
 .functions-grid {
   display: grid;
-  width: 100%;
   grid-template-columns: minmax(0, 1fr);
-  gap: 0.75rem;
 }
 .functions-grid > * { width: 100%; }
-.functions-grid.update-actions { align-items: center; }
-.update-actions, .power-actions { margin-top: 0.5rem; }
 @media (min-width: 640px) {
   .functions-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 .pill-card {
   display: flex; align-items: center; height: auto; min-height: 56px; border-radius: 50px;
-  box-shadow: 0 5px 22px rgba(0,0,0,0.4); font-weight: 700; font-size: 0.82em;
-  letter-spacing: 0.05em; text-transform: uppercase; padding: 6px 16px 6px 0;
+  box-shadow: 0 5px 22px rgba(0,0,0,0.4); font-weight: 700; font-size: 0.9em;
+  letter-spacing: 0.05em; text-transform: uppercase; padding: 3px 16px 3px 0;
   background: var(--dash-gradient);
   border: 1.5px solid var(--dash-border); width: 100%; overflow: hidden;
 }
@@ -99,7 +96,7 @@ body { background-color: var(--dash-background); color: var(--dash-text); }
   flex: 1; min-width: 0; white-space: normal !important; overflow: visible !important;
 }
 .pill-card-value {
-  font-size: 0.95em; font-weight: 600; color: var(--dash-text); margin-top: 2px;
+  font-size: 1.05em; font-weight: 600; color: var(--dash-text); margin-top: 2px;
   text-transform: none; white-space: normal !important; overflow: visible !important; overflow-wrap: anywhere;
 }
 
@@ -415,8 +412,8 @@ body { background-color: var(--dash-background); color: var(--dash-text); }
   .pill-card-icon {
     min-width: 34px !important; height: 34px !important; font-size: 1.1em !important; margin-left: 4px !important; margin-right: 8px !important;
   }
-  .pill-card-text { font-size: 0.65rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
-  .pill-card-value { font-size: 0.85rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
+  .pill-card-text { font-size: 0.725rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
+  .pill-card-value { font-size: 0.9rem !important; white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
 
   .q-field__control { height: 48px !important; min-height: 48px !important; padding: 0 14px !important; }
   .q-field__native { font-size: 0.85em !important; }

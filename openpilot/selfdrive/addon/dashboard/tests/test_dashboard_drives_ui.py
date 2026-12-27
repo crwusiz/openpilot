@@ -28,6 +28,7 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
       }
       const nodes = Object.fromEntries(['route', 'segment', 'play', 'stop', 'refresh', 'video', 'status', 'warning'].map(name => [name, new Target()]));
       const root = new Target();
+      root.lang = scenario === 'english' ? 'en' : 'ko';
       root.querySelector = selector => nodes[selector.replace('#dashboard-drives-', '')];
       globalThis.window = new Target();
       window.location = {origin: 'http://dashboard:7000', href: 'http://dashboard:7000/'};
@@ -77,6 +78,13 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
           assert.equal(nodes.play.listeners.get('click').size, 1);
           assert.equal(window.listeners.get('pagehide').size, 1);
           assert.equal(nodes.video.plays || 0, 0);
+        } else if (scenario === 'english') {
+          assert.equal(nodes.status.textContent, 'Select a segment and press Play.');
+          assert.equal(nodes.segment.options[1].text, 'Segment 3 · recording');
+          await nodes.play.emit('click');
+          assert.equal(nodes.status.textContent, 'Playing segment 2');
+          await nodes.stop.emit('click');
+          assert.equal(nodes.status.textContent, 'Playback stopped.');
         } else if (scenario === 'advance') {
           await nodes.play.emit('click');
           assert.equal(nodes.video.src, 'http://dashboard:7000/api/drives/video/one--route--2');
@@ -168,6 +176,9 @@ class TestDashboardDrivesJavascript(unittest.TestCase):
 
   def test_open_lists_without_playing_and_reinitialization_keeps_one_listener(self):
     self.run_browser('open')
+
+  def test_english_segment_and_playback_messages(self):
+    self.run_browser('english')
 
   def test_ended_advances_numerically_skips_recording_and_stays_in_same_route(self):
     self.run_browser('advance')
