@@ -5,11 +5,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.cluster_logging import CRASH
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions, run_command
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
@@ -1005,13 +1005,13 @@ def test_c4_settings_upload_preserves_pi_warning_in_completion_dialog(returncode
   runner = Mock(return_value=result)
   dialogs = []
   def dialog(message, _button, callback=None):
-    value = SimpleNamespace(message=message, callback=callback)
+    value = stub(message=message, callback=callback)
     dialogs.append(value)
     return value
-  namespace = {"subprocess": SimpleNamespace(run=runner), "Path": lambda _path: SimpleNamespace(exists=lambda: True),
-               "ConfirmDialog": dialog, "tr": lambda text: text, "DialogResult": SimpleNamespace(CONFIRM=1),
-               "gui_app": SimpleNamespace(push_widget=Mock()),
-               "threading": SimpleNamespace(Thread=lambda target: SimpleNamespace(start=target))}
+  namespace = {"subprocess": stub(run=runner), "Path": lambda _path: stub(exists=lambda: True),
+               "ConfirmDialog": dialog, "tr": lambda text: text, "DialogResult": stub(CONFIRM=1),
+               "gui_app": stub(push_widget=Mock()),
+               "threading": stub(Thread=lambda target: stub(start=target))}
   exec(compile(ast.Module(body=[helper, upload], type_ignores=[]), str(path), "exec"), namespace)
   namespace["_upload_log"](None, "/data/log/cluster_debug.log", "cluster_debug.log")
   dialogs[0].callback(1)

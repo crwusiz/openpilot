@@ -1,6 +1,8 @@
 """Use the media wheels selected by this receiver's pinned requirements."""
 
 import asyncio
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import hashlib
 from functools import cache
 from importlib import import_module, metadata
@@ -11,15 +13,21 @@ import re
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
+from types import MappingProxyType
+from typing import cast
 
 
-PACKAGE = SimpleNamespace(
-  directory=Path(__file__).resolve().parent,
-  installed_dir=Path("/opt/cluster-receiver"),
-  deps_root=Path("/opt/cluster-receiver-deps"),
-  modules={"aiortc": "aiortc", "av": "av", "numpy": "numpy", "pillow": "PIL", "opencv-python-headless": "cv2", "pygame": "pygame"},
-)
+@dataclass(frozen=True, slots=True)
+class PackageConfig:
+  directory: Path = Path(__file__).resolve().parent
+  installed_dir: Path = Path("/opt/cluster-receiver")
+  deps_root: Path = Path("/opt/cluster-receiver-deps")
+  modules: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
+    "aiortc": "aiortc", "av": "av", "numpy": "numpy", "pillow": "PIL", "opencv-python-headless": "cv2", "pygame": "pygame",
+  }))
+
+
+PACKAGE = PackageConfig()
 
 
 def requirements():
@@ -91,9 +99,14 @@ def repair_needed():
   return False
 
 
+@dataclass(frozen=True, slots=True)
+class _ProbeTransport:
+  state: str = "connected"
+
+
 async def _probe_jitter():
   """Exercise the real RTP receive path without a peer, camera or worker thread."""
-  from aiortc import RTCRtpReceiver
+  from aiortc import RTCDtlsTransport, RTCRtpReceiver
   from aiortc.codecs.h264 import H264Decoder
   from aiortc.rtcrtpparameters import RTCRtpCodecParameters
   from aiortc.rtp import RtpPacket
@@ -102,7 +115,8 @@ async def _probe_jitter():
   else:
     from h264_jitter import JITTER, install_h264_jitter_recovery
 
-  rtc = RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  # The offline probe only needs the transport state. It never starts DTLS.
+  rtc = RTCRtpReceiver("video", cast(RTCDtlsTransport, _ProbeTransport()))
   recovery = install_h264_jitter_recovery(rtc)
   if recovery is None:
     raise RuntimeError("complete_idr unavailable (native jitter buffer selected)")

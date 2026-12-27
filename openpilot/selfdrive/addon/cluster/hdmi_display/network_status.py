@@ -1,18 +1,21 @@
 """Share the current Orange Pi connection with the dashboard and C4 updater."""
 import argparse
+from dataclasses import dataclass
 import ipaddress
 import json
 import os
 from pathlib import Path
 import tempfile
 import time
-from types import SimpleNamespace
 
 
-STATUS = SimpleNamespace(
-  path=Path(os.environ.get("CLUSTER_NETWORK_STATUS_FILE", "/dev/shm/cluster-network-status.json")),
-  max_age_s=10.0,
-)
+@dataclass(frozen=True, slots=True)
+class StatusConfig:
+  path: Path = Path(os.environ.get("CLUSTER_NETWORK_STATUS_FILE", "/dev/shm/cluster-network-status.json"))
+  max_age_s: float = 10.0
+
+
+STATUS = StatusConfig()
 
 
 def write_network_status(ip: str | None, path: Path | None = None):

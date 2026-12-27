@@ -1,21 +1,39 @@
 import gzip
 import sqlite3
 from contextlib import closing
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
 
 from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation.helpers import readonly_array
 from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, MapLabels, OfflineMap, decode_tile, street_lines
 from openpilot.selfdrive.navigation.offline_render import INK
 from openpilot.selfdrive.navigation.renderer import VIEW
 
+
 # Center of a single z14 tile in Seoul, away from tile boundaries.
-SEOUL = SimpleNamespace(x=13970, y=6344, count=1 << 14)
-SEOUL.lon = 360 * (SEOUL.x + 0.5) / SEOUL.count - 180
-SEOUL.lat = np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (SEOUL.y + 0.5) / SEOUL.count))))
-SEOUL.route = np.array([[SEOUL.lon, SEOUL.lat], [SEOUL.lon + 0.002, SEOUL.lat]])
+@dataclass(frozen=True, slots=True)
+class SeoulConfig:
+  x: int = 13970
+  y: int = 6344
+  count: int = 1 << 14
+
+  @property
+  def lon(self) -> float:
+    return 360 * (self.x + 0.5) / self.count - 180
+
+  @property
+  def lat(self) -> float:
+    return np.degrees(np.arctan(np.sinh(np.pi * (1 - 2 * (self.y + 0.5) / self.count))))
+
+  @property
+  def route(self) -> np.ndarray:
+    return readonly_array(((self.lon, self.lat), (self.lon + 0.002, self.lat)))
+
+
+SEOUL = SeoulConfig()
 
 
 def tile(kind=b'primary', flag=b'bridge', layer=b'streets'):

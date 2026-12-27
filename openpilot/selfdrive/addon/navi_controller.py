@@ -8,13 +8,13 @@ import time
 import socket
 import fcntl
 import struct
+from dataclasses import dataclass, field
 import numpy as np
 import logging
 import math
 
 from collections import Counter, deque
 from threading import Thread
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from openpilot.cereal import messaging
@@ -35,84 +35,118 @@ if TYPE_CHECKING:
     logMonoTime: int
     naviData: custom.NaviData
 
-DEBUG = SimpleNamespace(
-  log_path="/data/log/navi_debug.log",
-  udp_interval_s=5.0,
-  road_duplicate_interval_s=1.0,
-  event_interval_s=1.0,
-)
 
-UDP = SimpleNamespace(
-  service_message=b"EON:ROAD_LIMIT_SERVICE:v2",
-  broadcast_port=2899,
-  receive_port=3843,
-  car_state_port=3847,
-  listen_host="0.0.0.0",
-  car_state_host="127.0.0.1",
-  interface=b"wlan0",
-  buffer_size=2048,
-  timeout_s=6.0,
-  poll_timeout_s=1.0,
-  broadcast_interval_s=5.0,
-  address_refresh_cycles=10,
-)
-UDP.timeout_ns = int(UDP.timeout_s * 1e9)
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+  log_path: str = "/data/log/navi_debug.log"
+  udp_interval_s: float = 5.0
+  road_duplicate_interval_s: float = 1.0
+  event_interval_s: float = 1.0
 
-PACKET = SimpleNamespace(
-  data_fields=frozenset({"active", "road_limit", "traffic_signal"}),
-  road_int_fields=frozenset({
+
+DEBUG = DebugConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class UdpConfig:
+  service_message: bytes = b"EON:ROAD_LIMIT_SERVICE:v2"
+  broadcast_port: int = 2899
+  receive_port: int = 3843
+  car_state_port: int = 3847
+  listen_host: str = "0.0.0.0"
+  car_state_host: str = "127.0.0.1"
+  interface: bytes = b"wlan0"
+  buffer_size: int = 2048
+  timeout_s: float = 6.0
+  poll_timeout_s: float = 1.0
+  broadcast_interval_s: float = 5.0
+  address_refresh_cycles: int = 10
+
+  @property
+  def timeout_ns(self) -> int:
+    return int(self.timeout_s * 1e9)
+
+
+UDP = UdpConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class PacketConfig:
+  data_fields: frozenset[str] = frozenset({"active", "road_limit", "traffic_signal"})
+  road_int_fields: frozenset[str] = frozenset({
     "road_limit_speed", "cam_type", "cam_limit_speed_left_dist", "cam_limit_speed",
     "section_limit_speed", "section_left_dist", "section_avg_speed",
-  }),
-  road_bool_fields=frozenset({"is_highway", "section_adjust_speed"}),
-  traffic_bool_fields=frozenset({"isGreenLightOn", "isLeftLightOn", "isRedLightOn"}),
-  traffic_int_fields=frozenset({"greenLightRemainTime", "leftLightRemainTime", "redLightRemainTime", "distance"}),
-  int16_min=-32768,
-  int16_max=32767,
-  float32_max=float(np.finfo(np.float32).max),
-  cam_speed_factor_max=10.0,
-)
-PACKET.road_fields = PACKET.road_int_fields | PACKET.road_bool_fields | {
-  "current_road_name", "cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age", "cam_distance_id", "section_left_time",
-}
+  })
+  road_bool_fields: frozenset[str] = frozenset({"is_highway", "section_adjust_speed"})
+  traffic_bool_fields: frozenset[str] = frozenset({"isGreenLightOn", "isLeftLightOn", "isRedLightOn"})
+  traffic_int_fields: frozenset[str] = frozenset({"greenLightRemainTime", "leftLightRemainTime", "redLightRemainTime", "distance"})
+  int16_min: int = -32768
+  int16_max: int = 32767
+  float32_max: float = float(np.finfo(np.float32).max)
+  cam_speed_factor_max: float = 10.0
+  road_fields: frozenset[str] = field(init=False)
 
-PUBLISH = SimpleNamespace(
-  rate_hz=10,
-  speed_window_samples=3,
-)
+  def __post_init__(self):
+    object.__setattr__(self, "road_fields", self.road_int_fields | self.road_bool_fields | {
+      "current_road_name", "cam_speed_factor", "cam_rear_hold_dist", "cam_distance_age", "cam_distance_id", "section_left_time",
+    })
 
-CAMERA = SimpleNamespace(
-  section_start_types=(2, 86, 88),
-  speed_factor_min=1.0,
-  speed_factor_max=1.1,
-  highway_limits=(40, 120),
-  road_limits=(20, 100),
-  tight_zone_min_limit=10,
-  safe_time_s=8.0,
-  tight_safe_time_s=4.0,
-  approach_time_s=18.0,
-  tight_approach_time_s=10.0,
-  min_approach_distance_m=150.0,
-  tight_min_approach_distance_m=60.0,
-  closer_jump_time_s=6.0,
-  closer_jump_min_m=1.0,
-  farther_jump_time_s=3,
-  farther_jump_min_m=20.0,
-  decel_exponent=0.6,
-)
 
-SECTION = SimpleNamespace(
-  end_distance_m=10,
-  speed_error_gain=0.5,
-  adjustment_start_distance_m=500,
-  adjustment_gain_per_m=0.002,
-)
+PACKET = PacketConfig()
 
-STOCK_CAMERA = SimpleNamespace(
-  safe_time_s=8.0,
-  decel_mps2=1.2,
-  max_target_speed_clu=255.0,
-)
+
+@dataclass(frozen=True, slots=True)
+class PublishConfig:
+  rate_hz: int = 10
+  speed_window_samples: int = 3
+
+
+PUBLISH = PublishConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CameraConfig:
+  section_start_types: tuple[int, ...] = (2, 86, 88)
+  speed_factor_min: float = 1.0
+  speed_factor_max: float = 1.1
+  highway_limits: tuple[int, ...] = (40, 120)
+  road_limits: tuple[int, ...] = (20, 100)
+  tight_zone_min_limit: int = 10
+  safe_time_s: float = 8.0
+  tight_safe_time_s: float = 4.0
+  approach_time_s: float = 18.0
+  tight_approach_time_s: float = 10.0
+  min_approach_distance_m: float = 150.0
+  tight_min_approach_distance_m: float = 60.0
+  closer_jump_time_s: float = 6.0
+  closer_jump_min_m: float = 1.0
+  farther_jump_time_s: int = 3
+  farther_jump_min_m: float = 20.0
+  decel_exponent: float = 0.6
+
+
+CAMERA = CameraConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SectionConfig:
+  end_distance_m: int = 10
+  speed_error_gain: float = 0.5
+  adjustment_start_distance_m: int = 500
+  adjustment_gain_per_m: float = 0.002
+
+
+SECTION = SectionConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StockCameraConfig:
+  safe_time_s: float = 8.0
+  decel_mps2: float = 1.2
+  max_target_speed_clu: float = 255.0
+
+
+STOCK_CAMERA = StockCameraConfig()
 
 terminate_flag = threading.Event()
 

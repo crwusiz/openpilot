@@ -1,7 +1,6 @@
 """Fresh navigation inputs for N16. A missing input is zero-filled by ModelState on every frame."""
 from dataclasses import dataclass
 import math
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -9,7 +8,15 @@ from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import VALHALLA, navigation_input
 from openpilot.selfdrive.navigation.tbt import TBT, guidance_age, tbt_maneuver, tbt_route_id
 
-N16_INPUT = SimpleNamespace(retry_ns=1_000_000_000, instruction_age_ns=2_000_000_000, map_age_ns=500_000_000)
+
+@dataclass(frozen=True, slots=True)
+class N16InputConfig:
+  retry_ns: int = 1_000_000_000
+  instruction_age_ns: int = 2_000_000_000
+  map_age_ns: int = 500_000_000
+
+
+N16_INPUT = N16InputConfig()
 
 
 @dataclass(frozen=True, slots=True)

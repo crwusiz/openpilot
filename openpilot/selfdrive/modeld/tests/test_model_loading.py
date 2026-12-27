@@ -1,10 +1,10 @@
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.modeld import helpers
 
 
@@ -15,7 +15,7 @@ class TestModelLoading(unittest.TestCase):
 
   def test_model_paths_and_retargeting(self):
     context, compiler = MagicMock(), Mock()
-    modules = {"openpilot.common.hardware": SimpleNamespace(AGNOS=True), "tinygrad": SimpleNamespace(Context=context),
+    modules = {"openpilot.common.hardware": stub(AGNOS=True), "tinygrad": stub(Context=context),
                "tinygrad_repo.examples.openpilot.helpers": compiler}
     verified = self.models / "local" / "big_nav_driving_tinygrad.safetensors"
     with patch.dict(sys.modules, modules):

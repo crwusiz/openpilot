@@ -9,28 +9,32 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from contextlib import closing
+from dataclasses import dataclass
 from email.utils import formatdate, parsedate_to_datetime
 from http.client import HTTPException, parse_headers
 from io import BufferedIOBase
 from pathlib import Path
-from types import SimpleNamespace
 
-DOWNLOAD = SimpleNamespace(
-  url='https://download.geofabrik.de/asia/south-korea/south-korea-shortbread-1.0.mbtiles',
-  backup_url='https://data.bbbike.org/osm/mbtiles/region/asia/south-korea/south-korea.osm.mbtiles-shortbread.zip',
-  backup_member='south-korea-mbtiles-shortbread/south-korea.mbtiles',
-  approx_mb=483,
-  backup_mb=254,
-  max_bytes=1024**3,
-  chunk_bytes=256 * 1024,
-  cancel_interval=0.1,
-  connect_timeout=10,
-  stall_timeout=20,
-  timeout=1800,
+
+@dataclass(frozen=True, slots=True)
+class DownloadConfig:
+  url: str = 'https://download.geofabrik.de/asia/south-korea/south-korea-shortbread-1.0.mbtiles'
+  backup_url: str = 'https://data.bbbike.org/osm/mbtiles/region/asia/south-korea/south-korea.osm.mbtiles-shortbread.zip'
+  backup_member: str = 'south-korea-mbtiles-shortbread/south-korea.mbtiles'
+  approx_mb: int = 483
+  backup_mb: int = 254
+  max_bytes: int = 1024**3
+  chunk_bytes: int = 256 * 1024
+  cancel_interval: float = 0.1
+  connect_timeout: int = 10
+  stall_timeout: int = 20
+  timeout: int = 1800
   # Keep loggerd/deleter.py's free-space thresholds while staging an update.
-  reserve_bytes=5 * 1024**3,
-  reserve_percent=10,
-)
+  reserve_bytes: int = 5 * 1024**3
+  reserve_percent: int = 10
+
+
+DOWNLOAD = DownloadConfig()
 _lock = threading.Lock()
 
 

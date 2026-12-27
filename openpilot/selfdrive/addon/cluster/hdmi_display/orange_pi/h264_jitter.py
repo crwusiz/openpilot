@@ -3,7 +3,7 @@
 import asyncio
 import time
 from collections import deque
-from types import SimpleNamespace
+from dataclasses import dataclass, replace
 
 if __package__:
   from . import receiver_dependencies
@@ -21,28 +21,31 @@ def _supported_versions():
     return legacy
 
 
-JITTER = SimpleNamespace(
-  profile_level_id="42e01f",
-  packetization_mode="1",
-  rtp_clock_hz=90_000,
-  contiguous_gap_s=0.1,
-  timer_floor_s=0.001,
-  repair_grace_s=0.15,
-  burst_repair_s=0.10,  # Allow a retry and two camera periods on a recovering link.
-  stale_frame_s=0.25,  # One group of five pictures at 20 Hz.
-  nack_retry_s=0.025,  # Retry halfway through the 20 Hz frame period.
-  max_retry_packets=4,
-  max_outstanding_repairs=8,
-  max_slice_gap=12,  # Up to three four-packet C4 batches in a single live FU-A.
-  slice_nack_interval_s=1.0,
-  repair_history=96,  # C4 retains this many RTP packets.
-  reassembly_packets=256,  # Headroom for a burst of two GOPs, with zero prefetch.
-  discard_ttl_s=3.0,  # Cover delayed originals across multiple keyframe recoveries.
-  recent_packets=2048,  # Identities only; do not retain RTP payloads.
-  supported_versions=_supported_versions(),
-  annex_b=b"\x00\x00\x00\x01",
-  adjacent_pts_ticks=6750,  # One and a half frame periods at 90 kHz.
-)
+@dataclass(frozen=True, slots=True)
+class JitterConfig:
+  profile_level_id: str = "42e01f"
+  packetization_mode: str = "1"
+  rtp_clock_hz: int = 90_000
+  contiguous_gap_s: float = 0.1
+  timer_floor_s: float = 0.001
+  repair_grace_s: float = 0.15
+  burst_repair_s: float = 0.10  # Allow a retry and two camera periods on a recovering link.
+  stale_frame_s: float = 0.25  # One group of five pictures at 20 Hz.
+  nack_retry_s: float = 0.025  # Retry halfway through the 20 Hz frame period.
+  max_retry_packets: int = 4
+  max_outstanding_repairs: int = 8
+  max_slice_gap: int = 12  # Up to three four-packet C4 batches in a single live FU-A.
+  slice_nack_interval_s: float = 1.0
+  repair_history: int = 96  # C4 retains this many RTP packets.
+  reassembly_packets: int = 256  # Headroom for a burst of two GOPs, with zero prefetch.
+  discard_ttl_s: float = 3.0  # Cover delayed originals across multiple keyframe recoveries.
+  recent_packets: int = 2048  # Identities only; do not retain RTP payloads.
+  supported_versions: frozenset[str] = _supported_versions()
+  annex_b: bytes = b"\x00\x00\x00\x01"
+  adjacent_pts_ticks: int = 6750  # One and a half frame periods at 90 kHz.
+
+
+JITTER = JitterConfig()
 
 
 def h264_offer_codecs(codecs):
@@ -105,6 +108,17 @@ def _valid_picture(packets, *, independent):
     else:
       kinds.append(kind)
   return fragment is None and _valid_nals(kinds, independent=independent)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingSlice:
+  ssrc: int
+  payload_type: int
+  timestamp: int
+  first: int
+  count: int
+  since: float
+  missing: frozenset[int]
 
 
 class _NackRetry:
@@ -217,9 +231,11 @@ class _NackRetry:
         self.missing = {seq for seq in self.missing if 0 < ((seq - previous_max) & 0xffff) < 0x8000}
       if outstanding > JITTER.max_outstanding_repairs and self._live_slice_gap(packet, previous_max, outstanding, now):
         self.last_slice_at = now
-        self.recovery.slice_pending = SimpleNamespace(ssrc=media_ssrc, payload_type=packet.payload_type, timestamp=packet.timestamp,
-                                                      first=(packet.sequence_number - outstanding) & 0xffff, count=outstanding,
-                                                      since=now, missing=self.missing.copy())
+        self.recovery.slice_pending = _PendingSlice(
+          ssrc=media_ssrc, payload_type=packet.payload_type, timestamp=packet.timestamp,
+          first=(packet.sequence_number - outstanding) & 0xffff, count=outstanding,
+          since=now, missing=frozenset(self.missing),
+        )
         self.recovery.slice_nacks += 1
         if packet.payload[1] & 31 == 5:
           self.last_idr_request = media_ssrc, packet.timestamp
@@ -280,7 +296,7 @@ class H264JitterRecovery:
     self.late_discards = self.broken_references = 0
     self.resyncs = self.idr_nacks = self.newer_idrs = 0
     self.slice_nacks = self.slice_fills = 0
-    self.slice_pending = None
+    self.slice_pending: _PendingSlice | None = None
     self.unrequested = None
     self.unrequested_releases = 0
     self._unrequested_deadline = None
@@ -575,18 +591,20 @@ class H264JitterRecovery:
           now = min(now, seen[1])
     return now
 
-  def _track_slice(self, packet, now, pending):
+  def _track_slice(self, packet, now, pending: _PendingSlice):
     # Count a filled hole only while it is still in the live receive window.
     # RTP does not distinguish a late original from a retransmission.
     origin = self.native._origin
     if (origin is None or now - pending.since >= JITTER.repair_grace_s
         or ((pending.first - origin) & 0xffff) >= self.native.capacity):
       self.slice_pending = None
-    elif packet.ssrc == pending.ssrc and packet.payload_type == pending.payload_type and packet.timestamp == pending.timestamp:
-      pending.missing.discard(packet.sequence_number)
-      if not pending.missing:
+    elif (packet.ssrc == pending.ssrc and packet.payload_type == pending.payload_type and packet.timestamp == pending.timestamp
+          and packet.sequence_number in pending.missing):
+      if len(pending.missing) == 1:
         self.slice_fills += 1
         self.slice_pending = None
+      else:
+        self.slice_pending = replace(pending, missing=pending.missing - {packet.sequence_number})
 
   def _wait_for_repair(self, packet, now):
     # Only bypass the grace for an already verified independent picture.

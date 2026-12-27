@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
+from dataclasses import dataclass
 import errno
 import ipaddress
 import json
@@ -18,7 +19,6 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -41,26 +41,36 @@ except ImportError:
 
 
 LOG = logging.getLogger("cluster_receiver")
-NETWORK = SimpleNamespace(
-  port=9200,
-  interface="wlan0",
-  reconnect_delay_s=2.0,
-  frame_timeout_s=2.0,
-)
-DISCOVERY = SimpleNamespace(
-  broadcast_attempts=2,
-  broadcast_interval_s=0.15,
-  cancel_poll_s=0.01,
-  scan_timeout_s=0.12,
-  scan_workers=32,
-  failure_log_interval_s=30.0,
-  known_host_timeout_s=1.0,
-  known_host_attempts=2,
-  known_host_retry_s=0.15,
-  known_host_budget_s=2.0,
-  wifi_poll_s=0.25,
-  max_hosts=512,
-)
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkConfig:
+  port: int = 9200
+  interface: str = "wlan0"
+  reconnect_delay_s: float = 2.0
+  frame_timeout_s: float = 2.0
+
+
+NETWORK = NetworkConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveryConfig:
+  broadcast_attempts: int = 2
+  broadcast_interval_s: float = 0.15
+  cancel_poll_s: float = 0.01
+  scan_timeout_s: float = 0.12
+  scan_workers: int = 32
+  failure_log_interval_s: float = 30.0
+  known_host_timeout_s: float = 1.0
+  known_host_attempts: int = 2
+  known_host_retry_s: float = 0.15
+  known_host_budget_s: float = 2.0
+  wifi_poll_s: float = 0.25
+  max_hosts: int = 512
+
+
+DISCOVERY = DiscoveryConfig()
 
 
 def log_runtime_versions(pygame_module):
@@ -498,6 +508,7 @@ def receive_frames(sock, display, max_frames: int | None = None, frame_timeout=N
   kind, _sequence, size = unpack_control_header(header)
   if kind != KIND.hello:
     raise ValueError("Expected H.264 session hello")
+  assert header_stats.first_byte_at is not None
   payload = recv_exact(sock, size, deadline=header_stats.first_byte_at + frame_timeout,
                        poll_events=poll_events, phase="h264_hello")
   hello = decode_payload(payload)

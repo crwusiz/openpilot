@@ -5,8 +5,8 @@ import time
 import json
 from collections.abc import Mapping
 from contextlib import ExitStack
+from dataclasses import dataclass
 from time import thread_time
-from types import SimpleNamespace
 
 import cv2
 
@@ -22,11 +22,14 @@ from openpilot.selfdrive.addon.cluster.cluster_renderer import ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics
 
 
-RUNTIME = SimpleNamespace(
-  policy_interval_s=1.0,
-  offline_frame_interval_s=1.0,
-  render_stages=("camera_copy", "snapshot", "path", "path_cpu", "hud"),
-)
+@dataclass(frozen=True, slots=True)
+class RuntimeConfig:
+  policy_interval_s: float = 1.0
+  offline_frame_interval_s: float = 1.0
+  render_stages: tuple[str, ...] = ("camera_copy", "snapshot", "path", "path_cpu", "hud")
+
+
+RUNTIME = RuntimeConfig()
 
 
 def run_composed_cluster(config, display, *, wait_for_frame, check_runtime):

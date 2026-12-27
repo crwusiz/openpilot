@@ -1,9 +1,9 @@
 from collections import deque
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.car import can_diagnostics as diag
 from opendbc.can.parser import MessageState
 
@@ -13,10 +13,10 @@ def message(address, **status):
 
 
 def car_state():
-  return SimpleNamespace(canValid=True, canTimeout=False, steerFaultTemporary=False,
-                         vEgo=10.0, aEgo=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringTorque=0.0,
-                         brakePressed=False, gasPressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
-                         cruiseState=SimpleNamespace(enabled=False, available=True), buttonEvents=[], gearShifter='drive')
+  return mutable_stub(canValid=True, canTimeout=False, steerFaultTemporary=False,
+                      vEgo=10.0, aEgo=0.0, steeringAngleDeg=0.0, steeringRateDeg=0.0, steeringTorque=0.0,
+                      brakePressed=False, gasPressed=False, steeringPressed=False, leftBlinker=False, rightBlinker=False,
+                      cruiseState=mutable_stub(enabled=False, available=True), buttonEvents=[], gearShifter='drive')
 
 
 def test_parser_snapshot_uses_parser_clock_and_caps_message_details():
@@ -26,8 +26,8 @@ def test_parser_snapshot_uses_parser_clock_and_caps_message_details():
   ignored = message(4, ignore_alive=True)
   healthy = message(5, timestamps=deque([950_000_000]))
   states = [first, second, third, ignored, healthy, *(message(i) for i in range(20, 40))]
-  parser = SimpleNamespace(bus=2, bus_timeout=False, _last_update_nanos=1_000_000_000,
-                           message_states={state.address: state for state in states})
+  parser = stub(bus=2, bus_timeout=False, _last_update_nanos=1_000_000_000,
+                message_states={state.address: state for state in states})
 
   result = diag.parser_fault_snapshot(parser, 'car')
   assert (result['bus'], result['missing'], result['timed_out'], result['counter_errors']) == (2, 21, 1, 1)
@@ -79,12 +79,12 @@ def test_radar_fault_continues_between_radar_publications(monkeypatch):
   monkeypatch.setattr(diag.time, 'monotonic_ns', clock)
   fault = diag.CanFaultDiagnostics()
   cs = car_state()
-  radar = SimpleNamespace(bus=1, bus_timeout=True, _last_update_nanos=1_000_000_000, message_states={})
+  radar = stub(bus=1, bus_timeout=True, _last_update_nanos=1_000_000_000, message_states={})
   batches = [(1_000_000_000, [])]
 
   for i, result in enumerate((True, None, False, None), 1):
     clock.return_value = i * 1_000_000_000
-    rd = None if result is None else SimpleNamespace(errors=SimpleNamespace(canError=result))
+    rd = None if result is None else stub(errors=stub(canError=result))
     fault.observe(batches, cs, rd, 0, (), radar, initialized=True)
 
   samples = [call.kwargs for call in log.event.call_args_list]
@@ -190,7 +190,7 @@ def test_button_edges_and_steering_onset_survive_timeout_and_rate_limit(monkeypa
 
   def observe(ms, *, button=None, received=True):
     clock.return_value = ms * 1_000_000
-    cs.buttonEvents = [] if button is None else [SimpleNamespace(type='decelCruise', pressed=button)]
+    cs.buttonEvents = [] if button is None else [stub(type='decelCruise', pressed=button)]
     fault.observe([((ms - 5) * 1_000_000, [])] if received else [], cs, None, 1, (), None, initialized=True)
 
   observe(1000, button=True)  # Outside the history window.
@@ -237,8 +237,8 @@ def test_mdps_snapshot_reads_only_observed_indications(toi, aci):
       raise AssertionError("Diagnostics must not register a message")
 
   values = {"LKA_ToiFailStat": toi, "ADAS_AciFault_Lv2": aci, "unrelated": 27}
-  parser = SimpleNamespace(bus=1, vl=Existing(MDPS=values), ts_nanos={"MDPS": {"LKA_ToiFailStat": 99}})
-  assert diag._steering_fault_signals([SimpleNamespace(vl=Existing()), parser], 100) == {
+  parser = stub(bus=1, vl=Existing(MDPS=values), ts_nanos={"MDPS": {"LKA_ToiFailStat": 99}})
+  assert diag._steering_fault_signals([stub(vl=Existing()), parser], 100) == {
     "mdps_bus": 1, "mdps_boot_ns": 99, "mdps_lka_toi_fail": toi, "mdps_adas_aci_fault_lv2": aci,
   }
   assert diag._steering_fault_signals([parser], 98) == {}
@@ -257,9 +257,9 @@ def test_parking_fault_keeps_observed_lamp_and_panda_counters(monkeypatch):
   monkeypatch.setattr(diag, "BOOTTIME_CLOCK", None)
   monkeypatch.setattr(diag.time, "monotonic_ns", lambda: 102)
   values = {"LKA_ToiFailStat": 0, "ADAS_AciFault_Lv2": 4, "WarningLamp": 0, "ADAS_ActiveStat_Lv2": 1}
-  parser = SimpleNamespace(bus=4, vl={"MDPS": values}, ts_nanos={"MDPS": dict.fromkeys(values, 100)})
-  panda = SimpleNamespace(txBufferOverflow=0, rxBufferOverflow=0, safetyTxBlocked=28, spiErrorCount=0)
-  sm = Messages(carControl=SimpleNamespace(enabled=True, latActive=False, actuators=SimpleNamespace(steeringAngleDeg=22.5)),
+  parser = stub(bus=4, vl={"MDPS": values}, ts_nanos={"MDPS": dict.fromkeys(values, 100)})
+  panda = stub(txBufferOverflow=0, rxBufferOverflow=0, safetyTxBlocked=28, spiErrorCount=0)
+  sm = Messages(carControl=stub(enabled=True, latActive=False, actuators=stub(steeringAngleDeg=22.5)),
                 pandaStates=[None, panda])
   cs = car_state()
   cs.steerFaultTemporary, cs.gearShifter = True, "reverse"

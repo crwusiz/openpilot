@@ -12,13 +12,31 @@ from pathlib import Path
 import re
 from statistics import fmean, median
 import sys
-from types import SimpleNamespace
 import warnings
 
 if __name__ == "__main__" and not __package__:
   sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from openpilot.selfdrive.addon.cluster.camera_metrics import CONNECTION, REPORT, CameraSessions, DisplayDrops, counter, interval_counts, number
+
+
+@dataclass(frozen=True, slots=True)
+class DriveReference:
+  date: str
+  intervals: int
+  interval_ms: float
+  stalls: int
+  gap_ms: float
+  rtp_rate: float
+
+
+@dataclass(frozen=True, slots=True)
+class ContinuityReference:
+  date: str
+  drive_s: float
+  intervals: int
+  interval_ms: float
+  starts: int
 
 
 # Per-report median and longest completed camera-to-camera interval from the
@@ -29,15 +47,15 @@ BASELINE_FPS = 8.99
 BASELINE_GAP_MS = 2744.31
 # Visible camera in D across all segments. Use completed interval time.
 DRIVE_REFERENCES = (
-  SimpleNamespace(date="2026-12-16", intervals=95_082, interval_ms=5_806_849.63, stalls=1456, gap_ms=1436.01, rtp_rate=1175 / 5784),
-  SimpleNamespace(date="2026-12-17", intervals=227_547, interval_ms=12_653_833.58, stalls=1003, gap_ms=2070.56, rtp_rate=287 / 12596),
-  SimpleNamespace(date="2026-12-19", intervals=151_852, interval_ms=8_357_126.05, stalls=756, gap_ms=2762.74, rtp_rate=329 / 8324),
+  DriveReference(date="2026-12-16", intervals=95_082, interval_ms=5_806_849.63, stalls=1456, gap_ms=1436.01, rtp_rate=1175 / 5784),
+  DriveReference(date="2026-12-17", intervals=227_547, interval_ms=12_653_833.58, stalls=1003, gap_ms=2070.56, rtp_rate=287 / 12596),
+  DriveReference(date="2026-12-19", intervals=151_852, interval_ms=8_357_126.05, stalls=756, gap_ms=2762.74, rtp_rate=329 / 8324),
 )
 # Repeated session resets on Dec 18 cut short the measured display intervals.
 # Compare complete collections against that day using the full D time.
 CONTINUITY_REFERENCES = (
-  SimpleNamespace(date="2026-12-18", drive_s=10_885.02, intervals=142_390, interval_ms=7_746_000.94, starts=987),
-  SimpleNamespace(date="2026-12-19", drive_s=8_542.91, intervals=151_852, interval_ms=8_357_126.05, starts=3),
+  ContinuityReference(date="2026-12-18", drive_s=10_885.02, intervals=142_390, interval_ms=7_746_000.94, starts=987),
+  ContinuityReference(date="2026-12-19", drive_s=8_542.91, intervals=151_852, interval_ms=8_357_126.05, starts=3),
 )
 STAGES = (("RTP", "rtp_gap_max_ms"), ("reassembly", "jitter_output_gap_max_ms"), ("decode", "decoded_gap_max_ms"),
           ("TCP state", "state_gap_max_ms"), ("consecutive RTP", "rtp_contiguous_gap_max_ms"))
@@ -51,7 +69,16 @@ SENDER = re.compile(r"^\[(\d\d:\d\d:\d\d)\] \[CLUSTER_H264_(PERF|SEND_PERF)\] ")
 
 GEAR_AGE_NS = 250_000_000
 FEEDBACK_AGE_NS = 3_000_000_000
-NAVIGATION = SimpleNamespace(window_ns=5_000_000_000, max_age_ns=1_500_000_000, groups=("inactive", "no-guidance", "TMAP", "NAVER"))
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationConfig:
+  window_ns: int = 5_000_000_000
+  max_age_ns: int = 1_500_000_000
+  groups: tuple[str, ...] = ("inactive", "no-guidance", "TMAP", "NAVER")
+
+
+NAVIGATION = NavigationConfig()
 
 
 def navigation_group(nav):

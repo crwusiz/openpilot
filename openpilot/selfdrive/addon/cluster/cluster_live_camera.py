@@ -1,6 +1,6 @@
 import time
 import threading
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
@@ -10,14 +10,18 @@ from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, IMAGE
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-CAMERA = SimpleNamespace(
-  connection_retry_s=0.5,
-  frame_stale_s=1.2,
-  blocked_prepare_interval_s=0.2,
-  receive_timeout_ms=50,
-  shutdown_timeout_s=1.0,
-  contrast_tolerance=1e-3,
-)
+
+@dataclass(frozen=True, slots=True)
+class CameraConfig:
+  connection_retry_s: float = 0.5
+  frame_stale_s: float = 1.2
+  blocked_prepare_interval_s: float = 0.2
+  receive_timeout_ms: int = 50
+  shutdown_timeout_s: float = 1.0
+  contrast_tolerance: float = 1e-3
+
+
+CAMERA = CameraConfig()
 
 
 class ClusterLiveCamera:

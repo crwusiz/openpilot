@@ -2,10 +2,11 @@
 import math
 import sqlite3
 import zlib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType
 
 import numpy as np
 
@@ -15,19 +16,41 @@ from openpilot.selfdrive.navigation.renderer import VIEW, mercator, project
 from openpilot.selfdrive.navigation.route import nearest_segment
 from openpilot.selfdrive.navigation.vector_tile import MVT, decode_lines, decode_value, fields, integers, unzigzag
 
-SHORTBREAD = SimpleNamespace(
-  zoom=14, extent=MVT.extent, cache_tiles=8, max_tile_bytes=4 * 1024 * 1024,
-  layers={b'streets': 2, b'street_labels': 2, b'street_labels_points': 1, b'water_lines': 2, b'water_polygons': 3,
-          b'land': 3, b'buildings': 3},
-  green=frozenset(('forest', 'wood', 'grass', 'grassland', 'meadow', 'garden', 'park', 'recreation_ground',
-                   'playground', 'scrub', 'village_green', 'golf_course', 'orchard', 'cemetery', 'allotments')),
+
+@dataclass(frozen=True, slots=True)
+class ShortbreadConfig:
+  zoom: int = 14
+  extent: int = MVT.extent
+  cache_tiles: int = 8
+  max_tile_bytes: int = 4 * 1024 * 1024
+  layers: Mapping[bytes, int] = field(default_factory=lambda: MappingProxyType({
+    b'streets': 2, b'street_labels': 2, b'street_labels_points': 1, b'water_lines': 2, b'water_polygons': 3,
+    b'land': 3, b'buildings': 3,
+  }))
+  green: frozenset[str] = frozenset({
+    'forest', 'wood', 'grass', 'grassland', 'meadow', 'garden', 'park', 'recreation_ground',
+    'playground', 'scrub', 'village_green', 'golf_course', 'orchard', 'cemetery', 'allotments',
+  })
   # Only vehicle streets can establish coverage. Railways, paths and runways share the same layer.
-  styles={
+  styles: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({
     'motorway': INK.motorway, 'trunk': INK.trunk, 'primary': INK.primary, 'secondary': INK.secondary, 'tertiary': INK.secondary,
     'residential': INK.street, 'living_street': INK.street, 'unclassified': INK.street, 'service': INK.service, 'track': INK.service,
-  },
-)
-LABEL = SimpleNamespace(street=-1, junction=-2, road_distance_m=18., junction_distance_m=20., max_length=32)
+  }))
+
+
+SHORTBREAD = ShortbreadConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LabelConfig:
+  street: int = -1
+  junction: int = -2
+  road_distance_m: float = 18.
+  junction_distance_m: float = 20.
+  max_length: int = 32
+
+
+LABEL = LabelConfig()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +80,7 @@ def _features(tile: bytes, *, streets_only: bool = False):
     if (number, wire) != (3, 2):
       continue
     name = next((v for n, w, v in fields(layer) if (n, w) == (1, 2)), None)
-    if name not in SHORTBREAD.layers or (streets_only and name != b'streets'):
+    if name is None or name not in SHORTBREAD.layers or (streets_only and name != b'streets'):
       continue
     entries = list(fields(layer))
     extent = next((v for n, w, v in entries if (n, w) == (5, 0)), SHORTBREAD.extent)

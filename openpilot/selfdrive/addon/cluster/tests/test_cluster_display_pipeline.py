@@ -1,9 +1,10 @@
 import threading
 import time
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.cluster_display_pipeline import ClusterDisplayPipeline
 
 
@@ -98,9 +99,9 @@ def test_close_after_partial_worker_start_joins_the_running_thread(monkeypatch):
 
 
 def test_timed_out_close_keeps_old_workers_isolated_from_restart(monkeypatch):
-  from openpilot.selfdrive.addon.cluster.cluster_display_pipeline import PIPELINE
+  from openpilot.selfdrive.addon.cluster import cluster_display_pipeline
 
-  monkeypatch.setattr(PIPELINE, "shutdown_timeout_s", 0.01)
+  monkeypatch.setattr(cluster_display_pipeline, "PIPELINE", replace(cluster_display_pipeline.PIPELINE, shutdown_timeout_s=0.01))
   display = OverlapDisplay()
   pipeline = ClusterDisplayPipeline(display)
   pipeline.start()
@@ -124,9 +125,9 @@ def test_timed_out_close_keeps_old_workers_isolated_from_restart(monkeypatch):
 
 def test_async_encoder_hook_preserves_the_output_render_time_instead_of_current_submission():
   sent = []
-  output = SimpleNamespace(created_at=7.0, data=b"independent hardware frame")
+  output = stub(created_at=7.0, data=b"independent hardware frame")
   prepare = []
-  display = SimpleNamespace(connected=True, send_prepared=lambda frame: sent.append(frame) or True)
+  display = mutable_stub(connected=True, send_prepared=lambda frame: sent.append(frame) or True)
 
   def prepare_frame(image, created_at):
     prepare.append((image, created_at))

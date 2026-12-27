@@ -1,9 +1,11 @@
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 import math
 from collections import deque
 from itertools import islice, pairwise
 import threading
 import time
-from types import SimpleNamespace
+from types import MappingProxyType
 
 import numpy as np
 
@@ -24,44 +26,57 @@ from openpilot.selfdrive.addon.navi_helpers import ROAD_EVENT, camera_limit_acti
 from openpilot.selfdrive.hud_render_support import is_cruise_speed_set, select_vehicle_speed
 
 GearShifter = structs.CarState.GearShifter
-INPUT = SimpleNamespace(
-  services=(
+
+
+@dataclass(frozen=True, slots=True)
+class InputConfig:
+  services: tuple[str, ...] = (
     'modelV2', 'carState', 'selfdriveState', 'controlsState', 'carControl', 'carParams', 'deviceState',
     'gpsLocationExternal', 'gpsLocation', 'naviData', 'naviTbt', 'longitudinalPlan', 'extrinsicsCalibration',
     'narrowRoadCameraState', 'radarState', 'deviceMotion', 'managerState', 'errorLogMessage', 'pandaStates',
-  ),
-  render_services=frozenset({
+  )
+  render_services: frozenset[str] = frozenset({
     'carState', 'selfdriveState', 'carParams', 'carControl', 'deviceState',
     'narrowRoadCameraState', 'extrinsicsCalibration', 'gpsLocationExternal',
     'naviData', 'longitudinalPlan', 'modelV2', 'radarState',
-  }),
-  poll_interval_s=0.01,
-  shutdown_timeout_s=1.0,
-  car_state_fresh_s=0.5,
-)
+  })
+  poll_interval_s: float = 0.01
+  shutdown_timeout_s: float = 1.0
+  car_state_fresh_s: float = 0.5
 
-MODEL = SimpleNamespace(
-  lane_count=4,
-  lead_probability=0.5,
-  max_distance_bars=4,
-)
 
-DIAGNOSTICS = SimpleNamespace(
-  age_services={
+INPUT = InputConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ModelConfig:
+  lane_count: int = 4
+  lead_probability: float = 0.5
+  max_distance_bars: int = 4
+
+
+MODEL = ModelConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticsConfig:
+  age_services: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     'modelV2': 'model_age_ms', 'deviceMotion': 'device_motion_age_ms', 'carState': 'car_state_age_ms',
     'selfdriveState': 'selfdrive_state_age_ms', 'managerState': 'manager_age_ms',
-  },
-  event_capacity=16,
-  max_alert_chars=160,
-  model_lag_threshold_pct=2,
-  manager_processes=frozenset({'modeld', 'locationd', 'selfdrived', 'controlsd', 'camerad', 'stream_encoderd', 'plannerd', 'radard'}),
-  pid_processes=('modeld', 'locationd', 'selfdrived'),
-  panda_tx_interval_s=1.0,
-  can_counter_fields=(
+  }))
+  event_capacity: int = 16
+  max_alert_chars: int = 160
+  model_lag_threshold_pct: int = 2
+  manager_processes: frozenset[str] = frozenset({'modeld', 'locationd', 'selfdrived', 'controlsd', 'camerad', 'stream_encoderd', 'plannerd', 'radard'})
+  pid_processes: tuple[str, ...] = ('modeld', 'locationd', 'selfdrived')
+  panda_tx_interval_s: float = 1.0
+  can_counter_fields: tuple[tuple[str, ...], ...] = (
     ('rx', 'totalRxCnt'), ('fwd_attempts', 'totalFwdCnt'), ('tx_fifo', 'totalTxCnt'),
     ('tx_lost', 'totalTxLostCnt'), ('errors', 'totalErrorCnt'), ('core_resets', 'canCoreResetCnt'),
-  ),
-)
+  )
+
+
+DIAGNOSTICS = DiagnosticsConfig()
 
 
 def _enum_value(value):

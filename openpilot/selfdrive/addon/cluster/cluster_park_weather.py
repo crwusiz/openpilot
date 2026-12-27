@@ -2,27 +2,30 @@ import json
 import math
 import threading
 import time
+from dataclasses import dataclass
 from http.client import HTTPException
-from types import SimpleNamespace
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 
-WEATHER = SimpleNamespace(
-  refresh_s=600.0,
-  retry_s=120.0,
-  max_age_s=3600.0,
-  request_timeout_s=5.0,
-  max_response_bytes=64 * 1024,
-  coordinate_decimals=2,
-  nearby_degrees=0.05,
-  min_temperature_c=-100,
-  max_temperature_c=100,
-  max_weather_code=99,
-  forecast_url='https://api.open-meteo.com/v1/forecast',
-  air_quality_url='https://air-quality-api.open-meteo.com/v1/air-quality',
-  dust_thresholds=(('pm10', (30, 80, 150)), ('pm2_5', (15, 35, 75))),
-)
+@dataclass(frozen=True, slots=True)
+class WeatherConfig:
+  refresh_s: float = 600.0
+  retry_s: float = 120.0
+  max_age_s: float = 3600.0
+  request_timeout_s: float = 5.0
+  max_response_bytes: int = 64 * 1024
+  coordinate_decimals: int = 2
+  nearby_degrees: float = 0.05
+  min_temperature_c: int = -100
+  max_temperature_c: int = 100
+  max_weather_code: int = 99
+  forecast_url: str = 'https://api.open-meteo.com/v1/forecast'
+  air_quality_url: str = 'https://air-quality-api.open-meteo.com/v1/air-quality'
+  dust_thresholds: tuple[tuple[str, tuple[int, ...]], ...] = (('pm10', (30, 80, 150)), ('pm2_5', (15, 35, 75)))
+
+
+WEATHER = WeatherConfig()
 
 
 def _number(value):

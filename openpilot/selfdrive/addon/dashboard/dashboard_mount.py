@@ -1,24 +1,28 @@
+from dataclasses import dataclass
 from heapq import merge
 import math
-from types import SimpleNamespace
 
 
 Vector = tuple[float, float, float]
 TimedVector = tuple[int, Vector]
 
-IMU = SimpleNamespace(
-  gravity_m_s2=9.81,
-  gravity_tolerance_m_s2=0.8,
-  max_still_accel_change_m_s2=0.4,
-  max_still_gyro_rad_s=math.radians(3.),
-  max_gyro_rad_s=10.0,  # Same sanity limit as locationd.
-  reference_ns=500_000_000,
-  min_reference_samples=8,
-  max_gap_ns=150_000_000,
-  max_gravity_age_ns=500_000_000,
-  gravity_filter_s=0.20,
-  min_horizontal_projection=0.20,
-)
+
+@dataclass(frozen=True, slots=True)
+class ImuConfig:
+  gravity_m_s2: float = 9.81
+  gravity_tolerance_m_s2: float = 0.8
+  max_still_accel_change_m_s2: float = 0.4
+  max_still_gyro_rad_s: float = math.radians(3.)
+  max_gyro_rad_s: float = 10.0  # Same sanity limit as locationd.
+  reference_ns: int = 500_000_000
+  min_reference_samples: int = 8
+  max_gap_ns: int = 150_000_000
+  max_gravity_age_ns: int = 500_000_000
+  gravity_filter_s: float = 0.20
+  min_horizontal_projection: float = 0.20
+
+
+IMU = ImuConfig()
 
 
 def _mean_update(mean: Vector, sample: Vector, count: int) -> Vector:

@@ -1,31 +1,35 @@
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import threading
 import time
-from types import SimpleNamespace
+from types import MappingProxyType
 
 from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY
 
 
-METRICS = SimpleNamespace(
-  status_path="/proc/self/status",
-  min_interval_s=0.1,
-  process_names=("modeld", "locationd", "selfdrived"),
-  counters={
+@dataclass(frozen=True, slots=True)
+class MetricsConfig:
+  status_path: str = "/proc/self/status"
+  min_interval_s: float = 0.1
+  process_names: tuple[str, ...] = ("modeld", "locationd", "selfdrived")
+  counters: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     "model_lagging_updates": "model_lagging_update_total",
     "locationd_input_error_updates": "device_motion_input_error_total",
     "posenet_error_updates": "device_motion_posenet_error_total",
     "comm_issue_logs": "comm_issue_log_total",
-  },
-  peaks={
+  }))
+  peaks: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
     "model_drop_max": ("model_drop_perc", "model_drop_peak_perc"),
     "model_exec_max_ms": ("model_exec_ms",),
     "device_cpu_max_pct": ("device_cpu_max_pct",),
     "cpu_temp_max_c": ("cpu_temp_max_c",),
     "device_memory_max_pct": ("device_memory_pct",),
-  },
-)
+  }))
+
+
+METRICS = MetricsConfig()
 
 
 def read_process_resources(status_path=METRICS.status_path):

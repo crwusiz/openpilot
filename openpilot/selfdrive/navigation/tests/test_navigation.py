@@ -7,19 +7,20 @@ import threading
 import time
 import unittest
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import requests
 
+from openpilot.common.testing import stub
 import openpilot.cereal.messaging as messaging
 from openpilot.common.prefix import OpenpilotPrefix
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import COMMAND
 from openpilot.selfdrive.addon.navi_tbt_controller import NaviTbtController
-from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation import FRAME, tiles
 from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.mapsd import MapsD
 from openpilot.selfdrive.navigation.navd import NAVD, RouteEngine, set_banner
@@ -27,10 +28,16 @@ from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError, deco
 from openpilot.selfdrive.navigation.renderer import ROAD, MapRenderer, draw_segments, mercator, project, stroke_widths
 from openpilot.selfdrive.navigation.route import RouteTracker
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
-from openpilot.selfdrive.navigation.tiles import TILES, RemoteTiles
+from openpilot.selfdrive.navigation.tiles import RemoteTiles
 from openpilot.selfdrive.navigation.vector_tile import decode_lines, decode_roads
 
-GEO = SimpleNamespace(degrees_per_meter=1 / 111319.49079327358)
+
+@dataclass(frozen=True, slots=True)
+class GeoConfig:
+  degrees_per_meter: float = 1 / 111319.49079327358
+
+
+GEO = GeoConfig()
 
 
 def draw_line(image, points, intensity, width, **kwargs):
@@ -332,12 +339,12 @@ class TestRemoteTiles(TileServerCase):
       self.assertEqual(archive.get(0, 0, 0), road_tile())
     # A second reader revalidates only the header; directories and tiles are shared on disk.
     self.assertEqual(len(self.server.requests), count + 1)
-    with patch.object(TILES, 'cache_bytes', 1), closing(RemoteTiles()) as source:
+    with patch.object(tiles, 'TILES', replace(tiles.TILES, cache_bytes=1)), closing(RemoteTiles()) as source:
       source.read(1, 2)  # an uncached range is downloaded, then the cache is trimmed to the limit
     self.assertEqual([p.name for p in self.cache.iterdir()], ['version'])
 
   def test_prefetch_merges_nearby_ranges(self):
-    with patch.object(TILES, 'merge_gap_bytes', 16), closing(RemoteTiles()) as source:
+    with patch.object(tiles, 'TILES', replace(tiles.TILES, merge_gap_bytes=16)), closing(RemoteTiles()) as source:
       count = len(self.server.requests)
       source.prefetch([(20, 10), (0, 10), (60, 10), (20, 10)])
       self.assertEqual(len(self.server.requests), count + 2)  # 0-29 in one request, 60-69 in another
@@ -369,7 +376,7 @@ class TestRouteEngine(unittest.TestCase):
     self.sm.valid = dict.fromkeys(('gpsLocation', 'gpsLocationExternal'), True)
     self.sm.logMonoTime = dict.fromkeys(self.sm.valid, time.monotonic_ns())
     self.sm.recv_time = dict.fromkeys(self.sm.valid, time.monotonic())
-    self.sm.__getitem__.return_value = SimpleNamespace(hasFix=True, latitude=0, longitude=0, bearingDeg=90)
+    self.sm.__getitem__.return_value = stub(hasFix=True, latitude=0, longitude=0, bearingDeg=90)
     self.engine = route_engine(self.sm, self.pm, self.values)
     self.engine.last_position, self.engine.last_bearing = (0, 0), 90
     distance = 111.195  # Mapbox's length of 0.001 degrees at the equator
@@ -522,8 +529,8 @@ class TestRouteEngine(unittest.TestCase):
     self.assertEqual(len(msg.navInstruction.allManeuvers), 64)
 
   def test_gps_source(self):
-    fixes = {'gpsLocation': SimpleNamespace(hasFix=True, latitude=1, longitude=1, bearingDeg=180),
-             'gpsLocationExternal': SimpleNamespace(hasFix=True, latitude=2, longitude=2, bearingDeg=0)}
+    fixes = {'gpsLocation': stub(hasFix=True, latitude=1, longitude=1, bearingDeg=180),
+             'gpsLocationExternal': stub(hasFix=True, latitude=2, longitude=2, bearingDeg=0)}
     self.sm.__getitem__.side_effect = fixes.get
     self.sm.logMonoTime = {'gpsLocation': 2, 'gpsLocationExternal': 1}  # replayed logs are judged by receipt time
     with patch('requests.get', return_value=self.response):
@@ -532,7 +539,7 @@ class TestRouteEngine(unittest.TestCase):
       self.sm.valid['gpsLocation'] = False
       self.engine.update()
       self.assertEqual(self.engine.last_position, (2, 2))  # unless it is invalid
-      fixes['gpsLocationExternal'] = SimpleNamespace(hasFix=True, latitude=3, longitude=3, bearingDeg=0)
+      fixes['gpsLocationExternal'] = stub(hasFix=True, latitude=3, longitude=3, bearingDeg=0)
       self.sm.recv_time = dict.fromkeys(self.sm.valid, time.monotonic() - 3)  # or stale
       self.engine.update()
       self.assertEqual(self.engine.last_position, (2, 2))
@@ -570,6 +577,14 @@ class TestTiles(unittest.TestCase):
 
 
 class TestRendering(unittest.TestCase):
+  def test_rendering_constants_are_read_only(self):
+    frame = replace(FRAME, size=128)
+    self.assertEqual(frame.shape, (128, 128))
+    self.assertEqual(frame.pixels, 128 * 128)
+    self.assertFalse(hasattr(frame, '__dict__'))
+    with self.assertRaises(ValueError):
+      ROAD.stops.setflags(write=True)
+
   def test_projection(self):
     # At the equator, 64m ahead is the image center and the car is 64px below it, at 1m per pixel.
     points = mercator(np.array([[0, 0], [0, 64 * GEO.degrees_per_meter], [64 * GEO.degrees_per_meter, 0]]))

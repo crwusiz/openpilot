@@ -6,11 +6,11 @@ import socket
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import control_socket, cluster_receiver, hdmi_display
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import ReceiveStats, ReceiveTimeout, recv_exact as pi_recv_exact
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import KIND, discovery_query, discovery_reply, pack_control
@@ -38,9 +38,9 @@ def test_stalled_wifi_session_only_expires_on_a_confirmed_address_change(monkeyp
       raise OSError("no IPv4 lease")
     return socket.inet_aton(current[0])
 
-  monkeypatch.setattr(control_socket, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(control_socket, "sys", stub(platform="linux"))
   monkeypatch.setattr(control_socket, "interface_ipv4", lookup)
-  sock = SimpleNamespace(getsockname=lambda: (local, 39000))
+  sock = stub(getsockname=lambda: (local, 39000))
   check = control_socket.watch_wifi_address(sock, "wlan0")
   assert check is not None
   for address in (local, None, "0.0.0.0", "169.254.0.12", local):
@@ -81,7 +81,7 @@ def test_interface_without_ipv4_is_not_reported_as_missing(monkeypatch):
   (None, None, errno.EPERM, None),
 ])
 def test_wifi_readiness_uses_carrier_and_ipv4_without_spawning_commands(monkeypatch, carrier, address, error, expected):
-  monkeypatch.setattr(cluster_receiver, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(cluster_receiver, "sys", stub(platform="linux"))
 
   def read_bytes(path):
     assert path == Path("/sys/class/net/wlan0/carrier")
@@ -97,7 +97,7 @@ def test_wifi_readiness_uses_carrier_and_ipv4_without_spawning_commands(monkeypa
 
   observed = Mock(side_effect=ioctl)
   monkeypatch.setattr(Path, "read_bytes", read_bytes)
-  monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=observed))
+  monkeypatch.setitem(sys.modules, "fcntl", stub(ioctl=observed))
   monkeypatch.setattr(cluster_receiver, "_run_ip_json", lambda *_args: pytest.fail("Readiness check spawned ip"))
 
   assert cluster_receiver.wifi_unavailable_reason("wlan0") == expected
@@ -116,7 +116,7 @@ def test_wifi_ready_wait_stops_on_ipv4_and_keeps_pumping_sdl(monkeypatch, caplog
     return next(statuses)
 
   monkeypatch.setattr(cluster_receiver, "wifi_unavailable_reason", unavailable)
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(
+  monkeypatch.setattr(cluster_receiver, "time", stub(
     monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay),
   ))
   with caplog.at_level("INFO"):
@@ -210,7 +210,7 @@ def _scheduled_receive_socket(monkeypatch, packets):
     now[0] += timeout
     return [], [], []
 
-  clock = SimpleNamespace(monotonic=lambda: now[0])
+  clock = stub(monotonic=lambda: now[0])
   for module in (control_socket, cluster_receiver):
     monkeypatch.setattr(module, "time", clock)
   monkeypatch.setattr(control_socket.select, "select", readable)
@@ -286,7 +286,7 @@ def test_receive_diagnostics_distinguish_readiness_waits_from_partial_reads(monk
       view[:len(chunk)] = chunk
       return len(chunk)
 
-  monkeypatch.setattr(control_socket, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(control_socket, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(control_socket.select, "select", select_readable)
   stats = ReceiveStats()
   assert pi_recv_exact(FragmentedSocket(), 6, deadline=1.0, stats=stats) == b"abcdef"
@@ -304,7 +304,7 @@ def test_receive_without_diagnostics_does_not_add_timing_calls(monkeypatch):
       view[:] = b"data"
       return len(view)
 
-  monkeypatch.setattr(control_socket, "time", SimpleNamespace(monotonic=lambda: pytest.fail("unnecessary timing call")))
+  monkeypatch.setattr(control_socket, "time", stub(monotonic=lambda: pytest.fail("unnecessary timing call")))
   assert pi_recv_exact(CompleteSocket(), 4) == b"data"
 
 
@@ -320,7 +320,7 @@ def test_late_readiness_cannot_restart_an_expired_idle_header_deadline(monkeypat
     def recv_into(self, _view):
       pytest.fail("expired idle must not read a header and restart the frame budget")
 
-  monkeypatch.setattr(control_socket, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(control_socket, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(control_socket.select, "select", late_readiness)
   with pytest.raises(ReceiveTimeout) as raised:
     pi_recv_exact(ReadySocket(), 16, deadline=2.0, timeout_from_first_byte=2.0, phase="header", stats=ReceiveStats())
@@ -341,7 +341,7 @@ def test_first_header_read_returning_late_cannot_renew_the_idle_deadline(monkeyp
       view[:] = pack_control(KIND.hello, {})[:16]
       return len(view)
 
-  monkeypatch.setattr(control_socket, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(control_socket, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(control_socket.select, "select", on_time_readiness)
   stats = ReceiveStats()
   with pytest.raises(ReceiveTimeout) as raised:
@@ -357,8 +357,8 @@ def test_runtime_versions_log_on_the_calling_thread_and_allow_missing_apis(caplo
     assert threading.get_ident() == caller
     return (2, 28, 4)
 
-  pygame_stub = SimpleNamespace(version=SimpleNamespace(ver="2.6.1"), get_sdl_version=sdl_version,
-                                image=SimpleNamespace(get_sdl_image_version=lambda: (2, 8, 2)))
+  pygame_stub = stub(version=stub(ver="2.6.1"), get_sdl_version=sdl_version,
+                     image=stub(get_sdl_image_version=lambda: (2, 8, 2)))
   with caplog.at_level("INFO", logger="cluster_receiver"):
     cluster_receiver.log_runtime_versions(pygame_stub)
     cluster_receiver.log_runtime_versions(None)
@@ -372,8 +372,8 @@ def test_native_runtime_bounds_opencv_workers_before_scene_rendering(monkeypatch
     monkeypatch.setenv(name, "8")
   monkeypatch.delenv("CLUSTER_OPENCV_THREADS", raising=False)
   monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(8)), raising=False)
-  cv2 = SimpleNamespace(setNumThreads=Mock(), getNumThreads=lambda: 3,
-                        ocl=SimpleNamespace(setUseOpenCL=Mock(), useOpenCL=lambda: False))
+  cv2 = stub(setNumThreads=Mock(), getNumThreads=lambda: 3,
+             ocl=stub(setUseOpenCL=Mock(), useOpenCL=lambda: False))
   monkeypatch.setitem(sys.modules, "cv2", cv2)
   with caplog.at_level("INFO", logger="cluster_receiver"):
     cluster_receiver.configure_native_runtime()
@@ -394,8 +394,8 @@ def test_native_runtime_thread_overrides_preserve_decode_headroom_and_stay_bound
     monkeypatch.delenv("CLUSTER_OPENCV_THREADS", raising=False)
   else:
     monkeypatch.setenv("CLUSTER_OPENCV_THREADS", override)
-  cv2 = SimpleNamespace(setNumThreads=Mock(), getNumThreads=lambda: expected,
-                        ocl=SimpleNamespace(setUseOpenCL=Mock(), useOpenCL=lambda: False))
+  cv2 = stub(setNumThreads=Mock(), getNumThreads=lambda: expected,
+             ocl=stub(setUseOpenCL=Mock(), useOpenCL=lambda: False))
   monkeypatch.setitem(sys.modules, "cv2", cv2)
   cluster_receiver.configure_native_runtime()
   cv2.setNumThreads.assert_called_once_with(expected)
@@ -406,8 +406,8 @@ def test_native_runtime_handles_platforms_without_affinity_api(monkeypatch, cpu_
   monkeypatch.delattr(os, "sched_getaffinity", raising=False)
   monkeypatch.setattr(os, "cpu_count", lambda: cpu_count)
   monkeypatch.delenv("CLUSTER_OPENCV_THREADS", raising=False)
-  cv2 = SimpleNamespace(setNumThreads=Mock(), getNumThreads=lambda: expected,
-                        ocl=SimpleNamespace(setUseOpenCL=Mock(), useOpenCL=lambda: False))
+  cv2 = stub(setNumThreads=Mock(), getNumThreads=lambda: expected,
+             ocl=stub(setUseOpenCL=Mock(), useOpenCL=lambda: False))
   monkeypatch.setitem(sys.modules, "cv2", cv2)
   cluster_receiver.configure_native_runtime()
   cv2.setNumThreads.assert_called_once_with(expected)
@@ -466,7 +466,7 @@ def test_discovery_gives_only_a_same_subnet_cached_peer_a_longer_probe(monkeypat
   cached_address = "192.168.1.6"
   attempts = []
   ordinary_probes_done = threading.Event()
-  sock = SimpleNamespace(getpeername=lambda: (cached_address, 9200), close=lambda: pytest.fail("winner must stay open"))
+  sock = stub(getpeername=lambda: (cached_address, 9200), close=lambda: pytest.fail("winner must stay open"))
   monkeypatch.setattr(cluster_receiver, "get_interface_network", lambda _interface: (
     ipaddress.ip_address("192.168.1.1"), ipaddress.ip_network("192.168.1.0/29"),
   ))
@@ -492,7 +492,7 @@ def test_discovery_gives_only_a_same_subnet_cached_peer_a_longer_probe(monkeypat
 
 def test_discovery_cancels_the_preferred_probe_when_a_different_peer_wins(monkeypatch):
   preferred_started, closed = threading.Event(), []
-  winner = SimpleNamespace(getpeername=lambda: ("192.168.1.2", 9200), close=lambda: pytest.fail("winner must stay open"))
+  winner = stub(getpeername=lambda: ("192.168.1.2", 9200), close=lambda: pytest.fail("winner must stay open"))
   monkeypatch.setattr(cluster_receiver, "get_interface_network", lambda _interface: (
     ipaddress.ip_address("192.168.1.1"), ipaddress.ip_network("192.168.1.0/29"),
   ))
@@ -501,7 +501,7 @@ def test_discovery_cancels_the_preferred_probe_when_a_different_peer_wins(monkey
     if cancellable:
       preferred_started.set()
       assert stop.wait(1.0)
-      return SimpleNamespace(close=lambda: closed.append(address))
+      return stub(close=lambda: closed.append(address))
     assert preferred_started.wait(1.0)
     return winner if address == "192.168.1.2" else None
 
@@ -533,7 +533,7 @@ def test_discovery_reports_bounded_failure_counts_without_addresses(monkeypatch,
 
   monkeypatch.setattr(cluster_receiver.socket, "socket", socket_factory)
   moments = iter((0.0, 0.25, 3.0, 3.25, 30.0, 30.25))
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: next(moments)))
+  monkeypatch.setattr(cluster_receiver, "time", stub(monotonic=lambda: next(moments)))
   failures = cluster_receiver.DiscoveryFailures()
   with caplog.at_level("INFO", logger="cluster_receiver"):
     for _ in range(3):
@@ -564,8 +564,8 @@ def test_udp_broadcast_uses_wifi_prefix_and_accepts_only_current_local_replies(m
     field = {0x8915: "192.168.77.118", 0x891B: "255.255.252.0"}[command]
     return argument[:20] + socket.inet_aton(field) + argument[24:]
 
-  monkeypatch.setattr(cluster_receiver, "sys", SimpleNamespace(platform="linux"))
-  monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(ioctl=ioctl))
+  monkeypatch.setattr(cluster_receiver, "sys", stub(platform="linux"))
+  monkeypatch.setitem(sys.modules, "fcntl", stub(ioctl=ioctl))
   monkeypatch.setattr(cluster_receiver, "_run_ip_json", lambda *_: pytest.fail("Broadcast lookup spawned ip"))
   wifi = cluster_receiver._wifi_interface("wlan0")
   assert wifi == ipaddress.IPv4Interface("192.168.77.118/22")
@@ -593,7 +593,7 @@ def test_udp_broadcast_uses_wifi_prefix_and_accepts_only_current_local_replies(m
 def test_udp_retries_are_bounded_and_stop_cancels_more_requests(monkeypatch):
   now, sent = [0.], []
   stop = threading.Event()
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_receiver, "time", stub(monotonic=lambda: now[0]))
   sock = Mock()
   sock.__enter__ = Mock(return_value=sock)
   sock.__exit__ = Mock()
@@ -658,7 +658,7 @@ def test_cached_peer_also_answering_udp_opens_only_one_tcp_connection(monkeypatc
 
 
 def test_known_c4_allows_handshake_longer_than_subnet_scan_timeout(monkeypatch):
-  sock = SimpleNamespace(close=lambda: pytest.fail("successful socket must stay open"))
+  sock = stub(close=lambda: pytest.fail("successful socket must stay open"))
   attempts, polls = [], []
 
   def probe(address, port, timeout, stop):
@@ -674,8 +674,8 @@ def test_known_c4_allows_handshake_longer_than_subnet_scan_timeout(monkeypatch):
 
 def test_known_c4_retries_transient_refusal_and_pumps_events_between_attempts(monkeypatch):
   now, polls, attempts = [0.0], [], []
-  sock = SimpleNamespace(close=lambda: pytest.fail("successful socket must stay open"))
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(
+  sock = stub(close=lambda: pytest.fail("successful socket must stay open"))
+  monkeypatch.setattr(cluster_receiver, "time", stub(
     monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay),
   ))
 
@@ -692,7 +692,7 @@ def test_known_c4_retries_transient_refusal_and_pumps_events_between_attempts(mo
 
 def test_known_c4_failed_handshakes_share_a_bounded_total_budget(monkeypatch):
   now, timeouts = [0.0], []
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(
+  monkeypatch.setattr(cluster_receiver, "time", stub(
     monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay),
   ))
 
@@ -709,11 +709,11 @@ def test_known_c4_failed_handshakes_share_a_bounded_total_budget(monkeypatch):
 
 def test_known_c4_closes_a_connection_returned_after_total_budget(monkeypatch):
   now, closed = [0.0], []
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_receiver, "time", stub(monotonic=lambda: now[0]))
 
   def probe(*_args):
     now[0] = cluster_receiver.DISCOVERY.known_host_budget_s + 0.01
-    return SimpleNamespace(close=lambda: closed.append(True))
+    return stub(close=lambda: closed.append(True))
 
   monkeypatch.setattr(cluster_receiver, "_probe", probe)
   assert cluster_receiver.connect_known_c4("192.168.77.40", 9200) is None
@@ -726,7 +726,7 @@ def test_known_c4_quit_cancels_probe_and_closes_a_racing_socket(monkeypatch):
   def probe(_address, _port, _timeout, stop):
     started.set()
     assert stop.wait(timeout=1.0)
-    return SimpleNamespace(close=lambda: closed.append(True))
+    return stub(close=lambda: closed.append(True))
 
   def poll_events():
     if started.is_set():
@@ -968,7 +968,7 @@ def test_main_retries_last_c4_before_scanning_and_backs_off_only_short_sessions(
   args = cluster_receiver.parse_args([])
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)
   monkeypatch.setattr(cluster_receiver.signal, "signal", lambda *_args: None)
-  monkeypatch.setattr(cluster_receiver, "time", SimpleNamespace(
+  monkeypatch.setattr(cluster_receiver, "time", stub(
     monotonic=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay),
   ))
   monkeypatch.setattr(cluster_receiver, "wait_for_reconnect", lambda _display, delay: events.append(("retry", delay)))
@@ -1053,10 +1053,10 @@ def test_main_does_not_report_ready_when_waiting_screen_fails(monkeypatch, caplo
 
 def test_main_falls_back_to_active_mode_before_discovery_when_previous_panel_mode_is_rejected(monkeypatch, caplog):
   events = []
-  display = SimpleNamespace(open=lambda: events.append("requested") or False,
-                            open_current_mode=lambda: events.append("active") or True,
-                            show_waiting=lambda: events.append("waiting") or True,
-                            pump_events=lambda: False, close=lambda: events.append("close"))
+  display = stub(open=lambda: events.append("requested") or False,
+                 open_current_mode=lambda: events.append("active") or True,
+                 show_waiting=lambda: events.append("waiting") or True,
+                 pump_events=lambda: False, close=lambda: events.append("close"))
   args = cluster_receiver.parse_args([])
   monkeypatch.setattr(hdmi_display, "HdmiDisplay", lambda **_kwargs: display)
   monkeypatch.setattr(cluster_receiver, "parse_args", lambda: args)

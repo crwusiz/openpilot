@@ -2,8 +2,8 @@
 import math
 import re
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import requests
 
@@ -13,11 +13,17 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.selfdrive.navigation.pmtiles import PMTILES, TileFetchError
 
-TILES = SimpleNamespace(
-  cache_bytes=64 * 1024 * 1024,
-  merge_gap_bytes=256 * 1024,  # combine nearby tiles in one range request
-  expiry_margin_s=60, timeout_s=10, chunk_bytes=65536,
-)
+
+@dataclass(frozen=True, slots=True)
+class TilesConfig:
+  cache_bytes: int = 64 * 1024 * 1024
+  merge_gap_bytes: int = 256 * 1024  # combine nearby tiles in one range request
+  expiry_margin_s: int = 60
+  timeout_s: int = 10
+  chunk_bytes: int = 65536
+
+
+TILES = TilesConfig()
 
 
 class RemoteTiles:

@@ -1,6 +1,6 @@
 import math
-from types import SimpleNamespace
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState, long_control_state_trans
 
@@ -57,12 +57,12 @@ class TestLongControlStateTransition(OpenpilotTestCase):
 
 class TestLongControlOutput(OpenpilotTestCase):
   def setUp(self):
-    self.CP = SimpleNamespace(stopAccel=-0.5, longitudinalTuning=SimpleNamespace(kiBP=[0.0], kiV=[0.1]))
-    self.CS = SimpleNamespace(aEgo=0.0, vEgo=5.0, brakePressed=False, cruiseState=SimpleNamespace(standstill=False))
+    self.CP = stub(stopAccel=-0.5, longitudinalTuning=stub(kiBP=[0.0], kiV=[0.1]))
+    self.CS = mutable_stub(aEgo=0.0, vEgo=5.0, brakePressed=False, cruiseState=stub(standstill=False))
     self.control = LongControl(self.CP)
 
   def update(self, target=1.0, *, active=True, should_stop=False, limits=(-3.0, 2.0)):
-    return self.control.update(active, self.CS, SimpleNamespace(aTarget=target, shouldStop=should_stop), limits)
+    return self.control.update(active, self.CS, stub(aTarget=target, shouldStop=should_stop), limits)
 
   def test_stopping_caps_ramp_without_weakening_existing_braking(self):
     for previous, expected in ((-0.499, self.CP.stopAccel), (-0.9, -0.9)):

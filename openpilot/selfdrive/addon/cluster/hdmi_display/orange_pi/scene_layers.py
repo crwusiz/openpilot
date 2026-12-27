@@ -9,7 +9,6 @@ import logging
 import os
 import time
 from time import thread_time
-from types import SimpleNamespace
 from typing import NamedTuple
 
 import cv2
@@ -37,13 +36,16 @@ except ImportError:
   from tbt_icons import TBT, TMAP, tbt_symbol
 
 
-LAYER = SimpleNamespace(
-  path_max_age_s=0.5,
-  palette_cache_size=128,
-  max_lead_text_bytes=2 * 1024 * 1024,
-  max_lead_text_entries=64,
-  max_blinker_pixels=56 * 1024,
-)
+@dataclass(frozen=True, slots=True)
+class LayerConfig:
+  path_max_age_s: float = 0.5
+  palette_cache_size: int = 128
+  max_lead_text_bytes: int = 2 * 1024 * 1024
+  max_lead_text_entries: int = 64
+  max_blinker_pixels: int = 56 * 1024
+
+
+LAYER = LayerConfig()
 
 @lru_cache(maxsize=LAYER.palette_cache_size)
 def _gradient_palette(y0, height, image_height, colors, stops):

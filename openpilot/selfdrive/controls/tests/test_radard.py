@@ -1,7 +1,7 @@
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, call, patch
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.controls import radard
 
 
@@ -12,7 +12,7 @@ class TestRadarLeadAssociation(unittest.TestCase):
     self.radar.ready = True
     self.radar.enable_radar_tracks = True
     self.radar.corner_tracks_available = False
-    self.model_lead = SimpleNamespace(x=[50.0], y=[0.0], v=[8.0], a=[0.0])
+    self.model_lead = stub(x=[50.0], y=[0.0], v=[8.0], a=[0.0])
 
   def test_unmatched_radar_lead_has_no_vision_match_confidence(self):
     sticky = radard.Track(1)
@@ -55,14 +55,14 @@ class TestRadarDState(unittest.TestCase):
     params = self.enterContext(patch.object(radard, 'Params')).return_value
     params.get_bool.return_value = False
     self.radar = radard.RadarD()
-    model_lead = SimpleNamespace(x=[50.0], y=[0.0], v=[8.0], a=[0.0], prob=0.9)
-    lane_line = SimpleNamespace(x=[], y=[])
-    self.model = SimpleNamespace(leadsV3=[model_lead, SimpleNamespace(prob=0.0)],
-                                 position=SimpleNamespace(x=[], y=[], yStd=[]), velocity=SimpleNamespace(x=[2.0]),
-                                 laneLines=[lane_line] * 4, laneLineProbs=[0.0] * 4)
+    model_lead = stub(x=[50.0], y=[0.0], v=[8.0], a=[0.0], prob=0.9)
+    lane_line = stub(x=[], y=[])
+    self.model = mutable_stub(leadsV3=[model_lead, stub(prob=0.0)],
+                              position=stub(x=[], y=[], yStd=[]), velocity=stub(x=[2.0]),
+                              laneLines=[lane_line] * 4, laneLineProbs=[0.0] * 4)
     self.sm = MagicMock(seen={'modelV2': True}, updated={'modelV2': True}, recv_frame={'carState': 1},
                         logMonoTime={'modelV2': 1})
-    messages = {'modelV2': self.model, 'carState': SimpleNamespace(vEgo=2.0)}
+    messages = {'modelV2': self.model, 'carState': stub(vEgo=2.0)}
     self.sm.__getitem__.side_effect = messages.__getitem__
     self.sm.all_checks.return_value = True
     self.radar_data = radard.car.RadarData.new_message()
@@ -95,10 +95,10 @@ class TestRadarDState(unittest.TestCase):
     self.radar.params.get_bool.return_value = True
     self.radar_data.points = [{'trackId': 201, 'dRel': 30.0, 'yRel': 2.0, 'vRel': 8.0}]
     xs = [float(i) * 4 for i in range(33)]
-    left = SimpleNamespace(x=xs, y=[-1.8] * 33)
-    right = SimpleNamespace(x=xs, y=[1.8] * 33)
+    left = stub(x=xs, y=[-1.8] * 33)
+    right = stub(x=xs, y=[1.8] * 33)
     lanes = [left, left, right, right]
-    position = SimpleNamespace(x=xs, y=[0.0] * 33, yStd=[])
+    position = stub(x=xs, y=[0.0] * 33, yStd=[])
     self.model.laneLines, self.model.position = lanes, position
     self.model.laneLineProbs = [1.0] * 4
 
@@ -108,8 +108,8 @@ class TestRadarDState(unittest.TestCase):
 
     for name, bad_lanes, bad_position in (
       ('missing lanes', [], position),
-      ('short lane', [left, left, SimpleNamespace(x=xs, y=[])], position),
-      ('short path', lanes, SimpleNamespace(x=xs, y=[], yStd=[])),
+      ('short lane', [left, left, stub(x=xs, y=[])], position),
+      ('short path', lanes, stub(x=xs, y=[], yStd=[])),
     ):
       with self.subTest(name=name):
         self.model.laneLines, self.model.position = bad_lanes, bad_position

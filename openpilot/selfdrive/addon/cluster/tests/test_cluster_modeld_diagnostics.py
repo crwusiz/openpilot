@@ -1,10 +1,10 @@
 import json
 import logging
 import sys
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.common.logging_extra import SwagFormatter
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import MODELD, parse_modeld_failure
@@ -68,7 +68,7 @@ def test_actual_swag_formatter_exception_record_keeps_the_failure_class_and_trac
   except RuntimeError:
     record = logging.LogRecord("swaglog", logging.ERROR, "/data/openpilot/selfdrive/modeld/modeld.py", 442,
                                "big model failed, fall back to small", (), sys.exc_info())
-  formatter = SwagFormatter(SimpleNamespace(get_ctx=lambda: {"daemon": "modeld", "private": "do not copy"}))
+  formatter = SwagFormatter(stub(get_ctx=lambda: {"daemon": "modeld", "private": "do not copy"}))
   event = parse_modeld_failure(formatter.format(record))
   assert event["exception_type"] == "RuntimeError" and "GPU wait timed out" in event["traceback"]
   assert event["traceback"].startswith("Traceback (most recent call last):\n")

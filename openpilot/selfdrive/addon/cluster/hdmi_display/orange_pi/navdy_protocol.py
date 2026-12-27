@@ -1,44 +1,55 @@
 import hmac
 import json
 import struct
-from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from time import monotonic
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import BinaryIO
 
 
-WIRE = SimpleNamespace(
-  uuid="503b9411-7894-43fa-bc9d-ec62fe9c9d32",
-  port=3848,
-  max_frame_size=10 * 1024 * 1024,
-  discard_chunk_size=64 * 1024,
-  header=struct.Struct("!HI"),
-  route_point=struct.Struct("!ff"),
-)
+@dataclass(frozen=True, slots=True)
+class WireConfig:
+  uuid: str = "503b9411-7894-43fa-bc9d-ec62fe9c9d32"
+  port: int = 3848
+  max_frame_size: int = 10 * 1024 * 1024
+  discard_chunk_size: int = 64 * 1024
+  header: struct.Struct = field(default_factory=lambda: struct.Struct("!HI"))
+  route_point: struct.Struct = field(default_factory=lambda: struct.Struct("!ff"))
 
-COMMAND = SimpleNamespace(
-  tbt_image=0x0B,  # Optional external guidance image (WebP).
-  active=0x0E,
-  guidance=0x10,
-  route=0x14,
-  progress=0x18,
-  heartbeat=0xFFFF,
-)
+
+WIRE = WireConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CommandConfig:
+  tbt_image: int = 0x0B  # Optional external guidance image (WebP).
+  active: int = 0x0E
+  guidance: int = 0x10
+  route: int = 0x14
+  progress: int = 0x18
+  heartbeat: int = 0xFFFF
+
+
+COMMAND = CommandConfig()
+
 
 # The C4 offers a fresh key on the TCP connection after the relay's hello.
 # Only the Pi-to-C4 live packets use this format. The phone framing is unchanged.
-LIVE = SimpleNamespace(
-  magic=b"TBT1",
-  offer=struct.Struct("!4s16s"),
-  header=struct.Struct("!4sIQqH"),  # version, TCP control count, sequence, ms from hello, command
-  guidance=struct.Struct("!7i?bbHH"),
-  tag_size=16,
-  max_packet_size=1200,
-  max_age_s=1.0,
-  controls=frozenset((COMMAND.active, COMMAND.route)),
-  commands=frozenset((COMMAND.guidance, COMMAND.progress)),
-)
+@dataclass(frozen=True, slots=True)
+class LiveConfig:
+  magic: bytes = b"TBT1"
+  offer: struct.Struct = field(default_factory=lambda: struct.Struct("!4s16s"))
+  header: struct.Struct = field(default_factory=lambda: struct.Struct("!4sIQqH"))  # version, TCP control count, sequence, ms from hello, command
+  guidance: struct.Struct = field(default_factory=lambda: struct.Struct("!7i?bbHH"))
+  tag_size: int = 16
+  max_packet_size: int = 1200
+  max_age_s: float = 1.0
+  controls: frozenset[int] = frozenset((COMMAND.active, COMMAND.route))
+  commands: frozenset[int] = frozenset((COMMAND.guidance, COMMAND.progress))
+
+
+LIVE = LiveConfig()
 
 
 def unpack_header(header: bytes) -> tuple[int, int]:
@@ -145,25 +156,30 @@ def _maneuver(point) -> tuple[int, int] | None:
 
 
 # Only full instructions can resolve the different symbols sharing a turn.
-NAVER = SimpleNamespace(
-  source=1,
-  max_instruction_chars=64,
-  unprotected_left=("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전"),
-  direction_prefixes={117: ("오른쪽에", "오른쪽", "우측"), 118: ("왼쪽에", "왼쪽", "좌측")},
-  instructions={
-    11: {"분기도로진입": 54, "전방에분기도로진입": 54, "자동차전용도로진입": 75, "전방에자동차전용도로진입": 75},
-    117: {"고가도로진입": 71, "고가차도진입": 71, "고가차로진입": 71, "지하차도진입": 73},
-    118: {"왼쪽방향": 4, "좌측방향": 4, "고가도로진입": 62, "고가차도진입": 62, "고가차로진입": 62,
-          "고가도로옆길": 63, "고가차도옆길": 63, "지하차도진입": 64, "지하차도옆길": 65},
-    136: {"유턴": 22, "U턴": 22, "로터리에서유턴": 22, "로터리에서U턴": 22, "회전교차로에서유턴": 92, "회전교차로에서U턴": 92},
+@dataclass(frozen=True, slots=True)
+class NaverConfig:
+  source: int = 1
+  max_instruction_chars: int = 64
+  unprotected_left: tuple[str, ...] = ("비보호", "비보호좌회전", "좌회전(비보호)", "(비보호)좌회전")
+  direction_prefixes: Mapping[int, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
+    117: ("오른쪽에", "오른쪽", "우측"), 118: ("왼쪽에", "왼쪽", "좌측"),
+  }))
+  instructions: Mapping[int, Mapping[str, int]] = field(default_factory=lambda: MappingProxyType({
+    11: MappingProxyType({"분기도로진입": 54, "전방에분기도로진입": 54, "자동차전용도로진입": 75, "전방에자동차전용도로진입": 75}),
+    117: MappingProxyType({"고가도로진입": 71, "고가차도진입": 71, "고가차로진입": 71, "지하차도진입": 73}),
+    118: MappingProxyType({"왼쪽방향": 4, "좌측방향": 4, "고가도로진입": 62, "고가차도진입": 62, "고가차로진입": 62,
+          "고가도로옆길": 63, "고가차도옆길": 63, "지하차도진입": 64, "지하차도옆길": 65}),
+    136: MappingProxyType({"유턴": 22, "U턴": 22, "로터리에서유턴": 22, "로터리에서U턴": 22, "회전교차로에서유턴": 92, "회전교차로에서U턴": 92}),
     # Of the numbered exits, only the 11 o'clock rotary and roundabout PNGs differ.
-    141: {"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97},
-    142: {"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91},
-    151: {"휴게소": 85, "휴게소진입": 85, "졸음쉼터": 86, "졸음쉼터진입": 86},
-    249: {"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
-          "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123},
-  },
-)
+    141: MappingProxyType({"회전교차로에서왼쪽11시방향": 97, "회전교차로11시방향": 97}),
+    142: MappingProxyType({"직진": 21, "직진방향": 21, "로터리에서직진방향": 21, "회전교차로에서직진방향": 91}),
+    151: MappingProxyType({"휴게소": 85, "휴게소진입": 85, "졸음쉼터": 86, "졸음쉼터진입": 86}),
+    249: MappingProxyType({"하이패스전용": 122, "하이패스전용톨게이트": 122, "하이패스전용요금소": 122,
+          "원톨링": 123, "원톨링톨게이트": 123, "원톨링요금소": 123}),
+  }))
+
+
+NAVER = NaverConfig()
 
 
 def _naver_instruction(source: int | None, point, turn_type: int) -> tuple[bool | None, int]:

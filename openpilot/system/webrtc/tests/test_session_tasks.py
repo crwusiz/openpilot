@@ -3,9 +3,10 @@ import asyncio
 import json
 import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import AsyncMock, Mock, patch
 
+from openpilot.common.testing import mutable_stub
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.tests.test_lan_lifecycle import load_lifecycle
 
@@ -43,7 +44,7 @@ class TestSessionTasks(unittest.IsolatedAsyncioTestCase):
       return self.api.StreamSession(StreamRequestBody('offer', cameras, True, bridge_services_out=['carState']))
 
   def make_worker(self):
-    worker = SimpleNamespace(started=asyncio.Event(), finishing=asyncio.Event(), finishes=0, add_channel=Mock(), enable=Mock())
+    worker = mutable_stub(started=asyncio.Event(), finishing=asyncio.Event(), finishes=0, add_channel=Mock(), enable=Mock())
 
     async def run():
       worker.started.set()

@@ -1,12 +1,12 @@
 import struct
 import sys
 import time
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.cereal import log
 from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.mapsd import MAPSD, MapInputStatus, MapsD
@@ -162,7 +162,7 @@ def test_fetch_backoff_starts_after_failure_and_resets_after_recovery(frame, mon
   sm, mapsd = frame
   now = [100.]
   logger = MagicMock()
-  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', SimpleNamespace(cloudlog=logger))
+  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', stub(cloudlog=logger))
   monkeypatch.setattr(time, 'monotonic', lambda: now[0])
 
   def timeout(*_args):

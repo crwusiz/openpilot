@@ -1,8 +1,10 @@
 import math
 import re
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType
 
 try:
   from openpilot.selfdrive.addon.cluster.cluster_render_support import (
@@ -21,33 +23,48 @@ else:
   from touch_status import DASHBOARD
 
 
-TOUCH = SimpleNamespace(
-  menu_timeout_s=8.0,
-  swipe_width_fraction=0.08,
-  swipe_horizontal_ratio=1.5,
-  idle_s=0.75,
-  tap_slop=24,
-)
-PALETTE = SimpleNamespace(
-  menu_background=(11, 17, 29),
-  card_background=(20, 29, 46),
-  card_border=(42, 56, 78),
-  gauge_track=(48, 63, 86),
-  text=(238, 246, 255),
-  muted_text=(164, 183, 207),
-  usage=(97, 179, 255),
-  fan=(87, 219, 195),
-  brightness=(255, 205, 113),
-)
-ACTIONS = SimpleNamespace(
-  update={"pull": ("commit_check", "git_pull"), "update": ("pi_update",)},
-  pull_phases={
+@dataclass(frozen=True, slots=True)
+class TouchConfig:
+  menu_timeout_s: float = 8.0
+  swipe_width_fraction: float = 0.08
+  swipe_horizontal_ratio: float = 1.5
+  idle_s: float = 0.75
+  tap_slop: int = 24
+
+
+TOUCH = TouchConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class PaletteConfig:
+  menu_background: tuple[int, ...] = (11, 17, 29)
+  card_background: tuple[int, ...] = (20, 29, 46)
+  card_border: tuple[int, ...] = (42, 56, 78)
+  gauge_track: tuple[int, ...] = (48, 63, 86)
+  text: tuple[int, ...] = (238, 246, 255)
+  muted_text: tuple[int, ...] = (164, 183, 207)
+  usage: tuple[int, ...] = (97, 179, 255)
+  fan: tuple[int, ...] = (87, 219, 195)
+  brightness: tuple[int, ...] = (255, 205, 113)
+
+
+PALETTE = PaletteConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ActionsConfig:
+  update: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
+    "pull": ("commit_check", "git_pull"), "update": ("pi_update",),
+  }))
+  pull_phases: Mapping[str, tuple[str, str]] = field(default_factory=lambda: MappingProxyType({
     "git_pull": ("C4 코드 업데이트", "C4 code update"),
     "pi_check": ("Pi 버전 확인", "Pi version check"),
     "pi_update": ("Pi 업데이트", "Pi update"),
     "c4_reboot": ("C4 재부팅 요청", "C4 reboot request"),
-  },
-)
+  }))
+
+
+ACTIONS = ActionsConfig()
 
 
 def cluster_font_path():

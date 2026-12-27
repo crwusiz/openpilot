@@ -9,17 +9,20 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import BinaryIO
 
 from openpilot.selfdrive.navigation.offline_download import DownloadError, map_path, update_map
 
-JOB = SimpleNamespace(
-  root=Path('/dev/shm' if sys.platform == 'linux' else tempfile.gettempdir()),
-  cache_seconds=0.1,
-  error_seconds=3.,
-  active=frozenset(('checking', 'downloading', 'verifying', 'cancelling')),
-)
+
+@dataclass(frozen=True, slots=True)
+class JobConfig:
+  root: Path = Path('/dev/shm' if sys.platform == 'linux' else tempfile.gettempdir())
+  cache_seconds: float = 0.1
+  error_seconds: float = 3.
+  active: frozenset[str] = frozenset(('checking', 'downloading', 'verifying', 'cancelling'))
+
+
+JOB = JobConfig()
 log = logging.getLogger(__name__)
 
 

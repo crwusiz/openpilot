@@ -1,19 +1,19 @@
+from dataclasses import replace
 from pathlib import Path
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_jitter, receiver_dependencies as deps
 
 
 @pytest.fixture
 def pins(monkeypatch, tmp_path):
   values = deps.requirements()
-  monkeypatch.setattr(deps.PACKAGE, "directory", tmp_path)
-  monkeypatch.setattr(deps.PACKAGE, "deps_root", tmp_path / "media packages")
-  monkeypatch.setattr(deps, "import_module", lambda _: SimpleNamespace(__version__=values["pygame"]))
+  monkeypatch.setattr(deps, "PACKAGE", replace(deps.PACKAGE, directory=tmp_path, deps_root=tmp_path / "media packages"))
+  monkeypatch.setattr(deps, "import_module", lambda _: stub(__version__=values["pygame"]))
   (tmp_path / "requirements.txt").write_text("".join(f"{k}=={v}\n" for k, v in values.items()), encoding="ascii")
   return values
 
@@ -57,7 +57,7 @@ def test_jitter_check_decodes_the_recovered_picture(media_pins, capsys):
 @pytest.mark.parametrize("failure", ["native", "deadline", "decode"])
 def test_jitter_check_stops_an_incompatible_update(monkeypatch, media_pins, failure):
   from aiortc.codecs.h264 import H264Decoder
-  monkeypatch.setattr(h264_jitter.JITTER, "supported_versions", {media_pins["aiortc"]})
+  monkeypatch.setattr(h264_jitter, "JITTER", replace(h264_jitter.JITTER, supported_versions=frozenset({media_pins["aiortc"]})))
   if failure == "native":
     monkeypatch.setattr(h264_jitter, "install_h264_jitter_recovery", lambda _: None)
   elif failure == "deadline":
@@ -109,7 +109,7 @@ def test_installed_receiver_only_samples_once_per_process(pins, monkeypatch, dri
     measured.append(True)
     return dict(pins, aiortc="0.0.0") if drift else pins
 
-  monkeypatch.setattr(deps.PACKAGE, "directory", Path("/opt/cluster-receiver"))
+  monkeypatch.setattr(deps, "PACKAGE", replace(deps.PACKAGE, directory=Path("/opt/cluster-receiver")))
   monkeypatch.setattr(deps, "requirements", lambda: pins)
   monkeypatch.setattr(deps, "versions", versions)
   deps.repair_needed.cache_clear()
@@ -122,7 +122,7 @@ def test_installed_receiver_only_samples_once_per_process(pins, monkeypatch, dri
 
 
 def test_ubuntu_sdl_is_never_replaced_by_a_wheel(pins, monkeypatch):
-  monkeypatch.setattr(deps, "import_module", lambda _: SimpleNamespace(__version__="0.0.0"))
+  monkeypatch.setattr(deps, "import_module", lambda _: stub(__version__="0.0.0"))
   with pytest.raises(RuntimeError, match="python3-pygame"):
     deps.install()
   assert not deps.PACKAGE.deps_root.exists()

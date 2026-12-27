@@ -1,9 +1,9 @@
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 
+from openpilot.common.testing import mutable_stub, stub
 from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.selfdrive.addon.traffic_controller import TrafficStopPlan
@@ -15,7 +15,7 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 
 
 def make_radar_lead(distance=20.0, speed=8.0, accel=0.0, prob=0.95):
-  return SimpleNamespace(present=True, dRel=distance, vLead=speed, aLeadK=accel, aLeadTau=1.5, modelProb=prob)
+  return stub(present=True, dRel=distance, vLead=speed, aLeadK=accel, aLeadTau=1.5, modelProb=prob)
 
 
 def make_boost_inputs(personality=log.LongitudinalPersonality.aggressive, plan_ahead=2.0, model_accel=0.5):
@@ -68,8 +68,8 @@ class TestLongitudinalMpc(unittest.TestCase):
     self.solver.get_stats.return_value = [0.001]
     self.solver.get.side_effect = lambda _, field: np.zeros(long_mpc.X_DIM if field == 'x' else 1)
     self.mpc = long_mpc.LongitudinalMpc()
-    self.car_state = SimpleNamespace(vEgo=0.0, gasPressed=False, leftBlinker=False, steeringAngleDeg=0.0)
-    self.no_lead = SimpleNamespace(present=False, modelProb=0.0)
+    self.car_state = mutable_stub(vEgo=0.0, gasPressed=False, leftBlinker=False, steeringAngleDeg=0.0)
+    self.no_lead = stub(present=False, modelProb=0.0)
 
   def test_radar_lead_extrapolates_decaying_acceleration(self):
     lead = make_radar_lead(speed=10.0, accel=-2.0)
@@ -83,7 +83,7 @@ class TestLongitudinalMpc(unittest.TestCase):
 
   def test_model_lead_accel_changes_obstacle_after_radar_initial_state(self):
     radar_lead = make_radar_lead(speed=2.0)
-    radar_state = SimpleNamespace(leadOne=radar_lead, leadTwo=self.no_lead)
+    radar_state = stub(leadOne=radar_lead, leadTwo=self.no_lead)
     model = log.ModelDataV2.new_message()
     model_lead = model.init('leadsV3', 1)[0]
     model_lead.a = [1.0] * len(ModelConstants.LEAD_T_IDXS)
@@ -130,7 +130,7 @@ class TestLongitudinalMpc(unittest.TestCase):
 
   def test_second_radar_lead_uses_the_second_model_slot(self):
     radar_lead = make_radar_lead(speed=2.0)
-    radar_state = SimpleNamespace(leadOne=self.no_lead, leadTwo=radar_lead)
+    radar_state = stub(leadOne=self.no_lead, leadTwo=radar_lead)
     model = log.ModelDataV2.new_message()
     first_model_lead, second_model_lead = model.init('leadsV3', 2)
     first_model_lead.a = [-1.0] * len(ModelConstants.LEAD_T_IDXS)
@@ -143,7 +143,7 @@ class TestLongitudinalMpc(unittest.TestCase):
     np.testing.assert_allclose(self.mpc.params[:, 2], expected_obstacles)
 
   def test_update_with_second_radar_lead_without_model_leads(self):
-    radar_state = SimpleNamespace(leadOne=self.no_lead, leadTwo=make_radar_lead(speed=0.0))
+    radar_state = stub(leadOne=self.no_lead, leadTwo=make_radar_lead(speed=0.0))
     self.mpc.update(log.ModelDataV2.new_message(), radar_state, car_state=self.car_state)
 
     self.assertEqual(self.mpc.source, long_mpc.LongitudinalPlanSource.lead1)
@@ -234,8 +234,8 @@ class TestLongitudinalMpc(unittest.TestCase):
   def test_traffic_stop_input_and_accel_floor(self):
     self.car_state.vEgo = 10.0
     self.mpc.set_cur_state(self.car_state.vEgo, 0.0)
-    model = SimpleNamespace(leadsV3=[])
-    radar_state = SimpleNamespace(leadOne=self.no_lead, leadTwo=self.no_lead)
+    model = stub(leadsV3=[])
+    radar_state = mutable_stub(leadOne=self.no_lead, leadTwo=self.no_lead)
     plan = TrafficStopPlan(raw_stop_distance=70.0, stop_distance=20.0, signal_stop_active=True)
 
     with patch.object(self.mpc.traffic_controller, 'update', return_value=plan) as update_traffic:
@@ -252,7 +252,7 @@ class TestLongitudinalMpc(unittest.TestCase):
       np.testing.assert_allclose(self.mpc.params[:, 0], long_mpc.ACCEL_MIN)
 
   def test_failed_solution_is_not_used_for_fcw(self):
-    radar_state = SimpleNamespace(leadOne=make_radar_lead(distance=0.0, speed=0.0), leadTwo=self.no_lead)
+    radar_state = stub(leadOne=make_radar_lead(distance=0.0, speed=0.0), leadTwo=self.no_lead)
     model = log.ModelDataV2.new_message()
     model.init('leadsV3', 1)[0].a = [1.0] * len(ModelConstants.LEAD_T_IDXS)
     self.mpc.update(model, radar_state, car_state=self.car_state)

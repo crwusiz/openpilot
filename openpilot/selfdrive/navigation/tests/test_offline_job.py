@@ -3,10 +3,11 @@ import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.navigation import offline_job as jobs
 
 
@@ -14,11 +15,10 @@ from openpilot.selfdrive.navigation import offline_job as jobs
 def shared(tmp_path, monkeypatch):
   target = tmp_path / 'korea.mbtiles'
   monkeypatch.setattr(jobs, 'map_path', lambda: target)
-  monkeypatch.setattr(jobs.JOB, 'root', tmp_path)
-  monkeypatch.setattr(jobs.JOB, 'cache_seconds', 0.)
+  monkeypatch.setattr(jobs, 'JOB', replace(jobs.JOB, root=tmp_path, cache_seconds=0.))
   parked = threading.Event()
   parked.set()
-  return SimpleNamespace(owner=jobs.MapJob(parked.is_set), observer=jobs.MapJob(parked.is_set), parked=parked, path=target)
+  return stub(owner=jobs.MapJob(parked.is_set), observer=jobs.MapJob(parked.is_set), parked=parked, path=target)
 
 
 def wait_for(job, state):
@@ -33,9 +33,10 @@ def child(root, code):
   script = """
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 from openpilot.selfdrive.navigation import offline_job as jobs
-jobs.JOB.root = Path(sys.argv[1])
+jobs.JOB = replace(jobs.JOB, root=Path(sys.argv[1]))
 jobs.map_path = lambda: jobs.JOB.root / 'korea.mbtiles'
 job = jobs.MapJob(lambda: True)
 """

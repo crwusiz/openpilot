@@ -1,14 +1,15 @@
 from contextlib import contextmanager
+from dataclasses import replace
 import errno
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.common import log_paths
 
 
@@ -21,8 +22,7 @@ BASH = str(GIT_BASH) if os.name == 'nt' and GIT_BASH.exists() else shutil.which(
 def log_directory(tmp_path, monkeypatch):
   directory = tmp_path / 'log'
   directory.mkdir()
-  monkeypatch.setattr(log_paths.LOG_PATHS, 'log_dir', directory)
-  monkeypatch.setattr(log_paths.LOG_PATHS, 'cluster_pull_state', tmp_path / 'cluster-pull-state')
+  monkeypatch.setattr(log_paths, 'LOG_PATHS', replace(log_paths.LOG_PATHS, log_dir=directory, cluster_pull_state=tmp_path / 'cluster-pull-state'))
   calls = []
 
   @contextmanager
@@ -120,7 +120,7 @@ def test_reset_never_follows_symlinks(log_directory, tmp_path, monkeypatch, syml
   except OSError:
     pytest.skip('Directory symlinks require Windows developer mode or elevated privileges')
   if symlink_root:
-    monkeypatch.setattr(log_paths.LOG_PATHS, 'log_dir', link)
+    monkeypatch.setattr(log_paths, 'LOG_PATHS', replace(log_paths.LOG_PATHS, log_dir=link))
     with pytest.raises(RuntimeError, match='symlinked log directory'):
       log_paths.clear_all_logs()
   else:
@@ -171,7 +171,7 @@ def test_lock_wait_is_bounded_and_releases_successful_lock(tmp_path, monkeypatch
     if blocked:
       raise BlockingIOError(errno.EAGAIN, 'busy')
 
-  monkeypatch.setitem(sys.modules, 'fcntl', SimpleNamespace(flock=flock, LOCK_EX=1, LOCK_NB=2, LOCK_UN=4))
+  monkeypatch.setitem(sys.modules, 'fcntl', stub(flock=flock, LOCK_EX=1, LOCK_NB=2, LOCK_UN=4))
   if blocked:
     with pytest.raises(TimeoutError):
       with log_paths._exclusive_lock(tmp_path / 'test.lock', 0):

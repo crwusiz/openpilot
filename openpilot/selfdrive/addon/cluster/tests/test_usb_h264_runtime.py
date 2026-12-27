@@ -1,42 +1,42 @@
 import importlib.util
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.cluster_frame_clock import ClusterFrameClock
 
 
 @pytest.fixture
 def runtime(monkeypatch):
   prefix = "openpilot.selfdrive.addon.cluster."
-  display = SimpleNamespace(prepare_frame=Mock(), check_encoder=Mock())
+  display = stub(prepare_frame=Mock(), check_encoder=Mock())
   factory, run = Mock(return_value=display), Mock()
-  clock = SimpleNamespace(wait=Mock(), interval=0.05)
+  clock = stub(wait=Mock(), interval=0.05)
   clock_factory = Mock(return_value=clock)
   for name, module in {
-    "cluster_frame_clock": SimpleNamespace(ClusterFrameClock=clock_factory),
-    "usb_display.runtime": SimpleNamespace(run_composed_cluster=run),
-    "usb_display.h264_display": SimpleNamespace(H264DisplayAdapter=factory),
+    "cluster_frame_clock": stub(ClusterFrameClock=clock_factory),
+    "usb_display.runtime": stub(run_composed_cluster=run),
+    "usb_display.h264_display": stub(H264DisplayAdapter=factory),
   }.items():
     monkeypatch.setitem(sys.modules, prefix + name, module)
   path = Path(__file__).parents[1] / "usb_display/h264_runtime.py"
   spec = importlib.util.spec_from_file_location("usb_h264_runtime_under_test", path)
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
-  return SimpleNamespace(module=module, display=display, factory=factory, run=run, clock=clock, clock_factory=clock_factory)
+  return stub(module=module, display=display, factory=factory, run=run, clock=clock, clock_factory=clock_factory)
 
 
 def test_h264_composition_keeps_hardware_clock_and_checks_fatal_errors(runtime):
-  config = SimpleNamespace(usb_h264_fps=20, params=object())
+  config = stub(usb_h264_fps=20, params=object())
   runtime.module.run_h264_usb_cluster(config)
   runtime.factory.assert_called_once_with(config)
   runtime.clock_factory.assert_called_once_with(20)
   assert runtime.run.call_args.args == (config, runtime.display)
   options = runtime.run.call_args.kwargs
-  camera = SimpleNamespace(wait_for_frame=Mock(return_value=8))
+  camera = stub(wait_for_frame=Mock(return_value=8))
   assert options["wait_for_frame"](camera, 7) == 8
   runtime.clock.wait.assert_called_once()
   camera.wait_for_frame.assert_called_once_with(timeout=0.05)
@@ -88,7 +88,7 @@ def test_rgb_completion_out_of_phase_with_usb_clock_does_not_halve_camera_rate(r
   camera = PhasedCamera()
   monkeypatch.setattr(runtime.module, "ClusterFrameClock",
                       lambda fps: ClusterFrameClock(fps, clock=lambda: camera.now, sleep=camera.sleep))
-  runtime.module.run_h264_usb_cluster(SimpleNamespace(usb_h264_fps=20))
+  runtime.module.run_h264_usb_cluster(stub(usb_h264_fps=20))
   wait = runtime.run.call_args.kwargs["wait_for_frame"]
   previous, used, used_at = -1, [], []
   for _ in range(60):
@@ -104,7 +104,7 @@ def test_missing_camera_does_not_block_hud_or_runtime_checks(runtime, monkeypatc
   camera.next_source = float("inf")
   monkeypatch.setattr(runtime.module, "ClusterFrameClock",
                       lambda fps: ClusterFrameClock(fps, clock=lambda: camera.now, sleep=camera.sleep))
-  runtime.module.run_h264_usb_cluster(SimpleNamespace(usb_h264_fps=20))
+  runtime.module.run_h264_usb_cluster(stub(usb_h264_fps=20))
   options = runtime.run.call_args.kwargs
   for _ in range(10):
     started = camera.now

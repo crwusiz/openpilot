@@ -5,7 +5,9 @@ core environment are reused only when their pinned versions also import.
 """
 
 import argparse
+from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -18,7 +20,7 @@ import sys
 import sysconfig
 import tempfile
 import time
-from types import SimpleNamespace
+from types import MappingProxyType
 
 
 class DependencyError(RuntimeError):
@@ -29,20 +31,25 @@ class DependencyInstallCancelled(DependencyError):
   pass
 
 
-REQUIREMENTS = SimpleNamespace(
-  directory=Path(__file__).resolve().parent,
-  group_modules={
+@dataclass(frozen=True, slots=True)
+class RequirementsConfig:
+  directory: Path = Path(__file__).resolve().parent
+  group_modules: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
     "dashboard": ("nicegui", "ansi2html"),
     "cluster-render": ("cv2", "PIL"),
     "cluster-usb": ("usb.core", "usb.util", "Crypto.Cipher.DES"),
     "cluster-h264": ("libdatachannel",),
-  },
-  marker=".requirements_installed",
-)
+  }))
+  marker: str = ".requirements_installed"
 
-PROBE = SimpleNamespace(
-  timeout_s=20,
-  script="""
+
+REQUIREMENTS = RequirementsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeConfig:
+  timeout_s: int = 20
+  script: str = """
 import importlib, importlib.metadata, json, os, sys
 pins, modules, root, overlay = json.loads(sys.argv[1])
 root = os.path.realpath(root)
@@ -55,21 +62,30 @@ for name, version in pins:
     raise RuntimeError(f'{name}=={version} required, found {installed}')
 for name in modules:
   importlib.import_module(name)
-""",
-)
+"""
 
-INSTALLER = SimpleNamespace(
-  timeout_s=180,
-  lock_poll_s=0.05,
-  poll_s=1,
-  retry_initial_s=30,
-  retry_max_s=300,
-  stop_timeout_s=3,
-  pip_check_timeout_s=10,
-  http_timeout_s=15,
-  http_retries=1,
-)
-INSTALLER.lock_timeout_s = INSTALLER.timeout_s + PROBE.timeout_s + 10
+
+PROBE = ProbeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class InstallerConfig:
+  timeout_s: int = 180
+  lock_poll_s: float = 0.05
+  poll_s: int = 1
+  retry_initial_s: int = 30
+  retry_max_s: int = 300
+  stop_timeout_s: int = 3
+  pip_check_timeout_s: int = 10
+  http_timeout_s: int = 15
+  http_retries: int = 1
+
+  @property
+  def lock_timeout_s(self) -> int:
+    return self.timeout_s + PROBE.timeout_s + 10
+
+
+INSTALLER = InstallerConfig()
 
 
 def default_deps_root():

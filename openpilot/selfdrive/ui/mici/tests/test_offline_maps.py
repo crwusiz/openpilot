@@ -1,14 +1,14 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from openpilot.common.testing import mutable_stub
 from openpilot.selfdrive.ui.mici.layouts.settings import offline_maps as maps
 from openpilot.system.ui.lib.application import gui_app
 
 
 class TestKoreaMapButton(unittest.TestCase):
   def setUp(self):
-    self.state = SimpleNamespace(started=False, is_offroad=lambda: not self.state.started, add_offroad_transition_callback=Mock())
+    self.state = mutable_stub(started=False, is_offroad=lambda: not self.state.started, add_offroad_transition_callback=Mock())
     self.enterContext(patch.object(maps, "ui_state", self.state))
     self.enterContext(patch.object(gui_app, "texture"))
     self.enterContext(patch.object(gui_app, "font"))

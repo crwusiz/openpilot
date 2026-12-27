@@ -13,12 +13,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import Protocol
 
 if not __package__:  # manager starts dashboard.py from this directory.
@@ -58,45 +58,57 @@ from openpilot.selfdrive.modeld.nav_model_status import preparation_label
 from openpilot.selfdrive.navigation.offline_download import DOWNLOAD
 from openpilot.selfdrive.navigation.offline_job import MapJob, MapStatus
 
+
 # ── 환경 설정 및 유틸리티 ───────────────────────────────────────
-SERVER = SimpleNamespace(
-  host="0.0.0.0",
-  port=7000,
-  cpu_cores=[0, 1, 2],
-  port_release_timeout_s=3.0,
-  port_poll_interval_s=0.1,
-  max_action_bytes=1024,
-)
+@dataclass(frozen=True, slots=True)
+class ServerConfig:
+  host: str = "0.0.0.0"
+  port: int = 7000
+  cpu_cores: tuple[int, ...] = (0, 1, 2)
+  port_release_timeout_s: float = 3.0
+  port_poll_interval_s: float = 0.1
+  max_action_bytes: int = 1024
 
-PATHS = SimpleNamespace(
-  scripts="/data/openpilot/scripts",
-  params="/data/params/crwusiz",
-  realdata=Path('/data/media/0/realdata'),
-  video_cache=Path('/data/dashboard/cache/drive-video'),
-)
 
-SETTINGS = SimpleNamespace(
-  no_selection="[ Not Selected ]",
-  manufacturer_lists={"HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis"},
-  pi_status_interval_s=1.0,
-  nav_status_interval_s=1.0,
-  map_status={
+SERVER = ServerConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class PathsConfig:
+  scripts: str = "/data/openpilot/scripts"
+  params: str = "/data/params/crwusiz"
+  realdata: Path = Path('/data/media/0/realdata')
+  video_cache: Path = Path('/data/dashboard/cache/drive-video')
+
+
+PATHS = PathsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SettingsConfig:
+  no_selection: str = "[ Not Selected ]"
+  manufacturer_lists: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
+    "HYUNDAI": "CarList_Hyundai", "KIA": "CarList_Kia", "GENESIS": "CarList_Genesis",
+  }))
+  pi_status_interval_s: float = 1.0
+  nav_status_interval_s: float = 1.0
+  map_status: Mapping[str, tuple[str, str]] = field(default_factory=lambda: MappingProxyType({
     "checking": ("Checking for updates…", "업데이트 확인 중…"),
     "downloading": ("Downloading · {}%", "다운로드 중 · {}%"),
     "verifying": ("Verifying map…", "지도 검증 중…"),
     "cancelling": ("Cancelling…", "취소 중…"),
     "installed": ("Map installed", "지도 설치 완료"),
     "current": ("Up to date", "최신 지도입니다."),
-  },
-  map_errors={
+  }))
+  map_errors: Mapping[str, tuple[str, str]] = field(default_factory=lambda: MappingProxyType({
     "forbidden": ("Map server denied the download (HTTP 403). Try again later.", "지도 서버가 다운로드를 거부했습니다(HTTP 403). 잠시 후 다시 시도하세요."),
     "network": ("Check your connection and try again.", "네트워크 연결을 확인하고 다시 시도하세요."),
     "storage": ("Free up storage and try again.", "저장 공간을 확보하고 다시 시도하세요."),
     "invalid": ("Map verification failed.", "지도 파일을 검증하지 못했습니다."),
     "busy": ("Another download is in progress.", "다른 다운로드가 진행 중입니다."),
     "cancelled": ("Download cancelled.", "다운로드를 취소했습니다."),
-  },
-  toggle_groups={
+  }))
+  toggle_groups: Mapping[str, tuple[tuple[str, str, str, str], ...]] = field(default_factory=lambda: MappingProxyType({
     "Default": (
       ("PcmCruiseEnable", "PcmCruise",
        "Engage and disengage openpilot with the vehicle's cruise control.",
@@ -147,20 +159,24 @@ SETTINGS = SimpleNamespace(
        "Request left or right turns and rightward lane changes along the route. Requires NOO, Navdy, a map and CANFD SPAS Blinkers. Applies immediately.",
        "경로에 따라 좌·우회전과 우측 차로 변경을 요청합니다. NOO, Navdy, 지도와 CANFD SPAS Blinkers가 필요합니다. 변경은 즉시 적용됩니다."),
     ),
-  },
-)
+  }))
 
-CAMERA = SimpleNamespace(
-  options={"ROAD": "road", "DRIVER": "driver", "WIDE": "wideRoad"},
-  stream_path='/api/camera/stream',
-  webrtcd_url='http://127.0.0.1:5001',
-  start_timeout_s=10.0,
-  schema_timeout_s=1,
-  schema_poll_interval_s=0.1,
-  request_timeout_s=(2, 35),  # webrtcd bounds answer creation at 30 seconds.
-  max_sdp_size=128 * 1024,
-  json_overhead_bytes=1024,
-  stop_javascript='''
+
+SETTINGS = SettingsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CameraConfig:
+  options: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({"ROAD": "road", "DRIVER": "driver", "WIDE": "wideRoad"}))
+  stream_path: str = '/api/camera/stream'
+  webrtcd_url: str = 'http://127.0.0.1:5001'
+  start_timeout_s: float = 10.0
+  schema_timeout_s: int = 1
+  schema_poll_interval_s: float = 0.1
+  request_timeout_s: tuple[int, int] = (2, 35)  # webrtcd bounds answer creation at 30 seconds.
+  max_sdp_size: int = 128 * 1024
+  json_overhead_bytes: int = 1024
+  stop_javascript: str = '''
   if (window.dashboardCameraSession) {
     window.dashboardCameraSession.stop();
     window.dashboardCameraSession = null;
@@ -169,53 +185,72 @@ CAMERA = SimpleNamespace(
     status.innerText = 'Stopped';
     status.dataset.state = 'idle';
   });
-''',
-)
+'''
 
-COMMAND = SimpleNamespace(
-  max_output_chars=100_000,
-  read_chunk_bytes=4096,
-  terminate_timeout_s=3,
-)
 
-LOGS = SimpleNamespace(
-  directory=Path('/data/log'),
-  preview_bytes=256 * 1024,
-  driving_debug='Driving Debug',
-  terminal_interval_s=1.0,
-  tmux_timeout_s=5,
-  tmux_preview_lines=100,
-  tmux_save_lines=500,
-)
-LOGS.tmux_path = LOGS.directory / 'tmux_console.log'
-LOGS.files = {
-  "CAN Missing": LOGS.directory / 'can_missing.log',
-  "CAN Timeout": LOGS.directory / 'can_timeout.log',
-  "Tmux Error": LOGS.directory / 'tmux_error.log',
-  "Tmux Console": LOGS.tmux_path,
-}
+CAMERA = CameraConfig()
 
-DEVICE = SimpleNamespace(
-  metrics_interval_s=1.0,
-  mount_interval_s=0.1,
-  mount_ready_timeout_ns=5_000_000_000,
-  mount_target_tolerance_deg=0.3,
-  pose_visual_gain=4.0,
-  pose_visual_limit_deg=28.0,
-  mount_idle_status='시동을 켜고 정차한 뒤, 장치를 움직이기 전에 기준을 잡으세요.',
-  elevated_cpu_percent=70,
-  high_cpu_percent=90,
-)
+
+@dataclass(frozen=True, slots=True)
+class CommandConfig:
+  max_output_chars: int = 100_000
+  read_chunk_bytes: int = 4096
+  terminate_timeout_s: int = 3
+
+
+COMMAND = CommandConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LogsConfig:
+  directory: Path = Path('/data/log')
+  preview_bytes: int = 256 * 1024
+  driving_debug: str = 'Driving Debug'
+  terminal_interval_s: float = 1.0
+  tmux_timeout_s: int = 5
+  tmux_preview_lines: int = 100
+  tmux_save_lines: int = 500
+
+  @property
+  def tmux_path(self) -> Path:
+    return self.directory / 'tmux_console.log'
+
+  @property
+  def files(self) -> Mapping[str, Path]:
+    return MappingProxyType({
+      "CAN Missing": self.directory / 'can_missing.log',
+      "CAN Timeout": self.directory / 'can_timeout.log',
+      "Tmux Error": self.directory / 'tmux_error.log',
+      "Tmux Console": self.tmux_path,
+    })
+
+
+LOGS = LogsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceConfig:
+  image_url: str
+  metrics_interval_s: float = 1.0
+  mount_interval_s: float = 0.1
+  mount_ready_timeout_ns: int = 5_000_000_000
+  mount_target_tolerance_deg: float = 0.3
+  pose_visual_gain: float = 4.0
+  pose_visual_limit_deg: float = 28.0
+  mount_idle_status: str = '시동을 켜고 정차한 뒤, 장치를 움직이기 전에 기준을 잡으세요.'
+  elevated_cpu_percent: int = 70
+  high_cpu_percent: int = 90
+
 
 CAMERA_STREAM_LOCK = asyncio.Lock()
 CLUSTER_ACTIONS = ClusterActions()
 DRIVE_VIDEOS = DriveVideoLibrary(PATHS.realdata, PATHS.video_cache)
 app.include_router(create_drive_video_router(DRIVE_VIDEOS))
 # The angled comma four product image from https://www.comma.ai/media.
-DEVICE.image_url = app.add_static_file(
+DEVICE = DeviceConfig(image_url=app.add_static_file(
   local_file=Path(__file__).resolve().parents[2] / 'assets' / 'images' / 'comma-four-angled.webp',
   url_path='/assets/comma-four-angled.webp',
-)
+))
 
 
 async def _read_request_body(request: Request, limit: int) -> bytearray | None:
@@ -422,7 +457,7 @@ def _create_params() -> _ParamsBackend:
 
 
 params: _ParamsBackend = _create_params()
-SETTINGS.map_job = MapJob(lambda: params.get_bool("IsOffroad"))
+MAP_JOB = MapJob(lambda: params.get_bool("IsOffroad"))
 
 def get_list_from_file(path: str | Path) -> list[str]:
   try:
@@ -1181,7 +1216,7 @@ def _map_status_text(status: MapStatus, korean: bool, offroad: bool) -> str:
 
 
 def _render_offline_map(korean: bool, tabs):
-  job = SETTINGS.map_job
+  job = MAP_JOB
 
   def refresh():
     if panel.is_deleted:
@@ -1772,7 +1807,7 @@ def main_page():
 def main():
   from openpilot.common.realtime import set_core_affinity
 
-  set_core_affinity(SERVER.cpu_cores)
+  set_core_affinity(list(SERVER.cpu_cores))
   _prepare_dashboard_port()
   ui.run(host=SERVER.host, port=SERVER.port, title="Openpilot Dashboard", show=False, reload=False)
 

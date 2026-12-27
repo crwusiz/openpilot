@@ -1,13 +1,15 @@
 """Bounded, live Annex-B H.264 transport for the TURZX 9.2 inch panel."""
 
 import binascii
+from collections.abc import Mapping
+from dataclasses import dataclass
 import errno
 from functools import lru_cache
 import struct
 import sys
 import threading
 import time
-from types import SimpleNamespace
+from types import MappingProxyType
 import zlib
 
 import usb.core
@@ -16,37 +18,47 @@ import usb.util
 from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, USB
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-PANEL = SimpleNamespace(
-  vendor_id=0x1CBE,
-  product_id=0x0092,
-  overlay_width=464,
-  overlay_height=1920,
-  chunk_bytes=32 * 1024,
-  max_access_unit_bytes=1024 * 1024,
-  min_frame_age_s=0.05,
-  max_write_timeout_ms=1000,
-  chunk_timeout_ms=250,
-  chunk_gap_s=0.002,
-  drain_attempts=8,
-  max_queue_depth=3,
-  status_timeout_ms=20,
-  busy_poll_s=0.05,
-  status_poll_s=1.0,
-  shutdown_timeout_ms=100,
-)
 
-COMMAND = SimpleNamespace(
-  stop=123,
-  status=122,
-  write_h264=121,
-  overlay=102,
-  set_fps=15,
+@dataclass(frozen=True, slots=True)
+class PanelConfig:
+  vendor_id: int = 0x1CBE
+  product_id: int = 0x0092
+  overlay_width: int = 464
+  overlay_height: int = 1920
+  chunk_bytes: int = 32 * 1024
+  max_access_unit_bytes: int = 1024 * 1024
+  min_frame_age_s: float = 0.05
+  max_write_timeout_ms: int = 1000
+  chunk_timeout_ms: int = 250
+  chunk_gap_s: float = 0.002
+  drain_attempts: int = 8
+  max_queue_depth: int = 3
+  status_timeout_ms: int = 20
+  busy_poll_s: float = 0.05
+  status_poll_s: float = 1.0
+  shutdown_timeout_ms: int = 100
+
+
+PANEL = PanelConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CommandConfig:
+  stop: int = 123
+  status: int = 122
+  write_h264: int = 121
+  overlay: int = 102
+  set_fps: int = 15
   # Firmware setup order, header fields and post-write settling time.
-  setup=((10, None, 0.020), (111, None, 0.020), (112, None, 0.080),
-         (13, {8: 0}, 0.125), (14, {8: 102}, 0.360), (52, None, 0.025)),
-  overlay_gap_s=0.070,
-  fps_gap_s=0.015,
-)
+  setup: tuple[tuple[int, Mapping[int, int] | None, float], ...] = (
+    (10, None, 0.020), (111, None, 0.020), (112, None, 0.080),
+    (13, MappingProxyType({8: 0}), 0.125), (14, MappingProxyType({8: 102}), 0.360), (52, None, 0.025),
+  )
+  overlay_gap_s: float = 0.070
+  fps_gap_s: float = 0.015
+
+
+COMMAND = CommandConfig()
 
 
 @lru_cache(maxsize=2)

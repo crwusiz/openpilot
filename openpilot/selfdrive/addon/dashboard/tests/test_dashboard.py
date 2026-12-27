@@ -9,14 +9,15 @@ import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock, patch
 
 import httpx2
 from nicegui import Client, core, ui
 from starlette.requests import Request
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.dashboard import dashboard
 from openpilot.selfdrive.navigation.offline_job import MapStatus
 
@@ -53,7 +54,7 @@ class TestDashboardHelpers(unittest.TestCase):
   def test_params_factory_preserves_the_native_backend(self):
     backend = Mock()
     constructor = Mock(return_value=backend)
-    with patch.dict(sys.modules, {'openpilot.common.params': SimpleNamespace(Params=constructor)}):
+    with patch.dict(sys.modules, {'openpilot.common.params': stub(Params=constructor)}):
       self.assertIs(dashboard._create_params(), backend)
     constructor.assert_called_once_with()
 
@@ -110,7 +111,8 @@ class TestDashboardHelpers(unittest.TestCase):
 
   def test_manufacturer_updates_model_list_and_persisted_selection_together(self):
     params = dashboard.MockParams()
-    with tempfile.TemporaryDirectory() as tmp, patch.object(dashboard.PATHS, 'params', tmp), patch.object(dashboard, 'params', params):
+    with tempfile.TemporaryDirectory() as tmp, \
+         patch.object(dashboard, 'PATHS', replace(dashboard.PATHS, params=tmp)), patch.object(dashboard, 'params', params):
       root = Path(tmp)
       (root / 'CarList_Hyundai').write_text('Sonata\n')
       (root / 'CarList_Kia').write_text('K5\n')
@@ -243,7 +245,7 @@ class TestDashboardHelpers(unittest.TestCase):
                   get_bool=Mock(side_effect=lambda key: key == 'ClusterEnable'))
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer') as timer, \
          patch.object(dashboard, 'get_connected_pi_ip', return_value='192.168.0.84') as peer:
-      tabs = SimpleNamespace(value='FUNCTIONS')
+      tabs = mutable_stub(value='FUNCTIONS')
       dashboard.render_tab_toggles(tabs)
       timer.assert_not_called()
       select_toggle_group(client, 'Cluster')
@@ -357,7 +359,7 @@ class TestDashboardHelpers(unittest.TestCase):
     def click(button):
       next(listener for listener in button._event_listeners.values() if listener.type == 'click').handler(None)
 
-    with client, patch.object(dashboard, 'params', params), patch.object(dashboard.SETTINGS, 'map_job') as job, patch.object(ui, 'timer') as timer:
+    with client, patch.object(dashboard, 'params', params), patch.object(dashboard, 'MAP_JOB') as job, patch.object(ui, 'timer') as timer:
       job.status.return_value = MapStatus()
       dashboard.render_tab_toggles()
       job.status.assert_not_called()
@@ -419,8 +421,8 @@ class TestDashboardHelpers(unittest.TestCase):
     self.addCleanup(client.delete)
     params = dashboard.MockParams()
     params.put_bool('IsOffroad', True)
-    tabs = SimpleNamespace(value='TOGGLES')
-    with client, patch.object(dashboard, 'params', params), patch.object(dashboard.SETTINGS, 'map_job') as job, patch.object(ui, 'timer') as timer:
+    tabs = mutable_stub(value='TOGGLES')
+    with client, patch.object(dashboard, 'params', params), patch.object(dashboard, 'MAP_JOB') as job, patch.object(ui, 'timer') as timer:
       job.status.return_value = MapStatus('downloading', 63)
       dashboard.render_tab_toggles(tabs)
       select_toggle_group(client, 'Navigation')
@@ -1019,7 +1021,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
           assert resume.wait(5)
           if read_error:
             raise OSError("summary unavailable")
-          return SimpleNamespace(text='주행', entry_count=1)
+          return stub(text='주행', entry_count=1)
 
         runner = AsyncMock(return_value=(0, 'ok'))
         segment_targets = Mock()
@@ -1052,7 +1054,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
   async def test_route_upload_waits_for_completion_and_reports_partial_failure(self):
     client = Client(ui.page('/test-dashboard-route-upload'))
     self.addCleanup(client.delete)
-    tabs = SimpleNamespace(value='LOGS', on_value_change=Mock())
+    tabs = stub(value='LOGS', on_value_change=Mock())
     route = dashboard.Route('drive', [Path('drive--0')])
     callbacks = {}
     on_click = ui.button.on_click
@@ -1069,7 +1071,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       for code, expected in ((2, 'warning'), (1, 'negative'), (0, 'positive')):
         notify.reset_mock()
         wait = AsyncMock(return_value=code)
-        launch.return_value = SimpleNamespace(wait=wait)
+        launch.return_value = stub(wait=wait)
         await callbacks['ROUTE UPLOAD']()
         wait.assert_awaited_once()
         assert launch.call_args.args[-1] == 'drive--0'
@@ -1078,7 +1080,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
   async def test_route_list_is_loaded_on_tab_entry_and_preserves_an_existing_selection(self):
     client = Client(ui.page('/test-dashboard-log-routes'))
     self.addCleanup(client.delete)
-    tabs = SimpleNamespace(value='FUNCTIONS', on_value_change=Mock())
+    tabs = mutable_stub(value='FUNCTIONS', on_value_change=Mock())
     a, b, c = (dashboard.Route(name) for name in ('a', 'b', 'c'))
     with client, patch.object(core, 'loop', asyncio.get_running_loop()), \
          patch.object(dashboard, 'get_routes', side_effect=[[a, b], [c, b], [c]]) as scan:
@@ -1097,7 +1099,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       self.assertEqual(select.value, 'c')
 
   def test_log_preview_reads_a_bounded_tail_and_preserves_utf8(self):
-    with tempfile.TemporaryDirectory() as directory, patch.object(dashboard.LOGS, 'preview_bytes', 6):
+    with tempfile.TemporaryDirectory() as directory, patch.object(dashboard, 'LOGS', replace(dashboard.LOGS, preview_bytes=6)):
       path = Path(directory) / 'test.log'
       path.write_bytes('한글'.encode())
       self.assertEqual(dashboard._read_log_preview(path), ('한글', False))
@@ -1144,7 +1146,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
       }) + '\n', encoding='utf-8')
 
       with client, patch.object(core, 'loop', asyncio.get_running_loop()), \
-           patch.object(dashboard.LOGS, 'directory', root), patch.dict(dashboard.LOGS.files, {'CAN Missing': can_missing}), \
+           patch.object(dashboard, 'LOGS', replace(dashboard.LOGS, directory=root)), \
            patch.object(dashboard, 'get_routes', return_value=[]), patch.object(ui, 'run_javascript'), \
            patch.object(ui.button, 'on_click', capture), patch.object(ui, 'notify') as notify, \
            patch.object(dashboard, 'CLUSTER_ACTIONS', actions), patch.object(dashboard, 'get_param_text') as get_param, \
@@ -1205,7 +1207,7 @@ class TestDashboardCommitUpdates(unittest.IsolatedAsyncioTestCase):
   def functions_page(self, values):
     client = Client(ui.page(f'/test-dashboard-commits-{id(values)}'))
     self.addCleanup(client.delete)
-    state = SimpleNamespace(client=client, callbacks={}, params=Mock(get=Mock(side_effect=values.get)), notify=Mock())
+    state = stub(client=client, callbacks={}, params=Mock(get=Mock(side_effect=values.get)), notify=Mock())
     on_click = ui.button.on_click
 
     def capture(button, callback):
@@ -1482,7 +1484,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(snapshots)
 
   async def test_large_output_without_newlines_is_bounded(self):
-    with patch.object(dashboard.COMMAND, 'max_output_chars', 1024):
+    with patch.object(dashboard, 'COMMAND', replace(dashboard.COMMAND, max_output_chars=1024)):
       code, output = await dashboard._run_command([sys.executable, '-c', "print('x' * 200000, end='TAIL')"])
     self.assertEqual(code, 0)
     self.assertEqual(len(output), 1024)
@@ -1497,7 +1499,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     self.assertEqual((code, output), (0, '한'))
 
   async def test_missing_command_output_pipe_reports_error_and_reaps_process(self):
-    process = SimpleNamespace(stdout=None, returncode=None, terminate=Mock(), wait=AsyncMock(return_value=0))
+    process = stub(stdout=None, returncode=None, terminate=Mock(), wait=AsyncMock(return_value=0))
     with patch.object(dashboard.asyncio, 'create_subprocess_exec', AsyncMock(return_value=process)), \
          self.assertRaisesRegex(RuntimeError, 'Command output pipe was not created'):
       await dashboard._run_command(['mock'])
@@ -1527,7 +1529,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'tmux_console.log'
       path.write_text('previous capture', encoding='utf-8')
-      with patch.object(dashboard.LOGS, 'tmux_path', path), \
+      with patch.object(dashboard, 'LOGS', replace(dashboard.LOGS, directory=path.parent)), \
            patch.object(dashboard, '_run_command', AsyncMock(side_effect=[(0, ''), (1, 'no server running')])):
         with self.assertRaisesRegex(RuntimeError, 'no server running'):
           await dashboard.save_tmux_log()
@@ -1536,7 +1538,7 @@ class TestDashboardAsync(unittest.IsolatedAsyncioTestCase):
   async def test_tmux_capture_saves_only_successful_output(self):
     with tempfile.TemporaryDirectory() as tmp:
       path = Path(tmp) / 'tmux_console.log'
-      with patch.object(dashboard.LOGS, 'tmux_path', path), \
+      with patch.object(dashboard, 'LOGS', replace(dashboard.LOGS, directory=path.parent)), \
            patch.object(dashboard, '_run_command', AsyncMock(side_effect=[(0, ''), (0, 'captured')])) as command:
         self.assertEqual(await dashboard.save_tmux_log(), path)
       self.assertEqual(path.read_text(encoding='utf-8'), 'captured')

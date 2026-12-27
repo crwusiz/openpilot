@@ -1,20 +1,22 @@
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import stub
+
 
 @pytest.fixture
 def camera_module(monkeypatch):
-  monkeypatch.setitem(sys.modules, "msgq.visionipc", SimpleNamespace(VisionIpcClient=Mock()))
+  monkeypatch.setitem(sys.modules, "msgq.visionipc", stub(VisionIpcClient=Mock()))
   monkeypatch.setitem(sys.modules, "openpilot.cereal.visionipc",
-                      SimpleNamespace(VisionStreamType=SimpleNamespace(VISION_STREAM_NARROW_ROAD=0)))
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_logging", SimpleNamespace(flog=Mock()))
+                      stub(VisionStreamType=stub(VISION_STREAM_NARROW_ROAD=0)))
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_logging", stub(flog=Mock()))
   spec = importlib.util.spec_from_file_location("camera_backpressure_under_test",
                                                Path(__file__).parents[1] / "cluster_live_camera.py")
   module = importlib.util.module_from_spec(spec)
@@ -27,8 +29,8 @@ def camera_module(monkeypatch):
 def _run_camera(module, monkeypatch, events, demand=None, consume=True):
   now = [10.0]
   ready = [False]
-  monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  config = SimpleNamespace(camera_panel_width=4, camera_panel_height=2, height=2, camera_contrast=1.0)
+  monkeypatch.setattr(module, "time", stub(monotonic=lambda: now[0]))
+  config = stub(camera_panel_width=4, camera_panel_height=2, height=2, camera_contrast=1.0)
   callback = None if demand is None else lambda: ready[0]
   camera = module.ClusterLiveCamera(config, frame_needed=callback)
   camera._connected_at = now[0]
@@ -57,7 +59,7 @@ def _run_camera(module, monkeypatch, events, demand=None, consume=True):
           camera.running = False
         return None
       received.append(identity)
-      return SimpleNamespace(identity=identity, width=4, height=2)
+      return stub(identity=identity, width=4, height=2)
 
   def convert(buffer):
     converted.append((now[0], buffer.identity))
@@ -95,7 +97,7 @@ def test_camera_without_capacity_callback_processes_all_frames(camera_module, mo
 
 @pytest.mark.parametrize("fast", [True, False])
 def test_nv12_uses_visible_rows_with_stride_padding_and_trailing_bytes(camera_module, fast):
-  camera = camera_module.ClusterLiveCamera(SimpleNamespace(camera_panel_width=4, height=4, camera_contrast=1.0))
+  camera = camera_module.ClusterLiveCamera(stub(camera_panel_width=4, height=4, camera_contrast=1.0))
   camera._use_fast_yuv = fast
   y = np.arange(16, dtype=np.uint8).reshape(4, 4) * 12 + 16
   uv = np.array([[[80, 140], [70, 180]], [[96, 90], [144, 40]]], dtype=np.uint8)
@@ -104,7 +106,7 @@ def test_nv12_uses_visible_rows_with_stride_padding_and_trailing_bytes(camera_mo
     raw[row * 8:row * 8 + 4] = y[row].tobytes()
   for row in range(2):
     raw[40 + row * 8:44 + row * 8] = uv[row].tobytes()
-  buffer = SimpleNamespace(width=4, height=4, stride=8, uv_offset=40, data=raw)
+  buffer = stub(width=4, height=4, stride=8, uv_offset=40, data=raw)
   frame, transform = camera._panel_rgb_from_vision_buffer(buffer)
   expected = camera_module.cv2.cvtColorTwoPlane(y, uv, camera_module.cv2.COLOR_YUV2RGB_NV12)
   np.testing.assert_array_equal(frame, expected)
@@ -113,9 +115,9 @@ def test_nv12_uses_visible_rows_with_stride_padding_and_trailing_bytes(camera_mo
 
 
 def test_close_during_conversion_never_republishes_an_image(camera_module, monkeypatch):
-  camera = camera_module.ClusterLiveCamera(SimpleNamespace(camera_panel_width=4, height=2))
+  camera = camera_module.ClusterLiveCamera(stub(camera_panel_width=4, height=2))
   entered, release = threading.Event(), threading.Event()
-  stream = SimpleNamespace(is_connected=lambda: True, recv=lambda timeout_ms: SimpleNamespace(width=4, height=2))
+  stream = stub(is_connected=lambda: True, recv=lambda timeout_ms: stub(width=4, height=2))
 
   def convert(_buffer):
     entered.set()
@@ -124,7 +126,7 @@ def test_close_during_conversion_never_republishes_an_image(camera_module, monke
 
   camera.vipc = stream
   monkeypatch.setattr(camera, "_panel_rgb_from_vision_buffer", convert)
-  monkeypatch.setattr(camera_module.CAMERA, "shutdown_timeout_s", 0.01)
+  monkeypatch.setattr(camera_module, "CAMERA", replace(camera_module.CAMERA, shutdown_timeout_s=0.01))
   worker = camera.thread = threading.Thread(target=camera._camera_thread)
   worker.start()
   try:
@@ -186,7 +188,7 @@ def test_camera_diagnostics_distinguish_received_and_preprocessed_rates(camera_m
 
 
 def test_frame_wait_uses_actual_consumption_instead_of_the_previous_loop_snapshot(camera_module, monkeypatch):
-  config = SimpleNamespace(camera_panel_width=4, height=2, camera_contrast=1.0)
+  config = stub(camera_panel_width=4, height=2, camera_contrast=1.0)
   camera = camera_module.ClusterLiveCamera(config)
   camera.latest_frame = np.zeros((2, 4, 3), dtype=np.uint8)
   camera.frame_count = 2  # A second image arrived between the previous wait and render.
@@ -204,7 +206,7 @@ def test_frame_wait_uses_actual_consumption_instead_of_the_previous_loop_snapsho
 
 
 def test_frame_wait_accepts_an_unconsumed_image_or_camera_shutdown_immediately(camera_module):
-  config = SimpleNamespace(camera_panel_width=4, height=2, camera_contrast=1.0)
+  config = stub(camera_panel_width=4, height=2, camera_contrast=1.0)
   camera = camera_module.ClusterLiveCamera(config)
   camera.latest_frame = np.zeros((2, 4, 3), dtype=np.uint8)
   camera.frame_count = 1
@@ -215,7 +217,7 @@ def test_frame_wait_accepts_an_unconsumed_image_or_camera_shutdown_immediately(c
 
 
 def test_camera_diagnostics_count_new_and_reused_render_images_separately(camera_module):
-  config = SimpleNamespace(camera_panel_width=4, height=2, camera_contrast=1.0)
+  config = stub(camera_panel_width=4, height=2, camera_contrast=1.0)
   camera = camera_module.ClusterLiveCamera(config)
   camera._perf_started = 10.0
   camera.latest_frame = np.zeros((2, 4, 3), dtype=np.uint8)

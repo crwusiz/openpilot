@@ -1098,7 +1098,7 @@ def test_dependency_check_probes_the_media_stack_before_updating(script_sandbox,
     # This installation imports normally but cannot negotiate H.264.
     (scripts.parent / "aiortc.py").write_text(
       f"__version__ = {versions['aiortc']!r}\n"
-      + "from types import SimpleNamespace\nRTCRtpSender = SimpleNamespace(getCapabilities=lambda _: SimpleNamespace(codecs=[]))\n",
+      + "from unittest.mock import Mock\nRTCRtpSender = Mock()\nRTCRtpSender.getCapabilities.return_value = Mock(codecs=[])\n",
       encoding="ascii",
     )
   elif failure == "jitter":

@@ -1,9 +1,9 @@
 import math
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import display_controls
 
@@ -11,7 +11,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import display_con
 @pytest.fixture
 def controls():
   now = [0.0]
-  pygame = SimpleNamespace(FINGERDOWN=1, FINGERMOTION=2, FINGERUP=3)
+  pygame = stub(FINGERDOWN=1, FINGERMOTION=2, FINGERUP=3)
   controls = DisplayControls(pygame, clock=lambda: now[0])
   return controls, pygame, now
 
@@ -535,7 +535,7 @@ def test_motion_and_unknown_events_cannot_open_menu(controls):
 
 @pytest.mark.parametrize("size", [(1920, 480), (1920, 720), (960, 240), (480, 1920)])
 def test_menu_and_touch_targets_fit_logical_screen(size):
-  pygame = SimpleNamespace(FINGERDOWN=1, FINGERMOTION=2, FINGERUP=3)
+  pygame = stub(FINGERDOWN=1, FINGERMOTION=2, FINGERUP=3)
   state = DisplayControls(pygame, logical_size=size)
   assert state.layout["panel"] == (0, 0, *size)
   for name in ("brightness_down", "brightness_up", "off", "close", "update", "pull"):

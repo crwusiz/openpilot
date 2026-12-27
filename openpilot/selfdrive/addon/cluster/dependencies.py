@@ -1,7 +1,7 @@
 """Prepare a newly selected cluster mode without installing while onroad."""
 
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.cluster_config import selected_transport
 from openpilot.selfdrive.addon.dependencies import (
@@ -10,11 +10,14 @@ from openpilot.selfdrive.addon.dependencies import (
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-WAIT = SimpleNamespace(
-  poll_s=1.0,
-  log_interval_s=30.0,
-  retry_interval_s=30.0,
-)
+@dataclass(frozen=True, slots=True)
+class WaitConfig:
+  poll_s: float = 1.0
+  log_interval_s: float = 30.0
+  retry_interval_s: float = 30.0
+
+
+WAIT = WaitConfig()
 
 
 def _still_selected(config):

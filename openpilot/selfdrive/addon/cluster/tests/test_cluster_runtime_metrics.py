@@ -3,12 +3,12 @@ import json
 from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.cluster_health_guard import ClusterHealthGuard
 from openpilot.selfdrive.addon.cluster.cluster_runtime_metrics import ClusterRuntimeMetrics, read_process_resources
 
@@ -35,17 +35,17 @@ def cluster_models(monkeypatch, request):
       return messages[service]
 
   dependencies = {
-    "openpilot.cereal": SimpleNamespace(
-      log=SimpleNamespace(LongitudinalPlan=SimpleNamespace(LongitudinalPlanSource=SimpleNamespace(e2e=1))),
-      messaging=SimpleNamespace(SubMaster=SubMaster),
+    "openpilot.cereal": stub(
+      log=mutable_stub(LongitudinalPlan=mutable_stub(LongitudinalPlanSource=mutable_stub(e2e=1))),
+      messaging=stub(SubMaster=SubMaster),
     ),
-    "opendbc.car": SimpleNamespace(structs=SimpleNamespace(CarState=SimpleNamespace(GearShifter=SimpleNamespace(unknown=0, park=1, reverse=4)))),
-    "openpilot.common.constants": SimpleNamespace(UnitConverter=lambda: SimpleNamespace()),
-    "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
-    "openpilot.common.params": SimpleNamespace(Params=lambda: SimpleNamespace(get=lambda _key: b"1")),
-    "openpilot.common.transformations.camera": SimpleNamespace(DEVICE_CAMERAS={}, view_frame_from_device_frame=np.eye(3)),
-    "openpilot.common.transformations.orientation": SimpleNamespace(rot_from_euler=Mock()),
-    "openpilot.selfdrive.controls.radard": SimpleNamespace(RADAR_TO_CAMERA=1.52),
+    "opendbc.car": stub(structs=stub(CarState=stub(GearShifter=stub(unknown=0, park=1, reverse=4)))),
+    "openpilot.common.constants": stub(UnitConverter=lambda: stub()),
+    "openpilot.common.swaglog": stub(cloudlog=Mock()),
+    "openpilot.common.params": stub(Params=lambda: stub(get=lambda _key: b"1")),
+    "openpilot.common.transformations.camera": stub(DEVICE_CAMERAS={}, view_frame_from_device_frame=np.eye(3)),
+    "openpilot.common.transformations.orientation": stub(rot_from_euler=Mock()),
+    "openpilot.selfdrive.controls.radard": stub(RADAR_TO_CAMERA=1.52),
   }
   for name, dependency in dependencies.items():
     monkeypatch.setitem(sys.modules, name, dependency)
@@ -53,11 +53,11 @@ def cluster_models(monkeypatch, request):
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   # Exercise real initialization/subscriptions without starting target polling.
-  module.threading = SimpleNamespace(RLock=threading.RLock, Thread=lambda **_kwargs: Mock())
-  clock = SimpleNamespace(now=100.0)
-  module.time = SimpleNamespace(monotonic=lambda: clock.now)
+  module.threading = stub(RLock=threading.RLock, Thread=lambda **_kwargs: Mock())
+  clock = mutable_stub(now=100.0)
+  module.time = stub(monotonic=lambda: clock.now)
   models = module.ClusterModels(defer_render_updates=True) if getattr(request, 'param', False) else module.ClusterModels()
-  return SimpleNamespace(models=models, messages=messages, updated=updated, clock=clock, module=module)
+  return stub(models=models, messages=messages, updated=updated, clock=clock, module=module)
 
 
 def test_health_does_not_report_unseen_locationd_defaults_as_errors(cluster_models):
@@ -84,10 +84,10 @@ def test_health_latches_actual_comm_issue_and_alert_before_render_samples(cluste
   state.messages['errorLogMessage'] = json.dumps({'msg': {
     'event': 'commIssue', 'invalid': [], 'not_alive': ['modelV2', 'deviceMotion'], 'not_freq_ok': [],
   }, 'process': 1200})
-  state.messages['selfdriveState'] = SimpleNamespace(alertType='commIssue/noEntry', alertText1='Communication Issue', alertText2='modelV2')
+  state.messages['selfdriveState'] = stub(alertType='commIssue/noEntry', alertText1='Communication Issue', alertText2='modelV2')
   state.models._update_health_data()
   state.updated['errorLogMessage'] = False
-  state.messages['selfdriveState'] = SimpleNamespace(alertType='', alertText1='', alertText2='')
+  state.messages['selfdriveState'] = stub(alertType='', alertText1='', alertText2='')
   state.clock.now += 0.1
   state.models._update_health_data()
   health = state.models.get_health_data()
@@ -102,13 +102,13 @@ def test_health_latches_actual_comm_issue_and_alert_before_render_samples(cluste
 
 def _panda_state(overflow, forward, transmit, *, panda_type=10, harness=1, uptime=60, sound=0):
   def controller(**fields):
-    return SimpleNamespace(totalRxCnt=0, totalTxLostCnt=0, totalErrorCnt=0, canCoreResetCnt=0,
-                           busOff=False, irq1CallRate=0, **fields)
+    return mutable_stub(totalRxCnt=0, totalTxLostCnt=0, totalErrorCnt=0, canCoreResetCnt=0,
+                        busOff=False, irq1CallRate=0, **fields)
 
-  return SimpleNamespace(pandaType=panda_type, harnessStatus=harness, uptime=uptime, txBufferOverflow=overflow, interruptLoad=0.93,
-                         soundOutputLevel=sound, canState0=controller(totalFwdCnt=forward, totalTxCnt=0),
-                         canState1=controller(totalFwdCnt=0, totalTxCnt=0),
-                         canState2=controller(totalFwdCnt=0, totalTxCnt=transmit))
+  return stub(pandaType=panda_type, harnessStatus=harness, uptime=uptime, txBufferOverflow=overflow, interruptLoad=0.93,
+              soundOutputLevel=sound, canState0=controller(totalFwdCnt=forward, totalTxCnt=0),
+              canState1=controller(totalFwdCnt=0, totalTxCnt=0),
+              canState2=controller(totalFwdCnt=0, totalTxCnt=transmit))
 
 
 def _observe_panda(state, panda, elapsed=0.0, valid=True):
@@ -198,9 +198,9 @@ def test_health_discards_pending_panda_deltas_after_restart(cluster_models):
 def test_manager_pid_changes_are_recorded_once_and_comm_issue_queue_is_bounded(cluster_models):
   state = cluster_models
   state.updated['managerState'] = True
-  process = SimpleNamespace(name='modeld', pid=1200, running=True, shouldBeRunning=True, exitCode=0)
-  encoder = SimpleNamespace(name='stream_encoderd', pid=1300, running=True, shouldBeRunning=True, exitCode=0)
-  state.messages['managerState'] = SimpleNamespace(processes=[process, encoder])
+  process = mutable_stub(name='modeld', pid=1200, running=True, shouldBeRunning=True, exitCode=0)
+  encoder = mutable_stub(name='stream_encoderd', pid=1300, running=True, shouldBeRunning=True, exitCode=0)
+  state.messages['managerState'] = stub(processes=[process, encoder])
   state.models._update_health_data()
   state.models._update_health_data()
   health = state.models.get_health_data()
@@ -269,12 +269,12 @@ def test_model_failure_events_share_the_existing_bounded_diagnostic_queue(cluste
 def test_health_latches_transient_model_drop_and_locationd_errors(cluster_models):
   state = cluster_models
   state.updated.update(modelV2=True, deviceMotion=True)
-  state.messages['modelV2'] = SimpleNamespace(frameDropPerc=4.5, modelExecutionTime=0.032)
-  state.messages['deviceMotion'] = SimpleNamespace(inputsOK=False, posenetOK=False)
+  state.messages['modelV2'] = stub(frameDropPerc=4.5, modelExecutionTime=0.032)
+  state.messages['deviceMotion'] = stub(inputsOK=False, posenetOK=False)
   state.models._update_health_data()
   # Errors recover before the busy render thread samples them.
-  state.messages['modelV2'] = SimpleNamespace(frameDropPerc=0.2, modelExecutionTime=0.028)
-  state.messages['deviceMotion'] = SimpleNamespace(inputsOK=True, posenetOK=True)
+  state.messages['modelV2'] = stub(frameDropPerc=0.2, modelExecutionTime=0.028)
+  state.messages['deviceMotion'] = stub(inputsOK=True, posenetOK=True)
   state.models._update_health_data()
   snapshot = state.models.get_health_data()
   assert snapshot['model_drop_perc'] == 0.2
@@ -292,7 +292,7 @@ def test_health_latches_transient_model_drop_and_locationd_errors(cluster_models
 def test_health_counts_updated_messages_instead_of_polling_cycles(cluster_models):
   state = cluster_models
   state.updated['deviceMotion'] = True
-  state.messages['deviceMotion'] = SimpleNamespace(inputsOK=False, posenetOK=True)
+  state.messages['deviceMotion'] = stub(inputsOK=False, posenetOK=True)
   state.models._update_health_data()
   state.updated['deviceMotion'] = False
   for _ in range(10):
@@ -304,7 +304,7 @@ def test_health_uses_selfdrived_strict_drop_threshold(cluster_models):
   state = cluster_models
   state.updated['modelV2'] = True
   for dropped in (0.0, 2.0, 2.01):
-    state.messages['modelV2'] = SimpleNamespace(frameDropPerc=dropped, modelExecutionTime=0.030)
+    state.messages['modelV2'] = stub(frameDropPerc=dropped, modelExecutionTime=0.030)
     state.models._update_health_data()
   assert state.models.get_health_data()['model_lagging_update_total'] == 1
 
@@ -312,7 +312,7 @@ def test_health_uses_selfdrived_strict_drop_threshold(cluster_models):
 def test_health_snapshots_device_state_and_ignores_nonfinite_values(cluster_models):
   state = cluster_models
   state.updated['deviceState'] = True
-  state.messages['deviceState'] = SimpleNamespace(
+  state.messages['deviceState'] = stub(
     cpuUsagePercent=[32, 89, 57], cpuTempC=[68.5, float('nan'), 72.0], memoryUsagePercent=61, thermalStatus='ok',
   )
   state.models._update_health_data()
@@ -327,7 +327,7 @@ def test_health_snapshots_device_state_and_ignores_nonfinite_values(cluster_mode
 def test_health_missing_and_nonfinite_model_values_remain_unknown(cluster_models):
   state = cluster_models
   state.updated['modelV2'] = True
-  state.messages['modelV2'] = SimpleNamespace(frameDropPerc=float('nan'), modelExecutionTime=float('inf'))
+  state.messages['modelV2'] = stub(frameDropPerc=float('nan'), modelExecutionTime=float('inf'))
   state.models._update_health_data()
   snapshot = state.models.get_health_data()
   assert snapshot['model_drop_perc'] is None
@@ -339,7 +339,7 @@ def test_health_missing_and_nonfinite_model_values_remain_unknown(cluster_models
 def test_health_observes_onroad_and_car_state_with_missing_model_inputs(cluster_models, started):
   state = cluster_models
   state.updated.update(deviceState=True, carState=True)
-  state.messages['deviceState'] = SimpleNamespace() if started is None else SimpleNamespace(started=started)
+  state.messages['deviceState'] = stub() if started is None else stub(started=started)
   state.models._update_health_data()
   state.updated.update(deviceState=False, carState=False)
   state.clock.now += 2.5
@@ -357,8 +357,8 @@ def test_health_observes_onroad_and_car_state_with_missing_model_inputs(cluster_
 def test_health_receive_ages_grow_when_stale_and_refresh_only_updated_service(cluster_models):
   state = cluster_models
   state.updated.update(modelV2=True, deviceMotion=True, carState=True)
-  state.messages['modelV2'] = SimpleNamespace(frameDropPerc=0.0, modelExecutionTime=0.030)
-  state.messages['deviceMotion'] = SimpleNamespace(inputsOK=True, posenetOK=True)
+  state.messages['modelV2'] = stub(frameDropPerc=0.0, modelExecutionTime=0.030)
+  state.messages['deviceMotion'] = stub(inputsOK=True, posenetOK=True)
   state.models._update_health_data()
   snapshot = state.models.get_health_data()
   for field in ('model_age_ms', 'device_motion_age_ms', 'car_state_age_ms'):
@@ -382,19 +382,19 @@ def test_health_receive_ages_grow_when_stale_and_refresh_only_updated_service(cl
 
 
 def _model_message(path_x):
-  return SimpleNamespace(
-    position=SimpleNamespace(x=path_x, y=[0.0] * len(path_x), z=[0.0] * len(path_x)),
+  return mutable_stub(
+    position=mutable_stub(x=path_x, y=[0.0] * len(path_x), z=[0.0] * len(path_x)),
     laneLines=[], roadEdges=[], roadEdgeStds=[], frameDropPerc=0.0, modelExecutionTime=0.030,
   )
 
 
 def _car_message(speed, steering):
-  return SimpleNamespace(
-    vEgo=speed, cruiseState=SimpleNamespace(available=True), gearShifter=0,
+  return mutable_stub(
+    vEgo=speed, cruiseState=stub(available=True), gearShifter=0,
     leftBlinker=False, rightBlinker=False, brakePressed=False, gasPressed=False,
     steeringAngleDeg=steering, speedLimit=0.0, speedLimitDistance=0.0,
     schoolZoneActive=False, speedBumpDistance=0.0,
-    tpms=SimpleNamespace(fl=35.0, fr=35.0, rl=35.0, rr=35.0), naviLimitSpeed=0.0, ignoreLimitTimer=0.0,
+    tpms=stub(fl=35.0, fr=35.0, rl=35.0, rr=35.0), naviLimitSpeed=0.0, ignoreLimitTimer=0.0,
   )
 
 
@@ -403,7 +403,7 @@ def test_render_snapshot_tracks_auto_hold_state(cluster_models):
   state = cluster_models
   assert state.models.get_render_data()[1]['autohold_state'] == 0
   state.updated['carState'] = True
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   car_state = state.messages['carState'] = _car_message(0.0, 0.0)
   for hold in (1, 2, 0):
     car_state.autoHold = hold
@@ -418,8 +418,8 @@ def test_parked_hud_requires_fresh_gear_and_reports_trip_from_every_valid_update
   models._park_weather = Mock()
   weather = {'code': 0, 'temperature_c': 18, 'max_c': 20, 'min_c': 12, 'dust_grade': 1}
   models._park_weather.snapshot.return_value = weather
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
-  state.messages['gpsLocation'] = SimpleNamespace(hasFix=True, latitude=37.123, longitude=126.987)
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
+  state.messages['gpsLocation'] = stub(hasFix=True, latitude=37.123, longitude=126.987)
   state.updated.update(carState=True, gpsLocation=True)
   models.sm.valid.update(carState=True, gpsLocation=True)
   models.sm.alive['carState'] = True
@@ -462,12 +462,12 @@ def test_parked_hud_requires_fresh_gear_and_reports_trip_from_every_valid_update
 def test_render_clears_stale_or_invalid_radar_leads_and_restores_new_radar(cluster_models, valid, alive):
   state = cluster_models
   state.messages['modelV2'] = _model_message([0.0, 10.0, 20.0])
-  state.messages['longitudinalPlan'] = SimpleNamespace(longitudinalPlanSource=0)
+  state.messages['longitudinalPlan'] = stub(longitudinalPlanSource=0)
 
   def radar_message(distance):
-    return SimpleNamespace(
-      leadOne=SimpleNamespace(present=True, dRel=distance, yRel=0.2, vRel=-1.0),
-      leadTwo=SimpleNamespace(present=False, dRel=0.0, yRel=0.0, vRel=0.0),
+    return stub(
+      leadOne=stub(present=True, dRel=distance, yRel=0.2, vRel=-1.0),
+      leadTwo=stub(present=False, dRel=0.0, yRel=0.0, vRel=0.0),
     )
 
   state.messages['radarState'] = radar_message(20.0)
@@ -503,11 +503,11 @@ def test_render_clears_stale_or_invalid_radar_leads_and_restores_new_radar(clust
 def test_render_hides_stale_path_keeps_fresh_car_hud_and_restores_new_model(cluster_models):
   state = cluster_models
   state.messages['modelV2'] = _model_message([0.0, 10.0, 20.0])
-  state.messages['modelV2'].acceleration = SimpleNamespace(x=[1.5, 0.0, -1.5])
+  state.messages['modelV2'].acceleration = stub(x=[1.5, 0.0, -1.5])
   state.messages['modelV2'].frameId = 123
-  state.messages['modelV2'].velocity = SimpleNamespace(x=[12.0, 4.0, 0.5])
+  state.messages['modelV2'].velocity = stub(x=[12.0, 4.0, 0.5])
   state.messages['carState'] = _car_message(10.0, 5.0)
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   state.updated.update(modelV2=True, carState=True)
   state.models.sm.valid['modelV2'] = state.models.sm.alive['modelV2'] = True
   state.models._update_once()
@@ -580,7 +580,7 @@ def test_deferred_render_coalesces_car_updates_and_reads_latest_without_a_timer(
   state = cluster_models
   derive = Mock(wraps=state.models._update_render_data)
   state.models._update_render_data = derive
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   state.updated['carState'] = True
   for speed in range(10, 15):
     state.messages['carState'] = _car_message(float(speed), float(speed * 2))
@@ -607,7 +607,7 @@ def test_render_discards_old_lanes_and_rejects_mismatched_path_axes(cluster_mode
   state.updated['modelV2'] = True
   state.models.sm.alive['modelV2'] = state.models.sm.valid['modelV2'] = True
   model = state.messages['modelV2'] = _model_message([1., 2., 3.])
-  model.laneLines = [SimpleNamespace(x=[1.], y=[offset], z=[0.]) for offset in (-5., -1., 1., 5.)]
+  model.laneLines = [stub(x=[1.], y=[offset], z=[0.]) for offset in (-5., -1., 1., 5.)]
   model.laneLineProbs = [1.] * 4
   state.models._update_once()
   valid, _, original = state.models.get_render_data()
@@ -627,11 +627,11 @@ def test_render_discards_old_lanes_and_rejects_mismatched_path_axes(cluster_mode
 
 def test_incomplete_e2e_lead_does_not_discard_the_other_vehicle(cluster_models):
   state = cluster_models
-  state.messages['longitudinalPlan'] = SimpleNamespace(longitudinalPlanSource=1)
+  state.messages['longitudinalPlan'] = stub(longitudinalPlanSource=1)
   state.messages['carState'] = _car_message(12., 0.)
-  state.messages['modelV2'] = SimpleNamespace(leadsV3=[
-    SimpleNamespace(x=[10.], y=[], v=[12.], prob=0.9),
-    SimpleNamespace(x=[18.], y=[1.], v=[11.], prob=0.8),
+  state.messages['modelV2'] = stub(leadsV3=[
+    stub(x=[10.], y=[], v=[12.], prob=0.9),
+    stub(x=[18.], y=[1.], v=[11.], prob=0.8),
   ])
   state.models._update_leads()
   assert state.models.leads == [
@@ -644,7 +644,7 @@ def test_default_render_derives_each_input_update_for_usb(cluster_models):
   assert not state.models._defer_render_updates
   derive = Mock(wraps=state.models._update_render_data)
   state.models._update_render_data = derive
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   state.updated['carState'] = True
   for speed in range(10, 15):
     state.messages['carState'] = _car_message(float(speed), 0.0)
@@ -659,9 +659,9 @@ def test_default_render_derives_each_input_update_for_usb(cluster_models):
 def test_each_render_getter_flushes_infrequent_calibration_params_and_navigation(cluster_models, getter):
   state = cluster_models
   state.module.rot_from_euler.return_value = np.eye(3)
-  state.messages['extrinsicsCalibration'] = SimpleNamespace(rpyCalib=[0.0, 0.0, 0.0], height=[1.5])
-  state.messages['carParams'] = SimpleNamespace(openpilotLongitudinalControl=True)
-  state.messages['naviData'] = SimpleNamespace(active=1, roadLimitSpeed=80.0, camType=20, currentRoadName='School Road')
+  state.messages['extrinsicsCalibration'] = stub(rpyCalib=[0.0, 0.0, 0.0], height=[1.5])
+  state.messages['carParams'] = stub(openpilotLongitudinalControl=True)
+  state.messages['naviData'] = stub(active=1, roadLimitSpeed=80.0, camType=20, currentRoadName='School Road')
   state.updated.update(extrinsicsCalibration=True, carParams=True, naviData=True)
   state.models._update_once()
   state.updated.update(dict.fromkeys(state.updated, False))
@@ -677,10 +677,10 @@ def test_each_render_getter_flushes_infrequent_calibration_params_and_navigation
 
 def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(cluster_models):
   state = cluster_models
-  guidance = SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0.5, naviType=1, routePoints=25,
-                             turnType=12, distance=158, nextTurnType=12, nextDistance=1110, destinationDistance=2356,
-                             arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=True, nextUnprotectedLeft=False,
-                             naverGuideHint=0, nextNaverGuideHint=0)
+  guidance = mutable_stub(connected=True, active=True, guidanceValid=True, guidanceAge=0.5, naviType=1, routePoints=25,
+                          turnType=12, distance=158, nextTurnType=12, nextDistance=1110, destinationDistance=2356,
+                          arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=True, nextUnprotectedLeft=False,
+                          naverGuideHint=0, nextNaverGuideHint=0)
   state.messages["naviTbt"] = guidance
   state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
   state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
@@ -710,11 +710,11 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
 ])
 def test_cluster_follows_phone_facilities_even_with_legacy_route_estimates(cluster_models, current, following, points, expected):
   state = cluster_models
-  guidance = SimpleNamespace(connected=True, active=True, guidanceValid=True, guidanceAge=0.1, naviType=1, routePoints=points,
-                             turnType=current[0], distance=current[1], naverGuideHint=current[2],
-                             nextTurnType=following[0], nextDistance=following[1], nextNaverGuideHint=following[2],
-                             destinationDistance=67729, arrivalTime=1_800_000_000, remainingSeconds=2665,
-                             unprotectedLeft=False, nextUnprotectedLeft=False, clusterServiceAreaDistance=9166)
+  guidance = stub(connected=True, active=True, guidanceValid=True, guidanceAge=0.1, naviType=1, routePoints=points,
+                  turnType=current[0], distance=current[1], naverGuideHint=current[2],
+                  nextTurnType=following[0], nextDistance=following[1], nextNaverGuideHint=following[2],
+                  destinationDistance=67729, arrivalTime=1_800_000_000, remainingSeconds=2665,
+                  unprotectedLeft=False, nextUnprotectedLeft=False, clusterServiceAreaDistance=9166)
   state.messages["naviTbt"] = guidance
   state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
   state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
@@ -730,9 +730,9 @@ def test_deferred_navigation_retains_transient_zone_markers_between_renders(clus
   state = cluster_models
   state.updated['naviData'] = True
   for marker, expected in ((20, True), (21, False)):
-    state.messages['naviData'] = SimpleNamespace(active=1, camType=marker, currentRoadName='School Road')
+    state.messages['naviData'] = stub(active=1, camType=marker, currentRoadName='School Road')
     state.models._update_once()
-    state.messages['naviData'] = SimpleNamespace(active=1, camType=0, currentRoadName='School Road')
+    state.messages['naviData'] = stub(active=1, camType=0, currentRoadName='School Road')
     state.models._update_once()
     assert state.models.get_hud_data()['school_zone'] is expected
 
@@ -740,7 +740,7 @@ def test_deferred_navigation_retains_transient_zone_markers_between_renders(clus
 @pytest.mark.parametrize('cluster_models', [True], indirect=True)
 def test_deferred_car_speed_retains_cluster_speed_seen_before_zero(cluster_models):
   state = cluster_models
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   state.updated['carState'] = True
   state.messages['carState'] = _car_message(10.0, 0.0)
   state.messages['carState'].vEgoCluster = 11.0
@@ -758,9 +758,9 @@ def test_deferred_health_captures_short_faults_without_any_render_request(cluste
   state.models._update_render_data = derive
   state.updated.update(modelV2=True, deviceMotion=True, selfdriveState=True)
   for fault in (True, False):
-    state.messages['modelV2'] = SimpleNamespace(frameDropPerc=5.4 if fault else 0.0, modelExecutionTime=0.04)
-    state.messages['deviceMotion'] = SimpleNamespace(inputsOK=not fault, posenetOK=True)
-    state.messages['selfdriveState'] = SimpleNamespace(alertType='modeldLagging/softDisable' if fault else '', personality=0)
+    state.messages['modelV2'] = stub(frameDropPerc=5.4 if fault else 0.0, modelExecutionTime=0.04)
+    state.messages['deviceMotion'] = stub(inputsOK=not fault, posenetOK=True)
+    state.messages['selfdriveState'] = stub(alertType='modeldLagging/softDisable' if fault else '', personality=0)
     state.models._update_once()
   health = state.models.get_health_data()
   assert health['model_drop_peak_perc'] == 5.4 and health['model_drop_perc'] == 0.0
@@ -775,9 +775,9 @@ def test_render_retains_last_usable_fields_from_partial_calibration_messages(clu
   state = cluster_models
   state.module.rot_from_euler.return_value = np.diag([1.0, 2.0, 3.0])
   state.updated['extrinsicsCalibration'] = True
-  state.messages['extrinsicsCalibration'] = SimpleNamespace(rpyCalib=[0.0, 0.1, 0.0], height=[1.7])
+  state.messages['extrinsicsCalibration'] = stub(rpyCalib=[0.0, 0.1, 0.0], height=[1.7])
   state.models._update_once()
-  state.messages['extrinsicsCalibration'] = SimpleNamespace(rpyCalib=[], height=[])
+  state.messages['extrinsicsCalibration'] = stub(rpyCalib=[], height=[])
   state.models._update_once()
   assert state.models.get_path_data()['camera_height'] == 1.7
   np.testing.assert_array_equal(state.models.view_from_calib, np.diag([1.0, 2.0, 3.0]))
@@ -786,14 +786,14 @@ def test_render_retains_last_usable_fields_from_partial_calibration_messages(clu
 @pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
 def test_render_retains_valid_distance_bars_and_later_personality_order(cluster_models):
   state = cluster_models
-  state.module.log.SelfdriveState = SimpleNamespace(OpenpilotState=SimpleNamespace(preEnabled=1, overriding=2))
+  state.module.log.SelfdriveState = stub(OpenpilotState=stub(preEnabled=1, overriding=2))
   state.updated['selfdriveState'] = True
-  state.messages['selfdriveState'] = SimpleNamespace(enabled=True, engageable=True, state=0, personality=0)
+  state.messages['selfdriveState'] = mutable_stub(enabled=True, engageable=True, state=0, personality=0)
   state.models._update_once()
   state.updated.update(selfdriveState=False, carControl=True)
-  state.messages['carControl'] = SimpleNamespace(latActive=True, hudControl=SimpleNamespace(leadDistanceBars=4))
+  state.messages['carControl'] = stub(latActive=True, hudControl=stub(leadDistanceBars=4))
   state.models._update_once()
-  state.messages['carControl'] = SimpleNamespace(latActive=True, hudControl=SimpleNamespace(leadDistanceBars=0))
+  state.messages['carControl'] = stub(latActive=True, hudControl=stub(leadDistanceBars=0))
   state.models._update_once()
   assert state.models.get_hud_data()['distance_level'] == 4
   state.updated.update(selfdriveState=True, carControl=False)
@@ -805,7 +805,7 @@ def test_render_retains_valid_distance_bars_and_later_personality_order(cluster_
 @pytest.mark.parametrize('cluster_models', [True], indirect=True)
 def test_deferred_render_flush_and_input_poll_share_one_snapshot_lock(cluster_models):
   state = cluster_models
-  state.messages['controlsState'] = SimpleNamespace(deprecated=SimpleNamespace(vCruise=0.0))
+  state.messages['controlsState'] = stub(deprecated=stub(vCruise=0.0))
   state.models.sm.alive['modelV2'] = state.models.sm.valid['modelV2'] = True
   state.updated.update(carState=True, modelV2=True)
   state.messages.update(carState=_car_message(10.0, 10.0), modelV2=_model_message([10.0]))
@@ -867,10 +867,10 @@ def test_process_resources_keeps_valid_fields_independently(tmp_path):
 
 @pytest.fixture
 def metrics_state():
-  clock = SimpleNamespace(wall=0.0, cpu=0.0)
+  clock = mutable_stub(wall=0.0, cpu=0.0)
   resources = Mock(return_value=(20.0, 8))
   metrics = ClusterRuntimeMetrics(clock=lambda: clock.wall, cpu_clock=lambda: clock.cpu, resources=resources)
-  return SimpleNamespace(clock=clock, resources=resources, metrics=metrics)
+  return stub(clock=clock, resources=resources, metrics=metrics)
 
 
 def test_metrics_measures_interval_cpu_across_cores_without_polling_proc_each_frame(metrics_state):
@@ -945,7 +945,7 @@ def test_metrics_unknown_platform_and_unseen_health_do_not_imply_faults(metrics_
 def test_metrics_reports_onroad_missing_inputs_and_later_stale_ages(cluster_models, metrics_state):
   state = cluster_models
   state.updated.update(deviceState=True, carState=True)
-  state.messages['deviceState'] = SimpleNamespace(started=True)
+  state.messages['deviceState'] = stub(started=True)
   state.models._update_health_data()
   metrics_state.clock.wall = 10.0
   line = metrics_state.metrics.sample(state.models.get_health_data())
@@ -958,9 +958,9 @@ def test_metrics_reports_onroad_missing_inputs_and_later_stale_ages(cluster_mode
   assert 'device_motion_age_ms=n/a' in line
 
   state.updated.update(deviceState=True, modelV2=True, deviceMotion=True, carState=False)
-  state.messages['deviceState'] = SimpleNamespace(started=False)
-  state.messages['modelV2'] = SimpleNamespace(frameDropPerc=0.0, modelExecutionTime=0.028)
-  state.messages['deviceMotion'] = SimpleNamespace(inputsOK=True, posenetOK=True)
+  state.messages['deviceState'] = stub(started=False)
+  state.messages['modelV2'] = stub(frameDropPerc=0.0, modelExecutionTime=0.028)
+  state.messages['deviceMotion'] = stub(inputsOK=True, posenetOK=True)
   state.models._update_health_data()
   state.clock.now += 3.5
   metrics_state.clock.wall = 20.0

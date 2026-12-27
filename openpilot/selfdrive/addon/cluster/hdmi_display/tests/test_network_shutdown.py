@@ -12,9 +12,10 @@ SHUTDOWN_SCRIPT = textwrap.dedent("""
 import os
 import signal
 import sys
+from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster import cluster_logging
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_h264
 
@@ -25,9 +26,9 @@ class Models:
     def close(self):
         print('models_closed=1', flush=True)
 
-sys.modules['openpilot.selfdrive.addon.cluster.cluster_models'] = SimpleNamespace(ClusterModels=Models)
-cluster_logging.DEBUG.path = sys.argv[1]
-cluster_logging.CRASH.path = str(Path(sys.argv[1]).with_name('cluster_crash.log'))
+sys.modules['openpilot.selfdrive.addon.cluster.cluster_models'] = stub(ClusterModels=Models)
+cluster_logging.DEBUG = replace(cluster_logging.DEBUG, path=sys.argv[1])
+cluster_logging.CRASH = replace(cluster_logging.CRASH, path=str(Path(sys.argv[1]).with_name('cluster_crash.log')))
 
 class InterruptedFile:
     def __init__(self):
@@ -59,7 +60,7 @@ async def serve(_config, _models):
 
 cluster_logging._log_handle = InterruptedFile()
 network_h264.serve_h264 = serve
-network_h264.run_h264_cluster(SimpleNamespace())
+network_h264.run_h264_cluster(stub())
 cluster_logging.close_log()
 cluster_logging.close_crash_log()
 print('runner_returned=1', flush=True)

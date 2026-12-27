@@ -1,5 +1,5 @@
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import datetime
 from heapq import heappop, heappush, heappushpop, nlargest
 from io import BytesIO
@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from types import SimpleNamespace
+from types import MappingProxyType
 
 if not __package__:  # scripts/log_upload.sh runs this file directly.
   sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
@@ -16,126 +16,150 @@ if not __package__:  # scripts/log_upload.sh runs this file directly.
 from openpilot.selfdrive.addon.cluster.camera_metrics import CameraSummary
 
 
-EXPORT = SimpleNamespace(
-  max_source_bytes=2 * 1024**2,
-  max_swaglog_files=180,
-  max_swaglog_bytes=12 * 1024**2,
-  max_entries=3000,
-  max_output_bytes=1024**2,
-)
+@dataclass(frozen=True, slots=True)
+class ExportConfig:
+  max_source_bytes: int = 2 * 1024**2
+  max_swaglog_files: int = 180
+  max_swaglog_bytes: int = 12 * 1024**2
+  max_entries: int = 3000
+  max_output_bytes: int = 1024**2
 
-PRIORITY = SimpleNamespace(
-  lag=32,
-  can=32,
-  panda=32,
-  spi_lock=16,
-  tiles=2,
-  map_inputs=4,
-  atc=16,
-  cluster_alerts=6,
-  mismatch=8,
-)
 
-LOG = SimpleNamespace(
-  text_sources={
-    'NAVI': ('navi_debug.log',),
-    'NAVI_TBT': ('navi_tbt_debug.log',),
-    'CRUISE': ('cruise_debug.log',),
-    'TRAFFIC': ('traffic_debug.log', 'traffic_debug.log.1', 'traffic_debug.log.2'),
-  },
-  text_line=re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (\[[A-Z]+\] )(.*)$'),
-  swaglog_name=re.compile(r'swaglog\.([0-9]+)'),
-)
+EXPORT = ExportConfig()
 
-EVENT = SimpleNamespace(
-  lag='selfdrived.lagging',
-  can='card.can_fault',
-  panda='pandad.can_diagnostic',
-  spi_lock='pandad.spi_lock',
-  tiles='mapsd.tiles_unavailable',
-  map_inputs='mapsd.input_status',
-  atc='modeld.atc_status',
-  mismatch='selfdrived.controls_mismatch',
-)
 
-FIELDS = SimpleNamespace(
-  atc=frozenset({
+@dataclass(frozen=True, slots=True)
+class PriorityConfig:
+  lag: int = 32
+  can: int = 32
+  panda: int = 32
+  spi_lock: int = 16
+  tiles: int = 2
+  map_inputs: int = 4
+  atc: int = 16
+  cluster_alerts: int = 6
+  mismatch: int = 8
+
+
+PRIORITY = PriorityConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class EventConfig:
+  lag: str = 'selfdrived.lagging'
+  can: str = 'card.can_fault'
+  panda: str = 'pandad.can_diagnostic'
+  spi_lock: str = 'pandad.spi_lock'
+  tiles: str = 'mapsd.tiles_unavailable'
+  map_inputs: str = 'mapsd.input_status'
+  atc: str = 'modeld.atc_status'
+  mismatch: str = 'selfdrived.controls_mismatch'
+
+
+EVENT = EventConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class FieldsConfig:
+  atc: frozenset[str] = frozenset({
     'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
     'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
-  }),
-  tiles=frozenset({'stage', 'reason', 'http_status', 'retry_seconds'}),
-  map_inputs=frozenset({'gps_fix', 'route', 'rendered'}),
-  lag=frozenset({
+  })
+  tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
+  map_inputs: frozenset[str] = frozenset({'gps_fix', 'route', 'rendered'})
+  lag: frozenset[str] = frozenset({
     'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
     'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
     'card_lag_ms', 'card_lag_max_ms', 'car_state_publish_gap_max_ms', 'car_state_delivery_max_ms',
     'brake_pressed_at_receive_max', 'gas_pressed_at_receive_max', 'longitudinal_accel_at_receive_max',
     'brake_pressed', 'longitudinal_accel', 'can_valid', 'can_timeout', 'active_events',
-  }),
-  mismatch=frozenset({
+  })
+  mismatch: frozenset[str] = frozenset({
     'panda_index', 'car_flags', 'panda_state_mono_ns', 'enabled', 'config_mismatch', 'mismatch_counter',
     'expected_model', 'expected_param', 'expected_alt', 'actual_model', 'actual_param', 'actual_alt',
     'controls_allowed', 'rx_checks_invalid', 'tx_blocked', 'heartbeat_lost', 'panda_faults',
-  }),
-  can=frozenset({
+  })
+  can: frozenset[str] = frozenset({
     'phase', 'boot_ns', 'duration_ms', 'can_valid', 'can_bus_timeout', 'radar_can_error',
     'receive_timeout', 'receive_timeout_count', 'can_batches', 'last_can_age_ms', 'parsers',
     'fault_start_boot_ns', 'steer_fault_temporary', 'steer_fault_boot_ns', 'motion_before_fault', 'motion_at_report',
     'control_edges', 'motion_at_steer_fault', 'steer_clear_boot_ns',
-  }),
-  control=frozenset({'can_boot_ns', 'cruise_available', 'cruise_enabled', 'brake', 'steer_fault_temporary', 'button', 'pressed'}),
-  motion=frozenset({
+  })
+  control: frozenset[str] = frozenset({'can_boot_ns', 'cruise_available', 'cruise_enabled', 'brake', 'steer_fault_temporary', 'button', 'pressed'})
+  motion: frozenset[str] = frozenset({
     'can_boot_ns', 'speed_kph', 'accel_mps2', 'steering_deg', 'steering_rate_dps', 'steering_torque',
     'brake', 'gas', 'steering_pressed', 'left_blinker', 'right_blinker', 'cruise_enabled', 'gear',
     'mdps_bus', 'mdps_boot_ns', 'mdps_lka_toi_fail', 'mdps_adas_aci_fault_lv2', 'mdps_warning_lamp', 'mdps_adas_active_lv2',
     'control_mono_ns', 'control_enabled', 'requested_angle_deg', 'lat_active', 'panda_index', 'panda_mono_ns',
     'tx_buffer_overflow', 'rx_buffer_overflow',
     'safety_tx_blocked', 'spi_error_count',
-  }),
-)
+  })
 
-PANDA = SimpleNamespace(
-  spi_lock_summary='SPI: lock diagnostic',
-  boot_seconds=r'[0-9]{1,11}\.[0-9]{3}',
-  elapsed_ms=r'[0-9]{1,14}\.[0-9]',
-  count=r'[0-9]{1,10}',
-  spi_op=r'(?:bulk_read|bulk_write|control_read|control_write)',
-  hex_byte=r'0x[0-9a-f]{2}',
-)
 
-PANDA.summaries = {
-  ('spi.cc', PANDA.spi_lock_summary): re.compile(
-    rf'{PANDA.spi_lock_summary} \| mono={PANDA.boot_seconds} \| start_mono={PANDA.boot_seconds}'
-    + rf' \| op={PANDA.spi_op} \| endpoint={PANDA.hex_byte} \| request={PANDA.hex_byte}'
-    + rf' \| mutex_ms=(?P<mutex>{PANDA.elapsed_ms}) \| flock_ms=(?P<flock>{PANDA.elapsed_ms}) \| hold_ms=(?P<hold>{PANDA.elapsed_ms})'
-    + rf' \| observed=[01] \| owners={PANDA.count} \| busy_ms={PANDA.elapsed_ms}'
-    + rf' \| longest_op=(?:none|{PANDA.spi_op}) \| longest_endpoint={PANDA.hex_byte} \| longest_request={PANDA.hex_byte} \| longest_ms={PANDA.elapsed_ms}'
-    + rf' \| bulk_read_ms={PANDA.elapsed_ms} \| bulk_write_ms={PANDA.elapsed_ms} \| control_read_ms={PANDA.elapsed_ms} \| control_write_ms={PANDA.elapsed_ms}'
-  ),
-  ('spi.cc', 'SPI: CAN TX diagnostic'): re.compile(
-    rf'SPI: CAN TX diagnostic \| mono={PANDA.boot_seconds} \| first_mono={PANDA.boot_seconds} \| first_nack_mono={PANDA.boot_seconds}'
-    + rf' \| acknowledged={PANDA.count} \| expired={PANDA.count} \| failed={PANDA.count} \| nacks={PANDA.count} \| silent={PANDA.count}'
-    + rf' \| uncertain={PANDA.count} \| max_elapsed_ms={PANDA.elapsed_ms} \| max_lock_wait_ms={PANDA.elapsed_ms}'
-  ),
-  ('pandad.cc', 'sendcan queue diagnostic'): re.compile(
-    rf'sendcan queue diagnostic \| mono={PANDA.boot_seconds} \| stale={PANDA.count} \| future={PANDA.count}'
-    + rf' \| max_stale_age_ms={PANDA.elapsed_ms} \| max_future_ms={PANDA.elapsed_ms}'
-  ),
-  ('pandad.cc', 'CAN RX publish gap'): re.compile(
-    rf'CAN RX publish gap \| mono={PANDA.boot_seconds} \| count={PANDA.count} \| max_gap_ms={PANDA.elapsed_ms}'
-    + rf' \| rx_ms={PANDA.elapsed_ms} \| publish_ms={PANDA.elapsed_ms} \| work_ms={PANDA.elapsed_ms} \| wait_ms={PANDA.elapsed_ms}'
-    + rf' \| frames={PANDA.count} \| valid=[01]'
-  ),
-}
+FIELDS = FieldsConfig()
 
-LOG.swaglog_events = {
-  EVENT.atc: ('[ATC] [INFO]', FIELDS.atc),
-  EVENT.tiles: ('[MAPSD] [ERROR]', FIELDS.tiles),
-  EVENT.map_inputs: ('[MAPSD] [INFO]', FIELDS.map_inputs),
-  EVENT.lag: ('[SELFDRIVED] [INFO]', FIELDS.lag),
-  EVENT.can: ('[CARD] [ERROR]', FIELDS.can),
-  EVENT.mismatch: ('[SELFDRIVED] [ERROR]', FIELDS.mismatch),
-}
+
+@dataclass(frozen=True, slots=True)
+class PandaConfig:
+  spi_lock_summary: str = 'SPI: lock diagnostic'
+  boot_seconds: str = r'[0-9]{1,11}\.[0-9]{3}'
+  elapsed_ms: str = r'[0-9]{1,14}\.[0-9]'
+  count: str = r'[0-9]{1,10}'
+  spi_op: str = r'(?:bulk_read|bulk_write|control_read|control_write)'
+  hex_byte: str = r'0x[0-9a-f]{2}'
+  summaries: Mapping[tuple[str, str], re.Pattern[str]] = field(init=False)
+
+  def __post_init__(self):
+    object.__setattr__(self, "summaries", MappingProxyType({
+      ('spi.cc', self.spi_lock_summary): re.compile(
+        rf'{self.spi_lock_summary} \| mono={self.boot_seconds} \| start_mono={self.boot_seconds}'
+        + rf' \| op={self.spi_op} \| endpoint={self.hex_byte} \| request={self.hex_byte}'
+        + rf' \| mutex_ms=(?P<mutex>{self.elapsed_ms}) \| flock_ms=(?P<flock>{self.elapsed_ms}) \| hold_ms=(?P<hold>{self.elapsed_ms})'
+        + rf' \| observed=[01] \| owners={self.count} \| busy_ms={self.elapsed_ms}'
+        + rf' \| longest_op=(?:none|{self.spi_op}) \| longest_endpoint={self.hex_byte} \| longest_request={self.hex_byte} \| longest_ms={self.elapsed_ms}'
+        + rf' \| bulk_read_ms={self.elapsed_ms} \| bulk_write_ms={self.elapsed_ms} \| control_read_ms={self.elapsed_ms} \| control_write_ms={self.elapsed_ms}'
+      ),
+      ('spi.cc', 'SPI: CAN TX diagnostic'): re.compile(
+        rf'SPI: CAN TX diagnostic \| mono={self.boot_seconds} \| first_mono={self.boot_seconds} \| first_nack_mono={self.boot_seconds}'
+        + rf' \| acknowledged={self.count} \| expired={self.count} \| failed={self.count} \| nacks={self.count} \| silent={self.count}'
+        + rf' \| uncertain={self.count} \| max_elapsed_ms={self.elapsed_ms} \| max_lock_wait_ms={self.elapsed_ms}'
+      ),
+      ('pandad.cc', 'sendcan queue diagnostic'): re.compile(
+        rf'sendcan queue diagnostic \| mono={self.boot_seconds} \| stale={self.count} \| future={self.count}'
+        + rf' \| max_stale_age_ms={self.elapsed_ms} \| max_future_ms={self.elapsed_ms}'
+      ),
+      ('pandad.cc', 'CAN RX publish gap'): re.compile(
+        rf'CAN RX publish gap \| mono={self.boot_seconds} \| count={self.count} \| max_gap_ms={self.elapsed_ms}'
+        + rf' \| rx_ms={self.elapsed_ms} \| publish_ms={self.elapsed_ms} \| work_ms={self.elapsed_ms} \| wait_ms={self.elapsed_ms}'
+        + rf' \| frames={self.count} \| valid=[01]'
+      ),
+    }))
+
+
+PANDA = PandaConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LogConfig:
+  text_sources: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
+    'NAVI': ('navi_debug.log',),
+    'NAVI_TBT': ('navi_tbt_debug.log',),
+    'CRUISE': ('cruise_debug.log',),
+    'TRAFFIC': ('traffic_debug.log', 'traffic_debug.log.1', 'traffic_debug.log.2'),
+  }))
+  text_line: re.Pattern[str] = re.compile(r'^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) (\[[A-Z]+\] )(.*)$')
+  swaglog_name: re.Pattern[str] = re.compile(r'swaglog\.([0-9]+)')
+  swaglog_events: Mapping[str, tuple[str, frozenset[str]]] = field(default_factory=lambda: MappingProxyType({
+    EVENT.atc: ('[ATC] [INFO]', FIELDS.atc),
+    EVENT.tiles: ('[MAPSD] [ERROR]', FIELDS.tiles),
+    EVENT.map_inputs: ('[MAPSD] [INFO]', FIELDS.map_inputs),
+    EVENT.lag: ('[SELFDRIVED] [INFO]', FIELDS.lag),
+    EVENT.can: ('[CARD] [ERROR]', FIELDS.can),
+    EVENT.mismatch: ('[SELFDRIVED] [ERROR]', FIELDS.mismatch),
+  }))
+
+
+LOG = LogConfig()
 
 
 @dataclass(frozen=True)

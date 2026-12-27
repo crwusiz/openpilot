@@ -1,11 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from threading import Event
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon import traffic_controller as traffic_module
 from openpilot.selfdrive.addon.traffic_controller import (TrafficState, TrafficStopController, TrafficStopDistanceTracker, XState,
                                                           get_traffic_stop_accel_floor, get_traffic_stop_obstacle_distance,
@@ -14,18 +15,18 @@ from openpilot.selfdrive.addon.traffic_controller import (TrafficState, TrafficS
 
 def make_inputs(v_ego=10.0, steering_angle_deg=0.0, model_distance=80.0,
                 terminal_velocity=0.0, big=False):
-  car_state = SimpleNamespace(
+  car_state = mutable_stub(
     vEgo=v_ego,
     gasPressed=False,
     leftBlinker=False,
     steeringAngleDeg=steering_angle_deg,
   )
-  model = SimpleNamespace(
-    position=SimpleNamespace(x=[model_distance] * 33, y=[0.0] * 33),
-    velocity=SimpleNamespace(x=[v_ego] * 32 + [terminal_velocity]),
+  model = mutable_stub(
+    position=mutable_stub(x=[model_distance] * 33, y=[0.0] * 33),
+    velocity=mutable_stub(x=[v_ego] * 32 + [terminal_velocity]),
     big=big,
   )
-  radar_state = SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0))
+  radar_state = stub(leadOne=mutable_stub(present=False, dRel=0.0))
   return car_state, model, radar_state
 
 
@@ -47,8 +48,7 @@ def set_go_prediction(model):
 def test_traffic_controller_does_not_wait_for_log_rotation(monkeypatch, tmp_path):
   log_path = tmp_path / 'traffic_debug.log'
   log_path.write_text('Previous traffic diagnostics\n' * 20, encoding='utf-8')
-  monkeypatch.setattr(traffic_module.DEBUG, 'log_path', log_path)
-  monkeypatch.setattr(traffic_module.DEBUG, 'max_bytes', 256)
+  monkeypatch.setattr(traffic_module, 'DEBUG', replace(traffic_module.DEBUG, log_path=str(log_path), max_bytes=256))
   rotation_started = Event()
   release_rotation = Event()
   do_rollover = RotatingFileHandler.doRollover
@@ -75,8 +75,7 @@ def test_traffic_controller_does_not_wait_for_log_rotation(monkeypatch, tmp_path
 
 
 def test_traffic_debug_logging_keeps_rotating_backups_and_format(monkeypatch, tmp_path):
-  monkeypatch.setattr(traffic_module.DEBUG, 'log_path', tmp_path / 'traffic_debug.log')
-  monkeypatch.setattr(traffic_module.DEBUG, 'max_bytes', 256)
+  monkeypatch.setattr(traffic_module, 'DEBUG', replace(traffic_module.DEBUG, log_path=str(tmp_path / 'traffic_debug.log'), max_bytes=256))
   message = 'x' * 150
 
   with traffic_module.traffic_debug_logging():
@@ -307,7 +306,7 @@ def test_stopped_target_survives_lead_handoff_until_confirmed_release():
 def test_stop_at_line_with_lead_preserves_target_until_confirmed_release():
   controller = TrafficStopController(dt=0.05)
   car_state, model, radar_state = make_inputs(v_ego=0.0, model_distance=0.56)
-  car_state.cruiseState = SimpleNamespace(enabled=True)
+  car_state.cruiseState = stub(enabled=True)
   radar_state.leadOne.present = True
   radar_state.leadOne.dRel = 6.0
   for _ in range(4):

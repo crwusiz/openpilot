@@ -1,20 +1,46 @@
 """Palette rasterizer for the navigation panel. It never renders a model input."""
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation.helpers import readonly_array
+
 
 # Higher indices win at crossings on the same level. The UI chooses the day or night palette.
-INK = SimpleNamespace(
-  ground=0, green=1, water=2, building=3, stream=4, edge=5, tunnel=6, service=7, street=8,
-  ramp=9, secondary=10, primary=11, trunk=12, motorway=13, route_edge=14, route=15,
-)
-DETAIL = SimpleNamespace(
-  service_max_mpp=2.2, max_strip_samples=8192, margin=8,
+@dataclass(frozen=True, slots=True)
+class InkConfig:
+  ground: int = 0
+  green: int = 1
+  water: int = 2
+  building: int = 3
+  stream: int = 4
+  edge: int = 5
+  tunnel: int = 6
+  service: int = 7
+  street: int = 8
+  ramp: int = 9
+  secondary: int = 10
+  primary: int = 11
+  trunk: int = 12
+  motorway: int = 13
+  route_edge: int = 14
+  route: int = 15
+
+
+INK = InkConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DetailConfig:
+  service_max_mpp: float = 2.2
+  max_strip_samples: int = 8192
+  margin: int = 8
   # Widths indexed by ink at 1 m/px. The route retains its width at highway zoom.
-  widths=np.array([0, 0, 0, 0, 2.4, 0, 0, 1.8, 3.4, 4.2, 5.4, 7.2, 8.4, 10., 0, 6.4]),
-)
+  widths: np.ndarray = field(default_factory=lambda: readonly_array([0, 0, 0, 0, 2.4, 0, 0, 1.8, 3.4, 4.2, 5.4, 7.2, 8.4, 10., 0, 6.4]), compare=False)
+
+
+DETAIL = DetailConfig()
 
 
 def _ranges(first: np.ndarray, counts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

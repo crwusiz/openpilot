@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from collections import deque
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 import ipaddress
@@ -12,7 +13,7 @@ import socket
 import stat
 from threading import Condition, Thread
 from time import monotonic, process_time
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING or __package__:
@@ -22,27 +23,36 @@ else:
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
-BLUEZ_PROFILE = SimpleNamespace(
-  service="org.bluez",
-  interface="org.bluez.Profile1",
-  path="/org/openpilot/navdy",
-)
 
-RELAY = SimpleNamespace(
-  navigation_apps={0: "TMAP", 1: "NAVER"},
-  forwarded=LIVE.controls | LIVE.commands,
-  offer_timeout_s=0.75,
-  heartbeat_s=2.0,
-  retry_s=2.0,
-  io_timeout_s=3.0,
-  max_pending_frames=32,
-  max_pending_bytes=2 * WIRE.max_frame_size,
-  send_chunk_bytes=65_536,
-  stats_interval_s=30.0,
-  source_switch_s=2.0,
-  slow_read_s=0.100,
-  read_history=32,
-)
+
+@dataclass(frozen=True, slots=True)
+class BluezProfileConfig:
+  service: str = "org.bluez"
+  interface: str = "org.bluez.Profile1"
+  path: str = "/org/openpilot/navdy"
+
+
+BLUEZ_PROFILE = BluezProfileConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RelayConfig:
+  navigation_apps: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({0: "TMAP", 1: "NAVER"}))
+  forwarded: frozenset[int] = LIVE.controls | LIVE.commands
+  offer_timeout_s: float = 0.75
+  heartbeat_s: float = 2.0
+  retry_s: float = 2.0
+  io_timeout_s: float = 3.0
+  max_pending_frames: int = 32
+  max_pending_bytes: int = 2 * WIRE.max_frame_size
+  send_chunk_bytes: int = 65_536
+  stats_interval_s: float = 30.0
+  source_switch_s: float = 2.0
+  slow_read_s: float = 0.100
+  read_history: int = 32
+
+
+RELAY = RelayConfig()
 
 
 @dataclass

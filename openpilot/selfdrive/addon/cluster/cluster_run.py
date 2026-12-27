@@ -4,16 +4,19 @@
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 
-BOOTSTRAP = SimpleNamespace(
-  base_dir=Path(__file__).resolve().parents[4],
-  thread_env=("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"),
-  min_nice=5,
-  cpu_cores=[0, 1, 2],
-)
+@dataclass(frozen=True, slots=True)
+class BootstrapConfig:
+  base_dir: Path = Path(__file__).resolve().parents[4]
+  thread_env: tuple[str, ...] = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
+  min_nice: int = 5
+  cpu_cores: tuple[int, ...] = (0, 1, 2)
+
+
+BOOTSTRAP = BootstrapConfig()
 if str(BOOTSTRAP.base_dir) not in sys.path:
   sys.path.insert(0, str(BOOTSTRAP.base_dir))
 
@@ -107,7 +110,7 @@ def main() -> None:
 
     setproctitle("openpilot.selfdrive.addon.cluster.cluster_run")
     cloudlog.bind(daemon="cluster")
-    set_core_affinity(BOOTSTRAP.cpu_cores)
+    set_core_affinity(list(BOOTSTRAP.cpu_cores))
 
     cloudlog.info("Starting cluster display process...")
     stage = "cluster imports"

@@ -1,8 +1,8 @@
 import math
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus
 from opendbc.car.hyundai.values import CAR, DBC, HyundaiExFlags, HyundaiFlags
@@ -18,21 +18,21 @@ BLOCKED = {"laneValid": False, "laneMonoTime": 0, "signalsValid": False, "rearVa
 
 class Sensors:
   def __init__(self, *, camera_bsm=False, ccnc=True, adrv=False, alt_lane=False, **kwargs):
-    cp = SimpleNamespace(brand="hyundai", passive=False, flags=HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC,
-                         exFlags=HyundaiExFlags.CCNC, enableBsm=True)
+    cp = mutable_stub(brand="hyundai", passive=False, flags=HyundaiFlags.CANFD | HyundaiFlags.CAMERA_SCC,
+                      exFlags=HyundaiExFlags.CCNC, enableBsm=True)
     if camera_bsm:
       cp.flags |= HyundaiFlags.CANFD_CAMERA_SCC
       cp.exFlags |= HyundaiExFlags.CCNC_HDA2
     vars(cp).update(kwargs)
-    cs = SimpleNamespace(has_cam_0x362=not alt_lane, has_cam_0x2a4=True, has_ccnc_msg_162=ccnc, has_adrv_msg_1ea=adrv)
-    self.cs = SimpleNamespace(canValid=True, canTimeout=False, leftBlindspot=False, rightBlindspot=False)
+    cs = stub(has_cam_0x362=not alt_lane, has_cam_0x2a4=True, has_ccnc_msg_162=ccnc, has_adrv_msg_1ea=adrv)
+    self.cs = mutable_stub(canValid=True, canTimeout=False, leftBlindspot=False, rightBlindspot=False)
     self.packer = CANPacker(DBC_NAME)
     messages = {Bus.pt: ["BLINKERS", "BLINKERS_ALT", "BLINKER_STALKS"], Bus.cam: ["CCNC_0x162", "ADRV_0x1ea"],
                 Bus.alt: ["CAM_0x362", "CAM_0x2a4"]}
     messages[Bus.cam if camera_bsm else Bus.pt].append(BSD)
     self.parsers = {bus: CANParser(DBC_NAME, [(name, math.nan) for name in names], i)
                     for i, (bus, names) in enumerate(messages.items())}
-    self.sensors = AtcSensors(SimpleNamespace(CP=cp, CS=cs, can_parsers=self.parsers))
+    self.sensors = AtcSensors(stub(CP=cp, CS=cs, can_parsers=self.parsers))
 
   def receive(self, now=NOW, *, skip=(), extra=(), mono_ns=None, **changes):
     frames: list[tuple[int, bytes, int]] = list(extra)

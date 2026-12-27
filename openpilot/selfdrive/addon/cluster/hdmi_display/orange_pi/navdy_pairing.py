@@ -3,8 +3,8 @@ import os
 import subprocess
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 if __package__:
   from . import navdy_confirmation as confirmation
@@ -15,14 +15,19 @@ else:
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
-PAIRING = SimpleNamespace(
-  agent_path="/org/openpilot/navdy_agent",
-  agent="org.bluez.Agent1",
-  adapter="org.bluez.Adapter1",
-  device="org.bluez.Device1",
-  properties="org.freedesktop.DBus.Properties",
-  window_s=180,
-)
+
+
+@dataclass(frozen=True, slots=True)
+class PairingConfig:
+  agent_path: str = "/org/openpilot/navdy_agent"
+  agent: str = "org.bluez.Agent1"
+  adapter: str = "org.bluez.Adapter1"
+  device: str = "org.bluez.Device1"
+  properties: str = "org.freedesktop.DBus.Properties"
+  window_s: int = 180
+
+
+PAIRING = PairingConfig()
 
 
 def start_navdy_pairing(bus, owner, dbus, glib):

@@ -1,8 +1,8 @@
 import ctypes as ct
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import diagnose_display as diagnostic
 
 
@@ -17,11 +17,11 @@ def _native_libraries(calls, failure=None):
       return 0 if name == failure else result
     return invoke
 
-  gbm = SimpleNamespace(**{name: function(name, result) for name, result in (
+  gbm = stub(**{name: function(name, result) for name, result in (
     ("gbm_create_device", 100), ("gbm_device_destroy", None),
     ("gbm_device_is_format_supported", 1), ("gbm_surface_create", 200), ("gbm_surface_destroy", None),
   )})
-  egl = SimpleNamespace(**{name: function(name, result) for name, result in (
+  egl = mutable_stub(**{name: function(name, result) for name, result in (
     ("eglGetDisplay", 300), ("eglGetPlatformDisplay", 300), ("eglGetError", 0x3009),
     ("eglInitialize", 1), ("eglQueryString", b"test vendor"), ("eglBindAPI", 1),
     ("eglCreateWindowSurface", 400), ("eglCreateContext", 500), ("eglMakeCurrent", 1),

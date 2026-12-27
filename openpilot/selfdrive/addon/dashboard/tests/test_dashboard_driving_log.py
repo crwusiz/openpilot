@@ -1,6 +1,7 @@
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -27,8 +28,8 @@ def swag_record(created, message):
 
 
 def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monkeypatch):
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'atc', 3)
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 3)
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, atc=3))
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=3))
   records = [
     {"state": "turn", "desire": 2, "direction": 2, "signal_active": True, "location": "private"},
     {"state": "canceled", "reason": "override", "ended": True},
@@ -45,7 +46,7 @@ def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monk
 
 
 def test_driving_log_preserves_cluster_warning_transition_under_pressure(tmp_path, monkeypatch):
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=2))
   lines = ['2026-12-25 20:10:47.405 [INFO] [NAVI CAN] frames={"rx2:162":{"alert_edges":[{"can_boot_ns":25,"state":{"LSS":1}}]}}',
            '2026-12-25 20:10:48.000 [INFO] next', '2026-12-25 20:10:49.000 [INFO] newest']
   write_log(tmp_path, 'navi_debug.log', '\n'.join(lines) + '\n')
@@ -125,7 +126,7 @@ def test_camera_summary_never_displaces_a_priority_entry(tmp_path, monkeypatch):
   created = datetime.fromisoformat('2026-12-22 12:00:00').timestamp()
   write_log(tmp_path, 'swaglog.0001', native_record(created, 'pandad.cc', RX_SUMMARY) + '\n')
   baseline = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', len(baseline.text.encode('utf-8')))
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_output_bytes=len(baseline.text.encode('utf-8'))))
   write_log(tmp_path, 'swaglog.0002', native_record(created + 1, 'network_h264.py', camera_report('12:00:01'), 20) + '\n')
   result = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert len(result.text.encode('utf-8')) <= dashboard_driving_log.EXPORT.max_output_bytes
@@ -189,8 +190,8 @@ def test_native_panda_summaries_keep_independent_priority(tmp_path, monkeypatch)
     swag_record(created - 4, {'event': 'selfdrived.lagging', 'loop_avg_ms': 12.5}),
     native_record(created - 5, 'spi.cc', SPI_LOCK),
   )) + '\n')
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'panda', 1)
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 4)
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, panda=1))
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=4))
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 4
@@ -204,7 +205,7 @@ def test_mismatch_preserves_expected_and_actual_panda_config_when_driving_log_is
               'rx_checks_invalid': False, 'controls_allowed': False, 'mismatch_counter': 0, 'unrelated': 'private'}
   write_log(tmp_path, 'swaglog.1', swag_record(now, mismatch) + '\n')
   write_log(tmp_path, 'navi_debug.log', '2026-12-07 09:26:45.000 [INFO] latest traffic info\n')
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 1)
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=1))
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   marker = '[SELFDRIVED] [ERROR] selfdrived.controls_mismatch '
   assert snapshot.entry_count == 1
@@ -217,8 +218,8 @@ def test_long_spi_lock_is_retained_when_shorter_stalls_follow(tmp_path, monkeypa
   long_hold = SPI_LOCK.replace('hold_ms=63.0', 'hold_ms=1700.0')
   write_log(tmp_path, 'swaglog.1', '\n'.join(native_record(now + i, 'spi.cc', msg)
                                             for i, msg in enumerate((long_flock, long_hold, SPI_LOCK))) + '\n')
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'spi_lock', 2)
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, spi_lock=2))
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=2))
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 2
   assert snapshot.text.index(long_flock) < snapshot.text.index(long_hold)
@@ -329,14 +330,14 @@ def test_driving_log_tail_and_entry_limits_keep_most_recent_records(tmp_path, mo
   ))
   write_log(tmp_path, 'navi_debug.log', older_entry + newest_entries)
   write_log(tmp_path, 'cruise_debug.log', '2026-11-25 15:17:25.300 [INFO] latest cruise record\n')
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_source_bytes', len(newest_entries.encode('utf-8')) + 5)
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_source_bytes=len(newest_entries.encode('utf-8')) + 5))
 
   all_retained = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
   assert all_retained.entry_count == 3
   assert 'outside file tail' not in all_retained.text
 
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=2))
   latest = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
   assert latest.entry_count == 2
@@ -345,7 +346,7 @@ def test_driving_log_tail_and_entry_limits_keep_most_recent_records(tmp_path, mo
 
 
 def test_large_priority_record_leaves_room_for_recent_driving_updates(tmp_path, monkeypatch):
-  monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1024)
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_output_bytes=1024))
   timestamp = '2026-11-25 15:17:25'
   created = datetime.fromisoformat(timestamp).timestamp()
   write_log(tmp_path, 'swaglog.1', '\n'.join(
@@ -372,11 +373,11 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
     swag_record(created - offset, {'event': 'selfdrived.lagging', 'loop_avg_ms': loop_ms})
     for offset, loop_ms in ((4, 11.5), (2, 12.5))
   ) + '\n')
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'lag', 1)
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, lag=1))
   if limit == 'entries':
-    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 2)
+    monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=2))
   else:
-    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1000)
+    monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_output_bytes=1000))
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
 
@@ -470,12 +471,11 @@ def test_driving_log_keeps_latest_can_and_lag_entries_when_debug_records_fill_ex
       (5, {'event': 'card.can_fault', 'boot_ns': 305}),
     )
   ) + '\n')
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'lag', 1)
-  monkeypatch.setattr(dashboard_driving_log.PRIORITY, 'can', 2)
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, lag=1, can=2))
   if limit == 'entries':
-    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_entries', 3)
+    monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=3))
   else:
-    monkeypatch.setattr(dashboard_driving_log.EXPORT, 'max_output_bytes', 1000)
+    monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_output_bytes=1000))
 
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 3

@@ -1,9 +1,9 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import left_column_rect
@@ -17,10 +17,10 @@ class FakeSubMaster(dict):
 
 class TestHudRenderer(unittest.TestCase):
   def setUp(self):
-    self.ui_state = SimpleNamespace(is_metric=False, status=UIStatus.ACTIVE, started=True, engaged=True,
-                                    started_frame=0, cluster_enabled=False, cluster_connected=False,
-                                    chestnut_state=ChestnutState.ACTIVE,
-                                    received_since_started=lambda service: True)
+    self.ui_state = mutable_stub(is_metric=False, status=UIStatus.ACTIVE, started=True, engaged=True,
+                                 started_frame=0, cluster_enabled=False, cluster_connected=False,
+                                 chestnut_state=ChestnutState.ACTIVE,
+                                 received_since_started=lambda service: True)
     state_patch = patch.object(hud, 'ui_state', self.ui_state)
     state_patch.start()
     self.addCleanup(state_patch.stop)
@@ -33,7 +33,7 @@ class TestHudRenderer(unittest.TestCase):
     self.disengaged_weight = 0.0
 
     self.renderer = hud.HudRenderer.__new__(hud.HudRenderer)
-    self.renderer._status = SimpleNamespace(
+    self.renderer._status = stub(
       weight=lambda status: self.disengaged_weight if status == UIStatus.DISENGAGED else 0.0)
     self.renderer.set_speed = hud_render_support.SET_SPEED_NA
     self.renderer.cruise_speed = 100.0
@@ -42,14 +42,14 @@ class TestHudRenderer(unittest.TestCase):
     self.renderer._set_speed_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / 60)
     self.renderer._set_speed_alpha = 0.0
     self.renderer._chestnut_alpha_filter = FirstOrderFilter(0.0, 0.1, 1 / 60)
-    self.renderer._chestnut = SimpleNamespace(width=48, height=35)
-    self.renderer._chestnut_green = SimpleNamespace(width=48, height=35)
-    self.renderer._chestnut_orange = SimpleNamespace(width=60, height=35)
-    self.renderer._wheel = SimpleNamespace(width=50, height=50)
-    self.renderer._wheel_blue = SimpleNamespace(width=50, height=50)
-    self.renderer._wheel_green = SimpleNamespace(width=50, height=50)
-    self.renderer._wheel_critical = SimpleNamespace(width=50, height=50)
-    self.renderer._exclamation_point = SimpleNamespace(width=9, height=44)
+    self.renderer._chestnut = stub(width=48, height=35)
+    self.renderer._chestnut_green = stub(width=48, height=35)
+    self.renderer._chestnut_orange = stub(width=60, height=35)
+    self.renderer._wheel = stub(width=50, height=50)
+    self.renderer._wheel_blue = stub(width=50, height=50)
+    self.renderer._wheel_green = stub(width=50, height=50)
+    self.renderer._wheel_critical = stub(width=50, height=50)
+    self.renderer._exclamation_point = stub(width=9, height=44)
     self.renderer._wheel_alpha_filter = FirstOrderFilter(0, 0.1, 1 / 60)
     self.renderer._show_wheel_critical = False
     self.renderer._can_draw_top_icons = True
@@ -66,11 +66,11 @@ class TestHudRenderer(unittest.TestCase):
       self.addCleanup(draw_patch.stop)
 
   def test_imperial_speed_does_not_reconvert_state_every_frame(self):
-    car_state = SimpleNamespace(vCruiseCluster=100.0, vCruise=90.0, vEgoCluster=20.0, vEgo=20.0,
-                                aEgo=0.5, speedLimit=100.0, ignoreLimitTimer=0.0)
-    selfdrive_state = SimpleNamespace(enabled=True)
+    car_state = stub(vCruiseCluster=100.0, vCruise=90.0, vEgoCluster=20.0, vEgo=20.0,
+                     aEgo=0.5, speedLimit=100.0, ignoreLimitTimer=0.0)
+    selfdrive_state = stub(enabled=True)
     self.ui_state.sm = FakeSubMaster(carState=car_state, selfdriveState=selfdrive_state,
-                                    naviData=SimpleNamespace(active=1), longitudinalPlan=SimpleNamespace(trafficState=2))
+                                    naviData=stub(active=1), longitudinalPlan=stub(trafficState=2))
     self.ui_state.sm.recv_frame = {'carState': 1}
     self.renderer._update_state()
     self.assertEqual(self.renderer.set_speed, 100.0)
@@ -186,7 +186,7 @@ class TestHudRenderer(unittest.TestCase):
     self.draws['draw_texture_ex'].assert_not_called()
 
   def _draw_wheel(self):
-    self.ui_state.sm = FakeSubMaster(carState=SimpleNamespace(steeringAngleDeg=15.0))
+    self.ui_state.sm = FakeSubMaster(carState=stub(steeringAngleDeg=15.0))
     self.draws['draw_texture_pro'].reset_mock()
     self.draws['draw_texture_ex'].reset_mock()
     self.renderer._draw_steering_wheel(self.rect)

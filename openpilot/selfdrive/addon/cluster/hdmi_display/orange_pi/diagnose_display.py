@@ -4,7 +4,7 @@ import argparse
 import ctypes as ct
 import os
 import sys
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 try:
   from .hdmi_display import get_sdl_video_drivers
@@ -12,23 +12,31 @@ except ImportError:
   from hdmi_display import get_sdl_video_drivers
 
 
-GBM = SimpleNamespace(
-  format_argb8888=int.from_bytes(b"AR24", "little"),
-  bo_use_scanout=1 << 0,
-  bo_use_rendering=1 << 2,
-)
-EGL = SimpleNamespace(
-  platform_gbm=0x31D7,
-  none=0x3038,
-  native_visual_id=0x302E,
-  surface_type=0x3033,
-  renderable_type=0x3040,
-  window_bit=0x0004,
-  opengl_bit=0x0008,
-  opengl_es2_bit=0x0004,
-  opengl_es_api=0x30A0,
-  context_client_version=0x3098,
-)
+@dataclass(frozen=True, slots=True)
+class GbmConfig:
+  format_argb8888: int = int.from_bytes(b"AR24", "little")
+  bo_use_scanout: int = 1 << 0
+  bo_use_rendering: int = 1 << 2
+
+
+GBM = GbmConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class EglConfig:
+  platform_gbm: int = 0x31D7
+  none: int = 0x3038
+  native_visual_id: int = 0x302E
+  surface_type: int = 0x3033
+  renderable_type: int = 0x3040
+  window_bit: int = 0x0004
+  opengl_bit: int = 0x0008
+  opengl_es2_bit: int = 0x0004
+  opengl_es_api: int = 0x30A0
+  context_client_version: int = 0x3098
+
+
+EGL = EglConfig()
 
 
 def _bind(library, name, result_type, *argument_types):

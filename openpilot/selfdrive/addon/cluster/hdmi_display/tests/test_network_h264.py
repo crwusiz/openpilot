@@ -1,18 +1,19 @@
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from functools import wraps
 from fractions import Fraction
 import socket
 import sys
 import threading
 import time
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.addon.cluster.hdmi_display import network_h264 as network
+from openpilot.common.testing import mutable_stub, stub
+from openpilot.selfdrive.addon.cluster.hdmi_display import network_bitrate, network_h264 as network
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_protocol as wire
 
 
@@ -38,8 +39,8 @@ def asyncio_test(function):
 
 
 def config():
-  return SimpleNamespace(network_bind_host="127.0.0.1", network_port=0, width=1920, height=480, fps=20,
-                         hdmi_profile="1920x480", is_metric=True, rotate_180=False, camera_contrast=1.08)
+  return mutable_stub(network_bind_host="127.0.0.1", network_port=0, width=1920, height=480, fps=20,
+                      hdmi_profile="1920x480", is_metric=True, rotate_180=False, camera_contrast=1.08)
 
 
 @pytest.mark.parametrize("support", ["available", "absent", "rejected"])
@@ -70,7 +71,7 @@ def test_scene_tcp_info_uses_only_available_linux_fields(monkeypatch, size):
     info[offset:offset + 4] = value.to_bytes(4, sys.byteorder)
   read = writer.get_extra_info.return_value.getsockopt
   read.return_value = bytes(info[:size])
-  monkeypatch.setattr(network, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(network, "sys", stub(platform="linux"))
   monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
   fields = network._state_tcp_fields(writer)
   read.assert_called_once_with(socket.IPPROTO_TCP, 11, 148)
@@ -84,14 +85,14 @@ def test_scene_tcp_info_uses_only_available_linux_fields(monkeypatch, size):
 
 def test_scene_tcp_info_is_optional(monkeypatch):
   writer = Mock()
-  monkeypatch.setattr(network, "sys", SimpleNamespace(platform="darwin"))
+  monkeypatch.setattr(network, "sys", mutable_stub(platform="darwin"))
   monkeypatch.setattr(socket, "TCP_INFO", 11, raising=False)
   assert network._state_tcp_fields(writer) == ""
   writer.get_extra_info.assert_not_called()
   network.sys.platform = "linux"
   writer.get_extra_info.return_value.getsockopt.side_effect = OSError("closed")
   assert network._state_tcp_fields(writer) == ""
-  assert network._state_tcp_fields(SimpleNamespace()) == ""
+  assert network._state_tcp_fields(stub()) == ""
 
 
 @pytest.mark.parametrize("hz,queue,expect", [
@@ -111,9 +112,9 @@ async def test_scene_slot_only_waits_for_a_whole_unsent_snapshot(monkeypatch, hz
     assert delay > 0 and now < .201
     now += delay
 
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
   monkeypatch.setattr(network, "_state_tcp_info", info)
-  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(network, "asyncio", stub(sleep=sleep))
   extra = await network.wait_for_state_slot(None, 0., hz, 1500)
   assert now == pytest.approx(expect)
   assert extra == pytest.approx(expect - 1 / hz)
@@ -129,9 +130,9 @@ async def test_scene_slot_resumes_when_kernel_queue_drains_and_propagates_cancel
     now += delay
 
   info = Mock(side_effect=[{"notsent_bytes": 2000}, {"notsent_bytes": 0}])
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
   monkeypatch.setattr(network, "_state_tcp_info", info)
-  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(network, "asyncio", mutable_stub(sleep=sleep))
   extra = await network.wait_for_state_slot(None, 0., 20, 1500)
   assert extra == pytest.approx(.01) and now == pytest.approx(.06)
   info.side_effect = None
@@ -156,7 +157,7 @@ class Stream:
     self.disconnected = asyncio.Event()
 
   async def start(self):
-    return SimpleNamespace(sdp="v=0\r\nanswer", type="answer")
+    return stub(sdp="v=0\r\nanswer", type="answer")
 
   async def wait_for_connection(self):
     pass
@@ -171,8 +172,8 @@ class Stream:
 
 def factory():
   stream = Stream()
-  track = SimpleNamespace(video_frame_id=10, video_timestamp_eof=None, video_frames=20, video_bytes=1024,
-                          last_video_at=None, resyncs=0, stop=Mock())
+  track = mutable_stub(video_frame_id=10, video_timestamp_eof=None, video_frames=20, video_bytes=1024,
+                       last_video_at=None, resyncs=0, stop=Mock())
   def stop_track():
     assert stream.stopped, "Native senders must stop before their producer is released"
   track.stop.side_effect = stop_track
@@ -255,15 +256,15 @@ async def test_unmatched_rtp_and_coalesced_queries_keep_c4_observations_before_e
   payload = {"gap_packets": [11, 42, 8, 42], "rtp_gap_seq_step": 65533, "gap_probe_id": first, "rtp_gap_max_ms": 550,
              "rtp_gap_probe_sent": 3, "rtp_gap_probe_acks": 0, "rtp_probe_pi_span_ms": 265, "rtp_probe_c4_seen": 99}
   assert "rtp_probe_c4_seen=0" in server._probe_group_fields(payload)
-  monkeypatch.setattr(network.VIDEO, "probe_clock", Mock(side_effect=[15, 15.001, 15.005, 15.01]))
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 15))
+  monkeypatch.setattr(network, "VIDEO", replace(network.VIDEO, probe_clock=Mock(side_effect=[15, 15.001, 15.005, 15.01])))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: 15))
   for serial in (first, first, 1, 0):
     data = wire.GAP_PROBE.query + server._probe_token + serial.to_bytes(wire.GAP_PROBE.serial_bytes, "big")
     server.datagram_received(data, (server.peer_ip, 9200))
   assert server.discovery.sendto.call_count == 1
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace(), SimpleNamespace(gap_packet_write_ms=lambda _: None))
+    await server._feedback(None, stub(), stub(gap_packet_write_ms=lambda _: None))
   assert len(messages) == 1
   assert "rtp_probe_pi_span_ms=265.00 | rtp_probe_c4_seen=3 | rtp_probe_c4_echoes=1 | rtp_probe_c4_span_ms=10.00" in messages[0]
   assert "rtp_gap_write_ms" not in messages[0] and "rtp_probe_c4_seen=99" not in messages[0]
@@ -331,10 +332,10 @@ async def test_first_probe_tcp_snapshot_and_packet_counts_follow_the_matched_gap
   assert snapshot.call_args_list == [call(server._probe_writer)] * 2
   payload = {"gap_packets": [1, 42, 2, 42], "gap_probe_id": 11, "gap_probe_delay_ms": 130, "rtp_gap_probe_first_ms": 440,
              "rtp_gap_socket_drops": 2, "rtp_probe_tcp_unacked": 9999, "rtp_gap_prev_1ms": 9999, "rtp_pi_rx_packets": 7, "rtp_c4_tx_packets": 9999}
-  stream = SimpleNamespace(gap_packet_write_ms=Mock(side_effect=[0.1, 152]), gap_packet_burst=Mock(return_value=(4, 5)))
+  stream = stub(gap_packet_write_ms=Mock(side_effect=[0.1, 152]), gap_packet_burst=Mock(return_value=(4, 5)))
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace(), stream)
+    await server._feedback(None, stub(), stream)
   assert len(messages) == 1
   assert "rtp_probe_tcp_unacked=5 | rtp_probe_tcp_last_ack_ms=220" in messages[0]
   assert f"rtp_probe_echo_submitted={int(echo)}" in messages[0]
@@ -386,7 +387,7 @@ async def test_udp_discovery_replies_to_requester_only_while_tcp_is_idle(monkeyp
 @asyncio_test
 async def test_cancelling_udp_startup_closes_the_tcp_listener(monkeypatch):
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_policy",
-                      SimpleNamespace(enforce_cluster_transport=lambda *_args: True))
+                      stub(enforce_cluster_transport=lambda *_args: True))
   monkeypatch.setattr(network, "publish_status", Mock())
   settings, source = config(), models()
   server = network.H264NetworkServer(settings, source)
@@ -430,7 +431,7 @@ async def test_hud_readiness_requires_a_presented_fresh_scene(monkeypatch, displ
   ]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert display_readiness.call_args_list == [call("network", ready) for ready in (False, True, False, True, False)]
 
 
@@ -443,7 +444,7 @@ async def test_live_display_with_stale_metadata_can_finish_current_write_without
   server = network.H264NetworkServer(config(), models())
   started = time.monotonic() - 0.1
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert server._state_peer_progress(started) is progress
   display_readiness.assert_called_once_with("network", False)
 
@@ -495,7 +496,7 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
 async def test_failed_server_close_does_not_publish_a_completed_checkpoint(monkeypatch, shutdown_records):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
   server = network.H264NetworkServer(config(), models())
-  server.server = SimpleNamespace(close=Mock(), wait_closed=AsyncMock(side_effect=RuntimeError("server close failed")))
+  server.server = stub(close=Mock(), wait_closed=AsyncMock(side_effect=RuntimeError("server close failed")))
   with pytest.raises(RuntimeError, match="server close failed"):
     await server.close()
   assert [call.args[0] for call in shutdown_records.call_args_list] == ["network_close_begin"]
@@ -503,9 +504,9 @@ async def test_failed_server_close_does_not_publish_a_completed_checkpoint(monke
 
 @pytest.mark.parametrize("failed", [False, True])
 def test_models_close_checkpoints_record_only_successful_completion(monkeypatch, shutdown_records, failed):
-  source = SimpleNamespace(close=Mock(side_effect=RuntimeError("models close failed") if failed else None))
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_models", SimpleNamespace(ClusterModels=lambda **_kwargs: source))
-  monkeypatch.setattr(network, "signal", SimpleNamespace(SIGTERM=15, signal=Mock()))
+  source = stub(close=Mock(side_effect=RuntimeError("models close failed") if failed else None))
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_models", stub(ClusterModels=lambda **_kwargs: source))
+  monkeypatch.setattr(network, "signal", stub(SIGTERM=15, signal=Mock()))
 
   async def serve(_config, _models):
     pass
@@ -544,14 +545,14 @@ async def test_hello_delivers_selected_native_hdmi_profile(monkeypatch, profile,
 @asyncio_test
 async def test_profile_change_closes_network_server_for_normal_restart(monkeypatch, initial):
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_policy",
-                      SimpleNamespace(enforce_cluster_transport=lambda *_args: True))
-  server = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+                      stub(enforce_cluster_transport=lambda *_args: True))
+  server = mutable_stub(start=AsyncMock(), close=AsyncMock())
   monkeypatch.setattr(network, "H264NetworkServer", lambda *_args: server)
-  monkeypatch.setattr(network, "ClusterHealthGuard", lambda: SimpleNamespace(update=lambda *_args: None, degraded=False))
-  monkeypatch.setattr(network, "ClusterRuntimeMetrics", lambda: SimpleNamespace(sample=lambda *_args: None))
+  monkeypatch.setattr(network, "ClusterHealthGuard", lambda: stub(update=lambda *_args: None, degraded=False))
+  monkeypatch.setattr(network, "ClusterRuntimeMetrics", lambda: stub(sample=lambda *_args: None))
   values = {"ClusterDisplayTransport": "network", "ClusterHdmiProfile": initial}
   settings, source = config(), models()
-  settings.params, settings.display_transport = SimpleNamespace(get=values.get), "network"
+  settings.params, settings.display_transport = stub(get=values.get), "network"
   source.get_health_data.return_value = {}
   async def change_profile(_delay):
     values["ClusterHdmiProfile"] = "1920x720"
@@ -569,18 +570,18 @@ async def test_profile_change_closes_network_server_for_normal_restart(monkeypat
 async def test_tbt_toggle_updates_network_scenes_without_restart(monkeypatch):
   values = {"ClusterDisplayTransport": "network", "ClusterHdmiProfile": "1920x480"}
   settings, source = config(), models()
-  settings.params, settings.display_transport = SimpleNamespace(get=Mock(side_effect=values.get)), "network"
+  settings.params, settings.display_transport = stub(get=Mock(side_effect=values.get)), "network"
   source.get_health_data.return_value = {}
   source.get_render_data.return_value[1].update(navdy_connected=True, navdy_turn_type=1003)
-  server = SimpleNamespace(start=AsyncMock(), close=AsyncMock())
+  server = mutable_stub(start=AsyncMock(), close=AsyncMock())
   active = True
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.cluster_policy",
-                      SimpleNamespace(enforce_cluster_transport=lambda *_args: active))
+                      stub(enforce_cluster_transport=lambda *_args: active))
   monkeypatch.setattr(network, "H264NetworkServer", lambda *_args: server)
-  monkeypatch.setattr(network, "ClusterHealthGuard", lambda: SimpleNamespace(update=lambda *_args: None, degraded=False))
-  monkeypatch.setattr(network, "ClusterRuntimeMetrics", lambda: SimpleNamespace(sample=lambda *_args: None))
+  monkeypatch.setattr(network, "ClusterHealthGuard", lambda: stub(update=lambda *_args: None, degraded=False))
+  monkeypatch.setattr(network, "ClusterRuntimeMetrics", lambda: stub(sample=lambda *_args: None))
   now, sent = 0.0, []
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
   async def next_sample(_delay):
     nonlocal now, active
     sent.append(network.scene_snapshot(settings, source, {})["hud"])
@@ -631,7 +632,7 @@ def test_tbt_scene_preserves_both_steps_and_uses_sender_clock_for_trip_times(mon
   nav = {"navdy_connected": True, "navdy_turn_type": 17, "navdy_distance": 750, "navdy_next_turn_type": 12,
          "navdy_next_distance": 227, "navdy_arrival_time": 1_800_004_020, "navdy_destination_distance": 96000}
   source.get_render_data.return_value = True, nav, {}
-  localtime = Mock(return_value=SimpleNamespace(tm_gmtoff=32400))
+  localtime = Mock(return_value=stub(tm_gmtoff=32400))
   monkeypatch.setattr(network.time, "localtime", localtime)
   monkeypatch.setattr(network.time, "time", lambda: now)
   state = network.scene_snapshot(config(), source, {})
@@ -675,7 +676,7 @@ def test_park_fields_use_backward_compatible_scalar_hud_values(monkeypatch):
   hud = {"parked": True, "_park_car_state_age_ms": 14.0, "trip_distance_km": 12.45, "trip_duration_s": 504.0,
          "park_weather": {"code": 2, "temperature_c": 17.1234, "max_c": 18, "min_c": 10, "dust_grade": 1}}
   source.get_render_data.return_value = True, hud, {}
-  monkeypatch.setattr(network.time, "localtime", lambda: SimpleNamespace(tm_gmtoff=32400))
+  monkeypatch.setattr(network.time, "localtime", lambda: stub(tm_gmtoff=32400))
   state = network.scene_snapshot(config(), source, {"car_state_age_ms": 10.0})
   payload = wire.decode_payload(wire.pack_scene(state)[wire.CONTROL.header.size:])
   assert payload["car_state_age_ms"] == 14.0
@@ -884,7 +885,7 @@ async def test_slow_state_compression_keeps_video_loop_responsive_and_writes_on_
   monkeypatch.setattr(network, "pack_scene", pack)
   server = network.H264NetworkServer(config(), models())
   stream, track = factory()
-  task = asyncio.create_task(server._states(SimpleNamespace(write=write), track, stream))
+  task = asyncio.create_task(server._states(stub(write=write), track, stream))
   try:
     await asyncio.wait_for(busy.wait(), 1.0)
     await asyncio.sleep(0)
@@ -900,7 +901,7 @@ async def test_slow_state_compression_keeps_video_loop_responsive_and_writes_on_
 @asyncio_test
 async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures_still_propagate(monkeypatch, alternating):
   clock, packets, messages = [0.0], [], []
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0], thread_time=lambda: 0,
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0], thread_time=lambda: 0,
                                                      monotonic_ns=lambda: 12345))
   monkeypatch.setattr(network, "flog", messages.append)
   source = models()
@@ -922,7 +923,7 @@ async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures
 
   monkeypatch.setattr(network, "drain_state", drain)
   with pytest.raises(ValueError, match="injected transport write failure"):
-    await server._states(SimpleNamespace(write=write), track, stream)
+    await server._states(stub(write=write), track, stream)
   assert len(packets) == 7
   diagnostics = [line for line in messages if "[CLUSTER_H264_STATE_INVALID]" in line]
   assert len(diagnostics) == 2 and all(len(line) < 600 for line in diagnostics)
@@ -956,12 +957,12 @@ async def test_backlog_wait_preserves_zlib_history_and_takes_fresh_snapshots(mon
     if len(received) == 4:
       raise ConnectionError("end of test")
 
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: round(1e9 * now), thread_time=lambda: 0))
-  monkeypatch.setattr(network, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now, monotonic_ns=lambda: round(1e9 * now), thread_time=lambda: 0))
+  monkeypatch.setattr(network, "asyncio", stub(sleep=sleep, to_thread=asyncio.to_thread))
   monkeypatch.setattr(network, "drain_state", AsyncMock(return_value=0.))
   monkeypatch.setattr(network, "_state_tcp_info", lambda _: {"notsent_bytes": 8192 if now < .155 else 0})
   with pytest.raises(ConnectionError, match="end of test"):
-    await server._states(SimpleNamespace(write=write), track, stream, compression="zlib-prev")
+    await server._states(stub(write=write), track, stream, compression="zlib-prev")
   assert received == [(0, 0, 10), (1, 1, 20), (2, 2, 26), (3, 3, 31)]
   assert source.get_render_data.call_count == 4
 
@@ -974,7 +975,7 @@ async def test_valid_scene_hot_path_keeps_one_pack_and_does_not_enter_fallback(m
   monkeypatch.setattr(network, "invalid_scene_fallback", fallback)
   stream, track = factory()
   server = network.H264NetworkServer(config(), models())
-  writer = SimpleNamespace(write=Mock(side_effect=ConnectionError("closed socket")))
+  writer = stub(write=Mock(side_effect=ConnectionError("closed socket")))
   with pytest.raises(ConnectionError, match="closed socket"):
     await server._states(writer, track, stream, compression="zlib")
   pack.assert_called_once()
@@ -987,7 +988,7 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
   messages = []
   server = network.H264NetworkServer(config(), models())
   monkeypatch.setattr(network, "flog", messages.append)
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
+  monkeypatch.setattr(network, "time", stub(monotonic=Mock(side_effect=[10.0, 10.1, 10.49, 10.5])))
   monkeypatch.setattr(server, "_read_feedback", AsyncMock(side_effect=[
     (wire.KIND.feedback, 0, {"keyframe_request": True, "decoder_errors": 2, "camera_display_fps": 14.75}),
     (wire.KIND.feedback, 1, {"keyframe_request": True, "recovery_reason": "video_stale",
@@ -995,7 +996,7 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
     (wire.KIND.feedback, 2, {"keyframe_request": True}),
     (wire.KIND.feedback, 3, {"keyframe_request": True}), EOFError(),
   ]))
-  track = SimpleNamespace(request_recovery=Mock(), last_video_at=track_at)
+  track = stub(request_recovery=Mock(), last_video_at=track_at)
   with pytest.raises(EOFError):
     await server._feedback(None, track)
   assert track.request_recovery.call_count == 2
@@ -1023,10 +1024,10 @@ async def test_receiver_recovery_requests_are_rate_limited_and_decoder_errors_ar
 @asyncio_test
 async def test_quiet_rtp_with_recent_submitted_idr(monkeypatch, rtp_age, last_idr, reason, requested):
   server = network.H264NetworkServer(config(), models())
-  track = SimpleNamespace(last_submitted_idr_at=last_idr, request_recovery=Mock())
+  track = stub(last_submitted_idr_at=last_idr, request_recovery=Mock())
   payload = {"keyframe_request": True, "screen_off": False, "recovery_reason": reason,
              "latest_rtp_age_ms": rtp_age, "video_age_ms": 395}
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: 10.0))
   monkeypatch.setattr(server, "_read_feedback", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   with pytest.raises(EOFError):
     await server._feedback(None, track)
@@ -1049,7 +1050,7 @@ async def test_recovery_timing_telemetry_requires_a_known_request_and_bounded_ag
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert len(messages) == 1
   assert "decode_age_ms=" not in messages[0] and "latest_rtp_age_ms=" not in messages[0]
   assert "unknown" not in messages[0]
@@ -1072,14 +1073,14 @@ async def test_recovery_timing_telemetry_requires_a_known_request_and_bounded_ag
 ])
 @asyncio_test
 async def test_bitrate_decoder_feedback_requires_recent_media_at_both_ends(monkeypatch, track_at, changes, accepted):
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: 10.0))
   payload = {"keyframe_request": True, "recovery_reason": "decoder_error", "decoder_errors": 5,
              "screen_off": False, "latest_rtp_age_ms": 1.0, **changes}
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   note = Mock()
   monkeypatch.setattr(server.bitrate, "note_decoder_error", note)
-  track = SimpleNamespace(last_video_at=track_at, request_recovery=Mock())
+  track = stub(last_video_at=track_at, request_recovery=Mock())
   with pytest.raises(EOFError):
     await server._feedback(None, track)
   if accepted:
@@ -1104,7 +1105,7 @@ def stalled_camera_report(**changes):
 async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
   settings = config()
   writes = []
-  settings.params = SimpleNamespace(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: writes.append(value))
+  settings.params = stub(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: writes.append(value))
   server = network.H264NetworkServer(settings, models())
   server.degraded = mode == "guard"
   now = 10
@@ -1121,10 +1122,10 @@ async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
                                     camera_view_hidden=int(mode == "hidden"), keyframe_request=mode == "recovery")
     return wire.KIND.feedback, now, payload
 
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
   monkeypatch.setattr(server, "_read_feedback", read)
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   server.bitrate.sample(13.1, None, 0, degraded=server.degraded)
   assert writes == ([1_125_000] if mode == "visible" else [])
 
@@ -1134,7 +1135,7 @@ async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
 async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(monkeypatch, mode):
   settings = config()
   changes = []
-  settings.params = SimpleNamespace(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: changes.append(value))
+  settings.params = stub(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: changes.append(value))
   server = network.H264NetworkServer(settings, models())
   server.degraded = mode == "guard"
   messages = []
@@ -1163,12 +1164,12 @@ async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(
     return wire.KIND.feedback, now, payload
 
   monkeypatch.setattr(network, "flog", messages.append)
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
-  monkeypatch.setattr(network.VIDEO, "probe_clock", lambda: now + 1000)
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
+  monkeypatch.setattr(network, "VIDEO", replace(network.VIDEO, probe_clock=lambda: now + 1000))
   monkeypatch.setattr(server, "_read_feedback", read)
   protect = Mock()
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace(), SimpleNamespace(gap_packet_write_ms=match, protect_keyframes_until=protect))
+    await server._feedback(None, stub(), stub(gap_packet_write_ms=match, protect_keyframes_until=protect))
   assert protect.call_args_list == ([call(20), call(21)] if mode == "normal" else [])
   server.bitrate.sample(13.25, None, 0, degraded=server.degraded)
   assert changes == ([1_125_000] if mode == "normal" else [])
@@ -1183,12 +1184,12 @@ async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(
 async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
   settings = config()
   writes = []
-  settings.params = SimpleNamespace(get=lambda _key: None, put=lambda _key, value, **_kwargs: writes.append(value))
+  settings.params = stub(get=lambda _key: None, put=lambda _key, value, **_kwargs: writes.append(value))
   server = network.H264NetworkServer(settings, models())
   note = Mock(wraps=server.bitrate.note_decode_stall)
   monkeypatch.setattr(server.bitrate, "note_decode_stall", note)
   now = 10.0
-  track = SimpleNamespace(last_video_at=None, request_recovery=Mock())
+  track = mutable_stub(last_video_at=None, request_recovery=Mock())
   messages = iter(reports)
 
   async def read(_reader, budget_s=None):
@@ -1201,9 +1202,9 @@ async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
     return wire.KIND.feedback, 0, payload
 
   def receiver_report(sequence, lost):
-    return SimpleNamespace(ssrc=1, highest_seq_no=sequence, packets_lost=lost, fraction_lost=0)
+    return stub(ssrc=1, highest_seq_no=sequence, packets_lost=lost, fraction_lost=0)
 
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
   monkeypatch.setattr(network, "read_control", read)
   server.bitrate.sample(now, receiver_report(100, 73), 0)
   with pytest.raises(EOFError):
@@ -1261,7 +1262,7 @@ async def test_decode_stall_requires_visible_recovery_and_fresh_media_at_both_en
 ])
 @asyncio_test
 async def test_only_recent_video_stale_recovery_feedback_is_kept_as_receiver_pressure(monkeypatch, changes, following, accepted):
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: 10.0))
   reports = [{"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 350, **changes}]
   if following is not None:
     reports.append(following)
@@ -1270,23 +1271,23 @@ async def test_only_recent_video_stale_recovery_feedback_is_kept_as_receiver_pre
   ]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert server.receiver_stall_at == (10.0 if accepted else None)
 
 
 @asyncio_test
 async def test_recovered_feedback_cannot_hide_stall_from_next_bitrate_sample(monkeypatch):
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   bad_report = {"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 360}
   recovered_report = {"decoded_fps": 20, "video_age_ms": 50}
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[
     (wire.KIND.feedback, 0, bad_report), (wire.KIND.feedback, 1, recovered_report), EOFError(),
   ]))
   settings = config()
-  settings.params = SimpleNamespace(get=lambda _key: None)
+  settings.params = stub(get=lambda _key: None)
   server = network.H264NetworkServer(settings, models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert server.receiver_stall_at is None and server.receiver_stall_pending
 
   sampled = asyncio.Event()
@@ -1298,7 +1299,7 @@ async def test_recovered_feedback_cannot_hide_stall_from_next_bitrate_sample(mon
       sampled.set()
 
   monkeypatch.setattr(server.bitrate, "sample", sample)
-  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=lambda: 0))
+  writer = stub(transport=stub(get_write_buffer_size=lambda: 0))
   monitor = asyncio.create_task(server._network_budget(writer, Stream()))
   try:
     await asyncio.wait_for(sampled.wait(), 1)
@@ -1312,12 +1313,12 @@ async def test_recovered_feedback_cannot_hide_stall_from_next_bitrate_sample(mon
 @asyncio_test
 async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_without_affecting_stream(monkeypatch):
   clock, messages, writes = [0.0], [], []
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0], thread_time=lambda: 0.0,
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0], thread_time=lambda: 0.0,
                                                      monotonic_ns=lambda: int(clock[0] * 1e9)))
   monkeypatch.setattr(network, "flog", messages.append)
   stream, track = factory()
   track.take_source_status_fields = Mock(return_value=" | source_input_frames=0")
-  track.params = SimpleNamespace(get=Mock(side_effect=[OSError("temporary read failure"), 5_000_000]))
+  track.params = stub(get=Mock(side_effect=[OSError("temporary read failure"), 5_000_000]))
   stream.get_cluster_rtcp_stats = Mock(side_effect=[
     {"nack_packets": 3, "nack_requested": 18, "nack_distance_ge100": 2, "nack_distance_unavailable": 1,
      "nack_distance_max": 130, "rtcp_invalid": 0, "rtcp_limited": 0},
@@ -1337,7 +1338,7 @@ async def test_existing_perf_window_logs_source_and_bounded_nack_diagnostics_wit
   monkeypatch.setattr(network, "drain_state", drain)
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(ConnectionError, match="end test stream"):
-    await server._states(SimpleNamespace(write=write), track, stream)
+    await server._states(stub(write=write), track, stream)
   reports = [line for line in messages if "[CLUSTER_H264_PERF]" in line]
   assert len(reports) == stream.get_cluster_rtcp_stats.call_count == 2
   assert track.take_source_status_fields.call_args_list == [call(10.0), call(20.0)]
@@ -1374,8 +1375,8 @@ async def test_receiver_network_telemetry_is_logged_without_changing_recovery_or
                "udp_rmem_bytes": 201216, "udp_rcvbuf_bytes": 2097152}
   payload = dict(telemetry, gap_start_pts=0, gap_end_pts=4500, rtp_submit_gap_ms=12345)
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
-  track = SimpleNamespace(request_recovery=Mock())
-  stream = SimpleNamespace(gap_submission_times=Mock(return_value=(49.58, 1.23)))
+  track = stub(request_recovery=Mock())
+  stream = stub(gap_submission_times=Mock(return_value=(49.58, 1.23)))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
     await server._feedback(None, track, stream)
@@ -1401,7 +1402,7 @@ async def test_receiver_visibility_logs_only_explicit_zero_or_one(monkeypatch, k
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[*packets, EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert len(messages) == len(reports)
   assert "pi_wifi_signal_dbm=-42" in messages[0]
   assert all("pi_wifi_signal_dbm=" not in line for line in messages[1:])
@@ -1425,17 +1426,17 @@ async def test_unavailable_or_malformed_receiver_network_telemetry_is_omitted(mo
   monkeypatch.setattr(network, "read_control", AsyncMock(side_effect=[(wire.KIND.feedback, 0, payload), EOFError()]))
   server = network.H264NetworkServer(config(), models())
   with pytest.raises(EOFError):
-    await server._feedback(None, SimpleNamespace())
+    await server._feedback(None, stub())
   assert len(messages) == 1 and "camera_display_fps=19.50" in messages[0]
   assert all(f"{key}=" not in messages[0] for key in keys)
 
 
 def test_camera_age_uses_the_native_boot_clock_including_suspend(monkeypatch):
   get_boot = Mock(return_value=12_000_000_000)
-  monkeypatch.setattr(network, "time", SimpleNamespace(CLOCK_BOOTTIME=7, clock_gettime_ns=get_boot, monotonic_ns=lambda: 9))
+  monkeypatch.setattr(network, "time", stub(CLOCK_BOOTTIME=7, clock_gettime_ns=get_boot, monotonic_ns=lambda: 9))
   assert network.camera_clock_ns() == 12_000_000_000
   get_boot.assert_called_once_with(7)
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic_ns=lambda: 9))
+  monkeypatch.setattr(network, "time", stub(monotonic_ns=lambda: 9))
   assert network.camera_clock_ns() == 9
 
 
@@ -1526,7 +1527,7 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
 async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, send_offer):
   assert network.SESSION.initial_offer_timeout_s == 30.0
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network.SESSION, "initial_offer_timeout_s", 0.2 if send_offer else 0.03)
+  monkeypatch.setattr(network, "SESSION", replace(network.SESSION, initial_offer_timeout_s=0.2 if send_offer else 0.03))
   real_read, budgets = network.read_control, []
 
   async def record_read(reader, budget_s=8.0):
@@ -1565,8 +1566,7 @@ async def test_initial_offer_has_its_own_bounded_cold_start_budget(monkeypatch, 
 @asyncio_test
 async def test_negotiated_scene_preparation_is_one_bounded_extension_before_media(monkeypatch, action):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network.SESSION, "initial_offer_timeout_s", 0.08)
-  monkeypatch.setattr(network.SESSION, "scene_preparation_timeout_s", 0.3)
+  monkeypatch.setattr(network, "SESSION", replace(network.SESSION, initial_offer_timeout_s=0.08, scene_preparation_timeout_s=0.3))
   real_read, budgets = network.read_control, []
 
   async def record_read(reader, budget_s=8.0):
@@ -1611,7 +1611,9 @@ async def test_negotiated_scene_preparation_is_one_bounded_extension_before_medi
 @asyncio_test
 async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_models(monkeypatch):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
-  monkeypatch.setattr(network.BITRATE, "tcp_pressure_s", 0.30)
+  bitrate = replace(network.BITRATE, tcp_pressure_s=0.30)
+  monkeypatch.setattr(network, "BITRATE", bitrate)
+  monkeypatch.setattr(network_bitrate, "BITRATE", bitrate)
   messages = []
   monkeypatch.setattr(network, "flog", messages.append)
   stream, track = factory()
@@ -1670,8 +1672,8 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
 @pytest.mark.parametrize("moving", [False, True])
 @asyncio_test
 async def test_stalled_scene_drain_rechecks_address_without_cutting_live_video(monkeypatch, moving):
-  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.001)
-  monkeypatch.setattr(network.POLL, "address_interval_s", 0.005)
+  monkeypatch.setattr(network, "STATE", replace(network.STATE, drain_warn_s=0.001))
+  monkeypatch.setattr(network, "POLL", replace(network.POLL, address_interval_s=0.005))
   released, done = asyncio.Event(), asyncio.Event()
   async def stalled():
     try:
@@ -1684,7 +1686,7 @@ async def test_stalled_scene_drain_rechecks_address_without_cutting_live_video(m
       released.set()
     return moving
 
-  writer = SimpleNamespace(drain=stalled, transport=SimpleNamespace(get_write_buffer_size=lambda: 2048))
+  writer = stub(drain=stalled, transport=stub(get_write_buffer_size=lambda: 2048))
   check = Mock(side_effect=[False, True])
   task = network.drain_state(writer, peer_progress=peer_progress, address_changed=check)
   if moving:
@@ -1698,8 +1700,7 @@ async def test_stalled_scene_drain_rechecks_address_without_cutting_live_video(m
 @pytest.mark.parametrize("cancel", [False, True])
 @asyncio_test
 async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(monkeypatch, cancel):
-  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.01)
-  monkeypatch.setattr(network.STATE, "drain_timeout_s", 0.05)
+  monkeypatch.setattr(network, "STATE", replace(network.STATE, drain_warn_s=0.01, drain_timeout_s=0.05))
   started, finished = asyncio.Event(), asyncio.Event()
 
   async def stalled():
@@ -1709,7 +1710,7 @@ async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(mo
     finally:
       finished.set()
 
-  writer = SimpleNamespace(drain=stalled, transport=SimpleNamespace(get_write_buffer_size=lambda: 4096))
+  writer = stub(drain=stalled, transport=stub(get_write_buffer_size=lambda: 4096))
   task = asyncio.create_task(network.drain_state(writer))
   await started.wait()
   if cancel:
@@ -1727,14 +1728,13 @@ async def test_state_write_stall_has_a_hard_deadline_and_cleans_pending_drain(mo
 ])
 @asyncio_test
 async def test_delayed_feedback_preserves_framing_only_while_media_and_scene_progress(monkeypatch, reports, drains, finish):
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=time.perf_counter))
+  monkeypatch.setattr(network, "time", stub(monotonic=time.perf_counter))
   server = network.H264NetworkServer(config(), models())
   reader = asyncio.StreamReader()
   frame = wire.pack_control(wire.KIND.feedback, {"state_stale": False}, 19)
   partial = wire.CONTROL.header.size + 1
   reader.feed_data(frame[:partial])
-  monkeypatch.setattr(network.SESSION, "feedback_timeout_s", 0.03)
-  monkeypatch.setattr(network.SESSION, "feedback_grace_s", 0.03)
+  monkeypatch.setattr(network, "SESSION", replace(network.SESSION, feedback_timeout_s=0.03, feedback_grace_s=0.03))
   messages = []
 
   def log(message):
@@ -1761,13 +1761,11 @@ async def test_delayed_feedback_preserves_framing_only_while_media_and_scene_pro
 @pytest.mark.parametrize("finish", [True, False])
 @asyncio_test
 async def test_state_write_continues_same_packet_once_after_a_new_pi_display_report(monkeypatch, finish):
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=time.perf_counter))
+  monkeypatch.setattr(network, "time", stub(monotonic=time.perf_counter))
   server = network.H264NetworkServer(config(), models())
-  monkeypatch.setattr(network.STATE, "drain_warn_s", 0.001)
-  monkeypatch.setattr(network.STATE, "drain_timeout_s", 0.03)
-  monkeypatch.setattr(network.STATE, "drain_grace_s", 0.03)
+  monkeypatch.setattr(network, "STATE", replace(network.STATE, drain_warn_s=0.001, drain_timeout_s=0.03, drain_grace_s=0.03))
   released = asyncio.Event()
-  writer = SimpleNamespace(drain=AsyncMock(side_effect=released.wait), transport=SimpleNamespace(get_write_buffer_size=lambda: 1200))
+  writer = stub(drain=AsyncMock(side_effect=released.wait), transport=stub(get_write_buffer_size=lambda: 1200))
   messages = []
 
   def log(message):
@@ -1797,13 +1795,13 @@ async def test_state_write_continues_same_packet_once_after_a_new_pi_display_rep
 async def test_delayed_control_keeps_live_rtp_session_only_until_hard_deadline(monkeypatch, operation, finishes_at, expected_end, display_readiness):
   server = network.H264NetworkServer(config(), models())
   clock = [100.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   reader = asyncio.StreamReader()
   packet = wire.pack_control(wire.KIND.feedback, {"state_stale": False}, 19)
   split = wire.CONTROL.header.size + 1
   reader.feed_data(packet[:split])
   released = asyncio.Event()
-  writer = SimpleNamespace(drain=AsyncMock(side_effect=released.wait), transport=SimpleNamespace(get_write_buffer_size=lambda: 1200))
+  writer = stub(drain=AsyncMock(side_effect=released.wait), transport=stub(get_write_buffer_size=lambda: 1200))
 
   async def wait(tasks, **kwargs):
     task, = tasks
@@ -1840,9 +1838,9 @@ async def test_delayed_control_keeps_live_rtp_session_only_until_hard_deadline(m
 @pytest.mark.parametrize("pressure", ["tcp_only", "video_send", "receiver", "expired_receiver"])
 @asyncio_test
 async def test_network_budget_runs_while_state_drain_is_pending_and_survives_reconnect(monkeypatch, pressure):
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   clock = Mock(side_effect=(10 + index / 2 for index in range(100)))
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=clock))
+  monkeypatch.setattr(network, "time", stub(monotonic=clock))
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
   values, writes = {}, []
   adapted = asyncio.Event()
@@ -1854,10 +1852,10 @@ async def test_network_budget_runs_while_state_drain_is_pending_and_survives_rec
     adapted.set()
 
   settings = config()
-  settings.params = SimpleNamespace(get=values.get, put=put)
+  settings.params = stub(get=values.get, put=put)
   server = network.H264NetworkServer(settings, models())
   server.state_drain_started = 10.0
-  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=lambda: 1600))
+  writer = stub(transport=stub(get_write_buffer_size=lambda: 1600))
   stream = Stream()
   if pressure == "video_send":
     stream.get_send_pressure_age = Mock(return_value=0.35)
@@ -1883,13 +1881,13 @@ async def test_network_budget_runs_while_state_drain_is_pending_and_survives_rec
 @asyncio_test
 async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bitrate_floor(monkeypatch, condition):
   clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   log = Mock()
   monkeypatch.setattr(network, "flog", log)
   bitrate = 3_000_000 if condition == "above_floor" else network.BITRATE.minimum_bps
   settings = config()
-  settings.params = SimpleNamespace(get=Mock(return_value=bitrate), put=Mock())
+  settings.params = stub(get=Mock(return_value=bitrate), put=Mock())
   server = network.H264NetworkServer(settings, models())
   server.degraded = condition == "guard"
   server.screen_off = condition == "screen_off"
@@ -1902,7 +1900,7 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
     sampled.set()
     return queued
 
-  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=buffer_size))
+  writer = stub(transport=stub(get_write_buffer_size=buffer_size))
   monitor = asyncio.create_task(server._network_budget(writer, Stream()))
   try:
     await asyncio.wait_for(sampled.wait(), 1)
@@ -1946,26 +1944,26 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
 @asyncio_test
 async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drained(monkeypatch, case):
   clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   log = Mock()
   monkeypatch.setattr(network, "flog", log)
   settings = config()
   bitrate = 3_000_000 if case == "above_floor" else network.BITRATE.minimum_bps
-  settings.params = SimpleNamespace(get=lambda _key: bitrate, put=Mock())
+  settings.params = stub(get=lambda _key: bitrate, put=Mock())
   server = network.H264NetworkServer(settings, models())
   server.degraded, server.screen_off = case == "guard", case == "screen_off"
   # Set up the first receiver report before either of the separately
   # confirmed camera stalls. There is no outstanding scene write.
-  report = SimpleNamespace(ssrc=1, highest_seq_no=100, fraction_lost=0, packets_lost=11)
+  report = mutable_stub(ssrc=1, highest_seq_no=100, fraction_lost=0, packets_lost=11)
   sampled = asyncio.Event()
 
   def get_reports():
     sampled.set()
     return {"road": report}
 
-  writer = SimpleNamespace(transport=SimpleNamespace(get_write_buffer_size=lambda: 0))
-  monitor = asyncio.create_task(server._network_budget(writer, SimpleNamespace(get_receiver_report_stats=get_reports)))
+  writer = stub(transport=stub(get_write_buffer_size=lambda: 0))
+  monitor = asyncio.create_task(server._network_budget(writer, stub(get_receiver_report_stats=get_reports)))
   try:
     await asyncio.wait_for(sampled.wait(), 1)
     sampled.clear()
@@ -1991,7 +1989,7 @@ async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drain
 
 def test_scene_traffic_steps_down_at_emergency_bitrate_then_recovers():
   settings = config()
-  settings.params = SimpleNamespace(get=lambda _key: None, put=Mock())
+  settings.params = stub(get=lambda _key: None, put=Mock())
   server = network.H264NetworkServer(settings, models())
   server.bitrate.current = 1_000_000
   assert server._state_hz(2) == 20
@@ -2010,7 +2008,7 @@ def test_scene_traffic_steps_down_at_emergency_bitrate_then_recovers():
 @pytest.mark.parametrize("feedback_first", [False, True])
 @asyncio_test
 async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeypatch, feedback_first):
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 60)
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=60))
   tcp_blocked, release_drain, adapted = asyncio.Event(), asyncio.Event(), asyncio.Event()
   values, logs = {}, []
 
@@ -2026,12 +2024,12 @@ async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeyp
 
   monkeypatch.setattr(network, "flog", log)
   settings = config()
-  settings.params = SimpleNamespace(get=values.get, put=put)
+  settings.params = stub(get=values.get, put=put)
   server = network.H264NetworkServer(settings, models())
   stream, track = factory()
   stream.get_receiver_report_stats = Mock(return_value={})
-  writer = SimpleNamespace(write=Mock(), drain=release_drain.wait,
-                           transport=SimpleNamespace(get_write_buffer_size=lambda: 1600))
+  writer = stub(write=Mock(), drain=release_drain.wait,
+                transport=stub(get_write_buffer_size=lambda: 1600))
 
   async def feedback():
     report = {"keyframe_request": True, "recovery_reason": "video_stale", "video_age_ms": 700}
@@ -2060,16 +2058,16 @@ async def test_short_receiver_tcp_overlap_adapts_before_the_regular_poll(monkeyp
 
 @asyncio_test
 async def test_optional_network_budget_failure_cannot_end_a_healthy_video_session(monkeypatch):
-  monkeypatch.setattr(network.BITRATE, "sample_interval_s", 0.005)
+  monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   server = network.H264NetworkServer(config(), models())
-  server.bitrate = SimpleNamespace(disabled=False, reset_connection=Mock(), sample=Mock())
+  server.bitrate = stub(disabled=False, reset_connection=Mock(), sample=Mock())
   failed = asyncio.Event()
 
   def unavailable():
     failed.set()
     raise RuntimeError("report unavailable")
 
-  monitor = asyncio.create_task(server._network_budget(None, SimpleNamespace(get_receiver_report_stats=unavailable)))
+  monitor = asyncio.create_task(server._network_budget(None, stub(get_receiver_report_stats=unavailable)))
   try:
     await asyncio.wait_for(failed.wait(), 1)
     await asyncio.sleep(0)
@@ -2103,8 +2101,8 @@ async def test_startup_rate_precedes_first_sender_turn_only_after_success(monkey
 
   stream.wait_for_connection = connect
   stream.disconnected.set()
-  writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), transport=Mock(), wait_closed=AsyncMock(),
-                           get_extra_info=lambda key: ("127.0.0.1", 1) if key == "peername" else None)
+  writer = stub(write=Mock(), drain=AsyncMock(), close=Mock(), transport=Mock(), wait_closed=AsyncMock(),
+                get_extra_info=lambda key: ("127.0.0.1", 1) if key == "peername" else None)
   await server._client(None, writer)
   if connected:
     assert first_frame == [call("LivestreamEncoderBitrate", 1_500_000, block=False)]
@@ -2127,8 +2125,8 @@ async def test_failed_connection_aborts_a_transport_that_cannot_finish_closing(m
   monkeypatch.setattr(server, "_states", AsyncMock(side_effect=ConnectionError("control socket failed")))
   monkeypatch.setattr(server, "_feedback", lambda *_args: stalled())
   transport = Mock()
-  writer = SimpleNamespace(write=Mock(), drain=AsyncMock(), close=Mock(), transport=transport, wait_closed=stalled,
-                           get_extra_info=lambda key: ("127.0.0.1", 1) if key == "peername" else None)
+  writer = stub(write=Mock(), drain=AsyncMock(), close=Mock(), transport=transport, wait_closed=stalled,
+                get_extra_info=lambda key: ("127.0.0.1", 1) if key == "peername" else None)
   await asyncio.wait_for(server._client(None, writer), 2)
   transport.abort.assert_called_once()
   assert stream.stopped and track.stop.called and server.active is None and not server.clients
@@ -2215,7 +2213,7 @@ def camera_backend(monkeypatch):
 
     def __init__(self, camera_type):
       self._sock = self._make_sock(camera_type)
-      self.params = SimpleNamespace(put=Mock())
+      self.params = stub(put=Mock())
       self._seen_keyframe = False
 
     async def recv(self):
@@ -2237,27 +2235,27 @@ def camera_backend(monkeypatch):
       self.track = track
 
   monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.hdmi_display.network_h264_stream",
-                      SimpleNamespace(ClusterH264Stream=Stream))
-  monkeypatch.setitem(sys.modules, "openpilot.system.webrtc.device.video", SimpleNamespace(LiveStreamVideoStreamTrack=BaseTrack))
-  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(messaging=SimpleNamespace(
+                      stub(ClusterH264Stream=Stream))
+  monkeypatch.setitem(sys.modules, "openpilot.system.webrtc.device.video", stub(LiveStreamVideoStreamTrack=BaseTrack))
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", stub(messaging=stub(
     sub_sock=lambda *args, **kwargs: socket_options.append(kwargs),
   )))
 
   def packet(index, key=False, header=b"", old=False, eof_ns=None):
     if eof_ns is None:
       eof_ns = time.monotonic_ns() - (1_000_000_000 if old else 0)
-    data = SimpleNamespace(idx=SimpleNamespace(frameId=index, encodeId=index, flags=8 if key else 0,
-                                               timestampEof=eof_ns),
-                           header=header, data=b"encoded")
-    return SimpleNamespace(which=lambda: "frame", frame=data)
+    data = stub(idx=mutable_stub(frameId=index, encodeId=index, flags=8 if key else 0,
+                                 timestampEof=eof_ns),
+                header=header, data=b"encoded")
+    return mutable_stub(which=lambda: "frame", frame=data)
 
-  return SimpleNamespace(packets=packets, packet=packet, requests=requests, socket_options=socket_options)
+  return stub(packets=packets, packet=packet, requests=requests, socket_options=socket_options)
 
 
 @asyncio_test
 async def test_source_window_distinguishes_starvation_and_input_rejection(camera_backend, monkeypatch):
   clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: int(clock[0] * 1e9))
   _stream, track = network.create_camera_stream("v=0")
 
@@ -2304,7 +2302,7 @@ async def test_source_window_distinguishes_starvation_and_input_rejection(camera
 async def test_source_timing_distinguishes_encoder_and_track_delivery(camera_backend, monkeypatch,
                                                                      index, published_ns, publish_gap_ms, encode_ms, delivery_ms):
   clock = [10_000_000_000]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0] / 1e9))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: clock[0])
   _stream, track = network.create_camera_stream("v=0")
 
@@ -2340,7 +2338,7 @@ async def test_source_timing_distinguishes_encoder_and_track_delivery(camera_bac
 @asyncio_test
 async def test_invalid_source_stamps_cannot_create_false_gaps_or_delays(camera_backend, monkeypatch, eof_ns, published_ns):
   clock = [10_000_000_000]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0] / 1e9))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: clock[0])
   _stream, track = network.create_camera_stream("v=0")
   for index, capture, publish in ((1, 9_960_000_000, 9_980_000_000), (2, eof_ns, published_ns), (3, 10_050_000_000, 10_080_000_000)):
@@ -2359,7 +2357,7 @@ async def test_invalid_source_stamps_cannot_create_false_gaps_or_delays(camera_b
 @asyncio_test
 async def test_native_camera_waits_for_idr_and_resynchronizes_after_encoded_reference_gap(camera_backend, monkeypatch):
   clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0], monotonic_ns=time.monotonic_ns))
   packets, packet = camera_backend.packets, camera_backend.packet
   _stream, track = network.create_camera_stream("v=0")
   packets.extend([packet(10), packet(11, key=True, header=b"sps-pps")])
@@ -2451,7 +2449,7 @@ async def test_queued_or_late_native_pli_cannot_write_params_after_camera_stop(c
 @asyncio_test
 async def test_recovery_feedback_cannot_postpone_an_unfulfilled_keyframe_retry(camera_backend, monkeypatch):
   clock = [10.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: int(clock[0] * 1e9))
   _stream, track = network.create_camera_stream("v=0")
   for now in (10.0, 10.5, 11.0):
@@ -2464,7 +2462,7 @@ async def test_recovery_feedback_cannot_postpone_an_unfulfilled_keyframe_retry(c
 @asyncio_test
 async def test_recovery_after_idr_ack_is_deferred_without_gating_healthy_video_or_losing_request(camera_backend, monkeypatch):
   clock = [0.0]
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: 10_000_000_000 + int(clock[0] * 1e9))
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
@@ -2514,7 +2512,7 @@ async def test_recovery_after_idr_ack_is_deferred_without_gating_healthy_video_o
 async def test_periodic_idr_must_be_captured_after_latest_deferred_request(camera_backend, monkeypatch, capture_offset_ns, requests):
   clock = [0]
   boot_offset_ns = 10_000_000_000
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: clock[0] / 1e9))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0] / 1e9))
   monkeypatch.setattr(network, "camera_clock_ns", lambda: boot_offset_ns + clock[0])
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
@@ -2543,7 +2541,7 @@ async def test_periodic_idr_must_be_captured_after_latest_deferred_request(camer
 async def test_rejected_idrs_cannot_postpone_retry_or_confirm_submission(camera_backend, monkeypatch, retry_eof, still_pending):
   now = [10_000_000_000]
   monkeypatch.setattr(network, "camera_clock_ns", lambda: now[0])
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now[0] / 1e9))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now[0] / 1e9))
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
   camera_backend.packets.append(camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=now[0]))
@@ -2582,7 +2580,7 @@ async def test_rejected_idrs_cannot_postpone_retry_or_confirm_submission(camera_
 async def test_buffered_idr_acknowledges_written_flag_but_retains_later_pli(camera_backend, monkeypatch, buffered_eof):
   now = [10_000_000_000]
   monkeypatch.setattr(network, "camera_clock_ns", lambda: now[0])
-  monkeypatch.setattr(network, "time", SimpleNamespace(monotonic=lambda: now[0] / 1e9))
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now[0] / 1e9))
   _stream, track = network.create_camera_stream("v=0")
   track.request_keyframe()
   buffered = camera_backend.packet(1, key=True, header=b"sps-pps", eof_ns=buffered_eof)

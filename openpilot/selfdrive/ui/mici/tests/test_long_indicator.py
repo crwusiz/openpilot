@@ -1,9 +1,9 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.cereal import log
 from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import long_indicator
@@ -11,15 +11,15 @@ from openpilot.selfdrive.ui.mici.onroad import long_indicator
 
 class TestLongIndicator(unittest.TestCase):
   def setUp(self):
-    self.personality = SimpleNamespace(raw=log.LongitudinalPersonality.standard)
+    self.personality = mutable_stub(raw=log.LongitudinalPersonality.standard)
     sm = type('SubMaster', (dict,), {'alive': {'longitudinalPlan': True}})(
-      selfdriveState=SimpleNamespace(personality=self.personality),
-      longitudinalPlan=SimpleNamespace(hasLead=False),
+      selfdriveState=stub(personality=self.personality),
+      longitudinalPlan=stub(hasLead=False),
     )
-    self.state = SimpleNamespace(sm=sm, started=True, cluster_connected=False, has_longitudinal_control=True,
-                                 received_since_started=lambda _: True)
+    self.state = mutable_stub(sm=sm, started=True, cluster_connected=False, has_longitudinal_control=True,
+                              received_since_started=lambda _: True)
     self.enterContext(patch.object(long_indicator, 'ui_state', self.state))
-    self.enterContext(patch.object(long_indicator, 'gui_app', SimpleNamespace(target_fps=60)))
+    self.enterContext(patch.object(long_indicator, 'gui_app', stub(target_fps=60)))
     self.clock = self.enterContext(patch.object(rl, 'get_time', return_value=10.0))
     self.enterContext(patch.object(long_indicator.LongIndicator, '_texture', side_effect=lambda name, *_: name))
     self.indicator = long_indicator.LongIndicator()

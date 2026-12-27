@@ -4,11 +4,11 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.system.tests.wifi_helpers import mock_networkd, publish_ip
 
 
@@ -26,8 +26,8 @@ def network(monkeypatch):
                "openpilot.system.ui.widgets.keyboard", "openpilot.system.ui.widgets.label", "openpilot.system.ui.widgets.scroller_tici",
                "openpilot.system.ui.widgets.list_view"):
     monkeypatch.setitem(sys.modules, name, Mock())
-  monkeypatch.setitem(sys.modules, "openpilot.system.ui.lib.multilang", SimpleNamespace(tr=str))
-  monkeypatch.setitem(sys.modules, "openpilot.system.ui.widgets", SimpleNamespace(Widget=Widget, DialogResult=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.system.ui.lib.multilang", stub(tr=str))
+  monkeypatch.setitem(sys.modules, "openpilot.system.ui.widgets", stub(Widget=Widget, DialogResult=Mock()))
 
   spec = importlib.util.spec_from_file_location("_network_widget_test", Path(__file__).parents[1] / "ui/widgets/network.py")
   module = importlib.util.module_from_spec(spec)
@@ -95,7 +95,7 @@ def test_tapping_own_hotspot_never_connects_or_prompts(network, saved):
   manager.is_connection_saved.return_value = saved
   manager.wifi_state.ssid = None
   picker = network.WifiManagerUI(manager)
-  picker._networks_buttons_callback(SimpleNamespace(ssid="weedle", is_tethering=True, security_type=network.SecurityType.WPA))
+  picker._networks_buttons_callback(stub(ssid="weedle", is_tethering=True, security_type=network.SecurityType.WPA))
   assert picker.state == network.UIState.IDLE
   manager.activate_connection.assert_not_called()
   manager.connect_to_network.assert_not_called()

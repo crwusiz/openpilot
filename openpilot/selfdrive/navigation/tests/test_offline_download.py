@@ -4,15 +4,22 @@ import os
 import sqlite3
 import zipfile
 from contextlib import closing
+from dataclasses import dataclass
 from email.utils import formatdate
-from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.navigation import offline_download as download
 
-FIXTURE = SimpleNamespace(modified=1_790_000_000)
+
+@dataclass(frozen=True, slots=True)
+class FixtureConfig:
+  modified: int = 1_790_000_000
+
+
+FIXTURE = FixtureConfig()
 
 
 def archive(*, other_tile: bytes = gzip.compress(b''), name: str = 'Shortbread', column: int = 13970) -> bytes:
@@ -34,7 +41,7 @@ def archive(*, other_tile: bytes = gzip.compress(b''), name: str = 'Shortbread',
 def target(tmp_path, monkeypatch):
   path = tmp_path / 'navigation' / 'korea.mbtiles'
   monkeypatch.setattr(download, 'map_path', lambda: path)
-  monkeypatch.setattr(download.shutil, 'disk_usage', lambda _: SimpleNamespace(total=32 * 1024**3, free=6 * 1024**3 - 1))
+  monkeypatch.setattr(download.shutil, 'disk_usage', lambda _: stub(total=32 * 1024**3, free=6 * 1024**3 - 1))
   return path
 
 
@@ -171,7 +178,7 @@ def test_backup_obeys_space_limit_and_cancellation_on_unpack(target, respond, mo
     download.update_map(Mock(), lambda: target.with_suffix('.mbtiles.part').exists())
   assert not list(target.parent.iterdir())
   backup_reply(respond, zipped)
-  disk = SimpleNamespace(total=32 * 1024**3, free=download.DOWNLOAD.reserve_bytes + len(zipped))
+  disk = stub(total=32 * 1024**3, free=download.DOWNLOAD.reserve_bytes + len(zipped))
   monkeypatch.setattr(download.shutil, 'disk_usage', lambda _: disk)
   with pytest.raises(download.DownloadError, match='storage'):
     download.update_map(Mock())
@@ -221,7 +228,7 @@ def test_no_network_when_cancelled_or_already_busy(target, respond):
 
 
 def test_space_reserve_scales_with_large_drives(target, respond, monkeypatch):
-  monkeypatch.setattr(download.shutil, 'disk_usage', lambda _: SimpleNamespace(total=128 * 1024**3, free=12 * 1024**3))
+  monkeypatch.setattr(download.shutil, 'disk_usage', lambda _: stub(total=128 * 1024**3, free=12 * 1024**3))
   respond(archive())
   with pytest.raises(download.DownloadError, match='storage'):
     download.update_map(Mock())

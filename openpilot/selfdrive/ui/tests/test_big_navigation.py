@@ -1,15 +1,25 @@
 import time
 import unittest
-from types import SimpleNamespace
+from dataclasses import dataclass
 from unittest.mock import call, patch
 
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.cereal import log
 from openpilot.selfdrive.ui.mici.onroad import navigation as mici
 from openpilot.selfdrive.ui.onroad import alert_renderer, augmented_road_view as road, cameraview, hud_renderer, navigation as nav
 
-SCREEN = SimpleNamespace(width=2160, height=1080, sidebar=300, now=10_000_000_000)
+
+@dataclass(frozen=True, slots=True)
+class ScreenConfig:
+  width: int = 2160
+  height: int = 1080
+  sidebar: int = 300
+  now: int = 10_000_000_000
+
+
+SCREEN = ScreenConfig()
 
 
 class Messages(dict):
@@ -30,8 +40,8 @@ def bounds(rect):
 class TestBigNavigation(unittest.TestCase):
   def setUp(self):
     self.sm = Messages()
-    self.state = SimpleNamespace(sm=self.sm, started=True, navigation_enabled=True, nav_destination_set=False,
-                                 received_since_started=lambda _: True, add_offroad_transition_callback=lambda _: None)
+    self.state = mutable_stub(sm=self.sm, started=True, navigation_enabled=True, nav_destination_set=False,
+                              received_since_started=lambda _: True, add_offroad_transition_callback=lambda _: None)
     for module in (road, cameraview, mici, alert_renderer):
       self.enterContext(patch.object(module, 'ui_state', self.state))
     self.enterContext(patch.object(time, 'monotonic_ns', return_value=SCREEN.now))
@@ -162,7 +172,7 @@ class TestBigNavigation(unittest.TestCase):
       self.pop.assert_called_once()
 
   def test_korean_distance_font_is_reused_and_released(self):
-    self.enterContext(patch.object(nav, 'multilang', SimpleNamespace(language='ko')))
+    self.enterContext(patch.object(nav, 'multilang', stub(language='ko')))
     self.enterContext(patch.object(rl, 'set_texture_filter'))
     load = self.enterContext(patch.object(rl, 'load_font_ex'))
     unload = self.enterContext(patch.object(rl, 'unload_font'))

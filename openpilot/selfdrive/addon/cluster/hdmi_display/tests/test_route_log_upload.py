@@ -3,11 +3,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
 
 
@@ -36,7 +36,7 @@ def test_c4_selector_uses_only_the_current_route_and_tracks_active_segments(tmp_
   (empty / "qlog.zst").write_bytes(b"")
   segment(tmp_path, ROUTE + "--０")
   get = Mock(return_value=ROUTE)
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: SimpleNamespace(get=get)))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", stub(Params=lambda: stub(get=get)))
 
   assert current_route_log_targets(root=tmp_path) == ((second, tenth, partial), 1)
   get.assert_called_once_with("CurrentRoute")

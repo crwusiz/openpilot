@@ -1,10 +1,10 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub
 from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.selfdrive.ui.mici.onroad import status
@@ -13,7 +13,7 @@ from openpilot.selfdrive.ui.ui_state import UIStatus
 
 class TestStatusFade(unittest.TestCase):
   def setUp(self):
-    self.ui_state = SimpleNamespace(status=UIStatus.DISENGAGED, sm=SimpleNamespace(frame=0))
+    self.ui_state = mutable_stub(status=UIStatus.DISENGAGED, sm=mutable_stub(frame=0))
     state_patch = patch.object(status, 'ui_state', self.ui_state)
     state_patch.start()
     self.addCleanup(state_patch.stop)
@@ -109,7 +109,7 @@ class TestOpenpilotAvailable(unittest.TestCase):
       'extrinsicsCalibration': log.ExtrinsicsCalibration(calStatus='calibrated'),
       'carState': car.CarState(gearShifter='drive', brakePressed=True, steeringPressed=True),
     }
-    self.state = SimpleNamespace(sm=self.sm, started=True, CP=car.CarParams())
+    self.state = mutable_stub(sm=self.sm, started=True, CP=car.CarParams())
     self.enterContext(patch.object(status, 'ui_state', self.state))
 
   def test_driver_inputs_do_not_hide_an_available_openpilot(self):

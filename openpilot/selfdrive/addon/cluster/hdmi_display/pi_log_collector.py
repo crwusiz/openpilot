@@ -1,5 +1,6 @@
 """Collect bounded, read-only Orange Pi diagnostics for a C4 cluster upload."""
 import argparse
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import ipaddress
 import json
@@ -14,7 +15,6 @@ import sys
 import tempfile
 import threading
 import time
-from types import SimpleNamespace
 from typing import NamedTuple
 
 try:
@@ -23,44 +23,55 @@ except ImportError:
   from network_status import get_connected_pi_ip
 
 
-COLLECTION = SimpleNamespace(
-  timeout_s=25.0,
-  max_output_bytes=512 * 1024,
-  max_stderr_bytes=16 * 1024,
-  max_interrupted_output_bytes=16 * 1024,
-  local_wifi_timeout_s=2.0,
-  max_local_wifi_bytes=4 * 1024,
-  max_local_command_bytes=16 * 1024,
-  max_c4_log_bytes=32 * 1024 * 1024,
-  c4_log_chunk_bytes=64 * 1024,
-  c4_log_overlap_bytes=256,
-)
+@dataclass(frozen=True, slots=True)
+class CollectionConfig:
+  timeout_s: float = 25.0
+  max_output_bytes: int = 512 * 1024
+  max_stderr_bytes: int = 16 * 1024
+  max_interrupted_output_bytes: int = 16 * 1024
+  local_wifi_timeout_s: float = 2.0
+  max_local_wifi_bytes: int = 4 * 1024
+  max_local_command_bytes: int = 16 * 1024
+  max_c4_log_bytes: int = 32 * 1024 * 1024
+  c4_log_chunk_bytes: int = 64 * 1024
+  c4_log_overlap_bytes: int = 256
 
-EVIDENCE = SimpleNamespace(
-  peer_pattern=re.compile(r"\[CLUSTER_NETWORK_SUCCESS\] Orange Pi connected from ([0-9.]+):[0-9]+\."),
-  network=re.compile(r"\[CLUSTER_NETWORK_|\bTransport:\s*network\b", re.IGNORECASE),
-  usb=re.compile(r"\[CLUSTER_USB(?:_|\])|\bTransport:\s*usb\b", re.IGNORECASE),
-  transport_errors=re.compile(
+
+COLLECTION = CollectionConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceConfig:
+  peer_pattern: re.Pattern[str] = re.compile(r"\[CLUSTER_NETWORK_SUCCESS\] Orange Pi connected from ([0-9.]+):[0-9]+\.")
+  network: re.Pattern[str] = re.compile(r"\[CLUSTER_NETWORK_|\bTransport:\s*network\b", re.IGNORECASE)
+  usb: re.Pattern[str] = re.compile(r"\[CLUSTER_USB(?:_|\])|\bTransport:\s*usb\b", re.IGNORECASE)
+  transport_errors: re.Pattern[str] = re.compile(
     r"^ssh: connect to host .* port 9122: (?:Connection refused|Connection timed out|Operation timed out|"
     + r"No route to host|Network is unreachable)|^Connection to .* port 9122 timed out$|"
     + r"^Connection (?:closed|reset) by .* port 9122$", re.MULTILINE,
-  ),
-  auth_errors=re.compile(r"Permission denied|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|"
-                           + r"Too many authentication failures", re.IGNORECASE),
-)
+  )
+  auth_errors: re.Pattern[str] = re.compile(
+    r"Permission denied|REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed|"
+    + r"Too many authentication failures", re.IGNORECASE,
+  )
 
-REMOTE = SimpleNamespace(
-  started_marker="--- Pi UTC wall clock ---",
-  askpass_script="""#!/bin/sh
+
+EVIDENCE = EvidenceConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteConfig:
+  started_marker: str = "--- Pi UTC wall clock ---"
+  askpass_script: str = """#!/bin/sh
 case ${1:-} in
   *[Pp]assword:*) printf '%s\\n' "$CLUSTER_PI_PASSWORD";;
   *) exit 1;;
 esac
-""",
+"""
   # Run before SSH's byte cap: a long drive's successful GPU-stat reads and
   # identical decoder warnings must not displace the receiver's startup snapshot.
   # This standalone program uses only Python's standard library on the Pi.
-  journal_script=r"""import re
+  journal_script: str = r"""import re
 import subprocess
 import sys
 
@@ -207,8 +218,8 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
-""",
-  udp_script=r"""import os
+"""
+  udp_script: str = r"""import os
 from pathlib import Path
 import re
 import sys
@@ -303,8 +314,8 @@ def snapshot(pid, proc_root='/proc', readlink=os.readlink):
 
 if __name__ == '__main__':
     print('\n'.join(snapshot(sys.argv[1] if len(sys.argv) == 2 else '')))
-""",
-  network_journal_script=r"""from datetime import datetime, timezone
+"""
+  network_journal_script: str = r"""from datetime import datetime, timezone
 import json
 import os
 import re
@@ -471,9 +482,12 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
-""",
-)
-REMOTE.script = r"""export LC_ALL=C SYSTEMD_COLORS=0
+"""
+  script: str = field(init=False, repr=False)
+  command: str = field(init=False, repr=False)
+
+  def __post_init__(self):
+    script = r"""export LC_ALL=C SYSTEMD_COLORS=0
 printf '%s\n' '--- Pi UTC wall clock ---'
 date -u '+%Y-%m-%dT%H:%M:%SZ'
 printf '\n--- Pi monotonic uptime ---\n'
@@ -604,10 +618,14 @@ for field in rmem_default rmem_max; do
     cat "/proc/sys/net/core/$field"
   fi
 done
-""" + "python3 -c " + shlex.quote(REMOTE.udp_script) + ' "$pid"\n' \
-  + "python3 -c " + shlex.quote(REMOTE.network_journal_script) + "\n" \
-  + "python3 -c " + shlex.quote(REMOTE.journal_script) + "\n"
-REMOTE.command = "sh -c " + shlex.quote(REMOTE.script)
+""" + "python3 -c " + shlex.quote(self.udp_script) + ' "$pid"\n' \
+      + "python3 -c " + shlex.quote(self.network_journal_script) + "\n" \
+      + "python3 -c " + shlex.quote(self.journal_script) + "\n"
+    object.__setattr__(self, "script", script)
+    object.__setattr__(self, "command", "sh -c " + shlex.quote(script))
+
+
+REMOTE = RemoteConfig()
 
 
 class SSHResult(NamedTuple):

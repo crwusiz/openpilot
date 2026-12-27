@@ -1,36 +1,52 @@
 """ATC input checks shared by the controller and read-only diagnostics."""
 
-from types import SimpleNamespace
+from dataclasses import dataclass
 
-COMMAND = SimpleNamespace(
-  turn_right=10,
-  turn_left=15,
-  exit_right=20,
-  fork_right=23,
-)
 
-LANE_LINE = SimpleNamespace(
-  white_dashed=10,
-  solid_types=(1, 4),  # Solid and double marking with the solid line on our side.
-  max_age_ns=350_000_000,
-)
+@dataclass(frozen=True, slots=True)
+class CommandConfig:
+  turn_right: int = 10
+  turn_left: int = 15
+  exit_right: int = 20
+  fork_right: int = 23
 
-CLEARANCE = SimpleNamespace(
-  confirm_ns=200_000_000,
-  front_gap_m=5.,
-  prediction_s=3.,
-)
 
-SIGNAL = SimpleNamespace(
-  left_lamp=1,
-  right_lamp=2,
-  hazard_lamp=3,
-  counter_modulus=256,
-  timeout_s=2.5,
-  min_time_s=1.0,
-  max_lamp_gap_s=1.0,
-  feedback_hold_s=1.0,
-)
+COMMAND = CommandConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LaneLineConfig:
+  white_dashed: int = 10
+  solid_types: tuple[int, ...] = (1, 4)  # Solid and double marking with the solid line on our side.
+  max_age_ns: int = 350_000_000
+
+
+LANE_LINE = LaneLineConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ClearanceConfig:
+  confirm_ns: int = 200_000_000
+  front_gap_m: float = 5.
+  prediction_s: float = 3.
+
+
+CLEARANCE = ClearanceConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SignalConfig:
+  left_lamp: int = 1
+  right_lamp: int = 2
+  hazard_lamp: int = 3
+  counter_modulus: int = 256
+  timeout_s: float = 2.5
+  min_time_s: float = 1.0
+  max_lamp_gap_s: float = 1.0
+  feedback_hold_s: float = 1.0
+
+
+SIGNAL = SignalConfig()
 
 
 def front_gap_blocked(distance, relative_speed):

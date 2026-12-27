@@ -2,10 +2,11 @@ import builtins
 import importlib.util
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from openpilot.common.testing import stub
 
 
 PREFIX = "openpilot.selfdrive.addon.cluster."
@@ -49,8 +50,8 @@ def test_usb_dispatch_always_uses_h264_without_loading_network_runtime(monkeypat
   backend = load_backend("usb_display")
   block_imports(monkeypatch, PREFIX + "hdmi_display")
   runner = Mock()
-  monkeypatch.setitem(sys.modules, PREFIX + "usb_display.h264_runtime", SimpleNamespace(run_h264_usb_cluster=runner))
-  config = SimpleNamespace()
+  monkeypatch.setitem(sys.modules, PREFIX + "usb_display.h264_runtime", stub(run_h264_usb_cluster=runner))
+  config = stub()
   backend.run_usb_cluster(config)
   runner.assert_called_once_with(config)
 
@@ -63,8 +64,8 @@ def test_network_dispatch_always_uses_h264_without_raw_camera_or_usb_dependencie
     PREFIX + "cluster_display_pipeline", PREFIX + "cluster_renderer",
   )
   runner = Mock()
-  monkeypatch.setitem(sys.modules, PREFIX + "hdmi_display.network_h264", SimpleNamespace(run_h264_cluster=runner))
-  config = SimpleNamespace()
+  monkeypatch.setitem(sys.modules, PREFIX + "hdmi_display.network_h264", stub(run_h264_cluster=runner))
+  config = stub()
 
   backend.run_network_cluster(config)
 

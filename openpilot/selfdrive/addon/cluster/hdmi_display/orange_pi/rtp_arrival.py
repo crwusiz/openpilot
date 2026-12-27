@@ -3,11 +3,11 @@
 import asyncio
 from asyncio import selector_events
 from collections import deque
+from dataclasses import dataclass, field
 import socket
 import struct
 import sys
 import time
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, NamedTuple
 
 if TYPE_CHECKING or __package__:
@@ -17,26 +17,30 @@ else:
   from h264_protocol import GAP_PROBE
   from receiver_resources import GapInterfaceSampler
 
+
 # Limit each turn so a burst cannot starve ICE, control reads or the decoder.
-ARRIVAL = SimpleNamespace(
-  batch_packets=8,
-  batch_s=0.001,
-  max_datagram_bytes=65_535,
-  rtp_header=struct.Struct("!xxHII"),
-  timespec=struct.Struct("@ll"),
+@dataclass(frozen=True, slots=True)
+class ArrivalConfig:
+  batch_packets: int = 8
+  batch_s: float = 0.001
+  max_datagram_bytes: int = 65_535
+  rtp_header: struct.Struct = field(default_factory=lambda: struct.Struct("!xxHII"))
+  timespec: struct.Struct = field(default_factory=lambda: struct.Struct("@ll"))
   # Linux aarch64/x86_64 use two 64-bit longs for SCM_TIMESTAMPNS.
-  timestampns=getattr(socket, "SO_TIMESTAMPNS", 35),
-  rxq_ovfl=getattr(socket, "SO_RXQ_OVFL", 40),
-  drop_counter=struct.Struct("=I"),
-  history=512,
-  gap_history=64,
-  gap_threshold_s=0.1,
-  stamp_ttl_s=10.0,
-  max_clock_step_s=0.005,
-  probe_interval_s=0.13,
-  probe_timer_floor_s=0.005,
-  probe_count=3,
-)
+  timestampns: int = getattr(socket, "SO_TIMESTAMPNS", 35)
+  rxq_ovfl: int = getattr(socket, "SO_RXQ_OVFL", 40)
+  drop_counter: struct.Struct = field(default_factory=lambda: struct.Struct("=I"))
+  history: int = 512
+  gap_history: int = 64
+  gap_threshold_s: float = 0.1
+  stamp_ttl_s: float = 10.0
+  max_clock_step_s: float = 0.005
+  probe_interval_s: float = 0.13
+  probe_timer_floor_s: float = 0.005
+  probe_count: int = 3
+
+
+ARRIVAL = ArrivalConfig()
 
 
 class _PacketStamp(NamedTuple):

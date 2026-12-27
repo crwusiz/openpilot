@@ -3,7 +3,9 @@
 # ruff: noqa: UP041 -- asyncio.wait_for uses a distinct TimeoutError on Python 3.10.
 import asyncio
 from collections import deque
+from collections.abc import Mapping
 import contextlib
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import math
@@ -13,7 +15,7 @@ import sys
 import threading
 import time
 from time import thread_time
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -57,59 +59,79 @@ def _boot_seconds():
     return None
 
 
-STREAM = SimpleNamespace(
-  loaded_at_s=_boot_seconds(),
-  negotiation_timeout_s=15.0,
-  timeout_s=8.0,
-  peer_close_timeout_s=3.0,
-  thread_join_timeout_s=4.0,
-  metadata_grace_video_age_s=1.0,
-  feedback_interval_s=1.0,
-  rtp_source_max_age_s=10.0,
-  loop_heartbeat_s=0.1,
-  udp_receive_buffer_bytes=1024 * 1024,
-)
-RECOVERY = SimpleNamespace(
-  interval_s=0.5,
-  poll_interval_s=0.1,
-  decode_delay_s=0.35,
-  decode_grace_s=0.025,  # Half a 20 Hz period for a complete picture already sent to the decoder.
-  control_stale_s=2.0,
-)
-PRESENTATION = SimpleNamespace(
-  update_wait_s=0.02,
-  rgb_burst_interval_s=0.025,
-  rgb_catchup_age_s=0.030,
-  yuv_catchup_age_s=0.040,  # Less than one 20 Hz camera interval.
-  yuv_early_limit_s=0.012,  # Short P pictures can follow a larger IDR early.
-  yuv_gap_s=0.085,
-  yuv_recovery_age_s=0.090,  # At most two camera intervals, including queued slots.
-  yuv_recovery_window_s=0.200,
-  yuv_cost_weight=0.2,
-  video_stale_s=0.5,
-  hud_refresh_s=0.1,
-  park_hud_refresh_s=0.25,
-  park_hold_s=3.0,
-  gpu_burst_fps=60,
-  gpu_camera_grace_s=0.2,
-)
-DIAGNOSTICS = SimpleNamespace(
-  camera_delay_window_s=30.0,
-  camera_delay_history=600,  # 20 Hz for 30 seconds
-  pending_times=64,
-  decoder_warning_prefix={
+@dataclass(frozen=True, slots=True)
+class StreamConfig:
+  loaded_at_s: int | None = _boot_seconds()
+  negotiation_timeout_s: float = 15.0
+  timeout_s: float = 8.0
+  peer_close_timeout_s: float = 3.0
+  thread_join_timeout_s: float = 4.0
+  metadata_grace_video_age_s: float = 1.0
+  feedback_interval_s: float = 1.0
+  rtp_source_max_age_s: float = 10.0
+  loop_heartbeat_s: float = 0.1
+  udp_receive_buffer_bytes: int = 1024 * 1024
+
+
+STREAM = StreamConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryConfig:
+  interval_s: float = 0.5
+  poll_interval_s: float = 0.1
+  decode_delay_s: float = 0.35
+  decode_grace_s: float = 0.025  # Half a 20 Hz period for a complete picture already sent to the decoder.
+  control_stale_s: float = 2.0
+
+
+RECOVERY = RecoveryConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class PresentationConfig:
+  update_wait_s: float = 0.02
+  rgb_burst_interval_s: float = 0.025
+  rgb_catchup_age_s: float = 0.030
+  yuv_catchup_age_s: float = 0.040  # Less than one 20 Hz camera interval.
+  yuv_early_limit_s: float = 0.012  # Short P pictures can follow a larger IDR early.
+  yuv_gap_s: float = 0.085
+  yuv_recovery_age_s: float = 0.090  # At most two camera intervals, including queued slots.
+  yuv_recovery_window_s: float = 0.200
+  yuv_cost_weight: float = 0.2
+  video_stale_s: float = 0.5
+  hud_refresh_s: float = 0.1
+  park_hud_refresh_s: float = 0.25
+  park_hold_s: float = 3.0
+  gpu_burst_fps: int = 60
+  gpu_camera_grace_s: float = 0.2
+
+
+PRESENTATION = PresentationConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticsConfig:
+  camera_delay_window_s: float = 30.0
+  camera_delay_history: int = 600  # 20 Hz for 30 seconds
+  pending_times: int = 64
+  decoder_warning_prefix: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     "aiortc.codecs.h264": "H264Decoder() failed to decode",
     "aiortc.rtcrtpreceiver": "RTCRtpReceiver(video) failed to decode H264 frame:",
-  },
-  slow_frame_s=0.25,
-  slow_frame_log_interval_s=5.0,
-  stages={
+  }))
+  slow_frame_s: float = 0.25
+  slow_frame_log_interval_s: float = 5.0
+  stages: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({
     "scene": ("camera_copy", "camera_panel", "snapshot", "path", "path_cpu", "hud", "hud_cpu", "path_wait", "path_labels", "path_age"),
     "hdmi": ("rgb_surface", "convert", "upload", "draw", "flip"),
-  },
-  path_counters=("path_expected", "path_ready", "path_visible", "path_pending", "path_expired", "path_incompatible", "path_invalid", "path_reset"),
-  hud_counters=("hud_prepare_jobs", "hud_prepared", "hud_reused"),
-)
+  }))
+  path_counters: tuple[str, ...] = (
+    ("path_expected", "path_ready", "path_visible", "path_pending", "path_expired", "path_incompatible", "path_invalid", "path_reset")
+  )
+  hud_counters: tuple[str, ...] = ("hud_prepare_jobs", "hud_prepared", "hud_reused")
+
+
+DIAGNOSTICS = DiagnosticsConfig()
 
 
 def _log_slow_frame(last_logged, started, rendered, displayed, owner_cpu, scene_timings, display_timings, video_at):

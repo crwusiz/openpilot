@@ -1,10 +1,11 @@
 import time
+from dataclasses import dataclass
 from importlib.resources import as_file
-from types import SimpleNamespace
 
 import numpy as np
 import raylib_nb as rl
 
+from openpilot.selfdrive.color_support import RGBAColor
 from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
 from openpilot.selfdrive.navigation.offline_display import DISPLAY, DisplayMapClient
@@ -21,17 +22,48 @@ from openpilot.system.ui.widgets.label import gui_label
 
 
 PANEL_WIDTH = 261
-LAYOUT = SimpleNamespace(height=240, next_width=86, marker_margin=28, header_height=72, trip_height=56, next_height=68, max_caption_glyphs=96)
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutConfig:
+  height: int = 240
+  next_width: int = 86
+  marker_margin: int = 28
+  header_height: int = 72
+  trip_height: int = 56
+  next_height: int = 68
+  max_caption_glyphs: int = 96
+
+
+LAYOUT = LayoutConfig()
 BACKGROUND = rl.Color(10, 19, 27, 255)
 HEADER = rl.Color(15, 52, 57, 255)
 ACCENT = rl.Color(115, 242, 183, 255)
 MUTED = rl.Color(173, 197, 210, 255)
 
-THEME = SimpleNamespace(day_above=45., night_below=25., delay_s=1.5)
-MAP_CREDIT = SimpleNamespace(
-  text='© OpenStreetMap', size=8, right=8, bottom=3, duration_s=5.,
-  day=rl.Color(9, 24, 37, 205), night=rl.Color(240, 247, 252, 210),
-)
+
+@dataclass(frozen=True, slots=True)
+class ThemeConfig:
+  day_above: float = 45.
+  night_below: float = 25.
+  delay_s: float = 1.5
+
+
+THEME = ThemeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class MapCreditConfig:
+  text: str = '© OpenStreetMap'
+  size: int = 8
+  right: int = 8
+  bottom: int = 3
+  duration_s: float = 5.
+  day: RGBAColor = (9, 24, 37, 205)
+  night: RGBAColor = (240, 247, 252, 210)
+
+
+MAP_CREDIT = MapCreditConfig()
 # Night and day colors for the same indexed display frame. Keep the route distinct from motorways and parks.
 PALETTE = np.zeros((2, 16, 3), dtype=np.uint16)
 for index, pair in {
@@ -138,7 +170,8 @@ class NavigationPanel(Widget):
       self._credit_until = now + MAP_CREDIT.duration_s
     if now < self._credit_until:
       credit = rl.Rectangle(rect.x, rect.y, rect.width - MAP_CREDIT.right, rect.height - MAP_CREDIT.bottom)
-      gui_label(credit, MAP_CREDIT.text, MAP_CREDIT.size, MAP_CREDIT.day if self._day else MAP_CREDIT.night,
+      credit_color = MAP_CREDIT.day if self._day else MAP_CREDIT.night
+      gui_label(credit, MAP_CREDIT.text, MAP_CREDIT.size, rl.Color(*credit_color),
                 FontWeight.MEDIUM, TextAlignment.RIGHT, TextAlignmentVertical.BOTTOM, elide_right=False)
     # Keep the vehicle marker the same size at every zoom level.
     cx, cy = rect.x + rect.width / 2, rect.y + (VIEW.ego[1] - top) * scale

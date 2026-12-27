@@ -1,21 +1,34 @@
 """Scope the C4 wlan0 power policy and radio sampling to the visible stream."""
 
 import asyncio
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import socket
 import time
-from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
-POWER = SimpleNamespace(
-  helper=str(Path(__file__).resolve().with_name("cluster_wifi_power")),
-  reply_timeout_s=3,
-  exit_timeout_s=2,
-)
 
-RADIO = SimpleNamespace(interval_s=5.0, timeout_s=0.1, max_age_s=5.0, max_span_s=12.0)
+@dataclass(frozen=True, slots=True)
+class PowerConfig:
+  helper: str = str(Path(__file__).resolve().with_name("cluster_wifi_power"))
+  reply_timeout_s: int = 3
+  exit_timeout_s: int = 2
+
+
+POWER = PowerConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RadioConfig:
+  interval_s: float = 5.0
+  timeout_s: float = 0.1
+  max_age_s: float = 5.0
+  max_span_s: float = 12.0
+
+
+RADIO = RadioConfig()
 
 
 def _station_sample():

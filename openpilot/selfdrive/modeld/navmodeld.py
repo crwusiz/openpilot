@@ -1,19 +1,27 @@
 """One-shot C4 boot preparation, after the base build and before manager starts any driving processes."""
+from dataclasses import dataclass
 from pathlib import Path
 import shutil
 import subprocess
 import time
-from types import SimpleNamespace
 
 from openpilot.common.spinner import Spinner
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled, chestnut_present
 from openpilot.selfdrive.modeld.nav_model_status import preparation_label
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT, ONNX_SIZE, InvalidSource, prepare_nav_model
 
-PREP = SimpleNamespace(
-  enumerate_s=10., timeout_s=900., check_s=0.2, heartbeat_s=5.,
-  reserve_bytes=5 * 1024**3, reserve_fraction=0.1,
-)
+
+@dataclass(frozen=True, slots=True)
+class PrepConfig:
+  enumerate_s: float = 10.
+  timeout_s: float = 900.
+  check_s: float = 0.2
+  heartbeat_s: float = 5.
+  reserve_bytes: int = 5 * 1024**3
+  reserve_fraction: float = 0.1
+
+
+PREP = PrepConfig()
 
 
 class Pending(Exception):

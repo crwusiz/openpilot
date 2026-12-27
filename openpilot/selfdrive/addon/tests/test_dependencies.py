@@ -1,3 +1,4 @@
+from dataclasses import replace
 import io
 import os
 from pathlib import Path
@@ -77,7 +78,7 @@ class TestDependencyPreparation(unittest.TestCase):
     self.requirements.mkdir()
     self.overlay = self.root / "packages"
     self.content = b"fake-package==1.2.3\n"
-    self.patcher = patch.object(deps.REQUIREMENTS, "directory", self.requirements)
+    self.patcher = patch.object(deps, "REQUIREMENTS", replace(deps.REQUIREMENTS, directory=self.requirements))
     self.patcher.start()
     self.addCleanup(self.patcher.stop)
     for group in deps.REQUIREMENTS.group_modules:
@@ -222,7 +223,8 @@ class TestDependencyPreparation(unittest.TestCase):
     metadata = package / "addon_probe_demo-1.2.3.dist-info"
     metadata.mkdir()
     (metadata / "METADATA").write_text("Metadata-Version: 2.1\nName: addon-probe-demo\nVersion: 1.2.3\n")
-    with patch.dict(deps.REQUIREMENTS.group_modules, {"cluster-usb": ("addon_probe_demo",)}):
+    groups = {**deps.REQUIREMENTS.group_modules, "cluster-usb": ("addon_probe_demo",)}
+    with patch.object(deps, "REQUIREMENTS", replace(deps.REQUIREMENTS, group_modules=groups)):
       self.assertTrue(deps._probe("cluster-usb", [("addon-probe-demo", "1.2.3")], self.overlay, package))
       errors = []
       self.assertFalse(deps._probe("cluster-usb", [("addon-probe-demo", "9.9.9")], self.overlay, package, errors=errors))

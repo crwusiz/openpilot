@@ -7,18 +7,22 @@
 
 import struct
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from Crypto.Cipher import DES
 
-PACKET = SimpleNamespace(
-  header_bytes=500,
-  wire_bytes=512,
-  signature=b"\x1a\x6d",
-  trailer=b"\xa1\x1a",
-  cipher_key=b"slv3tuzx",
-  ack=0xC8,
-)
+
+@dataclass(frozen=True, slots=True)
+class PacketConfig:
+  header_bytes: int = 500
+  wire_bytes: int = 512
+  signature: bytes = b"\x1a\x6d"
+  trailer: bytes = b"\xa1\x1a"
+  cipher_key: bytes = b"slv3tuzx"
+  ack: int = 0xC8
+
+
+PACKET = PacketConfig()
 
 
 def build_command_packet_header(command):

@@ -1,7 +1,7 @@
 """Route confirmed CAN-FD lane-change indications through an APRK session."""
 
+from dataclasses import dataclass
 from math import inf, isfinite
-from types import SimpleNamespace
 
 from opendbc.car import structs
 from opendbc.car.hyundai.hyundaicanfd import BlinkerHold, CanBus
@@ -10,16 +10,20 @@ from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.atc_checks import COMMAND, SIGNAL
 
-SPAS = SimpleNamespace(
-  lane_changing=(log.LaneChangeState.laneChangeStarting, log.LaneChangeState.laneChangeFinishing),
-  left_commands=(COMMAND.turn_left,),
-  right_commands=(COMMAND.turn_right, COMMAND.exit_right, COMMAND.fork_right),
-  stalk_timeout_s=0.5,
-  min_stalk_frames=3,
-  max_can_age_s=0.1,
-  max_request_age_s=0.1,
-  max_service_age_s=0.35,
-)
+
+@dataclass(frozen=True, slots=True)
+class SpasConfig:
+  lane_changing: tuple[int, ...] = (log.LaneChangeState.laneChangeStarting, log.LaneChangeState.laneChangeFinishing)
+  left_commands: tuple[int, ...] = (COMMAND.turn_left,)
+  right_commands: tuple[int, ...] = (COMMAND.turn_right, COMMAND.exit_right, COMMAND.fork_right)
+  stalk_timeout_s: float = 0.5
+  min_stalk_frames: int = 3
+  max_can_age_s: float = 0.1
+  max_request_age_s: float = 0.1
+  max_service_age_s: float = 0.35
+
+
+SPAS = SpasConfig()
 
 
 class SpasSignals:

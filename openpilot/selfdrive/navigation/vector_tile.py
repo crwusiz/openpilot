@@ -1,12 +1,19 @@
 """Decode road polylines from Protomaps MVT tiles without a protobuf runtime."""
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 import numpy as np
 
 from openpilot.selfdrive.navigation.pmtiles import read_varint
 
-MVT = SimpleNamespace(extent=4096, versions=(1, 2), road_kinds=('highway', 'major_road', 'minor_road', 'other'))
+
+@dataclass(frozen=True, slots=True)
+class MvtConfig:
+  extent: int = 4096
+  versions: tuple[int, ...] = (1, 2)
+  road_kinds: tuple[str, ...] = ('highway', 'major_road', 'minor_road', 'other')
+
+
+MVT = MvtConfig()
 
 
 @dataclass

@@ -2,11 +2,11 @@
 
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 from pathlib import Path
 import threading
 import time
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -76,6 +76,23 @@ class _SceneModels:
     return self.data
 
 
+@dataclass(slots=True)
+class _SceneSettings:
+  width: int
+  height: int
+  fps: float
+  side_panel_width: int
+  BASEDIR: Path
+  asset_dir: Path
+  font_bold: str
+  font_regular: str
+  border_size: int = LAYOUT.border_px
+  require_assets: bool = True
+  is_metric: bool = True
+  speed_unit: str = "km/h"
+  rotate_180: bool = False
+
+
 class H264Scene:
   """Own one camera frame and one bounded, validated metadata snapshot.
 
@@ -100,12 +117,11 @@ class H264Scene:
     asset_root = Path(__file__).resolve().parent / "assets" if asset_root is None else Path(asset_root)
     self.clock = clock
     self.state_timeout, self.video_timeout = state_timeout, video_timeout
-    self.config = SimpleNamespace(
-      width=width, height=height, fps=min(max(float(fps), 1.0), float(VIDEO.max_fps)), border_size=LAYOUT.border_px,
+    self.config = _SceneSettings(
+      width=width, height=height, fps=min(max(float(fps), 1.0), float(VIDEO.max_fps)),
       side_panel_width=side_panel_width, BASEDIR=asset_root.parent, asset_dir=asset_root,
       font_bold=str(asset_root / "fonts" / "NotoSansKR-Bold.ttf"),
       font_regular=str(asset_root / "fonts" / "NotoSansKR-Bold.ttf"),
-      is_metric=True, speed_unit="km/h", rotate_180=False, require_assets=True,
     )
     self.renderer = LayeredRenderer(self.config)
     self._lock = threading.Lock()

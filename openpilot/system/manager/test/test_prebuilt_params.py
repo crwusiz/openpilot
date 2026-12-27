@@ -5,9 +5,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 import pytest
+
+from openpilot.common.testing import mutable_stub, stub
 
 
 REPO = Path(__file__).resolve().parents[4]
@@ -30,9 +32,9 @@ def params_check(monkeypatch, tmp_path):
     {"Notifications", {PERSISTENT, JSON}},
 };
 ''', encoding="utf-8")
-  registry = SimpleNamespace(keys=[b"CarParams", b"Notifications"])
+  registry = mutable_stub(keys=[b"CarParams", b"Notifications"])
   params = ModuleType("openpilot.common.params")
-  params.Params = lambda: SimpleNamespace(all_keys=lambda: registry.keys)
+  params.Params = lambda: stub(all_keys=lambda: registry.keys)
   monkeypatch.setitem(sys.modules, "openpilot.common.params", params)
   return module, registry, header
 

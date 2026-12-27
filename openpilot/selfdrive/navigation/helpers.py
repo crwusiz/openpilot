@@ -1,12 +1,25 @@
-import time
-
 import math
-import numpy as np
-from types import SimpleNamespace
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any
 
+import numpy as np
 
-GPS = SimpleNamespace(max_age_s=2.)
+
+@dataclass(frozen=True, slots=True)
+class GpsConfig:
+  max_age_s: float = 2.
+
+
+GPS = GpsConfig()
+
+
+def readonly_array(values) -> np.ndarray:
+  """Keep shared rendering tables on an immutable buffer."""
+  data = np.asarray(values, dtype=np.float64)
+  return np.frombuffer(data.tobytes(), dtype=data.dtype).reshape(data.shape)
 
 
 def latest_gps_source(sm) -> str | None:
@@ -18,17 +31,25 @@ def latest_gps_source(sm) -> str | None:
 
 
 # Mapbox steps to the Valhalla classes used to train N16.
-VALHALLA = SimpleNamespace(
-  command_count=46, first_turn=7, max_distance_m=3000, distance_unit_m=100,
-  sided_types={  # (straight, right, left)
+@dataclass(frozen=True, slots=True)
+class ValhallaConfig:
+  command_count: int = 46
+  first_turn: int = 7
+  max_distance_m: int = 3000
+  distance_unit_m: int = 100
+  sided_types: Mapping[str, tuple[int, ...]] = field(default_factory=lambda: MappingProxyType({  # (straight, right, left)
     'depart': (1, 2, 3), 'arrive': (4, 5, 6),
     'on ramp': (17, 18, 19), 'off ramp': (20, 20, 21), 'fork': (22, 23, 24),
     'roundabout': (26, 26, 26), 'rotary': (26, 26, 26), 'roundabout turn': (26, 26, 26),
     'exit roundabout': (27, 27, 27), 'exit rotary': (27, 27, 27),
-  },
-  turn_types={'straight': 8, 'slight right': 9, 'right': 10, 'sharp right': 11, 'uturn': 13,
-              'sharp left': 14, 'left': 15, 'slight left': 16},
-)
+  }))
+  turn_types: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({
+    'straight': 8, 'slight right': 9, 'right': 10, 'sharp right': 11, 'uturn': 13,
+    'sharp left': 14, 'left': 15, 'slight left': 16,
+  }))
+
+
+VALHALLA = ValhallaConfig()
 
 
 def valhalla_type(maneuver_type: str, modifier: str) -> int | None:

@@ -1,11 +1,11 @@
 import threading
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_receiver, h264_scene, hdmi_display
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import PROFILE, normalize_hdmi_profile
 
@@ -19,21 +19,30 @@ def test_saved_profile_values_have_a_compatible_default(value, expected):
   assert PROFILE.default == "1920x480"
 
 
+@pytest.mark.parametrize("table,key,value", [
+  (PROFILE.sizes, PROFILE.default, {}),
+  (PROFILE.sizes[PROFILE.default], "width", 0),
+])
+def test_profile_dimensions_are_read_only(table, key, value):
+  with pytest.raises(TypeError):
+    table[key] = value
+
+
 def _display():
   size = [(480, 1920)]
   calls = []
-  screen = SimpleNamespace(fill=Mock(), get_size=lambda: size[0])
+  screen = stub(fill=Mock(), get_size=lambda: size[0])
 
   def set_mode(dimensions, *_args, **_kwargs):
     size[0] = dimensions
     calls.append(dimensions)
     return screen
 
-  pygame = SimpleNamespace(
+  pygame = stub(
     DOUBLEBUF=1, FULLSCREEN=2,
-    display=SimpleNamespace(init=Mock(), get_driver=lambda: "dummy", set_mode=set_mode,
-                            set_caption=Mock(), flip=Mock(), quit=Mock(), get_desktop_sizes=lambda: [(1920, 720)]),
-    mouse=SimpleNamespace(set_visible=Mock()), event=SimpleNamespace(get=list),
+    display=stub(init=Mock(), get_driver=lambda: "dummy", set_mode=set_mode,
+      set_caption=Mock(), flip=Mock(), quit=Mock(), get_desktop_sizes=lambda: [(1920, 720)]),
+    mouse=stub(set_visible=Mock()), event=mutable_stub(get=list),
   )
   display = hdmi_display.HdmiDisplay(width=480, height=1920, rotation=90,
                                      renderer_mode="surface", pygame_module=pygame)
@@ -128,16 +137,16 @@ def test_receiver_applies_profile_on_owner_before_allocating_scene_and_starting_
     events.append(("profile", selected))
     return True
 
-  scene = SimpleNamespace(close=Mock())
+  scene = stub(close=Mock())
   def create_scene(_assets, width, scene_height, fps):
     events.append(("scene", width, scene_height, fps))
     return scene
 
-  receiver = SimpleNamespace(condition=threading.Condition(), start=lambda: events.append("start"), close=Mock(),
-                             take_updates=Mock(side_effect=ConnectionError("finished")))
+  receiver = mutable_stub(condition=threading.Condition(), start=lambda: events.append("start"), close=Mock(),
+                          take_updates=Mock(side_effect=ConnectionError("finished")))
   monkeypatch.setattr(h264_scene, "H264Scene", create_scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
-  display = SimpleNamespace(apply_profile=apply, pump_events=lambda: True)
+  display = stub(apply_profile=apply, pump_events=lambda: True)
   with pytest.raises(ConnectionError, match="finished"):
     h264_receiver.receive_h264_session(None, display, hello)
   expected = [("profile", profile)] if profile is not None else []
@@ -160,7 +169,7 @@ def test_failed_output_profile_cannot_start_scene_allocation_or_decoder(monkeypa
   scene_factory, receiver_factory = Mock(), Mock()
   monkeypatch.setattr(h264_scene, "H264Scene", scene_factory)
   monkeypatch.setattr(h264_receiver, "H264Receiver", receiver_factory)
-  display = SimpleNamespace(apply_profile=Mock(return_value=False))
+  display = stub(apply_profile=Mock(return_value=False))
   hello = {"codec": "h264", "transport": "webrtc", "camera": "road", "width": 1920, "height": 720,
            "fps": 20, "display_profile": "1920x720"}
   with pytest.raises(RuntimeError, match="Unable to apply HDMI display profile"):

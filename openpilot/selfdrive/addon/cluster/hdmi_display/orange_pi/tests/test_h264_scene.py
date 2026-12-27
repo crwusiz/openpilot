@@ -4,7 +4,6 @@ import re
 import shutil
 import subprocess
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import cv2
@@ -12,6 +11,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageChops
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster import cluster_renderer
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
@@ -276,8 +276,8 @@ def test_scene_retains_the_same_c4_hud_layout_and_pixel_result(scene):
   _, transform = source_panel_geometry((1344, 760), (1288, 460))
   transform[0, 2] += expected_renderer.camera_x
   transform[1, 2] += expected_renderer.camera_y
-  camera = SimpleNamespace(get_frame=lambda: panel, get_source_to_panel_transform=lambda *_args: transform.copy())
-  models = SimpleNamespace(get_render_data=lambda: (True, state["hud"], state["path"]))
+  camera = stub(get_frame=lambda: panel, get_source_to_panel_transform=lambda *_args: transform.copy())
+  models = stub(get_render_data=lambda: (True, state["hud"], state["path"]))
   expected = expected_renderer.render(camera, models)
 
   assert image.mode == "RGB" and image.size == (1920, 480)
@@ -725,7 +725,7 @@ def test_blinker_sweep_stays_between_navigation_and_connectivity_columns(height,
   try:
     renderer = scene.renderer
     now = [10.]
-    monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=lambda: now[0]))
     icons = Mock()
     monkeypatch.setattr(renderer, "_icon", icons)
     centre = renderer.camera_x + renderer.camera_w / 2

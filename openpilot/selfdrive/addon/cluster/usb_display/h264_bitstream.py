@@ -5,15 +5,19 @@ sets travel with every image so reconnecting or discarding an old image never
 requires a previously delivered frame.
 """
 
-from types import SimpleNamespace
+from dataclasses import dataclass
 
-ANNEX_B = SimpleNamespace(
-  max_access_unit_bytes=2 * 1024 * 1024,
-  max_parameter_set_bytes=8 * 1024,
-  max_nals=1024,
-  start_code=b"\x00\x00\x00\x01",
-  prefix=b"\x00\x00\x01",
-)
+
+@dataclass(frozen=True, slots=True)
+class AnnexBConfig:
+  max_access_unit_bytes: int = 2 * 1024 * 1024
+  max_parameter_set_bytes: int = 8 * 1024
+  max_nals: int = 1024
+  start_code: bytes = b"\x00\x00\x00\x01"
+  prefix: bytes = b"\x00\x00\x01"
+
+
+ANNEX_B = AnnexBConfig()
 
 
 class _Bits:

@@ -1,10 +1,10 @@
 import threading
 import weakref
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.texture_presenter import TexturePresenter
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.camera_frame import YuvCameraFrame
 
@@ -48,21 +48,21 @@ def _fake_video(renderer_error=None):
       calls.append(("from_surface", surface))
       return cls(renderer, surface.get_size())
 
-  return SimpleNamespace(Window=Window, Renderer=Renderer, Texture=Texture, WINDOWPOS_CENTERED=0x2FFF0000), calls
+  return stub(Window=Window, Renderer=Renderer, Texture=Texture, WINDOWPOS_CENTERED=0x2FFF0000), calls
 
 
 def _frame(size=(1920, 480)):
-  return SimpleNamespace(get_size=lambda: size)
+  return stub(get_size=lambda: size)
 
 
 def _pygame():
-  return SimpleNamespace(Rect=lambda *args: args,
-                         Surface=Mock(side_effect=lambda size, **kwargs: SimpleNamespace(blit=Mock(), set_alpha=Mock())))
+  return stub(Rect=lambda *args: args,
+              Surface=Mock(side_effect=lambda size, **kwargs: stub(blit=Mock(), set_alpha=Mock())))
 
 
 def _controls(brightness=80, screen_off=False, menu=None):
   value = 0 if screen_off else round(brightness * 255 / 100)
-  return SimpleNamespace(screen_off=screen_off, tint_color=(value,) * 3, logical_size=(1920, 480), render_menu=lambda: menu)
+  return mutable_stub(screen_off=screen_off, tint_color=(value,) * 3, logical_size=(1920, 480), render_menu=lambda: menu)
 
 
 def test_standalone_window_selects_display_and_accelerated_renderer():
@@ -82,7 +82,7 @@ def test_standalone_window_selects_display_and_accelerated_renderer():
 def test_failed_gpu_initialization_releases_its_window_for_surface_fallback():
   video, calls = _fake_video(RuntimeError("GPU unavailable"))
   with pytest.raises(RuntimeError, match="GPU unavailable"):
-    TexturePresenter(SimpleNamespace(), video_module=video)
+    TexturePresenter(stub(), video_module=video)
   assert calls[-1] == ("destroy",)
 
 
@@ -219,7 +219,7 @@ def test_planar_frame_retains_original_planes_and_supported_colorimetry(space, c
     assert camera.frame is frame and camera.conversion_mode == expected
     assert frame.planes[0].line_size > frame.width
   assert YuvCameraFrame.from_frame(av.VideoFrame(42, 30, "nv12")) is None
-  assert YuvCameraFrame.from_frame(SimpleNamespace(format=SimpleNamespace(name="yuv420p"), width=42, height=30)) is None
+  assert YuvCameraFrame.from_frame(stub(format=stub(name="yuv420p"), width=42, height=30)) is None
 
 
 def test_cpu_renderer_keeps_rgb_camera_layers(raster_pygame):

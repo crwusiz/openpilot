@@ -1,8 +1,8 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from opendbc.car import gen_empty_fingerprint, structs
 from opendbc.car.hyundai import interface
 from opendbc.car.hyundai.spas import APRK, SPAS, STALK, frame
@@ -27,7 +27,7 @@ def car_params():
   (True, False, 8, 1, False),
 ])
 def test_fingerprint_admits_aprk_spas_only_when_opted_in(monkeypatch, setting, docs, stalk_length, bus, expected):
-  monkeypatch.setattr(interface, "Params", lambda: SimpleNamespace(get_bool=lambda key: setting and key == "CanfdBlinkerControl"))
+  monkeypatch.setattr(interface, "Params", lambda: stub(get_bool=lambda key: setting and key == "CanfdBlinkerControl"))
   fingerprint = gen_empty_fingerprint()
   fingerprint[bus] = {0x165: 24, 0x16A: 32, STALK.addr: stalk_length, 0x1CF: 8}
   cp = interface.CarInterface.get_params(CAR.KIA_EV6, fingerprint, [], False, False, docs)
@@ -82,7 +82,7 @@ def make_session(signals):
       stalk = [(STALK.addr, b"\x65" + bytes(7), 0)] if i % 4 == 0 else []
       step(1 + i * 0.02, *[frame(a, i, None, 0) for a in SPAS.sizes], *stalk)
 
-  return SimpleNamespace(signals=signals, sm=sm, step=step, ready=ready)
+  return stub(signals=signals, sm=sm, step=step, ready=ready)
 
 
 @pytest.fixture
@@ -244,7 +244,7 @@ def make_car(monkeypatch):
 
   enabled = {"OpenpilotEnabledToggle"}
   params = Mock(get=lambda _: None, get_bool=Mock(side_effect=enabled.__contains__))
-  monkeypatch.setattr(carstate, "Params", lambda: SimpleNamespace(get=lambda _: str(gen_empty_fingerprint())))
+  monkeypatch.setattr(carstate, "Params", lambda: stub(get=lambda _: str(gen_empty_fingerprint())))
   monkeypatch.setattr(card, "Params", lambda: params)
   for name in ("Ratekeeper", "CruiseController", "CanFaultDiagnostics", "NaviCanDiagnostics"):
     monkeypatch.setattr(card, name, Mock(return_value=None))
@@ -341,7 +341,7 @@ def test_card_passes_spas_hud_override_to_hyundai_controller_as_reader(session, 
   from opendbc.car.hyundai import carstate
   from openpilot.selfdrive.car.card import Car
 
-  monkeypatch.setattr(carstate, "Params", lambda: SimpleNamespace(get=lambda _: str(gen_empty_fingerprint())))
+  monkeypatch.setattr(carstate, "Params", lambda: stub(get=lambda _: str(gen_empty_fingerprint())))
   cp = car_params()
   cp.carFingerprint = CAR.HYUNDAI_IONIQ5_PE
   cp.flags |= int(CAR.HYUNDAI_IONIQ5_PE.config.flags | HyundaiFlags.CANFD_CAMERA_SCC)

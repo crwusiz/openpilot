@@ -2,11 +2,12 @@ import asyncio
 import socket
 import sys
 import time
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import rtp_arrival as arrival
 
 
@@ -15,7 +16,7 @@ def rtp(seq, pts, ssrc=22):
 
 
 def header(seq, pts, ssrc=22):
-  return SimpleNamespace(sequence_number=seq, timestamp=pts, ssrc=ssrc)
+  return stub(sequence_number=seq, timestamp=pts, ssrc=ssrc)
 
 
 def test_camera_stall_matches_multiple_gaps_across_reports_and_clips_previous_display():
@@ -35,7 +36,7 @@ def test_camera_stall_matches_multiple_gaps_across_reports_and_clips_previous_di
 
 
 def test_camera_stall_omits_lost_history_and_distinguishes_continuous_input(monkeypatch):
-  monkeypatch.setattr(arrival.ARRIVAL, "gap_history", 2)
+  monkeypatch.setattr(arrival, "ARRIVAL", replace(arrival.ARRIVAL, gap_history=2))
   timing = arrival.RtpArrival()
   assert timing.camera_gap_metrics(0, 1, 2) == {}
   for seq in range(4):
@@ -66,7 +67,7 @@ def test_unreachable_probe_stops_after_three_attempts_until_next_packet(monkeypa
 
 
 def receive(timing, seq, pts, kernel, read, delivered, monkeypatch, offset=1000):
-  clock = SimpleNamespace(monotonic=lambda: read, time_ns=lambda: int((read + offset) * 1e9))
+  clock = stub(monotonic=lambda: read, time_ns=lambda: int((read + offset) * 1e9))
   monkeypatch.setattr(arrival, "time", clock)
   stamp = arrival.ARRIVAL.timespec.pack(offset + int(kernel), int((kernel % 1) * 1e9))
   timing.received(rtp(seq, pts), [(socket.SOL_SOCKET, arrival.ARRIVAL.timestampns, stamp)])
@@ -104,18 +105,18 @@ def test_same_gap_can_be_at_the_kernel_socket_or_rtp_handler(monkeypatch, kernel
 def test_overflow_requires_complete_ancillary_on_the_same_socket(monkeypatch, before, after, change, truncated, expected):
   timing = arrival.RtpArrival()
   monkeypatch.setattr(socket, "CMSG_SPACE", lambda n: n, raising=False)
-  transport = SimpleNamespace(_drop_source=object(), _conn_lost=False, _closing=False, is_reading=lambda: True,
-                              _loop=SimpleNamespace(rtp_arrival=timing), _protocol=Mock())
+  transport = mutable_stub(_drop_source=object(), _conn_lost=False, _closing=False, is_reading=lambda: True,
+                           _loop=stub(rtp_arrival=timing), _protocol=Mock())
   for seq, drops in enumerate((before, after)):
     if change and seq:
       transport._drop_source = object()
-    monkeypatch.setattr(arrival, "time", SimpleNamespace(monotonic=lambda s=seq: s, time_ns=lambda s=seq: (1000 + s) * 10**9))
+    monkeypatch.setattr(arrival, "time", stub(monotonic=lambda s=seq: s, time_ns=lambda s=seq: (1000 + s) * 10**9))
     anc = [(socket.SOL_SOCKET, arrival.ARRIVAL.timestampns, arrival.ARRIVAL.timespec.pack(1000 + seq, 0))]
     if drops is not None:
       anc.append((socket.SOL_SOCKET, arrival.ARRIVAL.rxq_ovfl, arrival.ARRIVAL.drop_counter.pack(drops)))
     flags = getattr(socket, "MSG_CTRUNC", 8) if seq and truncated else 0
     recv = Mock(side_effect=[(rtp(seq, 42), anc if seq else anc[::-1], flags, ("127.0.0.1", 1)), BlockingIOError()])
-    transport._sock = SimpleNamespace(recvmsg=recv)
+    transport._sock = stub(recvmsg=recv)
     arrival._MediaDatagrams._read_ready(transport)
     assert recv.call_args.args[1] >= arrival.ARRIVAL.timespec.size + arrival.ARRIVAL.drop_counter.size
     timing.packet(header(seq, 42), seq)
@@ -151,8 +152,8 @@ def test_socket_drop_option_is_optional_and_scoped_to_one_media_transport(monkey
       transport.close()
       await asyncio.sleep(0)
 
-  monkeypatch.setattr(arrival, "sys", SimpleNamespace(platform="linux"))
-  monkeypatch.setattr(arrival.ARRIVAL, "timespec", SimpleNamespace(size=16))
+  monkeypatch.setattr(arrival, "sys", stub(platform="linux"))
+  monkeypatch.setattr(arrival, "ARRIVAL", replace(arrival.ARRIVAL, timespec=stub(size=16)))
   loop = arrival.MediaEventLoop()
   try:
     first = loop.run_until_complete(open_transport())
@@ -170,7 +171,7 @@ def test_first_probe_rtt_is_independent_of_fastest_and_duplicate_reply(monkeypat
   token = b"a" * arrival.GAP_PROBE.token_bytes
   loop, sock = Mock(rtp_arrival=timing), Mock()
   monkeypatch.setattr(arrival.socket, "socket", lambda *_: sock)
-  monkeypatch.setattr(arrival, "time", SimpleNamespace(monotonic=Mock(side_effect=[0.13, 0.26, 0.27, 0.40])))
+  monkeypatch.setattr(arrival, "time", stub(monotonic=Mock(side_effect=[0.13, 0.26, 0.27, 0.40])))
   probe = arrival.GapProbe(loop, ("127.0.0.1", 9200), token, lambda: True)
   try:
     timing.packet(header(1, 90), 0.0)
@@ -203,7 +204,7 @@ def test_interface_pair_expires_at_kernel_arrival_and_does_not_cross_gaps(monkey
   probe.interface = sampler
   try:
     receive(timing, 5, 90, 0.0, 0.001, 0.002, monkeypatch)
-    monkeypatch.setattr(arrival, "time", SimpleNamespace(monotonic=Mock(side_effect=[0.14, 0.27, 0.4])))
+    monkeypatch.setattr(arrival, "time", stub(monotonic=Mock(side_effect=[0.14, 0.27, 0.4])))
     for _ in range(3):
       probe._tick()
     receive(timing, 6, 90, 0.55, 0.57, 0.60, monkeypatch)
@@ -237,12 +238,12 @@ def test_unmatched_raw_packets_and_time_steps_never_supply_kernel_timing(monkeyp
 
 
 def test_one_turn_is_bounded_and_keeps_datagrams_in_order(monkeypatch):
-  monkeypatch.setattr(arrival, "time", SimpleNamespace(monotonic=lambda: 0))
+  monkeypatch.setattr(arrival, "time", stub(monotonic=lambda: 0))
   monkeypatch.setattr(socket, "CMSG_SPACE", lambda n: n, raising=False)
   recv = Mock(side_effect=[(bytes([k]), [], 0, ("127.0.0.1", 1)) for k in range(12)] + [BlockingIOError(), OSError("failure")])
   protocol = Mock()
-  transport = SimpleNamespace(_sock=SimpleNamespace(recvmsg=recv), _closing=False, _conn_lost=False, is_reading=lambda: True,
-                              _loop=SimpleNamespace(rtp_arrival=arrival.RtpArrival()), _protocol=protocol)
+  transport = mutable_stub(_sock=stub(recvmsg=recv), _closing=False, _conn_lost=False, is_reading=lambda: True,
+                           _loop=stub(rtp_arrival=arrival.RtpArrival()), _protocol=protocol)
   arrival._MediaDatagrams._read_ready(transport)
   assert recv.call_count == transport._loop.rtp_arrival.max_batch == arrival.ARRIVAL.batch_packets
   arrival._MediaDatagrams._read_ready(transport)
@@ -277,7 +278,7 @@ def test_probe_only_during_visible_gap_and_never_counts_late_replies(reply):
   async def exercise():
     nonlocal peer, visible
     peer, _ = await loop.create_datagram_endpoint(Peer, local_addr=("127.0.0.1", 0))
-    control = SimpleNamespace(family=socket.AF_INET, getpeername=lambda: peer.get_extra_info("sockname"))
+    control = stub(family=socket.AF_INET, getpeername=lambda: peer.get_extra_info("sockname"))
     assert arrival.GapProbe.start(loop, control, "z" * len(token), lambda: True) is None
     assert arrival.GapProbe.start(loop, control, None, lambda: True) is None
     probe = arrival.GapProbe.start(loop, control, token, lambda: visible)

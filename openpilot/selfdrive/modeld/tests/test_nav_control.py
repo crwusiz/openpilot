@@ -1,9 +1,9 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
@@ -15,8 +15,8 @@ NOW = 100_000_000_000
 def test_noo_can_start_off_and_reenable_without_reusing_the_map():
   flags = {'NavigationEnabled': True, 'NavModelEnabled': False, 'AutoTurnControl': True}
   client = Mock(timestamp_sof=1, timestamp_eof=NOW)
-  client.recv.return_value = SimpleNamespace(width=256, height=256, data=bytes(65536))
-  nav = NavControl(SimpleNamespace(get_bool=flags.get), NavigationInput(client), None)
+  client.recv.return_value = stub(width=256, height=256, data=bytes(65536))
+  nav = NavControl(stub(get_bool=flags.get), NavigationInput(client), None)
   instruction = log.NavInstruction.new_message(routeId=1, allManeuvers=[{'type': 'fork', 'modifier': 'right', 'distance': 90.}])
   sm = Mock(valid={'navInstruction': True}, logMonoTime={'navInstruction': NOW})
   sm.__getitem__ = Mock(side_effect={'navInstruction': instruction, 'naviTbt': log.Event.new_message().init('naviTbt')}.__getitem__)
@@ -52,7 +52,7 @@ def test_disable_withdraws_automatic_request_and_keeps_lamp_guard(switch, comman
   source = Mock()
   source.update.return_value = ({'nav_map': np.zeros((256, 256)), 'navigation': np.zeros(47)}, cue)
   atc = AutoTurn()
-  nav = NavControl(SimpleNamespace(get_bool=flags.get), source, atc)
+  nav = NavControl(stub(get_bool=flags.get), source, atc)
   sm = {key: log.Event.new_message().init(key) for key in ('carState', 'carControl', 'atcSensors')}
   nav.update(sm, 5., NOW)
   atc.used = atc.approaching = True
@@ -110,7 +110,7 @@ def test_atc_cancellation_removes_automatic_pulse_before_inference(reason):
     history.update(pulses[a.atc.desire], True, False)
 
   source = Mock()
-  nav = NavControl(SimpleNamespace(get_bool=lambda _: True), source, a.atc)
+  nav = NavControl(stub(get_bool=lambda _: True), source, a.atc)
   nav.last_model = a.model
   if reason in ('countersteer', 'signal_only'):
     a.cs.steeringPressed, a.cs.steeringTorque = True, 2.

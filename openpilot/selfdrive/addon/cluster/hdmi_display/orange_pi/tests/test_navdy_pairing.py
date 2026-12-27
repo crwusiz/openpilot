@@ -1,8 +1,9 @@
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_confirmation as confirmation
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_pairing import PAIRING, start_navdy_pairing
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import WIRE
@@ -32,16 +33,16 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
   manager = Mock()
   endpoints = {
     "/org/bluez": manager,
-    "/": SimpleNamespace(GetManagedObjects=lambda: objects),
-    adapter_path: SimpleNamespace(Get=lambda _interface, key: settings[key], Set=set_adapter, GetAll=lambda _interface: settings.copy()),
-    phone: SimpleNamespace(Get=lambda interface, key: objects[phone][interface][key]),
+    "/": stub(GetManagedObjects=lambda: objects),
+    adapter_path: stub(Get=lambda _interface, key: settings[key], Set=set_adapter, GetAll=lambda _interface: settings.copy()),
+    phone: stub(Get=lambda interface, key: objects[phone][interface][key]),
   }
-  bus = SimpleNamespace(get_object=lambda _owner, path: endpoints[path])
-  service = SimpleNamespace(Object=AgentObject, method=lambda *args, **kwargs: (lambda func: func))
-  dbus = SimpleNamespace(DBusException=DBusError, Interface=lambda target, _: target, UInt32=int, Boolean=bool, service=service)
+  bus = stub(get_object=lambda _owner, path: endpoints[path])
+  service = stub(Object=AgentObject, method=lambda *args, **kwargs: (lambda func: func))
+  dbus = stub(DBusException=DBusError, Interface=lambda target, _: target, UInt32=int, Boolean=bool, service=service)
   glib = Mock()
   monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
-  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
 
   agent = start_navdy_pairing(bus, owner, dbus, glib)
   manager.RegisterAgent.assert_called_once_with(PAIRING.agent_path, "DisplayYesNo")
@@ -130,7 +131,7 @@ def test_navdy_pairing_window_closes_after_bonded_phone_connects(monkeypatch, tm
 
 
 def test_expired_touch_confirmation_is_hidden_and_cannot_be_answered(monkeypatch, tmp_path):
-  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
   now = 123.0
   monkeypatch.setattr(confirmation.time, "monotonic", lambda: now)
   token, deadline = confirmation.new_pairing_prompt(1234)
@@ -142,7 +143,7 @@ def test_expired_touch_confirmation_is_hidden_and_cannot_be_answered(monkeypatch
 
 
 def test_unanswered_window_request_reports_service_unavailable(monkeypatch, tmp_path):
-  monkeypatch.setattr(confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
   now = 123.
   monkeypatch.setattr(confirmation.time, "monotonic", lambda: now)
   assert confirmation.request_pairing_window()

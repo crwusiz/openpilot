@@ -1,9 +1,10 @@
 import importlib.util
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+
+from openpilot.common.testing import mutable_stub, stub
 
 
 @pytest.fixture
@@ -13,17 +14,17 @@ def bootstrap(monkeypatch):
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
   values = {"ClusterEnable": True, "ClusterDisplayTransport": "network", "IsOffroad": False}
-  config = SimpleNamespace(display_transport="network",
-                           params=SimpleNamespace(get=values.get, get_bool=lambda key: bool(values.get(key))))
+  config = mutable_stub(display_transport="network",
+                        params=stub(get=values.get, get_bool=lambda key: bool(values.get(key))))
   clock = [0.0]
   def sleep(seconds):
     clock[0] += seconds
     values["ClusterEnable"] = False
-  monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+  monkeypatch.setattr(module, "time", mutable_stub(monotonic=lambda: clock[0], sleep=sleep))
   for name in ("groups_ready", "prepare_groups", "activate_groups", "flog"):
     monkeypatch.setattr(module, name, Mock())
   module.groups_ready.return_value = False
-  return SimpleNamespace(module=module, config=config, values=values, clock=clock)
+  return stub(module=module, config=config, values=values, clock=clock)
 
 
 def test_ready_mode_activates_without_installing_even_while_onroad(bootstrap):

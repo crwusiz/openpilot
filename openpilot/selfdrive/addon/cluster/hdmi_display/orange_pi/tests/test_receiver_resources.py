@@ -3,11 +3,11 @@ from concurrent.futures import Future
 import gc
 import struct
 import threading
-from types import SimpleNamespace
 import weakref
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import receiver_resources
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import (
   SAMPLE,
@@ -24,7 +24,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources
 def test_interface_samples_use_one_device_and_no_blocking_wait(monkeypatch, transmit):
   current = [0.0]
   raw = ["wlan00: " + "9 " * 16 + "\nwlan0: 200 20 10 5 1 2 3 4 300 30 20 6 7 8 9 10"]
-  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources, "sys", stub(platform="linux"))
   monkeypatch.setattr(receiver_resources.socket, "if_nametoindex", lambda name: 2, raising=False)
   monkeypatch.setattr(receiver_resources, "_read", lambda *_: raw[0])
   sampler = GapInterfaceSampler("wlan0", transmit=transmit, clock=lambda: current[0])
@@ -81,8 +81,8 @@ def _resource_worker():
 
 def test_resource_worker_rejects_inflight_requests_across_sessions_without_a_queue():
   worker, now, threads = _resource_worker()
-  first = SimpleNamespace(sample=lambda: {"cpu_pct": 20.0})
-  second = SimpleNamespace(sample=first.sample)
+  first = stub(sample=lambda: {"cpu_pct": 20.0})
+  second = stub(sample=first.sample)
   assert first == second  # Ownership must use identity, not value equality.
   assert worker.request(first)
   assert len(threads) == 1 and threads[0].started and threads[0].daemon
@@ -103,8 +103,8 @@ def test_resource_worker_rejects_inflight_requests_across_sessions_without_a_que
 
 def test_resource_worker_replaces_old_completed_result_and_preserves_new_session_ownership():
   worker, _, threads = _resource_worker()
-  first = SimpleNamespace(sample=lambda: {"cpu_pct": 10.0})
-  second = SimpleNamespace(sample=lambda: {"cpu_pct": 30.0})
+  first = stub(sample=lambda: {"cpu_pct": 10.0})
+  second = stub(sample=lambda: {"cpu_pct": 30.0})
   assert worker.request(first)
   threads[0].run()
   assert worker.request(second)
@@ -118,7 +118,7 @@ def test_resource_worker_replaces_old_completed_result_and_preserves_new_session
                                            (float("nan"), False), (float("inf"), False)])
 def test_resource_worker_freshness_starts_at_request_time_and_discards_old_results(elapsed, fresh):
   worker, now, threads = _resource_worker()
-  sampler = SimpleNamespace(sample=lambda: {"cpu_pct": 20.0})
+  sampler = stub(sample=lambda: {"cpu_pct": 20.0})
   assert worker.request(sampler)
   now[0] += elapsed  # The read finishes only after this whole interval.
   threads[0].run()
@@ -136,7 +136,7 @@ def test_resource_worker_sample_failure_does_not_prevent_later_samples():
   def fail():
     raise OSError("sensor read failed")
 
-  sampler = SimpleNamespace(sample=fail)
+  sampler = mutable_stub(sample=fail)
   assert worker.request(sampler)
   threads[0].run()
   assert worker.take(sampler) is None
@@ -164,7 +164,7 @@ def test_resource_worker_thread_start_failure_releases_slot_for_retry(fail_const
     return thread
 
   worker = ResourceSampleWorker(clock=lambda: 10.0, thread_factory=create_thread)
-  sampler = SimpleNamespace(sample=lambda: {"cpu_pct": 20.0})
+  sampler = stub(sample=lambda: {"cpu_pct": 20.0})
   assert not worker.request(sampler)
   assert worker.take(sampler) is None
   assert worker.request(sampler)
@@ -186,7 +186,7 @@ def test_resource_worker_blocked_read_uses_one_daemon_and_never_waits_for_comple
     return thread
 
   worker = ResourceSampleWorker(thread_factory=create_thread)
-  first, second = SimpleNamespace(sample=sample), SimpleNamespace(sample=dict)
+  first, second = stub(sample=sample), stub(sample=dict)
   try:
     assert worker.request(first)
     assert entered.wait(1)
@@ -225,9 +225,9 @@ def test_resource_sample_includes_optional_gpu_and_associated_link_only(monkeypa
   def link(command, **options):
     calls.append(command)
     assert options["timeout"] < 1
-    return SimpleNamespace(stdout=b"Connected to 11:22:33:44:55:66\n\tSSID: private\n\tfreq: 2457.0\n\tsignal: -41 dBm\n")
+    return stub(stdout=b"Connected to 11:22:33:44:55:66\n\tSSID: private\n\tfreq: 2457.0\n\tsignal: -41 dBm\n")
 
-  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources, "sys", stub(platform="linux"))
   monkeypatch.setattr(receiver_resources.subprocess, "run", link)
   sampler = ReceiverResourceSampler(tmp_path / "proc", tmp_path / "sys", modules={}, gpu_reader=lambda: 12.75)
   sampler.network_interface = "wlan1"
@@ -243,7 +243,7 @@ def test_missing_wifi_tool_does_not_discard_cpu_sample(monkeypatch, tmp_path):
   def unavailable(*args, **kwargs):
     raise FileNotFoundError
 
-  monkeypatch.setattr(receiver_resources, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(receiver_resources, "sys", stub(platform="linux"))
   monkeypatch.setattr(receiver_resources.subprocess, "run", unavailable)
   sampler = _sampler(tmp_path)
   sampler.network_interface = "wlan0"
@@ -265,7 +265,7 @@ def test_process_cpu_counts_all_native_threads_and_does_not_clamp_to_one_core(tm
 
 
 def test_cpu_temperature_frequency_and_fan_are_read_from_injected_sysfs(tmp_path):
-  sampler = _sampler(tmp_path, modules={"cv2": SimpleNamespace(getNumThreads=lambda: 4)})
+  sampler = _sampler(tmp_path, modules={"cv2": stub(getNumThreads=lambda: 4)})
   for index, (kind, temperature) in enumerate((("cpub_thermal_zone", 61000), ("cpul_thermal_zone", 58000),
                                              ("gpu_thermal_zone", 82000), ("npu_thermal_zone", 90000),
                                              ("ddr_thermal_zone", 87000), ("soc", 95000))):
@@ -294,7 +294,7 @@ def test_frequency_can_fall_back_to_per_cpu_files_and_supports_loaded_cv2_only(t
   _write(sampler.sysfs / "devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", 1416000)
   _write(sampler.sysfs / "devices/system/cpu/cpu4/cpufreq/scaling_cur_freq", 2016000)
   assert sampler.sample()["opencv_threads"] is None
-  modules["cv2"] = SimpleNamespace(getNumThreads=lambda: 1)
+  modules["cv2"] = stub(getNumThreads=lambda: 1)
   result = sampler.sample()
   assert result["opencv_threads"] == 1
   assert result["cpu_freq_min_mhz"] == 1416
@@ -302,7 +302,7 @@ def test_frequency_can_fall_back_to_per_cpu_files_and_supports_loaded_cv2_only(t
 
 
 def test_missing_invalid_and_oversize_inputs_are_unknown(tmp_path):
-  sampler = _sampler(tmp_path, modules={"cv2": SimpleNamespace()})
+  sampler = _sampler(tmp_path, modules={"cv2": stub()})
   assert all(value is None for value in sampler.sample().values())
   _write(sampler.proc / "self/status", "VmRSS: invalid kB\nThreads: -2\n")
   zone = sampler.sysfs / "class/thermal/thermal_zone0"
@@ -357,7 +357,7 @@ def test_read_failures_and_loaded_opencv_failures_do_not_interrupt_stream(tmp_pa
   def fail():
     raise RuntimeError("native library unavailable")
 
-  sampler = _sampler(tmp_path, modules={"cv2": SimpleNamespace(getNumThreads=fail)})
+  sampler = _sampler(tmp_path, modules={"cv2": stub(getNumThreads=fail)})
   _write(sampler.proc / "self/status", "Threads: 9\n")
 
   def denied(*args, **kwargs):
@@ -451,7 +451,7 @@ class _UDPTransport:
 
 
 def _udp_sampler(**kwargs):
-  return ReceiverUDPSampler(platform="linux", socket_api=SimpleNamespace(SOL_SOCKET=1, **kwargs))
+  return ReceiverUDPSampler(platform="linux", socket_api=stub(SOL_SOCKET=1, **kwargs))
 
 
 def test_udp_samples_only_owned_socket_meminfo_and_distinguishes_first_sample_from_zero_delta():
@@ -484,7 +484,7 @@ def test_udp_unavailable_sampler_snapshot_has_no_claim_of_zero_owned_sockets():
 
 @pytest.mark.parametrize("platform,level", [("win32", 65535), ("darwin", 65535), ("linux", 65535)])
 def test_udp_abi_fallback_does_not_read_meminfo_on_other_socket_platforms(platform, level):
-  sampler = ReceiverUDPSampler(platform=platform, socket_api=SimpleNamespace(SOL_SOCKET=level, SO_MEMINFO=55))
+  sampler = ReceiverUDPSampler(platform=platform, socket_api=stub(SOL_SOCKET=level, SO_MEMINFO=55))
   transport = _UDPTransport()
   sampler.register(transport)
   result = sampler.sample()
@@ -600,7 +600,7 @@ def test_udp_tracking_cap_preserves_unknown_coverage_instead_of_reporting_a_part
 
 def test_udp_nonweakrefable_transport_cannot_hold_resources_or_claim_complete_coverage():
   sampler = _udp_sampler()
-  assert not sampler.register(SimpleNamespace())
+  assert not sampler.register(stub())
   transport = _UDPTransport()
   assert sampler.register(transport)
   assert sampler.sample()["udp_drops_total"] is None

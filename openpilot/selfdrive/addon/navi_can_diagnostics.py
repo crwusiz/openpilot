@@ -1,20 +1,22 @@
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 
 from opendbc.car.can_definitions import CanData
 
 
 # Hyundai navigation status, ADASIS route data, and adjacent observed frames.
-NAVI_CAN = SimpleNamespace(
-  addresses=frozenset({
+@dataclass(frozen=True, slots=True)
+class NaviCanConfig:
+  addresses: frozenset[int] = frozenset({
     0x093, 0x094, 0x098, 0x099, 0x09A, 0x161, 0x162, 0x1FA, 0x364, 0x380,
     0x4A3, 0x4AD, 0x4B0, 0x4B4, 0x4B8, 0x4B9, 0x4BA, 0x4BE, 0x4BF, 0x4C1, 0x4DE,
-  }),
-  display_addresses=(0x161, 0x162),
-  report_interval_ns=5_000_000_000,
-  max_alert_edges=12,
-  ccnc_fault_names=('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS'),
-)
+  })
+  display_addresses: tuple[int, ...] = (0x161, 0x162)
+  report_interval_ns: int = 5_000_000_000
+  max_alert_edges: int = 12
+  ccnc_fault_names: tuple[str, ...] = ('FSS', 'FCA', 'LSS', 'SLA', 'DAW', 'HBA', 'SCC', 'LFA', 'HDA', 'LCA', 'HDP', 'DAS', 'ESS')
+
+
+NAVI_CAN = NaviCanConfig()
 
 
 @dataclass

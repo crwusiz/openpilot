@@ -2,19 +2,20 @@ from io import BytesIO
 import json
 import shlex
 import subprocess
-from types import SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display import pi_log_collector as collector
 
 
 @pytest.fixture
 def remote_network():
-  namespace = {"__name__": "network_journal_test"}
-  exec(collector.REMOTE.network_journal_script, namespace)
-  return SimpleNamespace(**namespace)
+  module = ModuleType("network_journal_test")
+  exec(collector.REMOTE.network_journal_script, vars(module))
+  return module
 
 
 def record(message, **fields):
@@ -99,7 +100,7 @@ def test_missing_tools_never_fall_back_to_an_unbounded_query(remote_network, mon
                                              (124, "query_timeout_or_killed"), (137, "query_timeout_or_killed")])
 def test_queries_bound_runtime_at_the_source_and_discard_all_stderr(remote_network, monkeypatch, status, expected):
   monkeypatch.setattr(remote_network.shutil, "which", lambda name: "/mock/" + name)
-  process = SimpleNamespace(stdout=BytesIO(b"{}\n"), wait=Mock(return_value=status), kill=Mock())
+  process = stub(stdout=BytesIO(b"{}\n"), wait=Mock(return_value=status), kill=Mock())
   spawn = Mock(return_value=process)
   monkeypatch.setattr(remote_network.subprocess, "Popen", spawn)
   lines, result, limited = remote_network.read_events(["_TRANSPORT=kernel"], "wlan0")
@@ -119,7 +120,7 @@ def test_raw_scan_limit_keeps_complete_records_and_kills_only_the_query(remote_n
   line = record("wlan0: associated") + "\n"
   namespace = remote_network.read_events.__globals__
   monkeypatch.setitem(namespace, "RAW_LIMIT", len(line.encode()) + 4)
-  process = SimpleNamespace(stdout=BytesIO((line + "private-ssid" * 100).encode()), wait=Mock(return_value=-9), kill=Mock())
+  process = stub(stdout=BytesIO((line + "private-ssid" * 100).encode()), wait=Mock(return_value=-9), kill=Mock())
   monkeypatch.setattr(remote_network.subprocess, "Popen", Mock(return_value=process))
   lines, status, limited = remote_network.read_events([], "wlan0")
   assert lines == [line.rstrip()] and status == "scan_limited" and limited
@@ -130,8 +131,8 @@ def test_raw_scan_limit_keeps_complete_records_and_kills_only_the_query(remote_n
 
 def test_wait_timeout_has_one_bounded_cleanup_retry(remote_network, monkeypatch):
   monkeypatch.setattr(remote_network.shutil, "which", lambda name: "/mock/" + name)
-  process = SimpleNamespace(pid=12345678, stdout=BytesIO(b""), kill=Mock(),
-                            wait=Mock(side_effect=[subprocess.TimeoutExpired("mock", 1), -9]))
+  process = stub(pid=12345678, stdout=BytesIO(b""), kill=Mock(),
+                 wait=Mock(side_effect=[subprocess.TimeoutExpired("mock", 1), -9]))
   monkeypatch.setattr(remote_network.subprocess, "Popen", Mock(return_value=process))
   killpg = Mock()
   monkeypatch.setattr(remote_network.os, "killpg", killpg, raising=False)

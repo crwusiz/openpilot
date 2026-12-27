@@ -3,7 +3,7 @@ import socket
 import struct
 import time
 from contextlib import closing
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 from unittest.mock import Mock
 
 import numpy as np
@@ -16,7 +16,17 @@ from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.navigation.offline_map import MapLabels
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
-FIX = SimpleNamespace(now=100., stamp=99_500_000_000, lon=127., lat=37., labels=MapLabels('경부고속도로', '1', '양재IC', '49', 126, 110))
+
+@dataclass(frozen=True, slots=True)
+class FixConfig:
+  now: float = 100.
+  stamp: int = 99_500_000_000
+  lon: float = 127.
+  lat: float = 37.
+  labels: MapLabels = field(default_factory=lambda: MapLabels('경부고속도로', '1', '양재IC', '49', 126, 110))
+
+
+FIX = FixConfig()
 
 
 class Messages(dict):

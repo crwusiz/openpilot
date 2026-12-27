@@ -6,18 +6,21 @@ import stat
 import tempfile
 import time
 from contextlib import suppress
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 
-CONFIRMATION = SimpleNamespace(
-  runtime_dir=Path("/run/cluster-receiver"),
-  timeout_s=30,
-  prompt="navdy-pairing",
-  answer="navdy-answer",
-  window_request="navdy-window-request",
-  window_status="navdy-window-status",
-)
+@dataclass(frozen=True, slots=True)
+class ConfirmationConfig:
+  runtime_dir: Path = Path("/run/cluster-receiver")
+  timeout_s: int = 30
+  prompt: str = "navdy-pairing"
+  answer: str = "navdy-answer"
+  window_request: str = "navdy-window-request"
+  window_status: str = "navdy-window-status"
+
+
+CONFIRMATION = ConfirmationConfig()
 
 
 def _write(name, message, mode):

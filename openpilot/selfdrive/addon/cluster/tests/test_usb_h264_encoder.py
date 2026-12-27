@@ -1,5 +1,4 @@
 import ctypes
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import cv2
@@ -7,6 +6,7 @@ import numpy as np
 from PIL import Image
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.usb_display import h264_encoder as module
 from openpilot.selfdrive.addon.cluster.usb_display.h264_encoder import HardwareH264Encoder, portrait_nv12
 
@@ -34,19 +34,19 @@ def test_portrait_nv12_matches_panel_orientation_and_pads_only_outside_visible_c
 
 @pytest.fixture
 def native(monkeypatch):
-  config = SimpleNamespace(width=16, height=8, usb_h264_fps=20, usb_h264_bitrate=4_666_667, usb_h264_gop=1)
+  config = stub(width=16, height=8, usb_h264_fps=20, usb_h264_bitrate=4_666_667, usb_h264_gop=1)
   names = ("create", "open", "close", "destroy", "last_error", "encode_nv12_packed", "drain",
            "set_slice_max_bytes", "set_rate_control", "set_realtime_priority")
   functions = {name: Mock(return_value=0) for name in names}
   functions["create"].return_value = 42
   functions["last_error"].return_value = b"driver failure"
-  library = SimpleNamespace(**{"cluster_h264_encoder_bridge_" + name: function for name, function in functions.items()})
+  library = stub(**{"cluster_h264_encoder_bridge_" + name: function for name, function in functions.items()})
   now = [100.0]
-  formatter = SimpleNamespace(format=lambda data: data)
+  formatter = stub(format=lambda data: data)
   monkeypatch.setattr(module, "H264AccessUnitFormatter", lambda *_args: formatter)
   monkeypatch.setattr(module, "flog", Mock())
   encoder = HardwareH264Encoder(config, library=library, clock=lambda: now[0])
-  return SimpleNamespace(config=config, functions=functions, encoder=encoder, now=now, formatter=formatter)
+  return stub(config=config, functions=functions, encoder=encoder, now=now, formatter=formatter)
 
 
 def _packet(callback, timestamp, payload=b"independent frame"):
@@ -224,12 +224,12 @@ def test_unknown_output_pts_does_not_silently_freshen_old_frame(native):
 def test_missing_hardware_library_does_not_start_software_encoder(monkeypatch):
   monkeypatch.setattr(module.ctypes, "CDLL", Mock(side_effect=OSError("no shared library")))
   with pytest.raises(RuntimeError, match="rebuild openpilot on C4"):
-    HardwareH264Encoder(SimpleNamespace(width=1920, height=462))
+    HardwareH264Encoder(stub(width=1920, height=462))
 
 
 def test_predictive_gop_is_rejected_before_loading_hardware(monkeypatch):
   loader = Mock()
   monkeypatch.setattr(module.ctypes, "CDLL", loader)
   with pytest.raises(ValueError, match="GOP 1"):
-    HardwareH264Encoder(SimpleNamespace(width=1920, height=462, usb_h264_gop=2))
+    HardwareH264Encoder(stub(width=1920, height=462, usb_h264_gop=2))
   loader.assert_not_called()

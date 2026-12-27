@@ -5,7 +5,6 @@ import ctypes
 from dataclasses import dataclass
 from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -16,16 +15,19 @@ from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 from openpilot.selfdrive.addon.cluster.usb_display.h264_bitstream import H264AccessUnitFormatter
 
 
-ENCODER = SimpleNamespace(
-  library=Path(__file__).resolve().parents[4] / "system/loggerd/libcluster_h264_encoder_bridge.so",
-  max_packet_bytes=1024 * 1024,
-  max_pending_frames=8,
-  max_pending_age_s=0.5,
-  drain_timeout_ms=10,
-  max_dimension=4096,
-  min_bitrate=100_000,
-  max_bitrate=14_000_000,
-)
+@dataclass(frozen=True, slots=True)
+class EncoderConfig:
+  library: Path = Path(__file__).resolve().parents[4] / "system/loggerd/libcluster_h264_encoder_bridge.so"
+  max_packet_bytes: int = 1024 * 1024
+  max_pending_frames: int = 8
+  max_pending_age_s: float = 0.5
+  drain_timeout_ms: int = 10
+  max_dimension: int = 4096
+  min_bitrate: int = 100_000
+  max_bitrate: int = 14_000_000
+
+
+ENCODER = EncoderConfig()
 
 PacketCallback = ctypes.CFUNCTYPE(None, ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.c_uint32,
                                   ctypes.c_uint64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)

@@ -1,6 +1,8 @@
 import asyncio
 import builtins
 import contextlib
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import gc
 from itertools import pairwise
@@ -11,12 +13,13 @@ import sys
 import threading
 import time
 import weakref
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import cluster_receiver, h264_receiver
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket import recv_exact
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import H264JitterRecovery
@@ -63,7 +66,7 @@ def test_rgb_converter_handles_non_av_frames_and_missing_optional_reformatter(mo
       return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", legacy_import)
-  frame = SimpleNamespace(to_ndarray=Mock(return_value="rgb"))
+  frame = stub(to_ndarray=Mock(return_value="rgb"))
   with caplog.at_level(logging.INFO, logger=h264_receiver.LOG.name):
     assert h264_receiver._make_rgb_converter()(frame) == "rgb"
   if legacy_av:
@@ -99,7 +102,7 @@ def test_linux_udp_receive_buffer_respects_kernel_cap_and_existing_larger_buffer
                                                                                   before, kernel_max, requested, actual):
   sock = Mock(getsockopt=Mock(side_effect=[before, actual]))
   transport = Mock(get_extra_info=Mock(return_value=sock))
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="linux"))
   monkeypatch.setattr(h264_receiver.Path, "read_text", lambda *_args, **_kwargs: str(kernel_max))
   with caplog.at_level(logging.INFO, logger="cluster_receiver"):
     h264_receiver.configure_udp_receive_buffer(transport)
@@ -116,7 +119,7 @@ def test_linux_udp_receive_buffer_respects_kernel_cap_and_existing_larger_buffer
 def test_unreadable_or_invalid_linux_udp_limit_keeps_socket_usable(monkeypatch, caplog, limit):
   sock = Mock(getsockopt=Mock(return_value=212992))
   transport = Mock(get_extra_info=Mock(return_value=sock))
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="linux"))
   def read(*_args, **_kwargs):
     if limit is None:
       raise OSError("proc unavailable")
@@ -132,7 +135,7 @@ def test_unreadable_or_invalid_linux_udp_limit_keeps_socket_usable(monkeypatch, 
 def test_non_linux_udp_buffer_uses_platform_reported_size(monkeypatch, before):
   target = h264_receiver.STREAM.udp_receive_buffer_bytes
   sock = Mock(getsockopt=Mock(side_effect=[before, max(before, target)]))
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="win32"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="win32"))
   h264_receiver.configure_udp_receive_buffer(Mock(get_extra_info=Mock(return_value=sock)))
   if before < target:
     sock.setsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_RCVBUF, target)
@@ -143,7 +146,7 @@ def test_non_linux_udp_buffer_uses_platform_reported_size(monkeypatch, before):
 def test_udp_buffer_failure_does_not_close_the_transport(monkeypatch, caplog):
   sock = Mock(getsockopt=Mock(return_value=65536), setsockopt=Mock(side_effect=OSError("not permitted")))
   transport = Mock(get_extra_info=Mock(return_value=sock))
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="win32"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="win32"))
   h264_receiver.configure_udp_receive_buffer(transport)
   transport.close.assert_not_called()
   sock.close.assert_not_called()
@@ -199,7 +202,7 @@ def test_ice_ready_buffer_setup_repairs_library_overwrite_and_keeps_larger_socke
   loop = h264_receiver._ReceiverEventLoop()
   loop.udp_sampler.register(transport)
   loop.udp_sampler.register(closed)
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="linux"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="linux"))
   monkeypatch.setattr(h264_receiver.Path, "read_text", lambda *_args, **_kwargs: "1048576")
   try:
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
@@ -220,7 +223,7 @@ def test_ice_ready_socket_tuning_failure_keeps_connection_and_reports_phase(monk
   transport = Mock(is_closing=Mock(return_value=False), get_extra_info=Mock(return_value=sock))
   loop = h264_receiver._ReceiverEventLoop()
   loop.udp_sampler.register(transport)
-  monkeypatch.setattr(h264_receiver, "sys", SimpleNamespace(platform="win32"))
+  monkeypatch.setattr(h264_receiver, "sys", stub(platform="win32"))
   try:
     loop.configure_udp_receive_buffers()
     assert "action=keep_socket" in caplog.text and "phase=ice_ready" in caplog.text
@@ -233,7 +236,7 @@ def test_ice_ready_socket_tuning_failure_keeps_connection_and_reports_phase(monk
 def test_legacy_asyncio_still_runs_receiver_without_changing_global_policy(monkeypatch, caplog):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver._run = AsyncMock()
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(run=asyncio.run, set_event_loop=asyncio.set_event_loop,
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(run=asyncio.run, set_event_loop=asyncio.set_event_loop,
                                                              CancelledError=asyncio.CancelledError))
   with caplog.at_level(logging.INFO, logger="cluster_receiver"):
     receiver._run_thread()
@@ -258,12 +261,12 @@ def wait_until(predicate):
 def fake_aiortc(monkeypatch):
   peers = []
   module = ModuleType("aiortc")
-  module.RTCConfiguration = lambda **kwargs: SimpleNamespace(**kwargs)
-  module.RTCSessionDescription = lambda **kwargs: SimpleNamespace(**kwargs)
-  module.RTCRtpSender = SimpleNamespace(getCapabilities=lambda _kind: SimpleNamespace(codecs=[
-    SimpleNamespace(mimeType="video/VP8"),
-    SimpleNamespace(mimeType="video/H264", parameters={"profile-level-id": "42001f", "packetization-mode": "1"}),
-    SimpleNamespace(mimeType="video/H264", parameters={"profile-level-id": "42e01f", "packetization-mode": "1"}),
+  module.RTCConfiguration = lambda **kwargs: stub(**kwargs)
+  module.RTCSessionDescription = lambda **kwargs: stub(**kwargs)
+  module.RTCRtpSender = stub(getCapabilities=lambda _kind: stub(codecs=[
+    stub(mimeType="video/VP8"),
+    stub(mimeType="video/H264", parameters={"profile-level-id": "42001f", "packetization-mode": "1"}),
+    stub(mimeType="video/H264", parameters={"profile-level-id": "42e01f", "packetization-mode": "1"}),
   ]))
 
   class Track:
@@ -276,7 +279,7 @@ def fake_aiortc(monkeypatch):
       if self.frames:
         await asyncio.Event().wait()
       self.frames += 1
-      return SimpleNamespace(width=3, height=2, to_ndarray=lambda **_kwargs: np.full((2, 3, 3), 90, dtype=np.uint8))
+      return stub(width=3, height=2, to_ndarray=lambda **_kwargs: np.full((2, 3, 3), 90, dtype=np.uint8))
 
   class Peer:
     def __init__(self, configuration):
@@ -295,11 +298,11 @@ def fake_aiortc(monkeypatch):
 
     def addTransceiver(self, kind, direction):
       assert (kind, direction) == ("video", "recvonly")
-      return SimpleNamespace(setCodecPreferences=lambda codecs: setattr(self, "codecs", codecs),
-                             receiver=SimpleNamespace(getSynchronizationSources=self.get_sync_sources))
+      return stub(setCodecPreferences=lambda codecs: setattr(self, "codecs", codecs),
+                  receiver=stub(getSynchronizationSources=self.get_sync_sources))
 
     async def createOffer(self):
-      return SimpleNamespace(sdp="v=0\r\na=recvonly\r\n", type="offer")
+      return stub(sdp="v=0\r\na=recvonly\r\n", type="offer")
 
     async def setLocalDescription(self, description):
       self.localDescription = description
@@ -318,8 +321,7 @@ def fake_aiortc(monkeypatch):
 
 @pytest.mark.parametrize("enabled,uptime", [(False, 60), (True, None), (True, 7), (True, 60)])
 def test_webrtc_signaling_metadata_and_feedback_share_control_socket_without_frame_ack(monkeypatch, fake_aiortc, enabled, uptime):
-  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 0.02)
-  monkeypatch.setattr(h264_receiver.STREAM, "loaded_at_s", 18)
+  monkeypatch.setattr(h264_receiver, "STREAM", replace(h264_receiver.STREAM, feedback_interval_s=0.02, loaded_at_s=18))
   monkeypatch.setattr(h264_receiver, "_boot_seconds", lambda: uptime)
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2.0)
@@ -710,18 +712,18 @@ def test_extra_delay_counts_only_new_camera_presentations(monkeypatch):
 def test_feedback_matches_longest_completed_camera_stall_to_packet_history(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   timing = RtpArrival()
-  receiver.loop = SimpleNamespace(rtp_arrival=timing)
+  receiver.loop = stub(rtp_arrival=timing)
 
   def update(tick, now):
     if tick == 1:
-      timing.packet(SimpleNamespace(sequence_number=1, timestamp=0, ssrc=1), 0.99)
+      timing.packet(stub(sequence_number=1, timestamp=0, ssrc=1), 0.99)
       receiver.record_display(0.99, 1, 1, 0.99)
     if tick == 2:
-      timing.packet(SimpleNamespace(sequence_number=2, timestamp=1, ssrc=1), 1.90)
+      timing.packet(stub(sequence_number=2, timestamp=1, ssrc=1), 1.90)
       receiver.record_display(1.91, 1.92, 1.93, None)
       timing.take_metrics()
     if tick == 3:
-      timing.packet(SimpleNamespace(sequence_number=3, timestamp=2, ssrc=1), 2.42)
+      timing.packet(stub(sequence_number=3, timestamp=2, ssrc=1), 2.42)
       receiver.record_display(2.45, 2.46, 2.47, 2.44)
       receiver.record_display(2.99, 2.99, 3, 2.98)
 
@@ -780,7 +782,7 @@ def test_touch_controls_and_missing_source_geometry_exclude_camera_pixels(monkey
   scene.parked_at.return_value = False
   scene.last_frame_timings = {}
   scene.last_status = {}
-  display = SimpleNamespace(pump_events=lambda: True, controls=SimpleNamespace(menu_visible=False, pairing_prompt=None))
+  controls = mutable_stub(menu_visible=False, pairing_prompt=None)
   now = [1.0]
   counted = []
 
@@ -797,8 +799,8 @@ def test_touch_controls_and_missing_source_geometry_exclude_camera_pixels(monkey
 
   def present(_image):
     tick = receiver.received_frames
-    display.controls.menu_visible = tick == 2
-    display.controls.pairing_prompt = ("token", "1234") if tick == 3 else None
+    controls.menu_visible = tick == 2
+    controls.pairing_prompt = ("token", "1234") if tick == 3 else None
     return True
 
   record_display = receiver.record_display
@@ -807,14 +809,14 @@ def test_touch_controls_and_missing_source_geometry_exclude_camera_pixels(monkey
     record_display(*args, **kwargs)
     counted.append(receiver.displayed_video_frames)
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_scene, "H264Scene", Mock(return_value=scene))
   monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
   monkeypatch.setattr(receiver, "start", lambda: None)
   monkeypatch.setattr(receiver, "close", lambda: None)
   monkeypatch.setattr(receiver, "take_updates", updates)
   monkeypatch.setattr(receiver, "record_display", record_visible)
-  display.send_rgb = present
+  display = stub(pump_events=lambda: True, controls=controls, send_rgb=present)
   assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == 4
   assert counted == [0, 0, 0, 1]
   assert receiver._stats["camera_view_hidden"] == 1
@@ -859,13 +861,13 @@ def test_close_cancels_pending_answer_and_closes_peer_without_waiting_for_negoti
 @pytest.mark.parametrize("stage", ["send", "packet"])
 def test_control_timeout_names_the_failed_stage(monkeypatch, stage):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
-  monkeypatch.setattr(h264_receiver.STREAM, "timeout_s", 0.01)
+  monkeypatch.setattr(h264_receiver, "STREAM", replace(h264_receiver.STREAM, timeout_s=0.01))
 
   async def pending_io(*_args):
     await asyncio.Event().wait()
 
   async def run_pending():
-    receiver.loop = SimpleNamespace(sock_recv=pending_io, sock_sendall=pending_io)
+    receiver.loop = stub(sock_recv=pending_io, sock_sendall=pending_io)
     receiver._send_lock = asyncio.Lock()
     with pytest.raises(TimeoutError, match=rf"H\.264 control {stage} timed out after 0\.01 seconds"):
       if stage == "send":
@@ -877,7 +879,7 @@ def test_control_timeout_names_the_failed_stage(monkeypatch, stage):
 
 
 def test_negotiation_timeout_can_be_retried_by_receiver_main(monkeypatch, fake_aiortc):
-  monkeypatch.setattr(h264_receiver.STREAM, "negotiation_timeout_s", 0.05)
+  monkeypatch.setattr(h264_receiver, "STREAM", replace(h264_receiver.STREAM, negotiation_timeout_s=0.05))
   c4_sock, pi_sock = socket.socketpair()
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
   try:
@@ -917,8 +919,8 @@ def test_receive_watchdog_detects_actual_stalls_even_when_the_other_stream_keeps
     elif stalled in ("video", "startup"):
       receiver.publish_state({"state_seq": int(now[0])}, received_at=now[0])
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick))
   with pytest.raises(TimeoutError, match=message):
     asyncio.run(receiver._watchdog(started=10.0))
   assert now[0] == 10.0 + expected_seconds
@@ -956,9 +958,11 @@ def test_camera_keeps_partial_state_packet_through_metadata_grace(monkeypatch, c
         resume.set()
         await asyncio.Event().wait()
 
-    receiver.loop = SimpleNamespace(sock_recv=recv)
-    monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-    monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": tick}))
+    receiver.loop = stub(sock_recv=recv)
+    monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+    clocked_asyncio = ModuleType("asyncio")
+    vars(clocked_asyncio).update(vars(asyncio), sleep=tick)
+    monkeypatch.setattr(h264_receiver, "asyncio", clocked_asyncio)
     timed_io = AsyncMock(wraps=h264_receiver._wait_for_io)
     monkeypatch.setattr(h264_receiver, "_wait_for_io", timed_io)
     reader = asyncio.create_task(receiver._read_states())
@@ -1000,8 +1004,8 @@ def test_watchdog_only_checks_readdressing_when_both_paths_are_stale(monkeypatch
     return len(checks) == 2
 
   monkeypatch.setattr(h264_receiver, "watch_wifi_address", lambda *_args: changed)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick))
   with pytest.raises(ConnectionError, match="IPv4 changed"):
     asyncio.run(receiver._watchdog(started=10.))
   assert checks == [11.5, 12.0]
@@ -1021,8 +1025,8 @@ def test_receive_watchdog_keeps_video_that_recovers_after_more_than_two_seconds(
     if now[0] == 40.0:
       raise asyncio.CancelledError
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick))
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._watchdog(started=10.0))
   assert receiver.received_frames == 10
@@ -1038,8 +1042,8 @@ def test_receive_watchdog_uses_fresh_park_metadata_until_park_ends(monkeypatch, 
     now[0] += 1.0
     receiver.publish_state({"hud": {"parked": now[0] < 30.0}, "car_state_age_ms": 10.0}, received_at=now[0])
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick))
   with pytest.raises(TimeoutError, match="WebRTC video"):
     asyncio.run(receiver._watchdog(started=10.0))
   assert now[0] == 30.0
@@ -1061,9 +1065,9 @@ def test_existing_watchdog_records_loop_delay_and_its_own_cpu_separately(monkeyp
 
   unknown = h264_receiver._loop_metrics(receiver._stats)
   assert unknown == {"loop_samples": 0, "loop_lag_max_ms": None, "loop_wall_ms": None, "loop_cpu_ms": None}
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_receiver, "thread_time", lambda: cpu[0])
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick))
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._watchdog(started=10.0))
   metrics = h264_receiver._loop_metrics(receiver._stats)
@@ -1223,7 +1227,7 @@ def test_decoder_warning_counter_is_scoped_to_running_receiver(fake_aiortc):
   ("aiortc.rtcrtpreceiver", "RTCRtpReceiver(video) failed to decode H264 frame: decode failed"),
 ])
 def test_decoder_warning_requests_idr_before_the_periodic_fps_report(monkeypatch, fake_aiortc, logger_name, message):
-  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 30.0)
+  monkeypatch.setattr(h264_receiver, "STREAM", replace(h264_receiver.STREAM, feedback_interval_s=30.0))
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(1.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
@@ -1257,7 +1261,7 @@ def test_decoder_recovery_coalesces_warning_bursts_and_limits_idr_requests():
 
 
 def test_silent_video_stall_requests_idr_before_the_periodic_fps_report(monkeypatch, fake_aiortc, caplog):
-  monkeypatch.setattr(h264_receiver.STREAM, "feedback_interval_s", 30.0)
+  monkeypatch.setattr(h264_receiver, "STREAM", replace(h264_receiver.STREAM, feedback_interval_s=30.0))
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(1.0)
   receiver = h264_receiver.H264Receiver(pi_sock, HELLO_DATA)
@@ -1265,7 +1269,7 @@ def test_silent_video_stall_requests_idr_before_the_periodic_fps_report(monkeypa
     with caplog.at_level(logging.INFO, logger="cluster_receiver"):
       receiver.start()
       assert read_control(c4_sock)[0] == KIND.offer
-      fake_aiortc[0].get_sync_sources.side_effect = lambda: [SimpleNamespace(timestamp=datetime.now(timezone.utc))]  # noqa: UP017
+      fake_aiortc[0].get_sync_sources.side_effect = lambda: [stub(timestamp=datetime.now(timezone.utc))]  # noqa: UP017
       c4_sock.sendall(pack_control(KIND.answer, {"type": "answer", "sdp": "v=0\r\n"}))
       wait_until(lambda: receiver.received_frames == 1)
       kind, _, payload = read_control(c4_sock)
@@ -1292,15 +1296,15 @@ def test_recovery_reports_only_latest_bounded_rtp_age(monkeypatch, caplog, faile
   monkeypatch.setattr(h264_receiver, "datetime", Clock)
   now = Clock.now(timezone.utc)  # noqa: UP017
   sources = Mock(return_value=[
-    SimpleNamespace(timestamp=now - timedelta(milliseconds=200), source=101),
-    SimpleNamespace(timestamp=now - timedelta(milliseconds=2), source=102),
-    SimpleNamespace(timestamp=now + timedelta(milliseconds=1), source=103),
-    SimpleNamespace(timestamp=now.replace(tzinfo=None), source=104),
-    SimpleNamespace(timestamp=now - timedelta(seconds=20), source=105),
-    SimpleNamespace(timestamp="invalid", source=106),
+    stub(timestamp=now - timedelta(milliseconds=200), source=101),
+    stub(timestamp=now - timedelta(milliseconds=2), source=102),
+    stub(timestamp=now + timedelta(milliseconds=1), source=103),
+    stub(timestamp=now.replace(tzinfo=None), source=104),
+    stub(timestamp=now - timedelta(seconds=20), source=105),
+    stub(timestamp="invalid", source=106),
   ], side_effect=RuntimeError("unavailable") if failed else None)
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
-  receiver._rtp_receiver = SimpleNamespace(getSynchronizationSources=sources)
+  receiver._rtp_receiver = stub(getSynchronizationSources=sources)
   receiver._last_decoded_at = receiver.last_video_at = 10.0
   assert receiver._take_recovery_request(10.2) is None
   sources.assert_not_called()
@@ -1339,7 +1343,7 @@ def test_fast_recovery_checks_the_actual_decode_deadline_and_retry_interval(monk
     if len(requests) == 2:
       raise asyncio.CancelledError
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_receiver.asyncio, "wait_for", wait_for)
   monkeypatch.setattr(receiver, "_send_control", send)
   with pytest.raises(asyncio.CancelledError):
@@ -1354,7 +1358,7 @@ def test_fast_recovery_checks_the_actual_decode_deadline_and_retry_interval(monk
 def test_packet_without_a_recent_decodable_picture_does_not_defer_recovery(picture_at, waiting):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver._last_decoded_at = receiver.last_video_at = 10.0
-  receiver._jitter_recovery = SimpleNamespace(last_packet_at=10.349, last_picture_at=picture_at, waiting_for_idr=waiting)
+  receiver._jitter_recovery = stub(last_packet_at=10.349, last_picture_at=picture_at, waiting_for_idr=waiting)
   assert receiver._take_recovery_request(10.35)["recovery_reason"] == "video_stale"
   assert receiver._idr_deferred == 0
 
@@ -1363,7 +1367,7 @@ def test_decode_grace_uses_original_deadline_and_decoder_error_bypasses_it(monke
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver._recovery_event = asyncio.Event()
   receiver._last_decoded_at = receiver.last_video_at = 10.0
-  jitter = receiver._jitter_recovery = SimpleNamespace(last_picture_at=10.345, waiting_for_idr=False)
+  jitter = receiver._jitter_recovery = mutable_stub(last_picture_at=10.345, waiting_for_idr=False)
   now, waits = [10.350], []
 
   async def wait_for(wait, **options):
@@ -1380,7 +1384,7 @@ def test_decode_grace_uses_original_deadline_and_decoder_error_bypasses_it(monke
     assert now[0] == pytest.approx(10.375)
     raise asyncio.CancelledError
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_receiver.asyncio, "wait_for", wait_for)
   monkeypatch.setattr(receiver, "_send_control", send)
   with pytest.raises(asyncio.CancelledError):
@@ -1397,15 +1401,15 @@ def test_decode_grace_uses_original_deadline_and_decoder_error_bypasses_it(monke
 def test_decode_resuming_during_grace_does_not_consume_recovery_cooldown(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver._last_decoded_at = receiver.last_video_at = 10.0
-  receiver._jitter_recovery = SimpleNamespace(last_picture_at=10.349, waiting_for_idr=False)
+  receiver._jitter_recovery = stub(last_picture_at=10.349, waiting_for_idr=False)
   assert receiver._take_recovery_request(10.35) is None
   assert receiver._take_recovery_request(10.355) is None
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: 10.360))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: 10.360))
 
   async def receive_one():
     frames = asyncio.Queue()
-    frames.put_nowait(SimpleNamespace(width=2, height=2, to_ndarray=lambda **kwargs: 0))
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=frames.get)))
+    frames.put_nowait(stub(width=2, height=2, to_ndarray=lambda **kwargs: 0))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=frames.get)))
     try:
       for _ in range(10):
         await asyncio.sleep(0)
@@ -1444,7 +1448,7 @@ def test_fast_recovery_polls_past_due_deadline_while_control_is_stale(monkeypatc
     assert len(timeouts) == 2
     raise asyncio.CancelledError
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_receiver.asyncio, "wait_for", wait_for)
   monkeypatch.setattr(receiver, "_send_control", send)
   with pytest.raises(asyncio.CancelledError):
@@ -1522,8 +1526,8 @@ def test_park_recovery_wait_ends_on_dismissal_gear_change_or_freshness_expiry(mo
     receiver._recovery_event = asyncio.Event()
     await receiver._recover_video()
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
   monkeypatch.setattr(receiver, "_send_control", send)
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(recover())
@@ -1587,11 +1591,11 @@ def run_feedback_ticks(monkeypatch, receiver, tick_count, update, resource_worke
     assert kind == KIND.feedback
     feedbacks.append(payload)
 
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=sleep, to_thread=asyncio.to_thread))
   monkeypatch.setattr(receiver, "_send_control", send)
   monkeypatch.setattr(receiver, "_resource_worker", resource_worker if resource_worker is not None else
-                      SimpleNamespace(request=Mock(return_value=False), take=Mock(return_value=None)))
+                      stub(request=Mock(return_value=False), take=Mock(return_value=None)))
   with pytest.raises(asyncio.CancelledError):
     asyncio.run(receiver._feedback())
   return feedbacks
@@ -1600,15 +1604,15 @@ def run_feedback_ticks(monkeypatch, receiver, tick_count, update, resource_worke
 def test_linux_feedback_with_stall_probes_and_resources_fits_old_and_new_peers(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   timing = RtpArrival()
-  receiver.loop = SimpleNamespace(rtp_arrival=timing)
-  recovery = H264JitterRecovery(SimpleNamespace(capacity=128))
+  receiver.loop = stub(rtp_arrival=timing)
+  recovery = H264JitterRecovery(stub(capacity=128))
   receiver._jitter_recovery = recovery
   recovery.arrival = timing
 
   def update(tick, now):
     receiver.last_video_at = receiver.last_state_at = now
-    timing.packet(SimpleNamespace(sequence_number=2 * tick, timestamp=tick, ssrc=1), now - 0.75)
-    timing.packet(SimpleNamespace(sequence_number=2 * tick + 1, timestamp=tick + 1, ssrc=1), now - 0.1)
+    timing.packet(stub(sequence_number=2 * tick, timestamp=tick, ssrc=1), now - 0.75)
+    timing.packet(stub(sequence_number=2 * tick + 1, timestamp=tick + 1, ssrc=1), now - 0.1)
     receiver.record_display(now - 0.73, now - 0.72, now - 0.71, now - 0.74)
     receiver.record_display(now - 0.07, now - 0.06, now - 0.05, now - 0.08)
     recovery.gap_timestamps = (tick, tick + 1)
@@ -1638,7 +1642,7 @@ def test_linux_feedback_with_stall_probes_and_resources_fits_old_and_new_peers(m
 def test_optional_feedback_error_does_not_end_the_control_session(caplog):
   async def send():
     receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
-    receiver.loop = SimpleNamespace(sock_sendall=AsyncMock())
+    receiver.loop = stub(sock_sendall=AsyncMock())
     receiver._send_lock = asyncio.Lock()
     core = {"screen_off": False, "state_stale": False, "decoded_fps": 0, "keyframe_request": True, "recovery_reason": "video_stale"}
     for value in (dict.fromkeys(map(str, range(97)), 0), {"optional": float("nan")}, {"optional": "x" * CONTROL.max_size}):
@@ -1666,7 +1670,7 @@ def test_feedback_includes_per_tick_jitter_metrics_and_pi_logs_window_peaks(monk
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   stats = {"rtp_gap_max_ms": 55, "jitter_output_gap_max_ms": 60, "jitter_marker_frames": 100, "jitter_nack_retries": 3}
   peak = {**stats, "rtp_gap_max_ms": 450, "jitter_output_gap_max_ms": 590, "jitter_marker_frames": 90}
-  receiver._jitter_recovery = SimpleNamespace(resyncs=2, take_metrics=Mock(side_effect=[peak, *([stats] * 19)]))
+  receiver._jitter_recovery = stub(resyncs=2, take_metrics=Mock(side_effect=[peak, *([stats] * 19)]))
   with caplog.at_level(logging.INFO):
     feedbacks = run_feedback_ticks(monkeypatch, receiver, 20, lambda *_args: None)
   for expected, report in zip((peak, stats), feedbacks[:2], strict=True):
@@ -1733,7 +1737,7 @@ def test_receiver_perf_logs_decode_error_delta_over_each_ten_seconds(monkeypatch
 def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_or_state(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   clock = [0.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
   assert h264_receiver._arrival_metrics(receiver._stats) == {
     "decoded_gap_max_ms": None, "rgb_gap_max_ms": None, "rgb_burst_frames": 0, "rgb_intervals": 0, "rgb_catchup_dequeued": 0,
     "yuv_recovery_dequeued": 0, "yuv_stale_skipped": 0,
@@ -1764,18 +1768,18 @@ def test_rgb_arrival_metrics_use_publication_time_without_refreshing_decode_age_
 def test_decoded_arrival_gap_counts_every_reference_picture_before_latest_rgb_conversion(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   clock, arrivals = [0.0], iter((0.0, 0.01, 0.41, 0.42))
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
 
   async def recv():
     try:
       clock[0] = next(arrivals)
     except StopIteration:
       await asyncio.Event().wait()
-    return SimpleNamespace(width=2, height=2, to_ndarray=lambda **_kwargs: "RGB")
+    return stub(width=2, height=2, to_ndarray=lambda **_kwargs: "RGB")
 
   async def run():
     receiver.stop_event = asyncio.Event()
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=recv)))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=recv)))
     try:
       for _ in range(200):
         if receiver.received_frames:
@@ -1845,8 +1849,8 @@ def test_udp_feedback_and_ten_second_logs_keep_window_delta_peak_and_unknowns(mo
     if tick == 21:
       snapshot.update(udp_drops_total=None, udp_rmem_bytes=None, udp_rcvbuf_bytes=None)
     snapshots.append(snapshot)
-  sampler = SimpleNamespace(sample=Mock(side_effect=snapshots))
-  receiver.loop = SimpleNamespace(udp_sampler=sampler)
+  sampler = stub(sample=Mock(side_effect=snapshots))
+  receiver.loop = stub(udp_sampler=sampler)
   with caplog.at_level(logging.INFO, logger="cluster_receiver"):
     feedbacks = run_feedback_ticks(monkeypatch, receiver, 40, lambda *_args: None)
   assert all(all(payload[name] == snapshot[name] for name in snapshot) for payload, snapshot in zip(feedbacks, snapshots, strict=True))
@@ -1900,8 +1904,8 @@ def test_blocked_sensor_cannot_stop_feedback_reconnect_or_asyncio_executor_shutd
   monkeypatch.setattr(receiver._resources, "sample", sample)
   monkeypatch.setattr(receiver, "_resource_worker", worker)
   monkeypatch.setattr(receiver, "_send_control", send)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
-  monkeypatch.setattr(h264_receiver, "asyncio", SimpleNamespace(sleep=tick, to_thread=asyncio.to_thread))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "asyncio", stub(sleep=tick, to_thread=asyncio.to_thread))
   owner = threading.Thread(target=run, daemon=True)
   try:
     owner.start()
@@ -1936,7 +1940,7 @@ def test_resource_results_are_polled_after_feedback_and_old_reads_are_not_logged
 
   def create_thread(**kwargs):
     jobs.append(lambda: kwargs["target"](*kwargs["args"]))
-    return SimpleNamespace(start=lambda: None)
+    return stub(start=lambda: None)
 
   worker = ResourceSampleWorker(clock=lambda: clock[0], thread_factory=create_thread)
   monkeypatch.setattr(receiver._resources, "sample", lambda: {"cpu_pct": 20.0, "system_cpu_pct": 12.5, "gpu_pct": 7,
@@ -1984,7 +1988,7 @@ def test_resource_results_are_polled_after_feedback_and_old_reads_are_not_logged
 @pytest.mark.parametrize("operation", ["take", "request", "format"])
 def test_optional_resource_failure_does_not_interrupt_feedback_or_flood_warnings(monkeypatch, caplog, operation):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
-  worker = SimpleNamespace(take=Mock(return_value=None), request=Mock(return_value=False))
+  worker = stub(take=Mock(return_value=None), request=Mock(return_value=False))
   if operation == "format":
     worker.take.return_value = ({}, 0.1)
     monkeypatch.setattr(h264_receiver, "format_receiver_resources", Mock(side_effect=ValueError("bad diagnostic")))
@@ -2041,12 +2045,12 @@ def test_path_visibility_diagnostics_count_presented_async_frames_and_reset_each
 @pytest.mark.parametrize("width,height", [(8192, 480), (4096, 2160)])
 def test_decoder_checks_dimensions_before_allocating_rgb(width, height):
   convert = Mock()
-  frame = SimpleNamespace(width=width, height=height, to_ndarray=convert)
+  frame = stub(width=width, height=height, to_ndarray=convert)
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
 
   async def consume():
     receiver.stop_event = asyncio.Event()
-    await receiver._consume_video(SimpleNamespace(recv=AsyncMock(return_value=frame)))
+    await receiver._consume_video(stub(recv=AsyncMock(return_value=frame)))
     assert receiver.stop_event.is_set()
 
   asyncio.run(consume())
@@ -2071,11 +2075,11 @@ def test_rgb_conversion_leaves_signaling_loop_responsive_and_has_only_one_conver
     received.append(True)
     if len(received) > 1:
       await asyncio.Event().wait()
-    return SimpleNamespace(width=2, height=2, to_ndarray=convert)
+    return stub(width=2, height=2, to_ndarray=convert)
 
   async def run():
     receiver.stop_event = asyncio.Event()
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=recv)))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=recv)))
     try:
       for _ in range(200):
         if started.is_set():
@@ -2109,7 +2113,7 @@ def test_rgb_conversion_leaves_signaling_loop_responsive_and_has_only_one_conver
 def test_native_frame_bypasses_busy_worker_and_preserves_order_when_gpu_falls_back(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = True
-  old, queued, planar, last = (SimpleNamespace(width=8, height=8, index=i) for i in range(4))
+  old, queued, planar, last = (stub(width=8, height=8, index=i) for i in range(4))
   native = object()
   # The first two simulated frames have formats that require RGB.
   wrap = Mock(side_effect=lambda frame: native if frame is planar or frame is last else None)
@@ -2136,7 +2140,7 @@ def test_native_frame_bypasses_busy_worker_and_preserves_order_when_gpu_falls_ba
 
     monkeypatch.setattr(receiver, "_publish_video", observe)
     monkeypatch.setattr(h264_receiver.asyncio, "to_thread", run_worker)
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=queue.get)))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=queue.get)))
     try:
       queue.put_nowait(old)
       await asyncio.wait_for(started.wait(), 2)
@@ -2179,7 +2183,7 @@ def test_decoded_rgb_replacement_preserves_latest_state_arrival_time():
 
 def test_gpu_catchup_keeps_at_most_two_recent_rgb_frames_without_waiting(monkeypatch):
   now = [10.004]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_camera = True
   receiver.publish_rgb("one", received_at=10.0)
@@ -2201,7 +2205,7 @@ def test_gpu_catchup_keeps_at_most_two_recent_rgb_frames_without_waiting(monkeyp
 ])
 def test_yuv_bursts_use_only_slots_that_fit_before_the_next_source_picture(monkeypatch, cost, delay, expected):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver.record_display(9.9, 9.901, 9.9 + cost)
@@ -2222,7 +2226,7 @@ def test_yuv_bursts_use_only_slots_that_fit_before_the_next_source_picture(monke
 @pytest.mark.parametrize("slot,ready", [(10.020, True), (10.040, False)])
 def test_second_yuv_picture_wakes_early_wait_without_bypassing_display_slot(monkeypatch, slot, ready):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video("first")
@@ -2251,7 +2255,7 @@ def test_second_yuv_picture_wakes_early_wait_without_bypassing_display_slot(monk
 
 def test_visible_yuv_short_interval_is_smoothed_without_delaying_state_or_recovery(monkeypatch):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
 
@@ -2286,7 +2290,7 @@ def test_visible_yuv_short_interval_is_smoothed_without_delaying_state_or_recove
 ])
 def test_yuv_recovery_limits_backlog_and_reserves_a_slot_for_the_latest_picture(monkeypatch, cost, delay, expected):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver.record_display(9.9, 9.901, 9.9 + cost)
@@ -2307,7 +2311,7 @@ def test_yuv_recovery_limits_backlog_and_reserves_a_slot_for_the_latest_picture(
 
 def test_yuv_following_batch_can_use_recovery_slots_without_another_long_gap(monkeypatch):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video(0)
@@ -2331,7 +2335,7 @@ def test_yuv_following_batch_can_use_recovery_slots_without_another_long_gap(mon
 ])
 def test_yuv_burst_skips_only_proven_stale_predecessors_and_always_keeps_latest(monkeypatch, pts, expected, skipped):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._camera_delay.decoded.append((10., 1.0))
@@ -2350,7 +2354,7 @@ def test_yuv_burst_skips_only_proven_stale_predecessors_and_always_keeps_latest(
 
 def test_yuv_burst_budget_survives_a_single_slow_flip_but_never_retimes_old_video(monkeypatch):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video(0)
@@ -2372,7 +2376,7 @@ def test_yuv_burst_budget_survives_a_single_slow_flip_but_never_retimes_old_vide
 @pytest.mark.parametrize("reset", ["empty", "park", "hidden", "screen_off", "expired", "rgb"])
 def test_yuv_recovery_is_temporary_and_only_for_visible_direct_video(monkeypatch, reset):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video(0)
@@ -2407,7 +2411,7 @@ def test_yuv_recovery_is_temporary_and_only_for_visible_direct_video(monkeypatch
 @pytest.mark.parametrize("toggle", ["set_camera_view_hidden", "set_park_page_visible", "screen_off"])
 def test_quick_reopen_displays_only_latest_yuv_picture(monkeypatch, toggle):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video(0)
@@ -2429,7 +2433,7 @@ def test_quick_reopen_displays_only_latest_yuv_picture(monkeypatch, toggle):
 
 def test_exit_yuv_burst_on_hidden_camera_or_new_nonburst_picture(monkeypatch):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   for frame in range(3):
@@ -2451,7 +2455,7 @@ def test_exit_yuv_burst_on_hidden_camera_or_new_nonburst_picture(monkeypatch):
 @pytest.mark.parametrize("age,expected", [(0.035, "first"), (0.041, "second")])
 def test_yuv_burst_expires_before_one_source_interval(monkeypatch, age, expected):
   now = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video("first")
@@ -2464,7 +2468,7 @@ def test_yuv_burst_expires_before_one_source_interval(monkeypatch, age, expected
 
 def test_yuv_burst_waits_for_existing_slot_without_blocking_state_or_changing_source_timestamps(monkeypatch):
   now = [10.004]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_yuv = receiver.gpu_camera = True
   receiver._publish_video("first", 10.0)
@@ -2482,7 +2486,7 @@ def test_yuv_burst_waits_for_existing_slot_without_blocking_state_or_changing_so
 @pytest.mark.parametrize("skip", ["expired", "render_not_due", "pending_picture", "cpu", "screen_off", "outside_burst", "parked", "menu"])
 def test_rgb_catchup_uses_latest_when_previous_frame_is_not_eligible(monkeypatch, skip):
   now = [10.004]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   receiver.gpu_camera = skip != "cpu"
   receiver.screen_off = skip == "screen_off"
@@ -2514,7 +2518,7 @@ def test_decoded_burst_converts_only_the_latest_pending_picture_and_keeps_contro
         started.set()
         assert release.wait(timeout=2)
       return index
-    return SimpleNamespace(width=2, height=2, to_ndarray=convert)
+    return stub(width=2, height=2, to_ndarray=convert)
 
   async def run():
     queued = asyncio.Queue()
@@ -2525,7 +2529,7 @@ def test_decoded_burst_converts_only_the_latest_pending_picture_and_keeps_contro
       decoded.append(index)
       return frame(index)
 
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=recv)))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=recv)))
     try:
       queued.put_nowait(0)
       for _ in range(200):
@@ -2559,7 +2563,7 @@ def test_decoded_burst_converts_only_the_latest_pending_picture_and_keeps_contro
 def test_video_freshness_and_rgb_timing_include_worker_scheduling(monkeypatch):
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   clock = [10.0]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
 
   def convert(**_kwargs):
     clock[0] = 10.05
@@ -2582,9 +2586,9 @@ def test_video_freshness_and_rgb_timing_include_worker_scheduling(monkeypatch):
       if not first:
         await asyncio.Event().wait()
       first = False
-      return SimpleNamespace(width=2, height=2, to_ndarray=convert)
+      return stub(width=2, height=2, to_ndarray=convert)
 
-    task = asyncio.create_task(receiver._consume_video(SimpleNamespace(recv=recv)))
+    task = asyncio.create_task(receiver._consume_video(stub(recv=recv)))
     try:
       for _ in range(200):
         if receiver.latest_rgb is not None:
@@ -2614,7 +2618,7 @@ def test_invalid_hello_cannot_start_decoder_or_allocate_a_huge_scene(changes):
 
 def test_receiver_validates_h264_hello_before_starting_video(monkeypatch):
   c4_sock, pi_sock = socket.socketpair()
-  display = SimpleNamespace(pump_events=lambda: True)
+  display = stub(pump_events=lambda: True)
   called = []
   monkeypatch.setattr(cluster_receiver, "receive_h264_session", lambda sock, screen, hello, timeout, maximum:
                       called.append((sock, screen, hello, timeout, maximum)) or 5)
@@ -2632,7 +2636,7 @@ def test_receiver_rejects_non_hello_h264_packet_without_entering_video_mode():
   try:
     c4_sock.sendall(pack_control(KIND.state, {}))
     with pytest.raises(ValueError, match=r"Expected H\.264 session hello"):
-      cluster_receiver.receive_frames(pi_sock, SimpleNamespace(pump_events=lambda: True), frame_timeout=0.5)
+      cluster_receiver.receive_frames(pi_sock, stub(pump_events=lambda: True), frame_timeout=0.5)
   finally:
     c4_sock.close()
     pi_sock.close()
@@ -2641,10 +2645,10 @@ def test_receiver_rejects_non_hello_h264_packet_without_entering_video_mode():
 def test_failure_after_taking_updates_is_not_mistaken_for_normal_session_completion(monkeypatch):
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_scene
 
-  scene = SimpleNamespace(close=Mock())
+  scene = stub(close=Mock())
   error = ConnectionError("receiver failed between the update and completion checks")
-  receiver = SimpleNamespace(condition=threading.Condition(), last_video_at=None, last_state_at=None,
-                             screen_off=False, done=False, received_frames=0, start=Mock(), close=Mock())
+  receiver = mutable_stub(condition=threading.Condition(), last_video_at=None, last_state_at=None,
+                          screen_off=False, done=False, received_frames=0, start=Mock(), close=Mock())
 
   def take_updates(timeout=0.02, *, catchup_at=None):
     if receiver.done:
@@ -2655,7 +2659,7 @@ def test_failure_after_taking_updates_is_not_mistaken_for_normal_session_complet
   receiver.take_updates = take_updates
   monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
-  display = SimpleNamespace(pump_events=lambda: True, screen_off=True)
+  display = stub(pump_events=lambda: True, screen_off=True)
   with pytest.raises(ConnectionError, match="between the update and completion checks"):
     h264_receiver.receive_h264_session(None, display, HELLO_DATA)
   receiver.close.assert_called_once()
@@ -2673,8 +2677,8 @@ def test_failed_session_releases_renderer_without_waiting_for_cyclic_gc(monkeypa
     renderers.append(weakref.ref(scene.renderer))
     return scene
 
-  receiver = SimpleNamespace(condition=threading.Condition(), start=Mock(), close=Mock(),
-                             take_updates=Mock(side_effect=ConnectionError("C4 reset connection")))
+  receiver = mutable_stub(condition=threading.Condition(), start=Mock(), close=Mock(),
+                          take_updates=Mock(side_effect=ConnectionError("C4 reset connection")))
   monkeypatch.setattr(h264_scene, "H264Scene", create_scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
   retained_error = None
@@ -2682,7 +2686,7 @@ def test_failed_session_releases_renderer_without_waiting_for_cyclic_gc(monkeypa
   gc.disable()
   try:
     try:
-      h264_receiver.receive_h264_session(None, SimpleNamespace(pump_events=lambda: True), HELLO_DATA)
+      h264_receiver.receive_h264_session(None, stub(pump_events=lambda: True), HELLO_DATA)
     except ConnectionError as error:
       # Keep the traceback and its receive_h264_session frame alive, as the
       # worker's saved exception can do across a rapid reconnect.
@@ -2702,11 +2706,11 @@ def test_receive_session_opens_park_from_metadata_and_dismisses_it_without_new_f
 
   scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: 10.0)
   monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: 10.0))
   state = {"model_valid": False, "hud": {"parked": True}, "path": {}, "car_state_age_ms": 15.0}
   video = (np.zeros((64, 128, 3), np.uint8), 9.8) if camera_waiting else None
-  receiver = SimpleNamespace(condition=threading.Condition(), start=Mock(), close=Mock(), done=False,
-                             received_frames=0, gpu_camera=False, record_display=Mock())
+  receiver = mutable_stub(condition=threading.Condition(), start=Mock(), close=Mock(), done=False,
+                          received_frames=0, gpu_camera=False, record_display=Mock())
   updates = iter(((video, (state, 10.0)), (None, None)))
 
   def take_updates(timeout, **kwargs):
@@ -2726,7 +2730,16 @@ def test_receive_session_opens_park_from_metadata_and_dismisses_it_without_new_f
       assert controls._swipe_park(True)
     return True
 
-  class Display(SimpleNamespace):
+  @dataclass(frozen=True, slots=True)
+  class Display:
+    pump_events: Mock
+    can_present_layers: bool
+    send_layers: Mock
+    send_rgb: Mock
+    show_waiting: Mock
+    set_park_available: Callable
+    set_park_presented: Mock
+
     @property
     def park_visible(self):
       return controls.park_visible
@@ -2752,14 +2765,14 @@ def test_park_uses_metadata_cadence_and_returns_to_latest_rgb(monkeypatch, exit_
   now = [10.0]
   scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: now[0])
   monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   park = {"model_valid": False, "hud": {"parked": True}, "path": {}, "car_state_age_ms": 0.0}
-  receiver = SimpleNamespace(condition=threading.Condition(), start=Mock(), close=Mock(), done=False, received_frames=0,
-                             last_video_at=None, gpu_camera=True, record_display=Mock(), record_pending_replacement=Mock(),
-                             set_park_page_visible=Mock())
-  display = SimpleNamespace(pump_events=lambda: True, can_present_layers=True, compositor_backend="pi_gpu_camera",
-                            park_visible=True, park_pairing_status="", park_upload_status=lambda: (
-                              True, "park_upload_logs", "running" if now[0] >= 10.1 else "idle", None))
+  receiver = mutable_stub(condition=threading.Condition(), start=Mock(), close=Mock(), done=False, received_frames=0,
+                          last_video_at=None, gpu_camera=True, record_display=Mock(), record_pending_replacement=Mock(),
+                          set_park_page_visible=Mock())
+  display = mutable_stub(pump_events=lambda: True, can_present_layers=True, compositor_backend="pi_gpu_camera",
+                         park_visible=True, park_pairing_status="", park_upload_status=lambda: (
+                           True, "park_upload_logs", "running" if now[0] >= 10.1 else "idle", None))
   views = []
 
   def send_layers(_image):
@@ -2809,7 +2822,7 @@ def test_park_metadata_gaps_hold_then_wait_until_valid_gear(monkeypatch, coalesc
   scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: now[0])
   receiver = h264_receiver.H264Receiver(None, HELLO_DATA)
   monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(h264_receiver, "H264Receiver", lambda *_args: receiver)
   receiver.start = receiver.close = Mock()
   controls = display_controls.DisplayControls(None)
@@ -2871,7 +2884,7 @@ def test_park_touch_target_requires_a_presented_park_screen_and_latest_gear(monk
   now = [10.0]
   scene = h264_scene.H264Scene(Path(__file__).resolve().parents[5] / "assets", clock=lambda: now[0])
   monkeypatch.setattr(h264_scene, "H264Scene", lambda *_args: scene)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
   park = {"model_valid": False, "hud": {"parked": True}, "path": {}, "car_state_age_ms": 15.0, "rotate_180": True}
   statuses = iter((park, {**park, "hud": {"parked": False}}, None, None))
   sent = Mock(return_value=True)
@@ -2881,9 +2894,9 @@ def test_park_touch_target_requires_a_presented_park_screen_and_latest_gear(monk
       return not scene.last_status.get("parked", False)
     return gear_change != "before_touch" or not sent.call_count
 
-  receiver = SimpleNamespace(condition=threading.Condition(), start=Mock(), close=Mock(), done=False,
-                             received_frames=0, gpu_camera=False, record_display=Mock(),
-                             parked_at=latest_parked_at)
+  receiver = mutable_stub(condition=threading.Condition(), start=Mock(), close=Mock(), done=False,
+                          received_frames=0, gpu_camera=False, record_display=Mock(),
+                          parked_at=latest_parked_at)
 
   def take_updates(timeout, *, catchup_at=None):
     state = next(statuses)
@@ -2901,9 +2914,9 @@ def test_park_touch_target_requires_a_presented_park_screen_and_latest_gear(monk
     targets.append(touch.call_args.args)
     return True
 
-  display = SimpleNamespace(pump_events=pump_events, can_present_layers=False, send_rgb=sent,
-                            show_waiting=Mock(), set_park_touch=touch, park_upload_status=lambda: (True, None, "idle", None),
-                            park_visible=True, set_park_available=Mock())
+  display = stub(pump_events=pump_events, can_present_layers=False, send_rgb=sent,
+                 show_waiting=Mock(), set_park_touch=touch, park_upload_status=lambda: (True, None, "idle", None),
+                 park_visible=True, set_park_available=Mock())
   assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == 0
   assert sent.call_count == (1 if gear_change == "while_rendering" else 2)
   assert targets == [(), ((1920, 480), True) if gear_change == "after_touch" else (), ()]
@@ -2918,7 +2931,7 @@ def test_scene_updates_preserve_arrival_times_and_sdl_stays_on_caller_thread(mon
 
   owner = threading.get_ident()
   now, scenes, receivers, presented, waiting, camera_visibility = [10.0], [], [], [], [], []
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
 
   class Scene:
     def __init__(self, *_args):
@@ -3028,10 +3041,10 @@ def test_scene_updates_preserve_arrival_times_and_sdl_stays_on_caller_thread(mon
     presented.append((now[0], image))
     return True
 
-  display = SimpleNamespace(pump_events=lambda: threading.get_ident() == owner, screen_off=False,
-                            send_rgb=present, show_waiting=lambda: waiting.append(now[0]) or True,
-                            last_frame_presented=True, can_present_layers=layered, send_layers=present,
-                            compositor_backend="pi_gpu_camera" if layered else "cpu_scene")
+  display = stub(pump_events=lambda: threading.get_ident() == owner, screen_off=False,
+                 send_rgb=present, show_waiting=lambda: waiting.append(now[0]) or True,
+                 last_frame_presented=True, can_present_layers=layered, send_layers=present,
+                 compositor_backend="pi_gpu_camera" if layered else "cpu_scene")
   monkeypatch.setattr(h264_scene, "H264Scene", Scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
   with caplog.at_level(logging.INFO, logger="cluster_receiver"):
@@ -3082,7 +3095,7 @@ def test_render_deadlines_preserve_phase_without_discarding_a_slot_after_overrun
   clock, starts, waits, receivers = [1.0], [], [], []
   jitter = (0.0, -0.003, 0.004, -0.001, 0.002)
   arrivals = [1.0 + index * 0.05 + jitter[index % len(jitter)] for index in range(100)]
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
 
   class Scene:
     def __init__(self, *_args):
@@ -3141,7 +3154,7 @@ def test_render_deadlines_preserve_phase_without_discarding_a_slot_after_overrun
 
   monkeypatch.setattr(h264_scene, "H264Scene", Scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
-  display = SimpleNamespace(pump_events=lambda: True, screen_off=screen_off, send_rgb=present, last_frame_presented=True)
+  display = stub(pump_events=lambda: True, screen_off=screen_off, send_rgb=present, last_frame_presented=True)
   assert h264_receiver.receive_h264_session(None, display, HELLO_DATA, max_frames=100) == 100
   assert receivers[0].closed
   if screen_off:
@@ -3186,7 +3199,7 @@ def test_gpu_displays_decoded_bursts_without_the_extra_source_timer(monkeypatch)
   def run(gpu):
     now, rendered = [1.0], []
     arrivals = [1 + index // 3 / 6 + (index % 3) * 0.015 for index in range(99)]
-    monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: now[0]))
 
     class Scene:
       def __init__(self, *_args):
@@ -3240,9 +3253,9 @@ def test_gpu_displays_decoded_bursts_without_the_extra_source_timer(monkeypatch)
 
     monkeypatch.setattr(h264_scene, "H264Scene", Scene)
     monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
-    display = SimpleNamespace(pump_events=lambda: True, screen_off=False, can_present_layers=gpu,
-                              compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
-                              send_layers=present, send_rgb=present, last_frame_presented=True)
+    display = stub(pump_events=lambda: True, screen_off=False, can_present_layers=gpu,
+                   compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
+                   send_layers=present, send_rgb=present, last_frame_presented=True)
     assert h264_receiver.receive_h264_session(None, display, HELLO_DATA, max_frames=99) == 99
     return rendered
 
@@ -3273,7 +3286,7 @@ def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeyp
       events.extend(((1.047 + index * 0.05, "state", index + 1),
                      (1.055 + index * 0.05, "video", index + 1)))
   events.sort()
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
 
   class Scene:
     def __init__(self, *_args):
@@ -3349,9 +3362,9 @@ def test_metadata_waits_for_new_camera_picture_with_bounded_hud_fallback(monkeyp
 
   monkeypatch.setattr(h264_scene, "H264Scene", Scene)
   monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
-  display = SimpleNamespace(pump_events=lambda: True, screen_off=False, send_rgb=present, send_layers=present,
-                            can_present_layers=gpu, can_present_yuv=gpu, compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
-                            last_frame_presented=True)
+  display = stub(pump_events=lambda: True, screen_off=False, send_rgb=present, send_layers=present,
+                 can_present_layers=gpu, can_present_yuv=gpu, compositor_backend="pi_gpu_camera" if gpu else "cpu_scene",
+                 last_frame_presented=True)
   expected = 3 if resumes else 1 if camera_stalls else 21
   assert h264_receiver.receive_h264_session(None, display, HELLO_DATA) == expected
   assert receivers[0].closed

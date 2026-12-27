@@ -1,12 +1,12 @@
 import ctypes
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import ipaddress
 import logging
 import os
 import subprocess
 import time
-from types import SimpleNamespace
 
 try:
   from .hdmi_profiles import BRIGHTNESS, PROFILE, STARTUP
@@ -23,12 +23,17 @@ except ImportError:
 
 
 LOG = logging.getLogger("cluster_receiver.hdmi")
-REFRESH = SimpleNamespace(
-  network_s=2.0,
-  nmcli_timeout_s=1.0,
-  fps_window_s=2.0,
-  panel_s=1.0,
-)
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshConfig:
+  network_s: float = 2.0
+  nmcli_timeout_s: float = 1.0
+  fps_window_s: float = 2.0
+  panel_s: float = 1.0
+
+
+REFRESH = RefreshConfig()
 
 
 def _run_nmcli(*args):

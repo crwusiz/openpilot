@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 import faulthandler
 import os
 from pathlib import Path
@@ -8,34 +9,47 @@ import sys
 import threading
 import time
 import traceback
-from types import SimpleNamespace
 from typing import BinaryIO, TextIO
 
 
-LOG_TIME = SimpleNamespace(record="%Y-%m-%d %H:%M:%S", clock="%H:%M:%S")
+@dataclass(frozen=True, slots=True)
+class LogTimeConfig:
+  record: str = "%Y-%m-%d %H:%M:%S"
+  clock: str = "%H:%M:%S"
 
-DEBUG = SimpleNamespace(
-  path="/data/log/cluster_debug.log",
-  console_tags=frozenset({
+
+LOG_TIME = LogTimeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+  path: str = "/data/log/cluster_debug.log"
+  console_tags: frozenset[str] = frozenset({
     "[CLUSTER_START]", "[CLUSTER_MODE]", "[CLUSTER_MAIN]", "[CLUSTER_EXIT]", "[CLUSTER_RESTART]",
     "[CLUSTER_PROCESS_START]", "[CLUSTER_USB_H264_STAGE]", "[CLUSTER_USB_H264_ENCODER]",
-  }),
-  console_suffixes=("_ERROR]", "_WARN]", "_SUCCESS]"),
-)
+  })
+  console_suffixes: tuple[str, ...] = ("_ERROR]", "_WARN]", "_SUCCESS]")
 
-CRASH = SimpleNamespace(
-  path="/data/log/cluster_crash.log",
-  max_file_bytes=256 * 1024,
-  max_record_bytes=64 * 1024,
-  max_console_bytes=8 * 1024,
-  max_summary_bytes=1024,
-  max_heading_bytes=1024,
-  truncation_marker=b"\n[Earlier traceback lines truncated]\n",
-  shutdown_stages=frozenset({
+
+DEBUG = DebugConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CrashConfig:
+  path: str = "/data/log/cluster_crash.log"
+  max_file_bytes: int = 256 * 1024
+  max_record_bytes: int = 64 * 1024
+  max_console_bytes: int = 8 * 1024
+  max_summary_bytes: int = 1024
+  max_heading_bytes: int = 1024
+  truncation_marker: bytes = b"\n[Earlier traceback lines truncated]\n"
+  shutdown_stages: frozenset[str] = frozenset({
     "launcher_finalize_begin", "launcher_finalize_end", "network_close_begin", "network_close_end",
     "native_stream_stop_begin", "native_stream_stop_end", "models_close_begin", "models_close_end",
-  }),
-)
+  })
+
+
+CRASH = CrashConfig()
 
 CameraLogger = Callable[[str], None]
 

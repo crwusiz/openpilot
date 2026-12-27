@@ -1,8 +1,9 @@
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest.mock import Mock, call
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.modeld import navmodeld as boot
 from openpilot.selfdrive.modeld.nav_model_status import preparation_label
 
@@ -18,7 +19,7 @@ def spinner(monkeypatch):
 def params(monkeypatch, spinner):
   monkeypatch.setattr(boot, "chestnut_compiled", lambda: True)
   monkeypatch.setattr(boot, "chestnut_present", lambda: True)
-  monkeypatch.setattr(boot.shutil, "disk_usage", lambda _: SimpleNamespace(free=12 * 1024**3, total=64 * 1024**3))
+  monkeypatch.setattr(boot.shutil, "disk_usage", lambda _: stub(free=12 * 1024**3, total=64 * 1024**3))
   return Mock(get_bool=Mock(side_effect={"NavigationEnabled": True}.__getitem__), get=Mock(return_value="main_ko"))
 
 
@@ -50,7 +51,7 @@ def test_manager_prepares_on_device_before_starting_processes(monkeypatch, param
   monkeypatch.setattr(manager, "Params", lambda: params)
   monkeypatch.setattr(manager, "clear_log_files", Mock())
   monkeypatch.setattr(manager, "save_bootlog", Mock())
-  monkeypatch.setattr(manager, "get_build_metadata", lambda: SimpleNamespace(release_channel=False))
+  monkeypatch.setattr(manager, "get_build_metadata", lambda: stub(release_channel=False))
   if prepare_only:
     monkeypatch.setenv("PREPAREONLY", "1")
   else:
@@ -59,7 +60,7 @@ def test_manager_prepares_on_device_before_starting_processes(monkeypatch, param
   # Stop before shared memory, registration or process creation can touch the real system.
   class StartIPC(Exception):
     pass
-  monkeypatch.setattr(manager, "Paths", SimpleNamespace(shm_path=Mock(side_effect=StartIPC)))
+  monkeypatch.setattr(manager, "Paths", stub(shm_path=Mock(side_effect=StartIPC)))
   with pytest.raises(StartIPC):
     manager.manager_init()
   assert prepare.call_count == expected
@@ -101,11 +102,11 @@ def test_boot_continues_on_preparation_failure(monkeypatch, params, spinner, cas
   monkeypatch.setattr(boot, "prepare_nav_model", prepare)
   if case == "absent":
     monkeypatch.setattr(boot, "chestnut_present", lambda: False)
-    monkeypatch.setattr(boot.PREP, "enumerate_s", 0)
+    monkeypatch.setattr(boot, "PREP", replace(boot.PREP, enumerate_s=0))
   elif case == "lfs":
     monkeypatch.setattr(boot, "chestnut_compiled", lambda: False)
   elif case == "low_disk":
-    monkeypatch.setattr(boot.shutil, "disk_usage", lambda _: SimpleNamespace(free=100, total=1000))
+    monkeypatch.setattr(boot.shutil, "disk_usage", lambda _: stub(free=100, total=1000))
   elif case == "corrupt":
     prepare.side_effect = boot.InvalidSource("bad ONNX")
   elif case == "error":
@@ -113,7 +114,7 @@ def test_boot_continues_on_preparation_failure(monkeypatch, params, spinner, cas
   elif case == "busy":
     prepare.side_effect = BlockingIOError()
   elif case == "timeout":
-    monkeypatch.setattr(boot.PREP, "timeout_s", 0)
+    monkeypatch.setattr(boot, "PREP", replace(boot.PREP, timeout_s=0))
   boot.prepare_at_boot(params)
   assert last_state(params) == reason
   if spinner.called:
@@ -122,7 +123,7 @@ def test_boot_continues_on_preparation_failure(monkeypatch, params, spinner, cas
 
 def test_enumeration_and_heartbeat(monkeypatch, params, capsys):
   clock = [1.]
-  monkeypatch.setattr(boot, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
+  monkeypatch.setattr(boot, "time", stub(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
   monkeypatch.setattr(boot, "chestnut_present", lambda: clock[0] >= 1.5)
   job = boot.Preparation(params)
   job.check("source")

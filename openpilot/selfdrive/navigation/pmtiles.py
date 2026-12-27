@@ -2,10 +2,20 @@
 import gzip
 import struct
 from bisect import bisect_right
+from dataclasses import dataclass
 from functools import lru_cache
-from types import SimpleNamespace
 
-PMTILES = SimpleNamespace(header_length=127, max_zoom=26, directory_cache=32, directory_columns=4, max_depth=4)
+
+@dataclass(frozen=True, slots=True)
+class PmtilesConfig:
+  header_length: int = 127
+  max_zoom: int = 26
+  directory_cache: int = 32
+  directory_columns: int = 4
+  max_depth: int = 4
+
+
+PMTILES = PmtilesConfig()
 
 
 class TileFetchError(OSError):

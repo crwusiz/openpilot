@@ -10,10 +10,11 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
+from openpilot.common.testing import stub
 from openpilot.system.webrtc.helpers import StreamRequestBody
 
 
@@ -50,21 +51,22 @@ def load_lifecycle(loop, params):
   nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in selected]
   cloudlog = Mock()
   cloudlog.ctx.side_effect = lambda **_kwargs: contextlib.nullcontext()
-  namespace = {
-    'asyncio': SimpleNamespace(Lock=asyncio.Lock, TimerHandle=asyncio.TimerHandle, Task=asyncio.Task,
-                               create_task=asyncio.create_task, gather=asyncio.gather, current_task=asyncio.current_task,
-                               CancelledError=asyncio.CancelledError,
-                               wait_for=asyncio.wait_for, get_running_loop=lambda: loop,
-                               new_event_loop=Mock(return_value=loop), set_event_loop=Mock()),
+  module = ModuleType('webrtcd_lifecycle')
+  vars(module).update({
+    'asyncio': stub(Lock=asyncio.Lock, TimerHandle=asyncio.TimerHandle, Task=asyncio.Task,
+                    create_task=asyncio.create_task, gather=asyncio.gather, current_task=asyncio.current_task,
+                    CancelledError=asyncio.CancelledError,
+                    wait_for=asyncio.wait_for, get_running_loop=lambda: loop,
+                    new_event_loop=Mock(return_value=loop), set_event_loop=Mock()),
     'Any': Any, 'json': json, 'logging': logging, 'time': time, 'uuid': uuid, 'signal': signal, 'contextlib': contextlib,
     'StreamRequestBody': StreamRequestBody, 'Params': Mock(return_value=params), 'cloudlog': cloudlog,
     'DynamicPubMaster': Mock(), 'LivestreamBitrateController': Mock(),
     'CerealOutgoingMessageProxy': Mock(), 'CerealIncomingMessageProxy': Mock(),
     'prewarm_stream_session_imports': Mock(), 'WebrtcdHTTPServer': Mock(), 'WebrtcdHandler': Mock(),
     'threading': Mock(),
-  }
-  exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), namespace)
-  return SimpleNamespace(**namespace)
+  })
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), str(source), 'exec'), vars(module))
+  return module
 
 
 class TestLanMediaBinding(unittest.TestCase):
@@ -90,7 +92,7 @@ class TestWebrtcIdleLifecycle(unittest.IsolatedAsyncioTestCase):
     self.state = self.api.ServerState()
     self.body = json.dumps({'sdp': 'v=0\r\na=candidate:wifi', 'cameras': ['road'], 'enabled': True}).encode()
     self.session = Mock(identifier='new-session', video_enabled=True, run_task=None)
-    self.session.get_answer = AsyncMock(return_value=SimpleNamespace(sdp='v=0\r\na=candidate:c4-wifi', type='answer'))
+    self.session.get_answer = AsyncMock(return_value=stub(sdp='v=0\r\na=candidate:c4-wifi', type='answer'))
     self.session.stop = AsyncMock()
     self.session.start.side_effect = self.start_session
     self.factory = Mock(return_value=self.session)

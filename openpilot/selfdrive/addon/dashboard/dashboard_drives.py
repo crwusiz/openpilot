@@ -1,11 +1,12 @@
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from nicegui import ui
 
 
-DRIVES = SimpleNamespace(
-  init_delay_s=0.1,
-  html='''
+@dataclass(frozen=True, slots=True)
+class DrivesConfig:
+  init_delay_s: float = 0.1
+  html: str = '''
   <section id="dashboard-drives" aria-label="저장된 주행영상">
     <p class="section-title">저장된 주행영상</p>
     <p class="drives-description">기기에 저장된 전방 주행영상(qcamera)을 재생합니다. 주행과 구간을 선택한 후 재생을 누르세요.
@@ -23,8 +24,8 @@ DRIVES = SimpleNamespace(
     <p id="dashboard-drives-status" role="status" aria-live="polite">주행영상 목록을 불러오는 중입니다.</p>
     <video id="dashboard-drives-video" controls playsinline preload="metadata" aria-label="주행영상 재생"></video>
   </section>
-''',
-  init_javascript=r'''
+'''
+  init_javascript: str = r'''
   (async () => {
     const initGeneration = (window.dashboardDrivesInit || 0) + 1;
     window.dashboardDrivesInit = initGeneration;
@@ -190,12 +191,14 @@ DRIVES = SimpleNamespace(
     for (const name of ['pagehide', 'popstate', 'beforeunload']) listen(window, name, () => stop());
     await refresh();
   })();
-''',
-  stop_javascript='''
+'''
+  stop_javascript: str = '''
   window.dashboardDrivesInit = (window.dashboardDrivesInit || 0) + 1;
   window.dashboardDrives?.stop();
-''',
-)
+'''
+
+
+DRIVES = DrivesConfig()
 
 
 def render_tab_drives(tabs):

@@ -1,5 +1,6 @@
 """Bounded, read-only process, network interface and UDP socket samples."""
 import asyncio
+from dataclasses import dataclass, field
 from itertools import islice
 import math
 from pathlib import Path
@@ -11,23 +12,29 @@ import sys
 import threading
 import time
 import weakref
-from types import SimpleNamespace
 from typing import NamedTuple
 
 
-SAMPLE = SimpleNamespace(
-  max_sensor_entries=32,
-  max_status_bytes=16384,
-  max_sensor_bytes=128,
-  max_cpu_line_bytes=512,
-  max_interface_read_s=0.04,
-)
+@dataclass(frozen=True, slots=True)
+class SampleConfig:
+  max_sensor_entries: int = 32
+  max_status_bytes: int = 16384
+  max_sensor_bytes: int = 128
+  max_cpu_line_bytes: int = 512
+  max_interface_read_s: float = 0.04
 
-UDP = SimpleNamespace(
-  max_transports=8,
-  metric_names=("udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes"),
-  socket_meminfo=struct.Struct("=9I"),
-)
+
+SAMPLE = SampleConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class UdpConfig:
+  max_transports: int = 8
+  metric_names: tuple[str, ...] = ("udp_sockets", "udp_drops_total", "udp_drops_delta", "udp_rmem_bytes", "udp_rcvbuf_bytes")
+  socket_meminfo: struct.Struct = field(default_factory=lambda: struct.Struct("=9I"))
+
+
+UDP = UdpConfig()
 
 
 class ResourceSampleWorker:

@@ -1,8 +1,10 @@
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
-from openpilot.selfdrive.addon.navi_helpers import CAMERA_SOURCE, CameraDistanceTracker, camera_limit_active, camera_limit_distance, rear_camera_hold_active
+from openpilot.common.testing import mutable_stub, stub
+from openpilot.selfdrive.addon import navi_helpers
+from openpilot.selfdrive.addon.navi_helpers import CameraDistanceTracker, camera_limit_active, camera_limit_distance, rear_camera_hold_active
 
 
 REAR_CAMERA_TYPES = (75, 76, 86, 87, 88, 89)
@@ -19,7 +21,7 @@ def make_camera(cam_type=75, *, distance=-10.0, speed=70, **overrides):
     "camDistanceId": 1234567890123456,
   }
   values.update(overrides)
-  return SimpleNamespace(**values)
+  return mutable_stub(**values)
 
 
 @pytest.mark.parametrize("cam_type", REAR_CAMERA_TYPES)
@@ -60,7 +62,7 @@ def test_stale_or_incomplete_rear_metadata_rejects_positive_and_passed_distance(
 @pytest.mark.parametrize("cam_type", REAR_CAMERA_TYPES)
 @pytest.mark.parametrize("distance", [100, 0, -10])
 def test_legacy_rear_messages_keep_positive_distance_semantics(cam_type, distance):
-  data = SimpleNamespace(camType=cam_type, camLimitSpeed=70, camLimitSpeedLeftDist=distance)
+  data = stub(camType=cam_type, camLimitSpeed=70, camLimitSpeedLeftDist=distance)
   assert camera_limit_distance(data) == distance
   assert camera_limit_active(data) == (distance > 0)
   assert not rear_camera_hold_active(data)
@@ -115,7 +117,7 @@ def update_tracker(tracker, *, raw_distance=100.0, cam_type=75, cam_speed=70, re
 
 
 def test_rear_camera_tracker_and_reader_share_source_timeout(monkeypatch):
-  monkeypatch.setattr(CAMERA_SOURCE, "timeout_s", 1.0)
+  monkeypatch.setattr(navi_helpers, "CAMERA_SOURCE", replace(navi_helpers.CAMERA_SOURCE, timeout_s=1.0))
   tracker = CameraDistanceTracker()
   for age, expected in ((0.99, True), (1.0, False)):
     assert update_tracker(tracker, source_age=age)[2] is expected

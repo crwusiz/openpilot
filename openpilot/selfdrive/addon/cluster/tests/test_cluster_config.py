@@ -1,10 +1,11 @@
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+
+from openpilot.common.testing import stub
 
 
 @pytest.mark.parametrize("transport,size", [(None, (1920, 462)), ("usb", (1920, 462)), ("network", (1920, 480))])
@@ -15,9 +16,9 @@ def test_transport_selection_is_preserved_with_egpu(monkeypatch, transport, size
   params.get.side_effect = lambda key: transport if key == "ClusterDisplayTransport" else None
   params.get_bool.return_value = True
   chestnut = Mock(return_value=True)
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: params))
-  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
-  monkeypatch.setitem(sys.modules, "openpilot.common.hardware.usb", SimpleNamespace(is_chestnut_connected=chestnut))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", stub(Params=lambda: params))
+  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", stub(cloudlog=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.common.hardware.usb", stub(is_chestnut_connected=chestnut))
   spec = importlib.util.spec_from_file_location("cluster_config_under_test", Path(__file__).parents[1] / "cluster_config.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
@@ -50,8 +51,8 @@ def test_network_fps_is_independent_of_the_main_ui(monkeypatch, cluster_fps, exp
     monkeypatch.setenv("CLUSTER_FPS", cluster_fps)
   params = Mock()
   params.get.side_effect = lambda key: "network" if key == "ClusterDisplayTransport" else None
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: params))
-  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", stub(Params=lambda: params))
+  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", stub(cloudlog=Mock()))
   spec = importlib.util.spec_from_file_location("cluster_config_under_test", Path(__file__).parents[1] / "cluster_config.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
@@ -65,8 +66,8 @@ def test_network_fps_is_independent_of_the_main_ui(monkeypatch, cluster_fps, exp
 def test_hdmi_profile_selects_native_scene_dimensions_only_for_network(monkeypatch, profile, height, transport):
   values = {"ClusterDisplayTransport": transport, "ClusterHdmiProfile": profile}
   params = Mock(get=Mock(side_effect=values.get), get_bool=Mock(return_value=True))
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: params))
-  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", stub(Params=lambda: params))
+  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", stub(cloudlog=Mock()))
   spec = importlib.util.spec_from_file_location("cluster_config_under_test", Path(__file__).parents[1] / "cluster_config.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)

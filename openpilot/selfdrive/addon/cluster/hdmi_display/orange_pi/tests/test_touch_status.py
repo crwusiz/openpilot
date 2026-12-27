@@ -1,11 +1,11 @@
 from unittest.mock import Mock
 from pathlib import Path
-from types import SimpleNamespace
 import subprocess
 import os
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.touch_status import ActionHTTPError, PiStatus, TouchWorker
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import touch_status
 
@@ -129,8 +129,8 @@ def test_gpu_devfreq_load_ignores_other_accelerators_and_does_not_parse_frequenc
   assert sampler.sample()["gpu"] is None
 
 
-@pytest.mark.parametrize("result", [SimpleNamespace(returncode=0, stdout=b"GPU Utilisation: 34%\n"),
-                                   SimpleNamespace(returncode=1, stdout=b""), subprocess.TimeoutExpired("sudo", 0.5)])
+@pytest.mark.parametrize("result", [stub(returncode=0, stdout=b"GPU Utilisation: 34%\n"),
+                                   stub(returncode=1, stdout=b""), subprocess.TimeoutExpired("sudo", 0.5)])
 def test_powervr_permission_fallback_is_fixed_bounded_and_noninteractive(monkeypatch, result):
   original = Path.open
   def denied_status(path, *args, **kwargs):
@@ -169,12 +169,12 @@ def test_gpu_access_setup_validates_and_publishes_only_the_exact_read_command(mo
   def run(args, **kwargs):
     calls.append((args, kwargs))
     if args[0] == "/usr/bin/systemctl":
-      return SimpleNamespace(stdout="receiver\n", returncode=0)
+      return stub(stdout="receiver\n", returncode=0)
     path = Path(args[-1])
     assert path.name.startswith(".cluster-gpu-")
     assert path.read_text().endswith("receiver ALL=(root) NOPASSWD: /usr/bin/head -c 4097 -- /sys/kernel/debug/pvr/status\n")
     assert not (tmp_path / "cluster-gpu-status").exists()
-    return SimpleNamespace(returncode=0)
+    return stub(returncode=0)
 
   touch_status.install_gpu_access(directory=tmp_path, run=run)
   target = tmp_path / "cluster-gpu-status"
@@ -194,7 +194,7 @@ def test_gpu_access_setup_failure_keeps_the_existing_rule(monkeypatch, tmp_path,
   target = tmp_path / "cluster-gpu-status"
   previous = touch_status.SENSOR.gpu_rule_marker + "previous GPU reader rule\n"
   target.write_text(previous)
-  run = Mock(return_value=SimpleNamespace(returncode=1)) if failure == "validation" else Mock(side_effect=OSError("visudo missing"))
+  run = Mock(return_value=stub(returncode=1)) if failure == "validation" else Mock(side_effect=OSError("visudo missing"))
   with pytest.raises((RuntimeError, OSError)):
     touch_status.install_gpu_access("receiver", tmp_path, run)
   assert target.read_text() == previous

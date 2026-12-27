@@ -1,21 +1,25 @@
 from collections import deque
+from dataclasses import dataclass
 from functools import lru_cache
 import math
 import time
-from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.dashboard.dashboard_mount import TimedVector
 
-STREAM = SimpleNamespace(
-  sample_max_age_ns=250_000_000,
-  device_max_age_ns=1_500_000_000,  # deviceState is published at 2 Hz.
-  sensor_clock_tolerance_ns=100_000_000,  # Same IRQ-to-publication tolerance as locationd.
-  batch_limit=128,  # Bound work on the dashboard event loop when a view reopens.
-  stationary_speed_limit=0.1,  # m/s
-  ignition_off='시동이 켜진 정차 상태에서 장착 조정을 시작하세요.',
-  moving='차량 움직임이 감지됐습니다. 정차 후 기준을 다시 잡으세요.',
-  lost_status='차량 상태 수신이 끊겼습니다. 정차 상태에서 기준을 다시 잡으세요.',
-)
+
+@dataclass(frozen=True, slots=True)
+class StreamConfig:
+  sample_max_age_ns: int = 250_000_000
+  device_max_age_ns: int = 1_500_000_000  # deviceState is published at 2 Hz.
+  sensor_clock_tolerance_ns: int = 100_000_000  # Same IRQ-to-publication tolerance as locationd.
+  batch_limit: int = 128  # Bound work on the dashboard event loop when a view reopens.
+  stationary_speed_limit: float = 0.1  # m/s
+  ignition_off: str = '시동이 켜진 정차 상태에서 장착 조정을 시작하세요.'
+  moving: str = '차량 움직임이 감지됐습니다. 정차 후 기준을 다시 잡으세요.'
+  lost_status: str = '차량 상태 수신이 끊겼습니다. 정차 상태에서 기준을 다시 잡으세요.'
+
+
+STREAM = StreamConfig()
 
 
 def _stationary(event) -> bool | None:

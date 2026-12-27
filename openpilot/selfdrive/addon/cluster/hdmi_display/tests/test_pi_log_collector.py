@@ -1,14 +1,16 @@
+from dataclasses import replace
 from io import BytesIO
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
-from types import SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display import pi_log_collector as collector
 
 
@@ -90,11 +92,11 @@ def test_address_scan_honors_byte_limit_and_shared_collection_deadline(state, mo
   log, output = state
   with log.open("ab") as file:
     file.write(b"x" * (3 * collector.COLLECTION.c4_log_chunk_bytes))
-  monkeypatch.setattr(collector.COLLECTION, "max_c4_log_bytes", 2 * collector.COLLECTION.c4_log_chunk_bytes)
+  monkeypatch.setattr(collector, "COLLECTION", replace(collector.COLLECTION, max_c4_log_bytes=2 * collector.COLLECTION.c4_log_chunk_bytes))
   with pytest.raises(ValueError, match="No Orange Pi address"):
     collector.resolve_host(log, {})
   ticks = iter([100.0, 126.0, 126.0])
-  monkeypatch.setattr(collector, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+  monkeypatch.setattr(collector, "time", stub(monotonic=lambda: next(ticks)))
   runner = Mock()
   assert not collector.collect_pi_log(log, output, {}, runner)
   runner.assert_not_called()
@@ -240,7 +242,7 @@ def test_authentication_remote_or_deadline_failure_does_not_try_port_22(state, r
 def test_retry_shares_collection_deadline(state, monkeypatch):
   log, output = state
   ticks = iter([100.0, 101.0, 109.0, 112.0])
-  monkeypatch.setattr(collector, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+  monkeypatch.setattr(collector, "time", stub(monotonic=lambda: next(ticks)))
   monkeypatch.setattr(collector, "get_connected_pi_ip", lambda: "192.168.0.84")
   timeouts = []
 
@@ -320,7 +322,7 @@ def test_authentication_and_deadline_failures_never_retry_even_with_partial_outp
 def test_partial_retry_uses_only_remaining_collection_budget(state, monkeypatch, expires):
   log, output = state
   ticks = iter([100.0, 101.0, 125.0 if expires else 114.0, 125.0 if expires else 118.0])
-  monkeypatch.setattr(collector, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+  monkeypatch.setattr(collector, "time", stub(monotonic=lambda: next(ticks)))
   monkeypatch.setattr(collector, "get_connected_pi_ip", lambda: "192.168.0.84")
   budgets = []
 
@@ -405,16 +407,16 @@ def test_readonly_command_collects_journal_clock_renderer_and_filtered_wifi():
 def remote_journal():
   # Exercise the exact standalone program sent to the Pi, without SSH or a
   # separate implementation of its filters in the tests.
-  namespace = {"__name__": "remote_journal_test"}
-  exec(collector.REMOTE.journal_script, namespace)
-  return SimpleNamespace(**namespace)
+  module = ModuleType("remote_journal_test")
+  exec(collector.REMOTE.journal_script, vars(module))
+  return module
 
 
 @pytest.fixture
 def remote_udp():
-  namespace = {"__name__": "remote_udp_test"}
-  exec(collector.REMOTE.udp_script, namespace)
-  return SimpleNamespace(**namespace)
+  module = ModuleType("remote_udp_test")
+  exec(collector.REMOTE.udp_script, vars(module))
+  return module
 
 
 UDP_HEADER = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode ref pointer drops\n"
@@ -678,8 +680,8 @@ def test_remote_journal_section_cap_keeps_complete_utf8_records_and_explicit_lim
 
 
 def test_remote_journal_reads_are_byte_bounded_and_kill_only_its_journal_child(remote_journal, monkeypatch):
-  process = SimpleNamespace(stdout=BytesIO(b"new\nold\n" + b"x" * 100), terminate=Mock(), kill=Mock(),
-                            wait=Mock(return_value=-15))
+  process = stub(stdout=BytesIO(b"new\nold\n" + b"x" * 100), terminate=Mock(), kill=Mock(),
+                 wait=Mock(return_value=-15))
   spawn = Mock(return_value=process)
   monkeypatch.setattr(remote_journal.subprocess, "Popen", spawn)
   lines, status, limited = remote_journal.read_journal(["-n", "20000"], 10)
@@ -773,8 +775,8 @@ def test_remote_slow_frame_reservation_has_separate_row_and_byte_limits(remote_j
 
 
 def test_subprocess_timeout_kills_detached_session_and_preserves_bounded_partial_output(monkeypatch):
-  process = SimpleNamespace(pid=123456, stdout=BytesIO(b"partial journal"), stderr=BytesIO(b"network unavailable"),
-                            returncode=-9, wait=Mock(side_effect=[subprocess.TimeoutExpired("ssh", 1), -9]), kill=Mock())
+  process = stub(pid=123456, stdout=BytesIO(b"partial journal"), stderr=BytesIO(b"network unavailable"),
+                 returncode=-9, wait=Mock(side_effect=[subprocess.TimeoutExpired("ssh", 1), -9]), kill=Mock())
   spawn = Mock(return_value=process)
   killpg = Mock()
   monkeypatch.setattr(collector.subprocess, "Popen", spawn)
@@ -793,7 +795,7 @@ def local_wifi(monkeypatch, tmp_path):
   monkeypatch.setattr(collector.sys, "platform", "linux")
   monkeypatch.setattr(collector.shutil, "which", lambda command, **_kwargs: "/mock/" + command)
   # A mutable fake clock exercises budgets without issuing local/network I/O.
-  clock = SimpleNamespace(now=100.0)
+  clock = mutable_stub(now=100.0)
   monkeypatch.setattr(collector.time, "monotonic", lambda: clock.now)
   return clock, tmp_path
 
@@ -914,8 +916,8 @@ def test_c4_wifi_metadata_precedes_pi_journal_and_survives_report_cap(state, mon
 
 
 def test_local_command_capture_has_small_limits(monkeypatch):
-  process = SimpleNamespace(pid=123456, stdout=BytesIO(b"a" * (collector.COLLECTION.max_local_command_bytes + 99)),
-                            stderr=BytesIO(b"private" * 200), returncode=0, wait=Mock(return_value=0))
+  process = stub(pid=123456, stdout=BytesIO(b"a" * (collector.COLLECTION.max_local_command_bytes + 99)),
+                 stderr=BytesIO(b"private" * 200), returncode=0, wait=Mock(return_value=0))
   monkeypatch.setattr(collector.subprocess, "Popen", Mock(return_value=process))
   result = collector._run_local(["mock-iw"], {}, 0.4)
   assert len(result.stdout) == collector.COLLECTION.max_local_command_bytes

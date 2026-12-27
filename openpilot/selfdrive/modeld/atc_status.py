@@ -1,10 +1,15 @@
 """Rate-limited ATC diagnostics from the controller and the actual modelV2 output."""
-from types import SimpleNamespace
+from dataclasses import dataclass
 
-STATUS = SimpleNamespace(
-  sample_ns=1_000_000_000, heartbeat_ns=30_000_000_000,
-  switches=("NavigationEnabled", "NavModelEnabled", "AutoTurnControl"),
-)
+
+@dataclass(frozen=True, slots=True)
+class StatusConfig:
+  sample_ns: int = 1_000_000_000
+  heartbeat_ns: int = 30_000_000_000
+  switches: tuple[str, ...] = ("NavigationEnabled", "NavModelEnabled", "AutoTurnControl")
+
+
+STATUS = StatusConfig()
 
 
 class AtcStatus:

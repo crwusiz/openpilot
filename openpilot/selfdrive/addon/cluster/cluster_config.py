@@ -1,39 +1,51 @@
 import os
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 from openpilot.selfdrive.addon.cluster.cluster_render_support import IMAGE, LAYOUT
 
-USB = SimpleNamespace(
-  name="usb",
-  width=1920,
-  height=462,
-  write_timeout_ms=1000,
-  max_frame_age_s=0.25,
-  h264_fps=20,
-  h264_bitrate=4_666_667,  # Match the tested 7 Mbps / 30 Hz USB encoder budget per frame.
-  h264_gop=1,  # Independent frames avoid persistent USB display decoder artifacts.
-  h264_slice_max_bytes=4096,
-  h264_device="/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1",
-)
+
+@dataclass(frozen=True, slots=True)
+class UsbConfig:
+  name: str = "usb"
+  width: int = 1920
+  height: int = 462
+  write_timeout_ms: int = 1000
+  max_frame_age_s: float = 0.25
+  h264_fps: int = 20
+  h264_bitrate: int = 4_666_667  # Match the tested 7 Mbps / 30 Hz USB encoder budget per frame.
+  h264_gop: int = 1  # Independent frames avoid persistent USB display decoder artifacts.
+  h264_slice_max_bytes: int = 4096
+  h264_device: str = "/dev/v4l/by-path/platform-aa00000.qcom_vidc-video-index1"
+
+
+USB = UsbConfig()
+
 
 # C4 and the Orange Pi join the same hotspot. C4 listens on every Wi-Fi
 # address, and the Orange Pi discovers this port in its current IPv4 subnet.
-NETWORK = SimpleNamespace(
-  name="network",
-  bind_host="0.0.0.0",
-  port=9200,
-  fps=20,  # Reuse the hardware camera stream; compose the HUD on the Pi.
-  max_fps=60,
-)
+@dataclass(frozen=True, slots=True)
+class NetworkConfig:
+  name: str = "network"
+  bind_host: str = "0.0.0.0"
+  port: int = 9200
+  fps: int = 20  # Reuse the hardware camera stream; compose the HUD on the Pi.
+  max_fps: int = 60
 
-DISPLAY = SimpleNamespace(
-  transport=USB.name,
-  rotate_180=False,
-  status_interval_s=10,
-  min_fps=1,
-  border_size=LAYOUT.border_px,
-)
+
+NETWORK = NetworkConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayConfig:
+  transport: str = USB.name
+  rotate_180: bool = False
+  status_interval_s: int = 10
+  min_fps: int = 1
+  border_size: int = LAYOUT.border_px
+
+
+DISPLAY = DisplayConfig()
 
 
 def selected_transport(params):

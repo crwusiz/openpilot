@@ -1,11 +1,14 @@
 """Cluster TBT image paths relative to selfdrive/assets and the received codes that use each image."""
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 
 # Builds 504 through 506 group the same 96 Naver guides by nTBTTurnType.
 # The first guide supplies the default symbol, except for the mixed left fork.
-NAVER = SimpleNamespace(
-  guides_by_turn={
+@dataclass(frozen=True, slots=True)
+class NaverConfig:
+  guides_by_turn: Mapping[int, tuple[int, ...]] = field(default_factory=lambda: MappingProxyType({
     6: (70,), 7: (61,),
     11: (1, 54, 75, 83, 111), 12: (2, 8, 12), 13: (3, 15), 14: (6,), 15: (7,), 16: (11,), 17: (13,), 18: (14,), 19: (16,),
     43: (82,), 44: (81,),
@@ -24,10 +27,10 @@ NAVER = SimpleNamespace(
     140: (26, 96), 141: (27, 97), 142: (28, 98, 21, 91),
     151: (85, 86), 152: (47,), 155: (48,), 156: (49,),
     185: (87,), 201: (88,), 249: (121, 122, 123),
-  },
+  }))
   # Guides without a dedicated PNG use a compatible packaged symbol. The 1000
   # offset distinguishes native guide numbers from converted and legacy turns.
-  icon_aliases={
+  icon_aliases: Mapping[int, int] = field(default_factory=lambda: MappingProxyType({
     1043: 1044,  # Tunnel
     1046: 1045,  # Bridge
     1047: 1085,  # Rest area entrance
@@ -36,119 +39,155 @@ NAVER = SimpleNamespace(
     1078: 1053, 1079: 1060, 1080: 1069,  # Motorway exits
     1083: 1001,  # Through a split and merge
     1112: 1001, 1113: 1041, 1114: 1042,  # Lane guidance
-  },
-  turn_labels={1007: "P턴", 1045: "교량"},
-)
+  }))
+  turn_labels: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({1007: "P턴", 1045: "교량"}))
+  display_codes: Mapping[int, int] = field(init=False)
 
-TBT = SimpleNamespace(codes_by_image={
-  # Turn, fork, ramp and rotary groups from the legacy guidance protocol.
-  "navigation/direction_turn_straight.png": (11,),
-  "navigation/direction_turn_left.png": (12,),
-  "navigation/direction_turn_right.png": (13,),
-  "navigation/direction_turn_uturn.png": (14,),
-  "navigation/direction_turn_sharp_left.png": (16,),
-  "navigation/direction_turn_sharp_right.png": (19,),
-  "navigation/direction_turn_slight_right.png": (18,),
-  "navigation/direction_fork_left.png": (7, 17, 44, 75, 76, 118),
-  "navigation/direction_fork_right.png": (6, 43, 73, 74, 123, 124),
-  "navigation/direction_off_ramp_slight_left.png": (102, 105, 112, 115),
-  "navigation/direction_off_ramp_slight_right.png": (111, 114),
-  "navigation/direction_rotary_slight_right.png": (131, 132),
-  "navigation/direction_rotary_right.png": (133,),
-  "navigation/direction_rotary_sharp_right.png": (134, 135),
-  "navigation/direction_rotary_sharp_left.png": (136, 137, 138),
-  "navigation/direction_rotary_left.png": (139,),
-  "navigation/direction_rotary_slight_left.png": (140, 141),
-  "navigation/direction_rotary_straight.png": (142,),
-  "navigation/direction_flag.png": (201,),
-  "navigation/direction_tollgate.png": (153, 154, 249),
-  # Naver artwork. Some converted codes share an image with a native guide code.
-  "nav_tbt/direction_turn_straight.png": (1001,),
-  "nav_tbt/direction_turn_left.png": (1002,),
-  "nav_tbt/direction_turn_right.png": (1003,),
-  "nav_tbt/direction_turn_slight_left.png": (1004,),
-  "nav_tbt/direction_turn_slight_right.png": (117, 1005),  # 1 o'clock. Code 117 also represents guides 71 and 73.
-  "nav_tbt/direction_turn_uturn.png": (1006,),
-  "nav_tbt/direction_turn_unprotected_left_ko.png": (1008,),
-  "nav_tbt/direction_turn_8_oclock.png": (1011,),
-  "nav_tbt/direction_turn_9_oclock.png": (1012,),
-  "nav_tbt/direction_turn_11_oclock.png": (1013,),
-  "nav_tbt/direction_turn_1_oclock.png": (1014,),
-  "nav_tbt/direction_turn_3_oclock.png": (1015,),
-  "nav_tbt/direction_turn_4_oclock.png": (1016,),
-  "nav_tbt/direction_rotary_straight.png": (1021,),
-  "nav_tbt/direction_rotary_uturn.png": (1022,),
-  "nav_tbt/direction_rotary_exit_7_oclock.png": (1023,),
-  "nav_tbt/direction_rotary_exit_8_oclock.png": (1024,),
-  "nav_tbt/direction_rotary_exit_9_oclock.png": (1025,),
-  "nav_tbt/direction_rotary_exit_10_oclock.png": (1026,),
-  "nav_tbt/direction_rotary_exit_11_oclock.png": (1027,),
-  "nav_tbt/direction_rotary_exit_12_oclock.png": (1028,),
-  "nav_tbt/direction_rotary_exit_1_oclock.png": (1029,),
-  "nav_tbt/direction_rotary_exit_2_oclock.png": (1030,),
-  "nav_tbt/direction_rotary_exit_3_oclock.png": (1031,),
-  "nav_tbt/direction_rotary_exit_4_oclock.png": (1032,),
-  "nav_tbt/direction_rotary_exit_5_oclock.png": (1033,),
-  "nav_tbt/direction_rotary_exit_6_oclock.png": (1034,),
-  "nav_tbt/direction_keep_left.png": (1041,),
-  "nav_tbt/direction_keep_right.png": (1042,),
-  "nav_tbt/direction_tunnel_entrance.png": (121, 1044),  # Both highway and ordinary road tunnel entrances.
-  "nav_tbt/direction_ferry_board.png": (1048,),
-  "nav_tbt/direction_ferry_exit.png": (1049,),
-  "nav_tbt/direction_highway_entrance_straight.png": (103, 1050),
-  "nav_tbt/direction_highway_exit_straight.png": (106, 1051),
-  "nav_tbt/direction_urban_expressway_entrance_straight.png": (113, 1052),
-  "nav_tbt/direction_urban_expressway_exit_straight.png": (116, 1053),
-  "nav_tbt/direction_fork_entrance_straight.png": (1054,),
-  "nav_tbt/direction_overpass_entrance_straight.png": (1055,),
-  "nav_tbt/direction_underpass_entrance_straight.png": (119, 1056),  # Underpass entrance
-  "nav_tbt/direction_highway_entrance_left.png": (1057,),
-  "nav_tbt/direction_highway_exit_left.png": (1058,),
-  "nav_tbt/direction_urban_expressway_entrance_left.png": (1059,),
-  "nav_tbt/direction_urban_expressway_exit_left.png": (1060,),
-  "nav_tbt/direction_overpass_entrance_left.png": (1062,),
-  "nav_tbt/direction_overpass_side_road_left.png": (1063,),
-  "nav_tbt/direction_underpass_entrance_left.png": (1064,),
-  "nav_tbt/direction_underpass_side_road_left.png": (1065,),
-  "nav_tbt/direction_highway_entrance_right.png": (101, 1066),  # Highway entrance
-  "nav_tbt/direction_highway_exit_right.png": (104, 1067),  # Highway exit
-  "nav_tbt/direction_urban_expressway_entrance_right.png": (1068,),
-  "nav_tbt/direction_urban_expressway_exit_right.png": (1069,),
-  "nav_tbt/direction_overpass_entrance_right.png": (1071,),
-  "nav_tbt/direction_overpass_side_road_right.png": (1072,),
-  "nav_tbt/direction_underpass_entrance_right.png": (1073,),
-  "nav_tbt/direction_underpass_side_road_right.png": (1074,),
-  "nav_tbt/direction_merge_left.png": (1081,),
-  "nav_tbt/direction_merge_right.png": (1082,),
-  "nav_tbt/direction_service_area_dining.png": (151, 1085),  # Service area. Code 151 also represents guide 86 (rest stop).
-  "nav_tbt/direction_drowsiness_rest_area.png": (1086,),
-  "nav_tbt/direction_waypoint_ko.png": (1087,),
-  "nav_tbt/direction_destination_ko.png": (1088,),
-  "nav_tbt/direction_roundabout_straight.png": (1091,),
-  "nav_tbt/direction_roundabout_uturn.png": (1092,),
-  "nav_tbt/direction_roundabout_exit_7_oclock.png": (1093,),
-  "nav_tbt/direction_roundabout_exit_8_oclock.png": (1094,),
-  "nav_tbt/direction_roundabout_exit_9_oclock.png": (1095,),
-  "nav_tbt/direction_roundabout_exit_10_oclock.png": (1096,),
-  "nav_tbt/direction_roundabout_exit_11_oclock.png": (1097,),
-  "nav_tbt/direction_roundabout_exit_12_oclock.png": (1098,),
-  "nav_tbt/direction_roundabout_exit_1_oclock.png": (1099,),
-  "nav_tbt/direction_roundabout_exit_2_oclock.png": (1100,),
-  "nav_tbt/direction_roundabout_exit_3_oclock.png": (1101,),
-  "nav_tbt/direction_roundabout_exit_4_oclock.png": (1102,),
-  "nav_tbt/direction_roundabout_exit_5_oclock.png": (1103,),
-  "nav_tbt/direction_roundabout_exit_6_oclock.png": (1104,),
-  "nav_tbt/direction_straight_at_turn.png": (1111,),
-  "nav_tbt/direction_tollgate.png": (1121,),
-  "nav_tbt/direction_tollgate_hi_pass.png": (1122,),
-  "nav_tbt/direction_tollgate_one_tolling.png": (1123,),
-})
-TBT.image_by_code = {code: path for path, codes in TBT.codes_by_image.items() for code in codes}
+  def __post_init__(self):
+    object.__setattr__(self, "display_codes", MappingProxyType({
+      turn: self._default_icon(turn, guides[0]) for turn, guides in self.guides_by_turn.items()
+    }))
+
+  def guide_icon(self, guide: int) -> int:
+    native = 1000 + guide
+    return self.icon_aliases.get(native, native)
+
+  def _default_icon(self, turn: int, guide: int) -> int:
+    # A general left fork is common to all five possibilities for 118.
+    if turn == 118:
+      return turn
+    native = self.guide_icon(guide)
+    # Keep existing HUD codes when they already select the same asset.
+    if turn in TBT.image_by_code and TBT.image_by_code[turn] == TBT.image_by_code.get(native):
+      return turn
+    return native
+
+
+@dataclass(frozen=True, slots=True)
+class TbtConfig:
+  codes_by_image: Mapping[str, tuple[int, ...]] = field(default_factory=lambda: MappingProxyType({
+    # Turn, fork, ramp and rotary groups from the legacy guidance protocol.
+    "navigation/direction_turn_straight.png": (11,),
+    "navigation/direction_turn_left.png": (12,),
+    "navigation/direction_turn_right.png": (13,),
+    "navigation/direction_turn_uturn.png": (14,),
+    "navigation/direction_turn_sharp_left.png": (16,),
+    "navigation/direction_turn_sharp_right.png": (19,),
+    "navigation/direction_turn_slight_right.png": (18,),
+    "navigation/direction_fork_left.png": (7, 17, 44, 75, 76, 118),
+    "navigation/direction_fork_right.png": (6, 43, 73, 74, 123, 124),
+    "navigation/direction_off_ramp_slight_left.png": (102, 105, 112, 115),
+    "navigation/direction_off_ramp_slight_right.png": (111, 114),
+    "navigation/direction_rotary_slight_right.png": (131, 132),
+    "navigation/direction_rotary_right.png": (133,),
+    "navigation/direction_rotary_sharp_right.png": (134, 135),
+    "navigation/direction_rotary_sharp_left.png": (136, 137, 138),
+    "navigation/direction_rotary_left.png": (139,),
+    "navigation/direction_rotary_slight_left.png": (140, 141),
+    "navigation/direction_rotary_straight.png": (142,),
+    "navigation/direction_flag.png": (201,),
+    "navigation/direction_tollgate.png": (153, 154, 249),
+    # Naver artwork. Some converted codes share an image with a native guide code.
+    "nav_tbt/direction_turn_straight.png": (1001,),
+    "nav_tbt/direction_turn_left.png": (1002,),
+    "nav_tbt/direction_turn_right.png": (1003,),
+    "nav_tbt/direction_turn_slight_left.png": (1004,),
+    "nav_tbt/direction_turn_slight_right.png": (117, 1005),  # 1 o'clock. Code 117 also represents guides 71 and 73.
+    "nav_tbt/direction_turn_uturn.png": (1006,),
+    "nav_tbt/direction_turn_unprotected_left_ko.png": (1008,),
+    "nav_tbt/direction_turn_8_oclock.png": (1011,),
+    "nav_tbt/direction_turn_9_oclock.png": (1012,),
+    "nav_tbt/direction_turn_11_oclock.png": (1013,),
+    "nav_tbt/direction_turn_1_oclock.png": (1014,),
+    "nav_tbt/direction_turn_3_oclock.png": (1015,),
+    "nav_tbt/direction_turn_4_oclock.png": (1016,),
+    "nav_tbt/direction_rotary_straight.png": (1021,),
+    "nav_tbt/direction_rotary_uturn.png": (1022,),
+    "nav_tbt/direction_rotary_exit_7_oclock.png": (1023,),
+    "nav_tbt/direction_rotary_exit_8_oclock.png": (1024,),
+    "nav_tbt/direction_rotary_exit_9_oclock.png": (1025,),
+    "nav_tbt/direction_rotary_exit_10_oclock.png": (1026,),
+    "nav_tbt/direction_rotary_exit_11_oclock.png": (1027,),
+    "nav_tbt/direction_rotary_exit_12_oclock.png": (1028,),
+    "nav_tbt/direction_rotary_exit_1_oclock.png": (1029,),
+    "nav_tbt/direction_rotary_exit_2_oclock.png": (1030,),
+    "nav_tbt/direction_rotary_exit_3_oclock.png": (1031,),
+    "nav_tbt/direction_rotary_exit_4_oclock.png": (1032,),
+    "nav_tbt/direction_rotary_exit_5_oclock.png": (1033,),
+    "nav_tbt/direction_rotary_exit_6_oclock.png": (1034,),
+    "nav_tbt/direction_keep_left.png": (1041,),
+    "nav_tbt/direction_keep_right.png": (1042,),
+    "nav_tbt/direction_tunnel_entrance.png": (121, 1044),  # Both highway and ordinary road tunnel entrances.
+    "nav_tbt/direction_ferry_board.png": (1048,),
+    "nav_tbt/direction_ferry_exit.png": (1049,),
+    "nav_tbt/direction_highway_entrance_straight.png": (103, 1050),
+    "nav_tbt/direction_highway_exit_straight.png": (106, 1051),
+    "nav_tbt/direction_urban_expressway_entrance_straight.png": (113, 1052),
+    "nav_tbt/direction_urban_expressway_exit_straight.png": (116, 1053),
+    "nav_tbt/direction_fork_entrance_straight.png": (1054,),
+    "nav_tbt/direction_overpass_entrance_straight.png": (1055,),
+    "nav_tbt/direction_underpass_entrance_straight.png": (119, 1056),  # Underpass entrance
+    "nav_tbt/direction_highway_entrance_left.png": (1057,),
+    "nav_tbt/direction_highway_exit_left.png": (1058,),
+    "nav_tbt/direction_urban_expressway_entrance_left.png": (1059,),
+    "nav_tbt/direction_urban_expressway_exit_left.png": (1060,),
+    "nav_tbt/direction_overpass_entrance_left.png": (1062,),
+    "nav_tbt/direction_overpass_side_road_left.png": (1063,),
+    "nav_tbt/direction_underpass_entrance_left.png": (1064,),
+    "nav_tbt/direction_underpass_side_road_left.png": (1065,),
+    "nav_tbt/direction_highway_entrance_right.png": (101, 1066),  # Highway entrance
+    "nav_tbt/direction_highway_exit_right.png": (104, 1067),  # Highway exit
+    "nav_tbt/direction_urban_expressway_entrance_right.png": (1068,),
+    "nav_tbt/direction_urban_expressway_exit_right.png": (1069,),
+    "nav_tbt/direction_overpass_entrance_right.png": (1071,),
+    "nav_tbt/direction_overpass_side_road_right.png": (1072,),
+    "nav_tbt/direction_underpass_entrance_right.png": (1073,),
+    "nav_tbt/direction_underpass_side_road_right.png": (1074,),
+    "nav_tbt/direction_merge_left.png": (1081,),
+    "nav_tbt/direction_merge_right.png": (1082,),
+    "nav_tbt/direction_service_area_dining.png": (151, 1085),  # Service area. Code 151 also represents guide 86 (rest stop).
+    "nav_tbt/direction_drowsiness_rest_area.png": (1086,),
+    "nav_tbt/direction_waypoint_ko.png": (1087,),
+    "nav_tbt/direction_destination_ko.png": (1088,),
+    "nav_tbt/direction_roundabout_straight.png": (1091,),
+    "nav_tbt/direction_roundabout_uturn.png": (1092,),
+    "nav_tbt/direction_roundabout_exit_7_oclock.png": (1093,),
+    "nav_tbt/direction_roundabout_exit_8_oclock.png": (1094,),
+    "nav_tbt/direction_roundabout_exit_9_oclock.png": (1095,),
+    "nav_tbt/direction_roundabout_exit_10_oclock.png": (1096,),
+    "nav_tbt/direction_roundabout_exit_11_oclock.png": (1097,),
+    "nav_tbt/direction_roundabout_exit_12_oclock.png": (1098,),
+    "nav_tbt/direction_roundabout_exit_1_oclock.png": (1099,),
+    "nav_tbt/direction_roundabout_exit_2_oclock.png": (1100,),
+    "nav_tbt/direction_roundabout_exit_3_oclock.png": (1101,),
+    "nav_tbt/direction_roundabout_exit_4_oclock.png": (1102,),
+    "nav_tbt/direction_roundabout_exit_5_oclock.png": (1103,),
+    "nav_tbt/direction_roundabout_exit_6_oclock.png": (1104,),
+    "nav_tbt/direction_straight_at_turn.png": (1111,),
+    "nav_tbt/direction_tollgate.png": (1121,),
+    "nav_tbt/direction_tollgate_hi_pass.png": (1122,),
+    "nav_tbt/direction_tollgate_one_tolling.png": (1123,),
+  }))
+  image_by_code: Mapping[int, str] = field(init=False)
+
+  def __post_init__(self):
+    object.__setattr__(self, "image_by_code", MappingProxyType({
+      code: path for path, codes in self.codes_by_image.items() for code in codes
+    }))
+
+  @property
+  def text_symbols(self) -> frozenset[str]:
+    return frozenset((*NAVER.turn_labels.values(), *TMAP.turn_labels.values()))
+
+
+TBT = TbtConfig()
+
 
 # TMAP 10.14.3 uses nTBTTurnType directly for both ic_tbt_1_st and ic_tbt_2_nd.
 # 117/118 finish pointing straight ahead. Only 18/17 end on a diagonal.
-TMAP = SimpleNamespace(
-  codes_by_image={
+@dataclass(frozen=True, slots=True)
+class TmapConfig:
+  codes_by_image: Mapping[str, tuple[int, ...]] = field(default_factory=lambda: MappingProxyType({
     "nav_tbt/direction_keep_right.png": (6, 43, 73, 74, 117),
     "nav_tbt/direction_keep_left.png": (7, 44, 75, 76, 118),
     "navigation/direction_turn_straight.png": (11, 51, 52, 53, 54, 55, 248, 249),
@@ -181,30 +220,18 @@ TMAP = SimpleNamespace(
     "nav_tbt/direction_tollgate.png": (153, 154),
     "navigation/direction_depart_straight.png": (200,),
     "nav_tbt/direction_destination_ko.png": (201,),
-  },
-  turn_labels={15: "P턴", **{184 + i: f"경유{i}" for i in range(1, 6)}},
-)
-TMAP.image_by_code = {code: path for path, codes in TMAP.codes_by_image.items() for code in codes}
-TBT.text_symbols = frozenset((*NAVER.turn_labels.values(), *TMAP.turn_labels.values()))
+  }))
+  turn_labels: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({15: "P턴", **{184 + i: f"경유{i}" for i in range(1, 6)}}))
+  image_by_code: Mapping[int, str] = field(init=False)
+
+  def __post_init__(self):
+    object.__setattr__(self, "image_by_code", MappingProxyType({
+      code: path for path, codes in self.codes_by_image.items() for code in codes
+    }))
 
 
-def _guide_icon(guide: int) -> int:
-  native = 1000 + guide
-  return NAVER.icon_aliases.get(native, native)
-
-
-def _default_naver_icon(turn: int, guide: int) -> int:
-  # A general left fork is common to all five possibilities for 118.
-  if turn == 118:
-    return turn
-  native = _guide_icon(guide)
-  # Keep existing HUD codes when they already select the same asset.
-  if turn in TBT.image_by_code and TBT.image_by_code[turn] == TBT.image_by_code.get(native):
-    return turn
-  return native
-
-
-NAVER.display_codes = {turn: _default_naver_icon(turn, guides[0]) for turn, guides in NAVER.guides_by_turn.items()}
+TMAP = TmapConfig()
+NAVER = NaverConfig()
 
 
 def _naver_display_code(turn: int) -> int | None:
@@ -230,7 +257,7 @@ def _naver_icon(turn: int, unprotected_left: bool, guide_hint: int) -> int:
   if turn == 12:
     return 1008 if unprotected_left else NAVER.display_codes[turn]
   if guide_hint and guide_hint in NAVER.guides_by_turn.get(turn, ()):
-    return _guide_icon(guide_hint)
+    return NAVER.guide_icon(guide_hint)
   return _naver_display_code(turn) or turn
 
 

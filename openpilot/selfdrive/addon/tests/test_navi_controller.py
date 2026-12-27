@@ -1,12 +1,14 @@
+from dataclasses import replace
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.common.constants import UnitConverter
 
 
@@ -15,7 +17,7 @@ REAR_CAMERA_TYPES = (75, 76, 86, 87, 88, 89)
 
 def load_navi_controller():
   cereal = ModuleType("openpilot.cereal")
-  cereal.messaging = SimpleNamespace(sub_sock=lambda service, **kwargs: None)
+  cereal.messaging = mutable_stub(sub_sock=lambda service, **kwargs: None)
   realtime = ModuleType("openpilot.common.realtime")
   realtime.Ratekeeper = type("Ratekeeper", (), {})
   stubs = {
@@ -44,7 +46,7 @@ def limiter(monkeypatch):
 
 
 def make_navi_data(cam_type, *, distance=600, is_highway=False, rear=False):
-  data = SimpleNamespace(
+  data = mutable_stub(
     active=1,
     roadLimitSpeed=70,
     isHighway=is_highway,
@@ -70,18 +72,18 @@ def test_speed_limiter_receives_only_latest_navigation_state(monkeypatch, tmp_pa
   monkeypatch.setattr(navi_controller.time, 'monotonic_ns', lambda: 100_000_000_000)
   active = make_navi_data(20, distance=50)
   active.camLimitSpeed = 30
-  inactive = SimpleNamespace(active=0)
-  messaging = SimpleNamespace(
+  inactive = stub(active=0)
+  messaging = stub(
     sub_sock=MagicMock(return_value=object()),
-    recv_one_or_none=MagicMock(side_effect=[SimpleNamespace(naviData=active, logMonoTime=100_000_000_000, valid=True),
-                                           None, SimpleNamespace(naviData=inactive, logMonoTime=100_000_000_000, valid=True)]),
+    recv_one_or_none=MagicMock(side_effect=[stub(naviData=active, logMonoTime=100_000_000_000, valid=True),
+                                None, stub(naviData=inactive, logMonoTime=100_000_000_000, valid=True)]),
   )
   debug_path = tmp_path / 'navi_debug.log'
   conv = UnitConverter.__new__(UnitConverter)
   conv.is_metric = True
   monkeypatch.setattr(navi_controller, 'UnitConverter', lambda: conv)
   monkeypatch.setattr(navi_controller, 'messaging', messaging)
-  monkeypatch.setattr(navi_controller.DEBUG, 'log_path', debug_path)
+  monkeypatch.setattr(navi_controller, 'DEBUG', replace(navi_controller.DEBUG, log_path=str(debug_path)))
 
   with navi_controller.navi_debug_logging():
     limiter = navi_controller.SpeedLimiter()
@@ -105,7 +107,7 @@ def test_stale_publisher_releases_cached_limits_and_recovers(limiter, monkeypatc
   monkeypatch.setattr(navi_controller.time, "monotonic_ns", lambda: int(now * 1e9))
   active = make_navi_data(20, distance=50)
   active.camLimitSpeed = 30
-  frame = SimpleNamespace(valid=True, logMonoTime=100_000_000_000, naviData=active)
+  frame = mutable_stub(valid=True, logMonoTime=100_000_000_000, naviData=active)
   recv = MagicMock(return_value=frame)
   monkeypatch.setattr(navi_controller.messaging, "recv_one_or_none", recv, raising=False)
   limiter.recv()
@@ -126,7 +128,7 @@ def test_stale_publisher_releases_cached_limits_and_recovers(limiter, monkeypatc
   assert not limiter.cam_decel
 
   recv.side_effect = None
-  recv.return_value = SimpleNamespace(valid=True, logMonoTime=int(now * 1e9), naviData=active)
+  recv.return_value = stub(valid=True, logMonoTime=int(now * 1e9), naviData=active)
   limiter.recv()
   assert limiter.get_active() == 1
   assert limiter.get_road_limit_speed() == 70
@@ -255,7 +257,7 @@ def test_udp_accepts_rear_camera_payload(monkeypatch, cam_type):
   }
   payload = json.dumps({"active": 1, "road_limit": road_limit}).encode()
   remote_addr = ("192.0.2.1", 12345)
-  sock = SimpleNamespace(recvfrom=lambda size: (payload, remote_addr))
+  sock = stub(recvfrom=lambda size: (payload, remote_addr))
   monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
   server = navi_controller.NaviServer(start_broadcast=False)
 
@@ -579,7 +581,7 @@ def test_rear_udp_preserves_fractional_distance_and_large_sample_id(monkeypatch)
     "cam_distance_id": 9223372036854775807,
   }
   payload = json.dumps({"active": 1, "road_limit": road_limit}).encode()
-  sock = SimpleNamespace(recvfrom=lambda size: (payload, ("192.0.2.1", 12345)))
+  sock = stub(recvfrom=lambda size: (payload, ("192.0.2.1", 12345)))
   monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
   server = navi_controller.NaviServer(start_broadcast=False)
   assert server.udp_recv(sock)
@@ -618,7 +620,7 @@ def test_invalid_rear_update_leaves_last_accepted_data_unchanged(monkeypatch):
   server.active = 1
   server.last_updated = 100.0
   payload = json.dumps({"active": 0, "road_limit": {"cam_distance_id": 2 ** 63}}).encode()
-  sock = SimpleNamespace(recvfrom=lambda size: (payload, ("192.0.2.1", 12345)))
+  sock = stub(recvfrom=lambda size: (payload, ("192.0.2.1", 12345)))
   monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
   server.udp_recv(sock)
   assert server.json_road_limit is previous
@@ -722,7 +724,7 @@ def test_broadcast_advertises_rear_capable_protocol(monkeypatch):
   sock = MagicMock()
   sock.__enter__.return_value = sock
   monkeypatch.setattr(navi_controller.socket, "socket", lambda *args: sock)
-  monkeypatch.setattr(navi_controller, "terminate_flag", SimpleNamespace(is_set=MagicMock(side_effect=[False, True])))
+  monkeypatch.setattr(navi_controller, "terminate_flag", stub(is_set=MagicMock(side_effect=[False, True])))
   monkeypatch.setattr(navi_controller.time, "sleep", lambda seconds: None)
   server = navi_controller.NaviServer(start_broadcast=False)
   monkeypatch.setattr(server, "get_broadcast_address", lambda: "192.0.2.100")
@@ -750,11 +752,11 @@ def run_publisher(monkeypatch, road_limit, *, frames=6, after_frame=None):
 
     def __getitem__(self, service):
       assert service == "carState"
-      return SimpleNamespace(vEgo=20.0)
+      return stub(vEgo=20.0)
 
   class FakeMessage:
     def __init__(self):
-      self.naviData = SimpleNamespace()
+      self.naviData = mutable_stub()
 
     def to_bytes(self):
       return self.naviData
@@ -769,13 +771,13 @@ def run_publisher(monkeypatch, road_limit, *, frames=6, after_frame=None):
         after_frame(server, len(published), now[0])
       stop[0] = len(published) >= frames
 
-  monkeypatch.setattr(navi_controller, "terminate_flag", SimpleNamespace(is_set=lambda: stop[0]))
+  monkeypatch.setattr(navi_controller, "terminate_flag", stub(is_set=lambda: stop[0]))
   monkeypatch.setattr(navi_controller.time, "monotonic", lambda: now[0])
   monkeypatch.setattr(navi_controller, "Ratekeeper", FakeRatekeeper)
   monkeypatch.setattr(navi_controller.socket, "socket", lambda *args: MagicMock())
-  monkeypatch.setattr(navi_controller, "messaging", SimpleNamespace(
+  monkeypatch.setattr(navi_controller, "messaging", stub(
     SubMaster=FakeSubMaster,
-    pub_sock=lambda service: SimpleNamespace(send=published.append),
+    pub_sock=lambda service: stub(send=published.append),
     new_message=lambda service, **kwargs: FakeMessage(),
   ))
   server = navi_controller.NaviServer(start_broadcast=False)
@@ -924,7 +926,7 @@ def test_publisher_accepts_lower_source_id_after_session_change_without_disconne
     if reconnect_reason == "inactive_gap":
       server.last_updated_active = now - 7.0
     payload = json.dumps({"active": 1, "road_limit": new_data}).encode()
-    sock = SimpleNamespace(recvfrom=lambda size: (payload, remote_addr))
+    sock = stub(recvfrom=lambda size: (payload, remote_addr))
     monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
     assert server.udp_recv(sock)
 

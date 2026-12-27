@@ -1,13 +1,13 @@
 from copy import deepcopy
 from pathlib import Path
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from PIL import Image
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.cluster_renderer import (
   CACHE, ClusterRenderer, ColorBlendWorkspace, TextGlyph,
 )
@@ -76,7 +76,7 @@ def test_mapped_overlay_matches_pil_including_stale_warning_and_retained_frames(
 
 
 def _hud_overlay(renderer, hud, *, valid=False):
-  models = SimpleNamespace(get_render_data=lambda: (valid, hud, {}))
+  models = stub(get_render_data=lambda: (valid, hud, {}))
   return renderer.render_overlay(np.eye(3), models, True)[0]
 
 
@@ -635,7 +635,7 @@ def test_current_hud_changes_render_immediately_and_match_an_uncached_scene(upda
 def test_hud_cache_preserves_blinker_animation_and_resets_after_turn_off(monkeypatch):
   from openpilot.selfdrive.addon.cluster import cluster_renderer
   now = [10.0]
-  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=lambda: now[0]))
   scene = H264Scene(ASSETS, clock=lambda: now[0])
   active = _state(hud={"v_ego": 20, "enabled": True, "lat_active": True, "left_blinker": True})
   try:
@@ -660,7 +660,7 @@ def test_hud_cache_preserves_blinker_animation_and_resets_after_turn_off(monkeyp
 def test_blinker_hud_reuses_only_matching_steps_and_matches_full_paint(monkeypatch, left, right, guidance):
   from openpilot.selfdrive.addon.cluster import cluster_renderer
   now = [10.0]
-  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=lambda: now[0]))
   scene = H264Scene(ASSETS)
   renderer = scene.renderer
   assert renderer is not None
@@ -691,7 +691,7 @@ def test_blinker_hud_reuses_only_matching_steps_and_matches_full_paint(monkeypat
 def test_blinker_strips_preserve_overlapping_pixels_and_follow_navigation(height, monkeypatch):
   from openpilot.selfdrive.addon.cluster import cluster_renderer
   now = [10.0]
-  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=lambda: now[0]))
   scene = H264Scene(ASSETS, height=height)
   renderer = scene.renderer
   assert renderer is not None
@@ -726,7 +726,7 @@ def test_blinker_snapshot_is_sampled_once_and_prefetch_cannot_reset_it(prefetch_
   from openpilot.selfdrive.addon.cluster import cluster_renderer
   renderer = prefetch_scene.renderer
   clock = Mock(side_effect=[10.0, 10.01, 10.45])
-  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=clock))
+  monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=clock))
   active = dict(_changing_hud(), left_blinker=True)
   first = _hud_overlay(renderer, active)
   renderer.prepare_hud(_changing_hud())
@@ -744,7 +744,7 @@ def test_blinker_snapshot_is_sampled_once_and_prefetch_cannot_reset_it(prefetch_
 def test_blinker_prefetch_requires_same_display_step(prefetch_scene, monkeypatch, elapsed, accepted):
   from openpilot.selfdrive.addon.cluster import cluster_renderer
   now = [10.0]
-  monkeypatch.setattr(cluster_renderer, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster_renderer, "time", stub(monotonic=lambda: now[0]))
   renderer = prefetch_scene.renderer
   active = dict(_changing_hud(), left_blinker=True, right_blinker=True, navdy_connected=True, navdy_active=True,
                 navdy_guidance_valid=True, navdy_turn_type=117, navdy_distance=321)

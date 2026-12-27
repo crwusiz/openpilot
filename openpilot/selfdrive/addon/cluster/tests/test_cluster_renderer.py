@@ -1,8 +1,8 @@
+from dataclasses import replace
 import importlib.util
 from collections import OrderedDict
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import cv2
@@ -10,13 +10,14 @@ import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.cluster_render_support import Colors
 
 
 @pytest.fixture
 def renderer_module(monkeypatch):
   # Pixel compositing can be checked on a PC without target Params bindings.
-  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", stub(cloudlog=Mock()))
   spec = importlib.util.spec_from_file_location("cluster_renderer_under_test", Path(__file__).parents[1] / "cluster_renderer.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
@@ -69,7 +70,7 @@ def test_speed_limit_selector_supports_legacy_camera_snapshot(renderer_module):
 
 def test_smoothing_advances_during_transport_backpressure(renderer_module):
   renderer = renderer_module.ClusterRenderer.__new__(renderer_module.ClusterRenderer)
-  renderer.config = SimpleNamespace(fps=60)
+  renderer.config = stub(fps=60)
   renderer._last_render_at = None
   renderer._lead_vehicles = [renderer_module.LeadVehicle(60)]
   renderer._stop_point = renderer_module.StopPoint(60)
@@ -87,7 +88,7 @@ def test_smoothing_advances_during_transport_backpressure(renderer_module):
 
 def test_smoothing_recovers_to_normal_frame_interval(renderer_module):
   renderer = renderer_module.ClusterRenderer.__new__(renderer_module.ClusterRenderer)
-  renderer.config = SimpleNamespace(fps=20)
+  renderer.config = stub(fps=20)
   renderer._last_render_at = None
   renderer._lead_vehicles = [renderer_module.LeadVehicle(20)]
   renderer._stop_point = renderer_module.StopPoint(20)
@@ -238,7 +239,7 @@ def _previous_lane_lines(renderer, region, data, calib):
   ([0.6], [0.2], 2),
 ])
 def test_transparent_lane_geometry_is_skipped_without_changing_pixels(renderer_module, probabilities, edge_stds, visible_count):
-  renderer_module.Colors = SimpleNamespace(WHITE=(255, 255, 255, 255), RED=(201, 34, 49, 255))
+  renderer_module.Colors = stub(WHITE=(255, 255, 255, 255), RED=(201, 34, 49, 255))
   renderer_module.colors_alpha = lambda color, alpha: (*color[:3], alpha)
   renderer = renderer_module.ClusterRenderer.__new__(renderer_module.ClusterRenderer)
   renderer.camera_x = renderer.camera_y = 0
@@ -364,7 +365,7 @@ def test_render_reports_path_cpu_separately_from_waits_and_hud(renderer_module, 
   renderer._update_filter_intervals = Mock()
   renderer._update_long_indicator = Mock()
   clock = {"wall": 10.0, "cpu": 1.0}
-  monkeypatch.setattr(renderer_module, "time", SimpleNamespace(monotonic=lambda: clock["wall"]))
+  monkeypatch.setattr(renderer_module, "time", stub(monotonic=lambda: clock["wall"]))
   monkeypatch.setattr(renderer_module, "thread_time", lambda: clock["cpu"])
   def draw_path(frame, _path, _hud):
     clock["wall"] += 0.020
@@ -400,8 +401,8 @@ def test_park_trip_duration_omits_seconds_at_minute_and_hour_boundaries(renderer
 def test_usb_guidance_and_camera_warning_ignore_legacy_status(renderer_module, metric, distance):
   assets = Path(__file__).parents[3] / "assets"
   font_path = str(assets / "fonts" / "NotoSansKR-Bold.ttf")
-  config = SimpleNamespace(width=1920, height=462, fps=20, asset_dir=assets, require_assets=True,
-                           font_bold=font_path, font_regular=font_path, is_metric=metric, speed_unit="km/h" if metric else "mph")
+  config = stub(width=1920, height=462, fps=20, asset_dir=assets, require_assets=True,
+                font_bold=font_path, font_regular=font_path, is_metric=metric, speed_unit="km/h" if metric else "mph")
   renderer = renderer_module.ClusterRenderer(config)
   renderer._centered = Mock(wraps=renderer._centered)
   hud = {"navdy_connected": True, "navdy_active": True, "navdy_guidance_valid": True, "navdy_turn_type": 6, "navdy_distance": 208}
@@ -423,8 +424,8 @@ def test_usb_guidance_and_camera_warning_ignore_legacy_status(renderer_module, m
 def test_park_replaces_the_camera_and_restores_the_previous_driving_view(renderer_module, monkeypatch, size):
   assets = Path(__file__).parents[3] / "assets"
   font_path = str(assets / "fonts" / "NotoSansKR-Bold.ttf")
-  config = SimpleNamespace(width=size[0], height=size[1], fps=20, asset_dir=assets, require_assets=True,
-                           font_bold=font_path, font_regular=font_path, is_metric=True, speed_unit="km/h")
+  config = stub(width=size[0], height=size[1], fps=20, asset_dir=assets, require_assets=True,
+                font_bold=font_path, font_regular=font_path, is_metric=True, speed_unit="km/h")
   trip_labels = {"거리", "시간", "42.7 km", "1시간 04분", "주행 로그 전송"}
   drawn_sizes = {}
   original_text = ImageDraw.ImageDraw.text
@@ -516,17 +517,17 @@ def test_park_shows_both_upload_steps_in_one_button(renderer_module, monkeypatch
 @pytest.mark.parametrize("metric", [False, True])
 def test_lead_labels_use_cluster_font_and_preserve_fading_at_camera_edges(renderer_module, monkeypatch, x, opacity, metric):
   renderer = renderer_module.ClusterRenderer.__new__(renderer_module.ClusterRenderer)
-  renderer.config = SimpleNamespace(is_metric=metric)
+  renderer.config = stub(is_metric=metric)
   renderer.camera_x = renderer.camera_y = 0
   renderer.font_unit = ImageFont.truetype(str(Path(__file__).parents[3] / "assets/fonts/NotoSansKR-Bold.ttf"), 20)
   renderer._text_cache, renderer._text_cache_bytes = OrderedDict(), 0
-  renderer._lead_vehicles = [SimpleNamespace(
+  renderer._lead_vehicles = [stub(
     bar=np.array([[x - 10, 45], [x - 10, 55], [x + 10, 55], [x + 10, 45]]),
-    fade_filter=SimpleNamespace(x=opacity),
+    fade_filter=stub(x=opacity),
   )]
   renderer._lead_info = [{"d_rel": 23, "v_rel": -2}]
   renderer._fill_polygon_alpha = Mock()
-  monkeypatch.setattr(renderer_module, "Colors", SimpleNamespace(RED=(255, 0, 0), WHITE=(255, 255, 255), BLACK=(0, 0, 0)))
+  monkeypatch.setattr(renderer_module, "Colors", stub(RED=(255, 0, 0), WHITE=(255, 255, 255), BLACK=(0, 0, 0)))
   camera = np.random.default_rng(42).integers(0, 256, (100, 160, 3), dtype=np.uint8)
   expected = camera.copy()
   speed_label = "29 km/h" if metric else "18 mph"
@@ -641,8 +642,7 @@ def test_color_changes_reuse_glyph_masks(renderer_module, monkeypatch):
 
 def test_text_cache_bounds_bytes_and_retains_recent_glyphs(renderer_module, monkeypatch):
   renderer = _text_renderer(renderer_module)
-  monkeypatch.setattr(renderer_module.CACHE, "text_bytes", 2048)
-  monkeypatch.setattr(renderer_module.CACHE, "text_entries", 4)
+  monkeypatch.setattr(renderer_module, "CACHE", replace(renderer_module.CACHE, text_bytes=2048, text_entries=4))
   font = ImageFont.load_default()
   draw = ImageDraw.Draw(Image.new("RGB", (320, 160)))
   for value in range(30):

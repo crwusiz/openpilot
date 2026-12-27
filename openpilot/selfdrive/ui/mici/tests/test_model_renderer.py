@@ -1,10 +1,10 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, patch
 
 import numpy as np
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.ui.mici.onroad import model_renderer
 from openpilot.selfdrive.ui.onroad import model_renderer as big_renderer
 from openpilot.selfdrive.ui.ui_state import UIStatus
@@ -12,7 +12,7 @@ from openpilot.system.ui.lib.polygon import Gradient
 
 
 def planned_model(velocity=(4.0, 2.0, 0.5, 0.0), position=(0.0, 10.0, 20.0, 30.0)):
-  return SimpleNamespace(velocity=SimpleNamespace(x=velocity), position=SimpleNamespace(x=position), leadsV3=[])
+  return stub(velocity=stub(x=velocity), position=stub(x=position), leadsV3=[])
 
 
 class TestStopPoint(unittest.TestCase):
@@ -54,7 +54,7 @@ class TestModelRendererUpdates(unittest.TestCase):
     renderer = renderer_module.ModelRenderer.__new__(renderer_module.ModelRenderer)
     renderer._longitudinal_control = longitudinal_control
     leads = [renderer_module.LeadVehicle(), renderer_module.LeadVehicle()]
-    renderer._lane_lines = [SimpleNamespace(raw_points=np.empty((0, 3), dtype=np.float32)) for _ in range(4)]
+    renderer._lane_lines = [mutable_stub(raw_points=np.empty((0, 3), dtype=np.float32)) for _ in range(4)]
     renderer._lane_line_probs = np.zeros(4, dtype=np.float32)
     if renderer_module is big_renderer:
       renderer._lead_vehicles = leads
@@ -65,28 +65,28 @@ class TestModelRendererUpdates(unittest.TestCase):
     renderer._lead_info = [renderer_module.LeadInfo(), renderer_module.LeadInfo()]
     renderer._stop_point = renderer_module.StopPoint()
     renderer._rect = rl.Rectangle(20, 30, 100, 100)
-    renderer._path = SimpleNamespace(raw_points=np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32))
+    renderer._path = mutable_stub(raw_points=np.array([[0, 0, 0], [100, 0, 0]], dtype=np.float32))
     renderer._get_lead_bar = Mock(return_value=np.array([[0, 0], [0, 5], [5, 5], [5, 0]], dtype=np.float32))
     renderer._transform_dirty = False
     return renderer
 
   def make_sm(self, lead_present=False):
-    lead = SimpleNamespace(present=lead_present, dRel=30.0, yRel=0.0, vRel=-2.0)
+    lead = stub(present=lead_present, dRel=30.0, yRel=0.0, vRel=-2.0)
     sm = {
-      'longitudinalPlan': SimpleNamespace(longitudinalPlanSource=None),
+      'longitudinalPlan': stub(longitudinalPlanSource=None),
       'modelV2': planned_model(),
-      'radarState': SimpleNamespace(leadOne=lead, leadTwo=SimpleNamespace(present=False, dRel=0.0, yRel=0.0, vRel=0.0)),
-      'selfdriveState': SimpleNamespace(enabled=True, engageable=True),
-      'carState': SimpleNamespace(brakePressed=False, vEgo=0.0),
+      'radarState': stub(leadOne=lead, leadTwo=stub(present=False, dRel=0.0, yRel=0.0, vRel=0.0)),
+      'selfdriveState': stub(enabled=True, engageable=True),
+      'carState': stub(brakePressed=False, vEgo=0.0),
     }
     return type('SubMaster', (dict,), {'updated': {'modelV2': True}})(sm)
 
   def make_render_state(self):
     sm = self.make_sm(lead_present=True)
-    sm['extrinsicsCalibration'] = SimpleNamespace(height=[1.22])
+    sm['extrinsicsCalibration'] = stub(height=[1.22])
     sm.updated.update(modelV2=False, radarState=False, carParams=False)
     sm.valid = {'radarState': True}
-    return SimpleNamespace(sm=sm, cluster_connected=False, received_since_started=lambda _: True)
+    return mutable_stub(sm=sm, cluster_connected=False, received_since_started=lambda _: True)
 
   def test_cluster_connection_hides_lane_lines_path_and_lead_indicator_until_disconnected(self):
     renderer = self.make_renderer(longitudinal_control=True)
@@ -132,7 +132,7 @@ class TestModelRendererUpdates(unittest.TestCase):
     for renderer_module in (big_renderer, model_renderer):
       with self.subTest(renderer=renderer_module.__name__):
         renderer = self.make_renderer(longitudinal_control=True, renderer_module=renderer_module)
-        with patch.object(big_renderer, 'ui_state', SimpleNamespace(status=UIStatus.ACTIVE)):
+        with patch.object(big_renderer, 'ui_state', stub(status=UIStatus.ACTIVE)):
           for _ in range(120):
             if renderer_module is big_renderer:
               renderer._update_leads(self.make_sm())
@@ -192,13 +192,13 @@ class TestModelRendererUpdates(unittest.TestCase):
     renderer._status = Mock(weight=Mock(return_value=0.0))
     renderer._visible = 0.5
     points = np.array([[0, 0], [0, 5], [5, 5]], dtype=np.float32)
-    renderer._lane_lines = [SimpleNamespace(projected_points=points) for _ in range(4)]
-    renderer._road_edges = [SimpleNamespace(projected_points=points) for _ in range(2)]
+    renderer._lane_lines = [stub(projected_points=points) for _ in range(4)]
+    renderer._road_edges = [stub(projected_points=points) for _ in range(2)]
     renderer._lane_line_probs = np.array([0.0, 0.2, 1.0, 0.8])
     renderer._road_edge_stds = np.array([0.2, 1.0])
     for ui_status in UIStatus:
       with self.subTest(status=ui_status):
-        with (patch.object(model_renderer, 'ui_state', SimpleNamespace(status=ui_status)),
+        with (patch.object(model_renderer, 'ui_state', stub(status=ui_status)),
               patch.object(model_renderer, 'draw_polygon') as draw):
           renderer._draw_lane_lines()
         colors = [call.args[2] for call in draw.call_args_list]
@@ -223,13 +223,13 @@ class TestModelRendererUpdates(unittest.TestCase):
     for renderer_class, visible, offset in ((big_renderer.ModelRenderer, 1.0, [0, 0]), (model_renderer.ModelRenderer, 0.5, [20, 30])):
       renderer = renderer_class.__new__(renderer_class)
       renderer._rect = rl.Rectangle(20, 30, 100, 100)
-      renderer._path = SimpleNamespace(projected_points=points)
+      renderer._path = stub(projected_points=points)
       renderer._visible = visible
       renderer._steering_pressed_gradient = steering
       for status, enabled, pressed, gradient, uses_gradient, rgba in cases:
         with self.subTest(renderer=renderer_class.__module__, status=status, pressed=pressed, uses_gradient=uses_gradient):
           renderer._path_gradient = gradient
-          ui_state = SimpleNamespace(status=status, enabled=enabled, steeringPressed=pressed)
+          ui_state = stub(status=status, enabled=enabled, steeringPressed=pressed)
           with patch.object(big_renderer, 'ui_state', ui_state), patch.object(big_renderer, 'draw_polygon') as draw:
             renderer._draw_path()
           draw.assert_called_once()

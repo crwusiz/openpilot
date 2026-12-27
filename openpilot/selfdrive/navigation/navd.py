@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
+from dataclasses import dataclass
 import os
-from types import SimpleNamespace
 
 import numpy as np
 import requests
@@ -17,13 +17,21 @@ import time
 from openpilot.selfdrive.navigation.tbt import TBT, guidance_age, tbt_maneuver, tbt_route_id
 
 
-NAVD = SimpleNamespace(
-  reroute_distance_m=25, transition_threshold_m=10, reroute_counter_min=3,
-  route_resend_period=10,  # updates before a restarted mapsd receives the route
-  recompute_hold=10,  # updates between route requests
-  request_timeout_s=10, frequency_hz=1.,
-  max_route_points=10000, max_maneuvers=64, max_maneuver_chars=32,
-)
+@dataclass(frozen=True, slots=True)
+class NavdConfig:
+  reroute_distance_m: int = 25
+  transition_threshold_m: int = 10
+  reroute_counter_min: int = 3
+  route_resend_period: int = 10  # updates before a restarted mapsd receives the route
+  recompute_hold: int = 10  # updates between route requests
+  request_timeout_s: int = 10
+  frequency_hz: float = 1.
+  max_route_points: int = 10000
+  max_maneuvers: int = 64
+  max_maneuver_chars: int = 32
+
+
+NAVD = NavdConfig()
 
 
 def set_banner(instruction, banners, distance_to_maneuver):

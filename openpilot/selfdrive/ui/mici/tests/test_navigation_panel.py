@@ -1,10 +1,10 @@
 import time
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import raylib_nb as rl
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.cereal import log
 from openpilot.selfdrive.navigation.tbt import tbt_maneuver, tbt_route_id
 from openpilot.selfdrive.ui.mici.onroad import navigation as panel
@@ -34,7 +34,7 @@ class TestNavigationPanel(unittest.TestCase):
     self.instruction = self.sm['navInstruction']
     self.instruction.external = True
     self.instruction.routeId = tbt_route_id(phone)
-    self.enterContext(patch.object(nav, 'multilang', SimpleNamespace(language='ko')))
+    self.enterContext(patch.object(nav, 'multilang', stub(language='ko')))
     self.enterContext(patch.object(nav, 'tr', side_effect=lambda text: text))
 
   def _guide(self) -> nav.Guidance:
@@ -203,7 +203,7 @@ class TestNavigationPanel(unittest.TestCase):
     background.assert_not_called()
 
   def test_credit_expires_five_seconds_after_first_visible_map(self):
-    state = SimpleNamespace(sm=self.sm, is_metric=True, navigation_enabled=True, nav_destination_set=False, nav_model_enabled=False, light_sensor=80.)
+    state = mutable_stub(sm=self.sm, is_metric=True, navigation_enabled=True, nav_destination_set=False, nav_model_enabled=False, light_sensor=80.)
     self.enterContext(patch.object(panel, 'ui_state', state))
     clock = self.enterContext(patch.object(time, 'monotonic'))
     self.enterContext(patch.object(time, 'monotonic_ns', return_value=NOW))
@@ -249,7 +249,7 @@ class TestNavigationPanel(unittest.TestCase):
     self.assertTrue(draw(40.))
 
   def test_model_status_comes_from_model_only(self):
-    self.enterContext(patch.object(panel, 'ui_state', SimpleNamespace(sm=self.sm, nav_model_enabled=True)))
+    self.enterContext(patch.object(panel, 'ui_state', stub(sm=self.sm, nav_model_enabled=True)))
     meta = self.sm['modelV2'].meta
     self.assertEqual(panel._model_status(), 'NOO off')
     meta.navModel = True
@@ -262,7 +262,7 @@ class TestNavigationPanel(unittest.TestCase):
     self.assertEqual(panel._model_status(), 'NOO off')
 
   def test_offline_frame_changes_only_the_display(self):
-    self.enterContext(patch.object(panel, 'ui_state', SimpleNamespace(sm=self.sm, nav_model_enabled=False, light_sensor=50.)))
+    self.enterContext(patch.object(panel, 'ui_state', stub(sm=self.sm, nav_model_enabled=False, light_sensor=50.)))
     self.enterContext(patch.object(time, 'monotonic', return_value=10.))
     self.enterContext(patch.object(time, 'monotonic_ns', return_value=NOW))
     client = self.enterContext(patch.object(panel, 'DisplayMapClient')).return_value
@@ -284,7 +284,7 @@ class TestNavigationPanel(unittest.TestCase):
     update.assert_called_once()
 
   def test_map_shares_space_only_when_fresh_and_matching(self):
-    state = SimpleNamespace(sm=self.sm, is_metric=True, nav_model_enabled=False)
+    state = stub(sm=self.sm, is_metric=True, nav_model_enabled=False)
     self.enterContext(patch.object(panel, 'ui_state', state))
     self.enterContext(patch.object(time, 'monotonic', return_value=10.))
     self.enterContext(patch.object(time, 'monotonic_ns', return_value=NOW))

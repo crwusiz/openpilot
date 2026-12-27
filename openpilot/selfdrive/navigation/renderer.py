@@ -5,41 +5,72 @@ down the frame, pure white roads whose casings are part of the stroke, bridges c
 them, a grey route and a white ego arrow.
 """
 import math
+from dataclasses import dataclass, field
 from functools import lru_cache
-from types import SimpleNamespace
 
 import numpy as np
 
 from openpilot.selfdrive.navigation import FRAME
+from openpilot.selfdrive.navigation.helpers import readonly_array
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.route import cumulative_distance, nearest_segment
 from openpilot.selfdrive.navigation.vector_tile import Road, decode_roads
 
-VIEW = SimpleNamespace(
-  tile_zoom=15, cache_tiles=128, route_sample_m=100, forward_offset=64., view_margin=16, tile_size=256,
-  earth_circumference_m=40075016.68557849,  # equatorial circumference for Web Mercator
-  max_road_distance_m=100.,  # nearest road centerline for a valid map
-)
-VIEW.ego = np.array([FRAME.size / 2, FRAME.size / 2 + VIEW.forward_offset])
+
+@dataclass(frozen=True, slots=True)
+class ViewConfig:
+  tile_zoom: int = 15
+  cache_tiles: int = 128
+  route_sample_m: int = 100
+  forward_offset: float = 64.
+  view_margin: int = 16
+  tile_size: int = 256
+  earth_circumference_m: float = 40075016.68557849  # equatorial circumference for Web Mercator
+  max_road_distance_m: float = 100.  # nearest road centerline for a valid map
+  ego: np.ndarray = field(init=False, compare=False)
+
+  def __post_init__(self):
+    object.__setattr__(self, "ego", readonly_array((FRAME.size / 2, FRAME.size / 2 + self.forward_offset)))
+
+
+VIEW = ViewConfig()
+
 
 # N16 consumes a grayscale map at 1 m/px. These values are independent of the display palette.
-STYLE = SimpleNamespace(
-  background=0, road_intensity=255, route_intensity=128, arrow_intensity=255, route_width=5., cut_width=3.,
-  arrow=np.array([(0, -9), (7, 7), (0, 3), (-7, 7)], dtype=np.float64), arrow_outline=2.,
-)
+@dataclass(frozen=True, slots=True)
+class StyleConfig:
+  background: int = 0
+  road_intensity: int = 255
+  route_intensity: int = 128
+  arrow_intensity: int = 255
+  route_width: float = 5.
+  cut_width: float = 3.
+  arrow: np.ndarray = field(default_factory=lambda: readonly_array([(0, -9), (7, 7), (0, 3), (-7, 7)]), compare=False)
+  arrow_outline: float = 2.
+
+
+STYLE = StyleConfig()
+
 
 # Each road class has (zoom, width, zoom, width) stops for the interior and one side of the casing.
 # Only the top interval is needed at 1 m/px for latitudes below 78 degrees.
-ROAD = SimpleNamespace(
-  major=0, medium=1, street=2, minor=3, track=4,
-  stops=np.array([
+@dataclass(frozen=True, slots=True)
+class RoadConfig:
+  major: int = 0
+  medium: int = 1
+  street: int = 2
+  minor: int = 3
+  track: int = 4
+  stops: np.ndarray = field(default_factory=lambda: readonly_array([
     [[5, 0.75, 18, 32], [10, 1, 18, 2]],  # motorway, trunk, primary
     [[5, 0.1, 18, 26], [10, 0.75, 18, 2]],  # secondary, tertiary
     [[14, 2, 18, 18], [12, 0.75, 20, 2]],  # residential, unclassified, living streets, major links
     [[14, 0.5, 18, 12], [12, 0.75, 20, 2]],  # service roads and minor links
     [[14, 1, 18, 12], [12, 0.75, 20, 2]],  # track
-  ], dtype=np.float64),
-)
+  ]), compare=False)
+
+
+ROAD = RoadConfig()
 
 
 def stroke_widths(zoom: float, styles: np.ndarray, levels: np.ndarray) -> np.ndarray:

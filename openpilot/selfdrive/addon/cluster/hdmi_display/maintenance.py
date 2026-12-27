@@ -1,6 +1,7 @@
 """Fixed C4 maintenance jobs requested by the connected Orange Pi cluster."""
 import asyncio
 from collections import OrderedDict
+from dataclasses import dataclass
 import ipaddress
 import logging
 import os
@@ -10,7 +11,6 @@ import signal
 from tempfile import TemporaryDirectory
 import time
 import uuid
-from types import SimpleNamespace
 
 from openpilot.common.log_paths import LOG_PATHS, current_boot_id, read_cluster_pull_state
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import package_digest
@@ -18,36 +18,47 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import curr
 
 LOG = logging.getLogger(__name__)
 
-ACTION = SimpleNamespace(
-  path="/api/cluster/actions",
-  pi_update="pi_update",
-  commit_check="commit_check",
-  git_pull="git_pull",
-  park_upload="park_upload_logs",
-  segment_upload="upload_segments",
-  driving_upload="driving_upload",
-  max_jobs=8,
-  max_output_bytes=64 * 1024,
-  read_chunk_bytes=4096,
-  terminate_timeout_s=3.0,
-  git_head_timeout_s=10.0,
-  git_diff_timeout_s=30.0,
-  commit_check_timeout_s=20.0,
-  git_pull_timeout_s=900.0,
-  pi_update_timeout_s=900.0,
-  summary_upload_timeout_s=240.0,
-  segment_upload_timeout_s=3600.0,
-)
-ACTION.park_actions = (ACTION.park_upload, ACTION.segment_upload)
 
-STATE = SimpleNamespace(
-  car_timeout_ms=200,
-  car_max_age_s=0.5,
-  device_timeout_ms=1500,
-  device_max_age_s=1.5,
-  controls_timeout_ms=300,
-  controls_max_age_s=0.5,
-)
+@dataclass(frozen=True, slots=True)
+class ActionConfig:
+  path: str = "/api/cluster/actions"
+  pi_update: str = "pi_update"
+  commit_check: str = "commit_check"
+  git_pull: str = "git_pull"
+  park_upload: str = "park_upload_logs"
+  segment_upload: str = "upload_segments"
+  driving_upload: str = "driving_upload"
+  max_jobs: int = 8
+  max_output_bytes: int = 64 * 1024
+  read_chunk_bytes: int = 4096
+  terminate_timeout_s: float = 3.0
+  git_head_timeout_s: float = 10.0
+  git_diff_timeout_s: float = 30.0
+  commit_check_timeout_s: float = 20.0
+  git_pull_timeout_s: float = 900.0
+  pi_update_timeout_s: float = 900.0
+  summary_upload_timeout_s: float = 240.0
+  segment_upload_timeout_s: float = 3600.0
+
+  @property
+  def park_actions(self) -> tuple[str, str]:
+    return (self.park_upload, self.segment_upload)
+
+
+ACTION = ActionConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StateConfig:
+  car_timeout_ms: int = 200
+  car_max_age_s: float = 0.5
+  device_timeout_ms: int = 1500
+  device_max_age_s: float = 1.5
+  controls_timeout_ms: int = 300
+  controls_max_age_s: float = 0.5
+
+
+STATE = StateConfig()
 
 
 def car_is_parked():

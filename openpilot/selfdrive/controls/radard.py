@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import math
+from dataclasses import dataclass
 import numpy as np
-from types import SimpleNamespace
 from typing import Any
 
 import capnp
@@ -21,85 +21,121 @@ V_EGO_STATIONARY = 4.  # no stationary object flag below this speed
 RADAR_TO_CAMERA = 1.52  # RADAR is ~ 1.5m ahead from center of mesh frame
 FRONT_RADAR_VISION_MATCH_MIN_PROB = 0.4
 
-STICKY = SimpleNamespace(
-  selected_count_max=int(2.0 / DT_MDL),
-  max_dpath=0.8,
-  far_drel=60.0,
-  max_dpath_far=1.2,
-  path_y_std_gain=0.5,
-)
 
-CUTIN = SimpleNamespace(
-  sticky_frames=int(0.7 / DT_MDL),
-  enter_prob_gain=0.12,
-  keep_future_in_lane_prob=0.12,
-  keep_max_dpath_future=1.6,
-  keep_max_moving_away=0.3,
-  promote_drel_margin=1.0,
-  confirm_s=0.20,
-  min_track_age_s=0.25,
-  enter_min_x=1.0,
-  enter_max_x=55.0,
-  enter_min_abs_dpath=1.5,
-  enter_future_in_lane_prob=0.20,
-  enter_centering_gain=0.20,
-)
+@dataclass(frozen=True, slots=True)
+class StickyConfig:
+  selected_count_max: int = int(2.0 / DT_MDL)
+  max_dpath: float = 0.8
+  far_drel: float = 60.0
+  max_dpath_far: float = 1.2
+  path_y_std_gain: float = 0.5
 
-CENTER_LEAD = SimpleNamespace(
-  near_dpath_limit=1.2,
-  far_dpath_limit=0.9,
-  far_drel=60.0,
-  near_in_lane_prob=0.3,
-  far_in_lane_prob=0.45,
-)
 
-RADAR_ONLY_CENTER = SimpleNamespace(
-  dpath_near_limit=1.1,
-  dpath_mid_limit=0.9,
-  dpath_far_limit=0.75,
-  mid_drel=60.0,
-  far_drel=80.0,
-  max_drel=100.0,
-  fallback_vision_prob=0.55,
-)
+STICKY = StickyConfig()
 
-RADAR_CENTER_PROMOTION = SimpleNamespace(
-  max_lane_center_offset=1.5,
-  receding_max_drel=45.0,
-  receding_vrel=0.5,
-)
 
-CORNER_TRACK_IDS = SimpleNamespace(
-  track_235_start=200,
-  track_235_end=220,
-  track_180_start=240,
-  track_180_end=250,
-)
+@dataclass(frozen=True, slots=True)
+class CutinConfig:
+  sticky_frames: int = int(0.7 / DT_MDL)
+  enter_prob_gain: float = 0.12
+  keep_future_in_lane_prob: float = 0.12
+  keep_max_dpath_future: float = 1.6
+  keep_max_moving_away: float = 0.3
+  promote_drel_margin: float = 1.0
+  confirm_s: float = 0.20
+  min_track_age_s: float = 0.25
+  enter_min_x: float = 1.0
+  enter_max_x: float = 55.0
+  enter_min_abs_dpath: float = 1.5
+  enter_future_in_lane_prob: float = 0.20
+  enter_centering_gain: float = 0.20
 
-CORNER_FRONT_MATCH = SimpleNamespace(
-  drel=3.0,
-  vrel=2.0,
-  promote_drel_margin=8.0,
-)
 
-CORNER_ACCEL = SimpleNamespace(
-  min_track_age=6,
-  max_abs_dpath=1.5,
-  max_abs_alead=3.0,
-)
+CUTIN = CutinConfig()
 
-CORNER_STOPPED = SimpleNamespace(
-  min_age=int(0.35 / DT_MDL),
-  min_drel=5.0,
-  max_drel=120.0,
-  max_vlead=1.8,
-  max_yvrel=0.8,
-  near_dpath_limit=1.0,
-  far_dpath_limit=0.75,
-  near_in_lane_prob=0.35,
-  far_in_lane_prob=0.5,
-  far_drel=60.0,
-)
+
+@dataclass(frozen=True, slots=True)
+class CenterLeadConfig:
+  near_dpath_limit: float = 1.2
+  far_dpath_limit: float = 0.9
+  far_drel: float = 60.0
+  near_in_lane_prob: float = 0.3
+  far_in_lane_prob: float = 0.45
+
+
+CENTER_LEAD = CenterLeadConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RadarOnlyCenterConfig:
+  dpath_near_limit: float = 1.1
+  dpath_mid_limit: float = 0.9
+  dpath_far_limit: float = 0.75
+  mid_drel: float = 60.0
+  far_drel: float = 80.0
+  max_drel: float = 100.0
+  fallback_vision_prob: float = 0.55
+
+
+RADAR_ONLY_CENTER = RadarOnlyCenterConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RadarCenterPromotionConfig:
+  max_lane_center_offset: float = 1.5
+  receding_max_drel: float = 45.0
+  receding_vrel: float = 0.5
+
+
+RADAR_CENTER_PROMOTION = RadarCenterPromotionConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CornerTrackIdsConfig:
+  track_235_start: int = 200
+  track_235_end: int = 220
+  track_180_start: int = 240
+  track_180_end: int = 250
+
+
+CORNER_TRACK_IDS = CornerTrackIdsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CornerFrontMatchConfig:
+  drel: float = 3.0
+  vrel: float = 2.0
+  promote_drel_margin: float = 8.0
+
+
+CORNER_FRONT_MATCH = CornerFrontMatchConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CornerAccelConfig:
+  min_track_age: int = 6
+  max_abs_dpath: float = 1.5
+  max_abs_alead: float = 3.0
+
+
+CORNER_ACCEL = CornerAccelConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CornerStoppedConfig:
+  min_age: int = int(0.35 / DT_MDL)
+  min_drel: float = 5.0
+  max_drel: float = 120.0
+  max_vlead: float = 1.8
+  max_yvrel: float = 0.8
+  near_dpath_limit: float = 1.0
+  far_dpath_limit: float = 0.75
+  near_in_lane_prob: float = 0.35
+  far_in_lane_prob: float = 0.5
+  far_drel: float = 60.0
+
+
+CORNER_STOPPED = CornerStoppedConfig()
 
 
 def laplacian_pdf(x: float, mu: float, b: float):

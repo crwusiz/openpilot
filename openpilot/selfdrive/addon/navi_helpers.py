@@ -1,21 +1,34 @@
 import math
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 
-ROAD_EVENT = SimpleNamespace(school_zone_start=20, school_zone_end=21, speed_bump=22)
+@dataclass(frozen=True, slots=True)
+class RoadEventConfig:
+  school_zone_start: int = 20
+  school_zone_end: int = 21
+  speed_bump: int = 22
 
-CAMERA_SOURCE = SimpleNamespace(
-  timeout_s=3.0,
-  id_max=2**63 - 1,
-  rear_types={
+
+ROAD_EVENT = RoadEventConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CameraSourceConfig:
+  timeout_s: float = 3.0
+  id_max: int = 2**63 - 1
+  rear_types: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({
     75: "후면 과속 단속",
     76: "후면 신호·과속 단속",
     86: "후면 구간단속 시작",
     87: "후면 구간단속 종료",
     88: "후면 신호·구간단속 시작",
     89: "후면 신호·구간단속 종료",
-  },
-)
+  }))
+
+
+CAMERA_SOURCE = CameraSourceConfig()
 
 
 def _has_rear_metadata(navi_data):

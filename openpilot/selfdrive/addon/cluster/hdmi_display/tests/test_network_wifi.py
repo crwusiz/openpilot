@@ -2,11 +2,11 @@ import asyncio
 from pathlib import Path
 import socket
 import sys
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_wifi as wifi
 
 
@@ -26,7 +26,7 @@ def test_target_requires_local_ipv4_tcp_connection_on_device(monkeypatch):
 def test_station_reads_only_signal_and_counters_and_handles_unsupported_driver(monkeypatch):
   poll = Mock(side_effect=[{"RSSI": "-57", "FREQUENCY": "2427", "SSID": "private"}, {"TXGOOD": "902", "TXBAD": "3"},
                            {"RSSI": "0", "FREQUENCY": "unknown"}, TimeoutError()])
-  monkeypatch.setitem(sys.modules, "openpilot.common.hardware.comma.hardware", SimpleNamespace(wpa_supplicant_cmd=poll))
+  monkeypatch.setitem(sys.modules, "openpilot.common.hardware.comma.hardware", stub(wpa_supplicant_cmd=poll))
   assert wifi._station_sample()[1] == {"signal_dbm": -57, "freq_mhz": 2427, "tx_good": 902, "tx_bad": 3}
   assert wifi._station_sample()[1] == {}
   assert [call.args[0] for call in poll.call_args_list] == ["SIGNAL_POLL", "PKTCNT_POLL"] * 2
@@ -35,7 +35,7 @@ def test_station_reads_only_signal_and_counters_and_handles_unsupported_driver(m
 def test_radio_poll_never_waits_or_counts_across_resets_and_channel_changes(monkeypatch):
   async def exercise():
     clock = 10.0
-    monkeypatch.setattr(wifi, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setattr(wifi, "time", stub(monotonic=lambda: clock))
     power = wifi.StreamWifiPower(socket.inet_aton("10.0.0.3"))
     power.status = "disabled"
     loop = asyncio.get_running_loop()
@@ -68,8 +68,8 @@ def test_radio_poll_never_waits_or_counts_across_resets_and_channel_changes(monk
 
 
 def process(reply, code):
-  return SimpleNamespace(stdin=Mock(), stdout=SimpleNamespace(readline=AsyncMock(return_value=reply)),
-                         wait=AsyncMock(return_value=code), returncode=code)
+  return stub(stdin=Mock(), stdout=stub(readline=AsyncMock(return_value=reply)),
+              wait=AsyncMock(return_value=code), returncode=code)
 
 
 @pytest.mark.parametrize("elevate", [False, True])

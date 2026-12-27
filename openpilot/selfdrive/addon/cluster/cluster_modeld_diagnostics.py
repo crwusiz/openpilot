@@ -3,22 +3,27 @@
 import json
 import math
 import re
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 
-MODELD = SimpleNamespace(
-  max_record_bytes=64 * 1024,
-  max_traceback_bytes=2 * 1024,
-  max_created_s=1e12,
-  pid_limit=1 << 31,
-  traceback_header="Traceback (most recent call last):\n",
-  exception_line=re.compile(r"([A-Za-z_][A-Za-z0-9_.]{0,127})(?::.*)?"),
-  failures={
+@dataclass(frozen=True, slots=True)
+class ModeldConfig:
+  max_record_bytes: int = 64 * 1024
+  max_traceback_bytes: int = 2 * 1024
+  max_created_s: float = 1e12
+  pid_limit: int = 1 << 31
+  traceback_header: str = "Traceback (most recent call last):\n"
+  exception_line: re.Pattern[str] = re.compile(r"([A-Za-z_][A-Za-z0-9_.]{0,127})(?::.*)?")
+  failures: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     "big model load failed": "load_exception",
     "big model load failed, cycling onroad to retry": "load_retry",
     "big model failed, fall back to small": "run_fallback",
-  },
-)
+  }))
+
+
+MODELD = ModeldConfig()
 
 
 def _exception_fields(value):

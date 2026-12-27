@@ -2,10 +2,10 @@
 
 import logging
 import threading
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import h264_receiver, h264_scene
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tests.test_h264_receiver import run_feedback_ticks
 
@@ -100,11 +100,11 @@ def run_updates(monkeypatch, updates):
       clock[0], _picture, _state_at, display.screen_off = updates[receiver.index]
     return True
 
-  display = SimpleNamespace(pump_events=pump, screen_off=False, can_present_layers=True,
-                            compositor_backend="pi_gpu_camera", last_frame_presented=True,
-                            send_layers=lambda image: pictures.append(image) or True,
-                            show_waiting=lambda: waiting.append(True) or True)
-  monkeypatch.setattr(h264_receiver, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  display = mutable_stub(pump_events=pump, screen_off=False, can_present_layers=True,
+                         compositor_backend="pi_gpu_camera", last_frame_presented=True,
+                         send_layers=lambda image: pictures.append(image) or True,
+                         show_waiting=lambda: waiting.append(True) or True)
+  monkeypatch.setattr(h264_receiver, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(h264_receiver, "H264Receiver", Receiver)
   monkeypatch.setattr(h264_scene, "H264Scene", Scene)
   received = h264_receiver.receive_h264_session(None, display, HELLO)

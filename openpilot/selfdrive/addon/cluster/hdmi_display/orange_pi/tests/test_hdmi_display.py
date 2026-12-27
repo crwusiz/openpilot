@@ -1,16 +1,17 @@
 import ctypes
 from concurrent.futures import Future
+from dataclasses import replace
 from PIL import Image
 import gc
 import subprocess
 import threading
-from types import SimpleNamespace
 import weakref
 from unittest.mock import Mock
 
 import pytest
 import numpy as np
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import hdmi_display, navdy_confirmation
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_display import HdmiDisplay
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.display_controls import DisplayControls, PALETTE
@@ -18,19 +19,19 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers impor
 
 
 def _fake_pygame(events):
-  return SimpleNamespace(
+  return stub(
     QUIT=1,
     KEYDOWN=2,
     K_ESCAPE=27,
     FINGERDOWN=3,
     FINGERMOTION=4,
     FINGERUP=5,
-    event=SimpleNamespace(get=lambda: events),
+    event=stub(get=lambda: events),
   )
 
 
 def test_touch_events_are_forwarded_to_handler():
-  event = SimpleNamespace(type=3, finger_id=7, x=0.25, y=0.75)
+  event = stub(type=3, finger_id=7, x=0.25, y=0.75)
   touches = []
   display = HdmiDisplay(pygame_module=_fake_pygame([event]), touch_handler=touches.append)
 
@@ -84,7 +85,7 @@ def test_an_older_status_reply_cannot_unlock_a_newly_queued_touch_action():
 ])
 def test_panel_corners_map_back_to_cluster_coordinates(rotation, expected):
   corners = [(0, 0), (1, 0), (0, 1), (1, 1)]
-  events = [SimpleNamespace(type=3, finger_id=index, x=x, y=y)
+  events = [stub(type=3, finger_id=index, x=x, y=y)
             for index, (x, y) in enumerate(corners)]
   touches = []
   display = HdmiDisplay(rotation=rotation, pygame_module=_fake_pygame(events), touch_handler=touches.append)
@@ -101,7 +102,7 @@ def test_panel_corners_map_back_to_cluster_coordinates(rotation, expected):
   (270, (0.75, 0.75)),
 ])
 def test_explicit_touch_correction_overrides_frame_rotation(touch_rotation, expected):
-  events = [SimpleNamespace(type=event_type, finger_id=7, x=0.25, y=0.75) for event_type in (3, 4, 5)]
+  events = [stub(type=event_type, finger_id=7, x=0.25, y=0.75) for event_type in (3, 4, 5)]
   touches = []
   display = HdmiDisplay(rotation=90, touch_rotation=touch_rotation,
                         pygame_module=_fake_pygame(events), touch_handler=touches.append)
@@ -112,7 +113,7 @@ def test_explicit_touch_correction_overrides_frame_rotation(touch_rotation, expe
 
 
 def test_touch_logging_reports_raw_and_corrected_coordinates(caplog):
-  event = SimpleNamespace(type=3, finger_id=7, x=0.25, y=0.75)
+  event = stub(type=3, finger_id=7, x=0.25, y=0.75)
   display = HdmiDisplay(rotation=90, log_touch=True, pygame_module=_fake_pygame([event]))
 
   with caplog.at_level("INFO", logger="cluster_receiver.hdmi"):
@@ -128,7 +129,7 @@ def test_invalid_rotation_is_rejected(options):
 
 
 def _window_pygame(driver, calls, set_mode_error=None):
-  screen = SimpleNamespace(fill=lambda color: None, get_size=lambda: (480, 1920))
+  screen = stub(fill=lambda color: None, get_size=lambda: (480, 1920))
 
   def set_mode(size, flags, **kwargs):
     calls.append(("set_mode", size, flags, kwargs))
@@ -136,15 +137,15 @@ def _window_pygame(driver, calls, set_mode_error=None):
       raise RuntimeError(set_mode_error)
     return screen
 
-  return SimpleNamespace(
+  return stub(
     DOUBLEBUF=1, FULLSCREEN=2, OPENGL=4,
     GL_CONTEXT_PROFILE_MASK=10, GL_CONTEXT_PROFILE_ES=11,
     GL_CONTEXT_MAJOR_VERSION=12, GL_CONTEXT_MINOR_VERSION=13, GL_DEPTH_SIZE=14, GL_STENCIL_SIZE=15,
-    display=SimpleNamespace(init=lambda: calls.append(("init",)), get_driver=lambda: driver,
-                            gl_set_attribute=lambda *args: calls.append(("gl_attribute", *args)),
-                            set_mode=set_mode, set_caption=lambda caption: None, flip=lambda: None,
-                            quit=lambda: calls.append(("quit",))),
-    mouse=SimpleNamespace(set_visible=lambda visible: None),
+    display=stub(init=lambda: calls.append(("init",)), get_driver=lambda: driver,
+      gl_set_attribute=lambda *args: calls.append(("gl_attribute", *args)),
+      set_mode=set_mode, set_caption=lambda caption: None, flip=lambda: None,
+      quit=lambda: calls.append(("quit",))),
+    mouse=stub(set_visible=lambda visible: None),
   )
 
 
@@ -207,8 +208,8 @@ def test_kmsdrm_initialization_failure_reports_package_and_cleans_up(monkeypatch
   def fail_init():
     raise RuntimeError("kmsdrm not available")
 
-  pygame = SimpleNamespace(__file__="/opt/cluster-receiver/.venv/pygame/__init__.py",
-                            display=SimpleNamespace(init=fail_init, quit=lambda: closed.append(True)))
+  pygame = stub(__file__="/opt/cluster-receiver/.venv/pygame/__init__.py",
+                 display=stub(init=fail_init, quit=lambda: closed.append(True)))
   display = HdmiDisplay(pygame_module=pygame)
   with caplog.at_level("INFO", logger="cluster_receiver.hdmi"):
     assert not display.open()
@@ -233,7 +234,7 @@ def test_kmsdrm_initialization_failure_distinguishes_compiled_backend(monkeypatc
   def fail_init():
     raise RuntimeError("kmsdrm not available")
 
-  pygame = SimpleNamespace(display=SimpleNamespace(init=fail_init, quit=lambda: None))
+  pygame = stub(display=stub(init=fail_init, quit=lambda: None))
   display = HdmiDisplay(pygame_module=pygame)
   with caplog.at_level("INFO", logger="cluster_receiver.hdmi"):
     assert not display.open()
@@ -254,15 +255,15 @@ def test_video_driver_enumeration_uses_pygame_linked_sdl_without_display_init(mo
   def get_driver(index):
     return drivers[index]
 
-  library = SimpleNamespace(SDL_GetNumVideoDrivers=get_num_drivers, SDL_GetVideoDriver=get_driver)
+  library = stub(SDL_GetNumVideoDrivers=get_num_drivers, SDL_GetVideoDriver=get_driver)
 
   def load_library(path):
     loaded_paths.append(path)
     return library
 
   monkeypatch.setattr(hdmi_display.ctypes, "CDLL", load_library)
-  pygame = SimpleNamespace(base=SimpleNamespace(__file__="/usr/lib/python3/dist-packages/pygame/base.so"),
-                            display=SimpleNamespace(init=lambda: pytest.fail("enumeration must not initialize display")))
+  pygame = stub(base=stub(__file__="/usr/lib/python3/dist-packages/pygame/base.so"),
+                 display=stub(init=lambda: pytest.fail("enumeration must not initialize display")))
 
   assert hdmi_display.get_sdl_video_drivers(pygame) == ["x11", "KMSDRM", "dummy"]
   assert loaded_paths == [pygame.base.__file__]
@@ -278,13 +279,13 @@ def test_video_driver_enumeration_returns_unknown_for_unavailable_library(monkey
     raise error
 
   monkeypatch.setattr(hdmi_display.ctypes, "CDLL", load_library)
-  pygame = SimpleNamespace(base=SimpleNamespace(__file__="/usr/lib/python3/dist-packages/pygame/base.so"))
+  pygame = stub(base=stub(__file__="/usr/lib/python3/dist-packages/pygame/base.so"))
 
   assert hdmi_display.get_sdl_video_drivers(pygame) is None
 
 
 def test_video_driver_enumeration_returns_unknown_when_pygame_base_is_unavailable():
-  assert hdmi_display.get_sdl_video_drivers(SimpleNamespace()) is None
+  assert hdmi_display.get_sdl_video_drivers(stub()) is None
 
 
 @pytest.fixture
@@ -331,7 +332,7 @@ def test_screen_off_skips_rgb_conversion_and_waits_for_new_live_frame_after_wake
     _tap_display(display)
     _tap_display(display, _control_target(display, "off"))
     assert display.screen_off
-    skipped = SimpleNamespace(tobytes=lambda: pytest.fail("screen off must skip pixel conversion"))
+    skipped = stub(tobytes=lambda: pytest.fail("screen off must skip pixel conversion"))
     assert display.send_rgb(skipped) and not display.last_frame_presented
     assert display._latest_frame is None
     _tap_display(display)
@@ -351,7 +352,7 @@ def test_rgb_texture_surface_retains_owned_export_without_copying_it_again(raste
   assert display.open()
   # Keep the accelerated branch's unconverted source Surface; fake only SDL
   # presentation so the bytes/surface lifetime is exercised on every platform.
-  display._presenter = SimpleNamespace(present=Mock(return_value={"flip": 0.0}), close=Mock())
+  display._presenter = stub(present=Mock(return_value={"flip": 0.0}), close=Mock())
   monkeypatch.setattr(pygame.image, "frombytes", lambda *_args: pytest.fail("H.264 should not copy exported pixels again"))
   source = Image.new(mode, (32, 16), (40, 120, 210) if mode == "RGB" else (40, 120, 210, 255))
   expected = source.tobytes()
@@ -412,7 +413,7 @@ def test_frame_rotation_preserves_pixels_and_touch_positions(raster_pygame, monk
 
 
 def test_quit_event_stops_further_frames():
-  display = HdmiDisplay(pygame_module=_fake_pygame([SimpleNamespace(type=1)]))
+  display = HdmiDisplay(pygame_module=_fake_pygame([stub(type=1)]))
   display.connected = True
 
   assert not display.pump_events()
@@ -423,8 +424,8 @@ def test_quit_event_stops_further_frames():
 def test_clear_removes_stale_frame_without_closing_display():
   fills = []
   flips = []
-  display = HdmiDisplay(pygame_module=SimpleNamespace(display=SimpleNamespace(flip=lambda: flips.append(True))))
-  display.screen = SimpleNamespace(fill=fills.append)
+  display = HdmiDisplay(pygame_module=stub(display=stub(flip=lambda: flips.append(True))))
+  display.screen = stub(fill=fills.append)
   display.connected = True
 
   display.clear()
@@ -504,8 +505,8 @@ def test_network_status_reads_actual_ssid_and_interface_ip_without_rescanning(mo
     assert kwargs["timeout"] == 1.0
     assert kwargs["encoding"] == "utf-8"
     if "show" in command:
-      return SimpleNamespace(stdout="GENERAL.STATE:100 (connected)\nGENERAL.TYPE:wifi\nIP4.ADDRESS[1]:192.168.43.27/24\n")
-    return SimpleNamespace(stdout=f":Other hotspot\n*:{ssid}\n")
+      return stub(stdout="GENERAL.STATE:100 (connected)\nGENERAL.TYPE:wifi\nIP4.ADDRESS[1]:192.168.43.27/24\n")
+    return stub(stdout=f":Other hotspot\n*:{ssid}\n")
 
   monkeypatch.setattr(hdmi_display.subprocess, "run", run)
   assert hdmi_display.get_network_status("wlan1") == (ssid, "192.168.43.27")
@@ -576,7 +577,7 @@ def test_waiting_screen_refreshes_network_without_blocking_or_redrawing_unchange
       rendered.append(text)
       return actual_font.render(text, antialias, color)
 
-    return SimpleNamespace(render=render, size=actual_font.size)
+    return stub(render=render, size=actual_font.size)
 
   def get_status(interface):
     assert interface == "wlan1"
@@ -1049,11 +1050,11 @@ def test_waiting_screen_controls_wake_without_any_network_frame(raster_pygame):
 
 @pytest.mark.parametrize("parked,accept", [(False, True), (True, False)])
 def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch, tmp_path, parked, accept):
-  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(navdy_confirmation, "CONFIRMATION", replace(navdy_confirmation.CONFIRMATION, runtime_dir=tmp_path))
   read = Mock(wraps=navdy_confirmation.read_pairing_prompt)
   monkeypatch.setattr(hdmi_display, "read_pairing_prompt", read)
   now = [1.0]
-  monkeypatch.setattr(hdmi_display, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(hdmi_display, "time", stub(monotonic=lambda: now[0]))
   token, _ = navdy_confirmation.new_pairing_prompt(742)
   display = (_layered_display(raster_pygame, monkeypatch, rotation=90) if parked else _raster_display(raster_pygame, rotation=90))
   try:
@@ -1084,7 +1085,7 @@ def test_navdy_confirmation_on_waiting_and_park_views(raster_pygame, monkeypatch
 
 
 def test_park_pairing_button_reports_discoverability_and_confirms_displayed_number(raster_pygame, monkeypatch, tmp_path):
-  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(navdy_confirmation, "CONFIRMATION", replace(navdy_confirmation.CONFIRMATION, runtime_dir=tmp_path))
   display = _layered_display(raster_pygame, monkeypatch, rotation=90)
   try:
     assert display.send_layers(_layers())
@@ -1108,7 +1109,7 @@ def test_park_pairing_button_reports_discoverability_and_confirms_displayed_numb
 
 
 def test_navdy_confirmation_cannot_carry_a_waiting_touch_into_driving_or_another_request(raster_pygame, monkeypatch, tmp_path):
-  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(navdy_confirmation, "CONFIRMATION", replace(navdy_confirmation.CONFIRMATION, runtime_dir=tmp_path))
   display = _layered_display(raster_pygame, monkeypatch)
   try:
     first, _ = navdy_confirmation.new_pairing_prompt(123456)
@@ -1136,7 +1137,7 @@ def test_navdy_confirmation_cannot_carry_a_waiting_touch_into_driving_or_another
 
 
 def test_unknown_gear_waiting_view_disables_pairing_across_redraws(raster_pygame, monkeypatch, tmp_path):
-  monkeypatch.setattr(navdy_confirmation.CONFIRMATION, "runtime_dir", tmp_path)
+  monkeypatch.setattr(navdy_confirmation, "CONFIRMATION", replace(navdy_confirmation.CONFIRMATION, runtime_dir=tmp_path))
   display = _layered_display(raster_pygame, monkeypatch)
   try:
     token, _ = navdy_confirmation.new_pairing_prompt(51)
@@ -1353,8 +1354,8 @@ def _failing_texture_factory(pygame, monkeypatch):
 
     from_surface = staticmethod(video.Texture.from_surface)
 
-  module = SimpleNamespace(Window=video.Window, Renderer=video.Renderer, Texture=Texture,
-                           WINDOWPOS_CENTERED=video.WINDOWPOS_CENTERED)
+  module = stub(Window=video.Window, Renderer=video.Renderer, Texture=Texture,
+                WINDOWPOS_CENTERED=video.WINDOWPOS_CENTERED)
 
   def factory(pygame_module, **kwargs):
     presenter = original_presenter(pygame_module, **kwargs, video_module=module, accelerated=False, vsync=False, hidden=True)

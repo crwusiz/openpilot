@@ -1,6 +1,6 @@
 """Route-driven turn and right exit requests, separate from the driver's lane change state machine."""
 import math
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
@@ -11,46 +11,62 @@ from openpilot.selfdrive.navigation.model_input import Guidance, fresh
 Direction = log.LaneChangeDirection
 Desire = log.Desire
 
-TURN = SimpleNamespace(
-  right_command=COMMAND.turn_right,
-  left_command=COMMAND.turn_left,
-  max_speed_mps=35 / 3.6,
-  signal_distance_m=45.0,
-  request_distance_m=20.0,
-  edge_sample_m=5.0,
-  min_edge_distance_m=1.0,
-  max_edge_distance_m=4.0,
-  max_edge_std=0.5,
-  max_adjacent_line_prob=0.5,
-)
 
-LANE_CHANGE = SimpleNamespace(
-  right_exit_commands=(COMMAND.exit_right, COMMAND.fork_right),
-  min_time_to_exit_s=3.0,
-  max_time_to_exit_s=12.0,
-  max_distance_m=350.0,
-  min_duration_s=0.5,
-  completion_prob=0.02,
-)
+@dataclass(frozen=True, slots=True)
+class TurnConfig:
+  right_command: int = COMMAND.turn_right
+  left_command: int = COMMAND.turn_left
+  max_speed_mps: float = 35 / 3.6
+  signal_distance_m: float = 45.0
+  request_distance_m: float = 20.0
+  edge_sample_m: float = 5.0
+  min_edge_distance_m: float = 1.0
+  max_edge_distance_m: float = 4.0
+  max_edge_std: float = 0.5
+  max_adjacent_line_prob: float = 0.5
 
-TRACKING = SimpleNamespace(
-  new_junction_m=50.0,
-  tail_tolerance_m=15.0,
-  travel_tolerance_m=10.0,
-  min_approach_m=2.0,
-  min_travel_m=1.0,
-  min_speed_mps=0.3,
-  max_fix_gap_ns=2_000_000_000,
-)
 
-TIMING = SimpleNamespace(
-  max_frame_gap_s=0.15,
-  max_fix_age_ns=1_500_000_000,
-  max_car_age_ns=100_000_000,
-  max_radar_age_ns=150_000_000,
-  clear_frames=1 + round(CLEARANCE.confirm_ns * 1e-9 / DT_MDL),
-  max_duration_s=8.0,
-)
+TURN = TurnConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LaneChangeConfig:
+  right_exit_commands: tuple[int, ...] = (COMMAND.exit_right, COMMAND.fork_right)
+  min_time_to_exit_s: float = 3.0
+  max_time_to_exit_s: float = 12.0
+  max_distance_m: float = 350.0
+  min_duration_s: float = 0.5
+  completion_prob: float = 0.02
+
+
+LANE_CHANGE = LaneChangeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class TrackingConfig:
+  new_junction_m: float = 50.0
+  tail_tolerance_m: float = 15.0
+  travel_tolerance_m: float = 10.0
+  min_approach_m: float = 2.0
+  min_travel_m: float = 1.0
+  min_speed_mps: float = 0.3
+  max_fix_gap_ns: int = 2_000_000_000
+
+
+TRACKING = TrackingConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class TimingConfig:
+  max_frame_gap_s: float = 0.15
+  max_fix_age_ns: int = 1_500_000_000
+  max_car_age_ns: int = 100_000_000
+  max_radar_age_ns: int = 150_000_000
+  clear_frames: int = 1 + round(CLEARANCE.confirm_ns * 1e-9 / DT_MDL)
+  max_duration_s: float = 8.0
+
+
+TIMING = TimingConfig()
 
 
 def outer_lane(model, left):

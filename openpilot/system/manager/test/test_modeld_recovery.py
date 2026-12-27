@@ -1,17 +1,17 @@
 import math
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.system.manager.modeld_recovery import ChestnutModeldRecovery
 
 
 class FakeSubMaster:
   def __init__(self):
     self.messages = {
-      "modelV2": SimpleNamespace(big=False),
-      "carState": SimpleNamespace(canValid=True, standstill=True, vEgo=0.),
-      "selfdriveState": SimpleNamespace(enabled=False, active=False),
+      "modelV2": mutable_stub(big=False),
+      "carState": mutable_stub(canValid=True, standstill=True, vEgo=0.),
+      "selfdriveState": mutable_stub(enabled=False, active=False),
     }
     self.seen = dict.fromkeys(self.messages, True)
     self.alive = dict.fromkeys(self.messages, True)
@@ -35,10 +35,10 @@ class TestChestnutModeldRecovery(unittest.TestCase):
     self.power_identity = (1, 2)
     self.loading = False
     self.process_alive = True
-    self.params = SimpleNamespace(get_bool=lambda name: self.loading if name == "ChestnutLoading" else False)
+    self.params = stub(get_bool=lambda name: self.loading if name == "ChestnutLoading" else False)
     self.sm = FakeSubMaster()
-    self.modeld = SimpleNamespace(enabled=True, shutting_down=False,
-                                 proc=SimpleNamespace(pid=42, exitcode=None, is_alive=lambda: self.process_alive))
+    self.modeld = mutable_stub(enabled=True, shutting_down=False,
+                                 proc=mutable_stub(pid=42, exitcode=None, is_alive=lambda: self.process_alive))
     self.power_probe = Mock(side_effect=lambda: self.power_identity)
     self.recovery = ChestnutModeldRecovery(models_available=lambda: self.models_available, power_probe=self.power_probe)
 

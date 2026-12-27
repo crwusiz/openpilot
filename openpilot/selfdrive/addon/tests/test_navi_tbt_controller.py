@@ -4,10 +4,10 @@ import json
 import socket
 import struct
 import time
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon import navi_tbt_controller
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
   COMMAND, LIVE, WIRE, decode_guidance, decode_route, encode_frame, encode_live, read_frame,
@@ -20,7 +20,7 @@ from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtControl
 def test_route_options_record_changes_without_assuming_model_activation(caplog):
   caplog.set_level("INFO", logger="navi_tbt")
   flags = {"NavModelEnabled": False, "AutoTurnControl": True}
-  params = SimpleNamespace(get_bool=flags.__getitem__)
+  params = stub(get_bool=flags.__getitem__)
   previous = navi_tbt_controller._log_options(params, False, None)
   assert navi_tbt_controller._log_options(params, False, previous) == previous
   previous = navi_tbt_controller._log_options(params, True, previous)
@@ -587,7 +587,7 @@ def test_guidance_events_do_not_replace_or_refresh_regular_status():
 
 def test_udp_waits_for_matching_tcp_control_and_rejects_old_or_unrelated_guidance(monkeypatch):
   now = 100.
-  monkeypatch.setattr(navi_tbt_controller, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: 1_800_000_001))
+  monkeypatch.setattr(navi_tbt_controller, "time", stub(monotonic=lambda: now, time=lambda: 1_800_000_001))
   updates = []
   receiver = NaviTbtController(updates.append)
   addr = ("192.0.2.10", 54321)

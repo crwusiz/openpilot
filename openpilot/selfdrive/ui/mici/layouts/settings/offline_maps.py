@@ -1,18 +1,28 @@
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import raylib_nb as rl
 
+from openpilot.selfdrive.color_support import RGBAColor
 from openpilot.selfdrive.navigation.offline_download import DOWNLOAD
 from openpilot.selfdrive.navigation.offline_job import MapJob, MapStatus
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
 
-BUTTON = SimpleNamespace(
-  poll_s=0.5, subtitle_size=26, approx_size=f"~{DOWNLOAD.backup_mb}-{DOWNLOAD.approx_mb} MB",
-  bar_offset=18, bar_height=5, track=rl.Color(80, 85, 88, 255), progress=rl.Color(72, 235, 132, 255),
-)
+
+@dataclass(frozen=True, slots=True)
+class ButtonConfig:
+  poll_s: float = 0.5
+  subtitle_size: int = 26
+  approx_size: str = f"~{DOWNLOAD.backup_mb}-{DOWNLOAD.approx_mb} MB"
+  bar_offset: int = 18
+  bar_height: int = 5
+  track: RGBAColor = (80, 85, 88, 255)
+  progress: RGBAColor = (72, 235, 132, 255)
+
+
+BUTTON = ButtonConfig()
 
 
 class KoreaMapButton(BigButton):
@@ -86,6 +96,6 @@ class KoreaMapButton(BigButton):
     if self._status is not None and self._status.active:
       bar = rl.Rectangle(self.rect.x + self.LABEL_HORIZONTAL_PADDING, btn_y + self.rect.height - BUTTON.bar_offset,
                          self._subtitle_width_hint(), BUTTON.bar_height)
-      rl.draw_rectangle_rec(bar, BUTTON.track)
+      rl.draw_rectangle_rec(bar, rl.Color(*BUTTON.track))
       bar.width *= self._status.percent / 100
-      rl.draw_rectangle_rec(bar, BUTTON.progress)
+      rl.draw_rectangle_rec(bar, rl.Color(*BUTTON.progress))

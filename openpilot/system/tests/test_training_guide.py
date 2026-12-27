@@ -4,8 +4,10 @@ import importlib.util
 from collections import namedtuple
 from pathlib import Path
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
+
+from openpilot.common.testing import stub
 
 
 UI = Path(__file__).parents[2] / "selfdrive/ui"
@@ -42,11 +44,11 @@ def test_training_guide_loads_and_draws_without_onroad_renderers(monkeypatch):
     "openpilot.selfdrive.ui.onroad.alert_renderer": {
       "ALERT_BORDER_RADIUS": 30, "ALERT_COLORS": {1: color(218, 111, 37, 100)}, "ALERT_FONT_BIG": 88,
       "ALERT_FONT_SMALL": 66, "ALERT_HEIGHTS": {1: 420}, "ALERT_LINE_SPACING": 45,
-      "ALERT_MARGIN": 40, "ALERT_PADDING": 60, "AlertSize": SimpleNamespace(mid=1),
-      "AlertStatus": SimpleNamespace(userPrompt=1),
+      "ALERT_MARGIN": 40, "ALERT_PADDING": 60, "AlertSize": stub(mid=1),
+      "AlertStatus": stub(userPrompt=1),
     },
     "openpilot.system.ui.lib.application": {
-      "FontWeight": Mock(), "gui_app": SimpleNamespace(width=2160, height=1080, font=Mock()),
+      "FontWeight": Mock(), "gui_app": stub(width=2160, height=1080, font=Mock()),
     },
     "openpilot.system.ui.lib.multilang": {"tr": str, "tr_noop": str},
     "openpilot.system.ui.lib.text_measure": {"measure_text_cached": Mock(return_value=vector(100, 40))},

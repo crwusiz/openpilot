@@ -1,15 +1,16 @@
+from dataclasses import replace
 from enum import IntEnum
 from importlib.util import module_from_spec, spec_from_file_location
 import logging
 from pathlib import Path
 import sys
 from threading import Event, Thread
-from types import SimpleNamespace
 from types import ModuleType
 
 import pytest
 import numpy as np
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.common.constants import UnitConverter
 
 
@@ -39,8 +40,8 @@ MISSING_MODULE = object()
 
 
 def load_cruise_controller():
-  structs = SimpleNamespace(CarState=SimpleNamespace(
-    ButtonEvent=SimpleNamespace(Type=FakeButtonType),
+  structs = stub(CarState=stub(
+    ButtonEvent=stub(Type=FakeButtonType),
     GearShifter=FakeGearShifter,
   ))
   opendbc = ModuleType("opendbc")
@@ -96,7 +97,7 @@ CruiseController = cruise_controller.CruiseController
 
 def test_cruise_debug_logging_survives_stalled_file_sink(monkeypatch, tmp_path):
   log_path = tmp_path / 'cruise_debug.log'
-  monkeypatch.setattr(cruise_controller.DEBUG, 'log_path', log_path)
+  monkeypatch.setattr(cruise_controller, 'DEBUG', replace(cruise_controller.DEBUG, log_path=str(log_path)))
   sink_stalled = Event()
   release_sink = Event()
   producer_finished = Event()
@@ -138,7 +139,7 @@ def test_cruise_debug_logging_survives_stalled_file_sink(monkeypatch, tmp_path):
 
 def test_cruise_debug_logging_handles_unavailable_file(monkeypatch, tmp_path):
   log_path = tmp_path / 'missing_directory' / 'cruise_debug.log'
-  monkeypatch.setattr(cruise_controller.DEBUG, 'log_path', log_path)
+  monkeypatch.setattr(cruise_controller, 'DEBUG', replace(cruise_controller.DEBUG, log_path=str(log_path)))
 
   with cruise_controller.cruise_debug_logging():
     cruise_controller.cruise_log.info('diagnostics are optional')
@@ -149,7 +150,7 @@ def test_cruise_debug_logging_handles_unavailable_file(monkeypatch, tmp_path):
 def make_controller(applied_speed_clu: float):
   controller = CruiseController.__new__(CruiseController)
   controller.apply_limit_speed_clu = applied_speed_clu
-  controller.conv = SimpleNamespace(kph_to_clu=lambda speed: speed)
+  controller.conv = mutable_stub(kph_to_clu=lambda speed: speed)
   return controller
 
 
@@ -194,7 +195,7 @@ def test_curve_smoothing_still_honors_other_limits(immediate):
 def make_limit_inputs(monkeypatch, *, nda=True, school=True, camera_event=True,
                       camera_target=0.0, road=50.0, stock_speed=30.0, section=0.0, school_limit=0.0):
   controller = make_controller(30.0)
-  controller.CP = SimpleNamespace(openpilotLongitudinalControl=True)
+  controller.CP = stub(openpilotLongitudinalControl=True)
   controller.min_set_speed_clu = 10.0
   controller.prev_section_active = False
   controller.prev_section_limit_speed = 0.0
@@ -214,7 +215,7 @@ def make_limit_inputs(monkeypatch, *, nda=True, school=True, camera_event=True,
   debug_state = {}
   controller._debug_limit_state = lambda **kwargs: debug_state.update(kwargs)
 
-  speed_limiter = SimpleNamespace(
+  speed_limiter = stub(
     recv=lambda: None,
     get_active=lambda: nda,
     get_section_limit_speed=lambda: (section, 100.0 if section else 0.0),
@@ -226,13 +227,13 @@ def make_limit_inputs(monkeypatch, *, nda=True, school=True, camera_event=True,
     get_camera_limit_speed_stock=lambda *args: (camera_target, False),
   )
   monkeypatch.setitem(CruiseController._cal_limit_speed.__globals__, "SpeedLimiter",
-                      SimpleNamespace(instance=lambda: speed_limiter))
-  car_state = SimpleNamespace(
+                      stub(instance=lambda: speed_limiter))
+  car_state = stub(
     naviActive=True, naviSectionActive=section > 0, naviSpeed=section or stock_speed,
     speedLimit=30.0 if camera_event else 0.0, speedLimitDistance=500.0 if camera_event else 0.0,
     naviLimitSpeed=road, schoolZoneActive=school, steeringAngleDeg=0.0,
   )
-  sm = {"radarState": SimpleNamespace(leadOne=SimpleNamespace(present=False))}
+  sm = {"radarState": mutable_stub(leadOne=mutable_stub(present=False))}
   return controller, car_state, sm, debug_state
 
 
@@ -281,9 +282,9 @@ def test_school_zone_missing_camera_target_caps_curve_release(monkeypatch):
 
 def make_steer_controller():
   controller = make_controller(30.0)
-  controller.conv = SimpleNamespace(kph_to_clu=lambda speed: speed,
-                                    clu_to_ms=lambda speed: speed / 3.6,
-                                    ms_to_clu=lambda speed: speed * 3.6)
+  controller.conv = mutable_stub(kph_to_clu=lambda speed: speed,
+                                 clu_to_ms=lambda speed: speed / 3.6,
+                                 ms_to_clu=lambda speed: speed * 3.6)
   controller.min_set_speed_clu = 10.0
   controller.max_set_speed_clu = 145.0
   controller.steer_decel_active = False
@@ -309,7 +310,7 @@ def test_limit_debug_separates_model_stock_and_steer_reference(monkeypatch):
   sm["radarState"].leadOne.vRel = 0.0
   messages = []
   monkeypatch.setitem(CruiseController._debug_limit_state.__globals__, "cruise_log",
-                      SimpleNamespace(debug=lambda fmt, *args: messages.append(fmt % args)))
+                      stub(debug=lambda fmt, *args: messages.append(fmt % args)))
 
   controller._cal_limit_speed(car_state, sm, 33.0 / 3.6, 33.0, 60.6)
 
@@ -330,13 +331,13 @@ def test_steer_limit_does_not_compound_as_vehicle_slows():
 @pytest.mark.parametrize("gas_ticks, expected_reference", [(0, 2.0), (101, 30.0)])
 def test_accepted_gas_override_refreshes_low_speed_steer_reference(monkeypatch, gas_ticks, expected_reference):
   controller = make_steer_controller()
-  controller.CP = SimpleNamespace(openpilotLongitudinalControl=True)
+  controller.CP = stub(openpilotLongitudinalControl=True)
   controller.requested_speed_clu = 30.0
   controller.gas_pressed_count = gas_ticks
   controller._cal_steer_based_speed(2.0 / 3.6, 60.6)
   monkeypatch.setitem(CruiseController._override_speed.__globals__, "CruiseStateManager",
-                      SimpleNamespace(instance=lambda: SimpleNamespace(cruise_state_control=False)))
-  car_state = SimpleNamespace(gasPressed=True, cruiseState=SimpleNamespace(enabled=True))
+                      stub(instance=lambda: stub(cruise_state_control=False)))
+  car_state = stub(gasPressed=True, cruiseState=stub(enabled=True))
 
   controller._override_speed(car_state, 30.0, 30.0, False)
 
@@ -348,7 +349,7 @@ def test_accepted_gas_override_refreshes_low_speed_steer_reference(monkeypatch, 
 def make_model_sm(x=None, y=None, *, valid=True):
   x = np.linspace(0.0, 160.0, 81) if x is None else np.asarray(x, dtype=float)
   y = np.zeros_like(x) if y is None else np.asarray(y, dtype=float)
-  model = SimpleNamespace(position=SimpleNamespace(x=x, y=y))
+  model = mutable_stub(position=mutable_stub(x=x, y=y))
 
   class ModelSM(dict):
     logMonoTime = {'modelV2': 1}
@@ -369,7 +370,7 @@ def make_stock_curve_controller():
 def stock_curve_state(**overrides):
   values = {'naviCurveDistance': 20.0, 'naviCurveSpeed': 30.0, 'naviCurveCurvature': 0.02736,
             'naviCurveRouteActive': True, 'naviCurveRouteState': 1}
-  return SimpleNamespace(**(values | overrides))
+  return mutable_stub(**(values | overrides))
 
 
 @pytest.mark.parametrize("distance", [0.01, 0.1, 0.3, 1.99, 4.0, 20.0, 50.0])
@@ -497,8 +498,7 @@ def test_nonfinite_stock_curve_data_is_ignored(field, value):
   (False, True, 1, 255.0),
 ])
 def test_stock_curve_respects_control_and_route_state(monkeypatch, control, mpp_control, route_state, expected):
-  monkeypatch.setattr(cruise_controller.STOCK_CURVE, "control", control)
-  monkeypatch.setattr(cruise_controller.STOCK_CURVE, "mpp_control", mpp_control)
+  monkeypatch.setattr(cruise_controller, "STOCK_CURVE", replace(cruise_controller.STOCK_CURVE, control=control, mpp_control=mpp_control))
   controller, _, _, _, _ = make_full_controller(monkeypatch)
   car_state = stock_curve_state(naviCurveRouteActive=route_state == 1, naviCurveRouteState=route_state)
 
@@ -572,8 +572,8 @@ def test_numerically_unstable_path_tail_does_not_create_curve_limit():
   y = np.zeros(33)
   y[-2:] = [0.02, 0.05]
   sm = make_model_sm(x, y)
-  sm['modelV2'].orientationRate = SimpleNamespace(z=[0.0] * 33)
-  sm['modelV2'].velocity = SimpleNamespace(x=[49.0 / 3.6] * 33)
+  sm['modelV2'].orientationRate = stub(z=[0.0] * 33)
+  sm['modelV2'].velocity = stub(x=[49.0 / 3.6] * 33)
 
   cap = controller._cal_curve_speed_adaptive(sm, 49.0 / 3.6, 60.6)
 
@@ -653,8 +653,8 @@ def test_credible_path_preview_keeps_strong_curve_limit_before_yaw_changes():
 def make_curved_model_sm(*, radius=50.0, extent=40.0):
   x = np.linspace(0.0, extent, 81)
   sm = make_model_sm(x, radius - np.sqrt(radius ** 2 - x ** 2))
-  sm['modelV2'].orientationRate = SimpleNamespace(z=[0.0] * 81)
-  sm['modelV2'].velocity = SimpleNamespace(x=[10.0] * 81)
+  sm['modelV2'].orientationRate = stub(z=[0.0] * 81)
+  sm['modelV2'].velocity = stub(x=[10.0] * 81)
   return sm
 
 
@@ -705,8 +705,8 @@ def test_curve_cap_survives_slowing_below_its_safe_speed(monkeypatch):
 
   # Reaching the cap alone cannot release it; a straight path can.
   model = sm['modelV2']
-  sm['modelV2'] = SimpleNamespace(position=SimpleNamespace(x=model.position.x, y=np.zeros(81)),
-                                  orientationRate=model.orientationRate, velocity=model.velocity)
+  sm['modelV2'] = stub(position=stub(x=model.position.x, y=np.zeros(81)),
+                       orientationRate=model.orientationRate, velocity=model.velocity)
   sm.logMonoTime = {'modelV2': 100}
   assert controller._cal_curve_speed_adaptive(sm, 36.0 / 3.6, 60.6) == 255.0
 
@@ -715,8 +715,8 @@ def test_yaw_curve_cap_above_ego_still_limits_requested_set(monkeypatch):
   controller, _, _, _, _ = make_full_controller(monkeypatch)
   sm = make_model_sm()
   model = sm['modelV2']
-  model.orientationRate = SimpleNamespace(z=[0.09] * 81)
-  model.velocity = SimpleNamespace(x=[20.0] * 81)
+  model.orientationRate = mutable_stub(z=[0.09] * 81)
+  model.velocity = stub(x=[20.0] * 81)
 
   cap = controller._cal_curve_speed_adaptive(sm, 44.0 / 3.6, 60.6)
 
@@ -731,8 +731,8 @@ def test_set_changes_refresh_curve_estimates_without_new_model_frame(monkeypatch
   controller, _, _, _, _ = make_full_controller(monkeypatch)
   sm = make_curved_model_sm() if source == 'path' else make_model_sm()
   if source == 'yaw':
-    sm['modelV2'].orientationRate = SimpleNamespace(z=[0.09] * 81)
-    sm['modelV2'].velocity = SimpleNamespace(x=[20.0] * 81)
+    sm['modelV2'].orientationRate = stub(z=[0.09] * 81)
+    sm['modelV2'].velocity = stub(x=[20.0] * 81)
 
   assert controller._cal_curve_speed_adaptive(sm, 44.0 / 3.6, 20.0) == 255.0
   first_cap = controller._cal_curve_speed_adaptive(sm, 44.0 / 3.6, 60.6)
@@ -777,8 +777,8 @@ def test_curve_set_caps_have_same_physical_speed_in_cluster_units(monkeypatch, s
     controller, _, _, _, _ = make_full_controller(monkeypatch, is_metric=is_metric)
     sm = make_curved_model_sm(radius=200.0, extent=120.0) if source == 'path' else make_model_sm()
     if source == 'yaw':
-      sm['modelV2'].orientationRate = SimpleNamespace(z=[0.075] * 81)
-      sm['modelV2'].velocity = SimpleNamespace(x=[20.0] * 81)
+      sm['modelV2'].orientationRate = stub(z=[0.075] * 81)
+      sm['modelV2'].velocity = stub(x=[20.0] * 81)
     cap = controller._cal_curve_speed_adaptive(sm, 22.0, controller.conv.kph_to_clu(100.0))
     assert cap != 255.0
     caps_kph.append(controller.conv.clu_to_kph(cap))
@@ -797,7 +797,7 @@ def test_invalid_model_path_does_not_create_curve_limit(field):
 @pytest.mark.parametrize("orientation, velocity", [([0.1], [30.0, 30.0]), ([float('nan')], [30.0])])
 def test_invalid_acceleration_model_does_not_create_curve_limit(orientation, velocity):
   controller = make_steer_controller()
-  model = SimpleNamespace(orientationRate=SimpleNamespace(z=orientation), velocity=SimpleNamespace(x=velocity))
+  model = stub(orientationRate=stub(z=orientation), velocity=stub(x=velocity))
   assert controller._get_acc_based_speed(model, 30.0, 15.0, 40.0) == (255.0, 0.0)
 
 
@@ -817,15 +817,15 @@ def make_full_controller(monkeypatch, *, stock_long=False, pcm_cruise=True, stat
                          is_metric=True, nda=True, road=0.0, section=0.0, camera=0.0):
   conv = UnitConverter.__new__(UnitConverter)
   conv.is_metric = is_metric
-  params = SimpleNamespace(get_bool=lambda key: key == "CruiseStateControl" and state_control)
+  params = stub(get_bool=lambda key: key == "CruiseStateControl" and state_control)
   monkeypatch.setattr(cruise_controller, "Params", lambda: params)
   monkeypatch.setattr(cruise_controller, "UnitConverter", lambda: conv)
   manager = cruise_controller.CruiseStateManager()
   monkeypatch.setattr(cruise_controller.CruiseStateManager, "_instance", manager, raising=False)
 
-  navi = SimpleNamespace(roadLimitSpeed=road, sectionLimitSpeed=section, sectionLeftDist=100.0 if section else 0.0,
-                         camLimitSpeed=camera, camLimitSpeedLeftDist=100.0 if camera else 0.0)
-  limiter = SimpleNamespace(
+  navi = mutable_stub(roadLimitSpeed=road, sectionLimitSpeed=section, sectionLeftDist=100.0 if section else 0.0,
+                      camLimitSpeed=camera, camLimitSpeedLeftDist=100.0 if camera else 0.0)
+  limiter = mutable_stub(
     conv=conv, naviData=navi, recv=lambda: None, get_active=lambda: nda,
     get_road_limit_speed=lambda: navi.roadLimitSpeed if nda else 0.0,
     get_section_limit_speed=lambda: (navi.sectionLimitSpeed, navi.sectionLeftDist),
@@ -833,19 +833,19 @@ def make_full_controller(monkeypatch, *, stock_long=False, pcm_cruise=True, stat
     get_max_speed=lambda speed: (camera, False), get_in_school_zone=lambda: False,
     get_camera_limit_speed_stock=lambda *args: (camera, False),
   )
-  monkeypatch.setattr(cruise_controller, "SpeedLimiter", SimpleNamespace(instance=lambda: limiter))
-  cp = SimpleNamespace(openpilotLongitudinalControl=not stock_long, pcmCruise=pcm_cruise)
-  ci = SimpleNamespace(CS=SimpleNamespace(cruise_buttons=[FakeButtons.NONE]), create_buttons=lambda button: button)
+  monkeypatch.setattr(cruise_controller, "SpeedLimiter", stub(instance=lambda: limiter))
+  cp = stub(openpilotLongitudinalControl=not stock_long, pcmCruise=pcm_cruise)
+  ci = stub(CS=stub(cruise_buttons=[FakeButtons.NONE]), create_buttons=lambda button: button)
   controller = CruiseController(cp, ci)
-  car_state = SimpleNamespace(
+  car_state = mutable_stub(
     vEgo=60.0 / 3.6, vEgoCluster=60.0 / 3.6, gasPressed=False, brakePressed=False,
     buttonEvents=[], gearShifter=FakeGearShifter.drive, steeringAngleDeg=0.0,
-    cruiseState=SimpleNamespace(enabled=True, available=True, speed=90.0 / 3.6, standstill=False),
+    cruiseState=mutable_stub(enabled=True, available=True, speed=90.0 / 3.6, standstill=False),
     naviActive=False, naviSectionActive=False, naviSpeed=0.0, naviLimitSpeed=road,
     speedLimit=camera, speedLimitDistance=100.0 if camera else 0.0, schoolZoneActive=False,
   )
   sm = make_model_sm(valid=False)
-  sm['radarState'] = SimpleNamespace(leadOne=SimpleNamespace(present=False, dRel=0.0, vRel=0.0))
+  sm['radarState'] = stub(leadOne=stub(present=False, dRel=0.0, vRel=0.0))
   return controller, car_state, sm, manager, limiter
 
 
@@ -922,10 +922,10 @@ def test_stock_cruise_decelerates_to_minimum_supported_speed(monkeypatch, camera
 @pytest.mark.parametrize("other_button", [FakeButtonType.mainCruise, FakeButtonType.lkas])
 def test_unrelated_button_release_keeps_held_cruise_button(other_button):
   handler = cruise_controller.CruiseButtonHandler()
-  handler.update([SimpleNamespace(type=FakeButtonType.decelCruise, pressed=True)])
+  handler.update([stub(type=FakeButtonType.decelCruise, pressed=True)])
 
-  assert handler.update([SimpleNamespace(type=other_button, pressed=False)]) == (FakeButtonType.unknown, False, False)
-  assert handler.update([SimpleNamespace(type=FakeButtonType.decelCruise, pressed=False)]) == (FakeButtonType.decelCruise, False, False)
+  assert handler.update([stub(type=other_button, pressed=False)]) == (FakeButtonType.unknown, False, False)
+  assert handler.update([stub(type=FakeButtonType.decelCruise, pressed=False)]) == (FakeButtonType.decelCruise, False, False)
 
 
 @pytest.mark.parametrize("new_target", [70.0, 80.0, 0.0])
@@ -985,7 +985,7 @@ def test_held_brake_prevents_cruise_reengagement(monkeypatch, button):
   manager.prev_brake_pressed = True
   cs.brakePressed = True
   for pressed in (True, False):
-    cs.buttonEvents = [SimpleNamespace(type=button, pressed=pressed)]
+    cs.buttonEvents = [stub(type=button, pressed=pressed)]
     manager.update(cs, [0])
 
   assert not manager.enabled
@@ -1068,7 +1068,7 @@ def test_non_pcm_cruise_uses_own_set_when_stock_set_is_zero(monkeypatch):
   controller.update_v_cruise(cs, sm, True)
   controller.spam_message(cs, [])
   for pressed in (True, False):
-    cs.buttonEvents = [SimpleNamespace(type=FakeButtonType.accelCruise, pressed=pressed)]
+    cs.buttonEvents = [stub(type=FakeButtonType.accelCruise, pressed=pressed)]
     controller.update_v_cruise(cs, sm, True)
     controller.spam_message(cs, [])
 
@@ -1085,7 +1085,7 @@ def test_non_pcm_resume_retains_previous_set_through_disabled_frames(monkeypatch
     controller.update_v_cruise(cs, sm, False)
 
   cs.cruiseState.enabled = True
-  cs.buttonEvents = [SimpleNamespace(type=FakeButtonType.accelCruise, pressed=True)]
+  cs.buttonEvents = [stub(type=FakeButtonType.accelCruise, pressed=True)]
   controller.update_v_cruise(cs, sm, True)
 
   assert controller.requested_speed_clu == pytest.approx(90.0)
@@ -1151,7 +1151,7 @@ def test_synthetic_cruise_state_does_not_generate_stock_button_feedback(monkeypa
 def test_lead_limit_does_not_toggle_at_logged_relative_speed_boundary(monkeypatch):
   # September 11, 15:11:09: dRel=19 m, vRel around -1 m/s, SET=60.6, ego=30.
   controller, _, _, _, _ = make_full_controller(monkeypatch)
-  lead = SimpleNamespace(present=True, dRel=19.0, vRel=-1.05)
+  lead = mutable_stub(present=True, dRel=19.0, vRel=-1.05)
   assert controller._cal_lead_speed(lead, 30.0) < 30.0
   for v_rel in (-0.99, -1.01, -0.98, -1.02):
     lead.vRel = v_rel
@@ -1165,7 +1165,7 @@ def test_lead_limit_does_not_toggle_at_logged_relative_speed_boundary(monkeypatc
 
 def test_lead_limit_has_separate_distance_entry_and_release_boundaries(monkeypatch):
   controller, _, _, _, _ = make_full_controller(monkeypatch)
-  lead = SimpleNamespace(present=True, dRel=70.0, vRel=-3.0)
+  lead = mutable_stub(present=True, dRel=70.0, vRel=-3.0)
   assert controller._cal_lead_speed(lead, 40.0) < 40.0
   lead.dRel = 72.1  # Just beyond the original 22 s boundary.
   assert controller._cal_lead_speed(lead, 40.0) < 40.0
@@ -1178,13 +1178,13 @@ def test_lead_limit_has_separate_distance_entry_and_release_boundaries(monkeypat
 @pytest.mark.parametrize("distance", [5.0, 4.0, 1.0])
 def test_closing_lead_inside_distance_buffer_keeps_limit(monkeypatch, distance):
   controller, _, _, _, _ = make_full_controller(monkeypatch)
-  lead = SimpleNamespace(present=True, dRel=distance, vRel=-2.0)
+  lead = stub(present=True, dRel=distance, vRel=-2.0)
   assert controller._cal_lead_speed(lead, 30.0) == controller.min_set_speed_clu
 
 
 def test_lost_lead_and_reset_clear_lead_hysteresis(monkeypatch):
   controller, _, _, _, _ = make_full_controller(monkeypatch)
-  lead = SimpleNamespace(present=True, dRel=19.0, vRel=-1.05)
+  lead = mutable_stub(present=True, dRel=19.0, vRel=-1.05)
   controller._cal_lead_speed(lead, 30.0)
   lead.present = False
   assert controller._cal_lead_speed(lead, 30.0) == 255.0
@@ -1202,11 +1202,11 @@ def test_curve_estimates_are_logged_and_cleared_with_invalid_model(monkeypatch):
   sm.all_checks = lambda services: True
   model = sm['modelV2']
   model.position.y = 0.001 * np.asarray(model.position.x) ** 2
-  model.orientationRate = SimpleNamespace(z=[0.1] * 81)
-  model.velocity = SimpleNamespace(x=[20.0] * 81)
+  model.orientationRate = stub(z=[0.1] * 81)
+  model.velocity = stub(x=[20.0] * 81)
   messages = []
   monkeypatch.setattr(cruise_controller, 'cruise_log',
-                      SimpleNamespace(info=lambda *args: None, debug=lambda fmt, *args: messages.append(fmt % args)))
+                      stub(info=lambda *args: None, debug=lambda fmt, *args: messages.append(fmt % args)))
 
   controller._cal_curve_speed_adaptive(sm, 20.0, 90.0)
   assert controller.curve_estimates is not None
@@ -1228,7 +1228,7 @@ def test_stock_curve_validation_changes_are_logged_with_model_coverage(monkeypat
   messages = []
   monkeypatch.setattr(cruise_controller.time, 'monotonic', lambda: 10.0)
   monkeypatch.setattr(cruise_controller, 'cruise_log',
-                      SimpleNamespace(debug=lambda fmt, *args: messages.append(fmt % args)))
+                      stub(debug=lambda fmt, *args: messages.append(fmt % args)))
 
   controller._cal_limit_speed(cs, sm, cs.vEgo, 60.0, 90.0)
   sm.all_checks = lambda services: True
@@ -1276,7 +1276,7 @@ def test_pcm_enable_edge_uses_stock_set_instead_of_previous_request(monkeypatch,
 def test_long_press_repeats_at_threshold_without_short_press_on_release():
   handler = cruise_controller.CruiseButtonHandler()
   button = FakeButtonType.accelCruise
-  assert handler.update([SimpleNamespace(type=button, pressed=True)]) == (FakeButtonType.unknown, False, False)
+  assert handler.update([stub(type=button, pressed=True)]) == (FakeButtonType.unknown, False, False)
   for _ in range(49):
     assert handler.update([]) == (FakeButtonType.unknown, False, False)
 
@@ -1284,20 +1284,20 @@ def test_long_press_repeats_at_threshold_without_short_press_on_release():
   for _ in range(49):
     assert handler.update([]) == (FakeButtonType.unknown, True, False)
   assert handler.update([]) == (button, True, False)
-  assert handler.update([SimpleNamespace(type=button, pressed=False)]) == (FakeButtonType.unknown, False, False)
+  assert handler.update([stub(type=button, pressed=False)]) == (FakeButtonType.unknown, False, False)
 
 
 @pytest.mark.parametrize("idle_ticks, expected_double", [(37, True), (38, False)])
 def test_double_press_window_counts_press_and_release_frames(idle_ticks, expected_double):
   handler = cruise_controller.CruiseButtonHandler()
   button = FakeButtonType.decelCruise
-  handler.update([SimpleNamespace(type=button, pressed=True)])
-  assert handler.update([SimpleNamespace(type=button, pressed=False)]) == (button, False, False)
+  handler.update([stub(type=button, pressed=True)])
+  assert handler.update([stub(type=button, pressed=False)]) == (button, False, False)
   for _ in range(idle_ticks):
     handler.update([])
-  handler.update([SimpleNamespace(type=button, pressed=True)])
+  handler.update([stub(type=button, pressed=True)])
 
-  assert handler.update([SimpleNamespace(type=button, pressed=False)]) == (button, False, expected_double)
+  assert handler.update([stub(type=button, pressed=False)]) == (button, False, expected_double)
 
 
 def test_long_cancel_restores_availability_after_timeout(monkeypatch):

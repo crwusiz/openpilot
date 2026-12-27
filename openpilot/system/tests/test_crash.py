@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,11 +22,11 @@ class TestCrash(unittest.TestCase):
     self.locationd_path = self.log_dir / 'tmux_locationd.log'
     self.locationd_flag = self.log_dir / 'tmux_locationd.log.uploaded'
     self.lock_path = Path(self.temp_dir.name) / 'tmux_error.log.lock'
-    self.enterContext(patch.object(log_paths.LOG_PATHS, 'log_dir', self.log_dir))
-    self.enterContext(patch.object(log_paths.LOG_PATHS, 'cluster_pull_state', self.log_dir.parent / 'cluster-pull-state'))
-    self.enterContext(patch.object(crash.CRASH, 'log_path', self.log_path))
-    self.enterContext(patch.object(crash.CRASH, 'upload_flag', self.flag_path))
-    self.enterContext(patch.object(log_paths.LOG_PATHS, 'crash_upload_lock', self.lock_path))
+    paths = replace(log_paths.LOG_PATHS, log_dir=self.log_dir, cluster_pull_state=self.log_dir.parent / 'cluster-pull-state',
+                    crash_upload_lock=self.lock_path)
+    self.enterContext(patch.object(log_paths, 'LOG_PATHS', paths))
+    self.enterContext(patch.object(crash, 'LOG_PATHS', paths))
+    self.enterContext(patch.object(crash, 'CRASH', replace(crash.CRASH, log_path=self.log_path, upload_flag=self.flag_path)))
     self.enterContext(patch.object(crash, '_upload_process', None))
     self.cloudlog = self.enterContext(patch.object(crash, 'cloudlog'))
     self.popen = self.enterContext(patch.object(crash.subprocess, 'Popen'))

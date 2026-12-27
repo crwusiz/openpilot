@@ -1,11 +1,11 @@
 import ast
 import __future__
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.system.manager import cluster_process
 
 
@@ -23,7 +23,7 @@ def manager(monkeypatch):
   monkeypatch.setattr(cluster_process, "record_process_exit", report)
   monkeypatch.setattr(cluster_process, "flog", messages)
   values = {"ClusterDisplayTransport": "usb"}
-  params = SimpleNamespace(get=values.get)
+  params = stub(get=values.get)
 
   class Managed:
     def __init__(self, name):
@@ -40,7 +40,7 @@ def manager(monkeypatch):
         self.shutting_down = False
       if self.proc is None:
         self.starts += 1
-        self.proc = SimpleNamespace(pid=100 + self.starts, exitcode=None)
+        self.proc = mutable_stub(pid=100 + self.starts, exitcode=None)
 
     def stop(self, block=True):
       self.proc = None
@@ -51,7 +51,7 @@ def manager(monkeypatch):
   def tick():
     return namespace["ensure_running"]([process, other], False, params, None)
 
-  return SimpleNamespace(process=process, other=other, tick=tick, values=values, report=report, messages=messages)
+  return stub(process=process, other=other, tick=tick, values=values, report=report, messages=messages)
 
 
 def test_normal_mode_exit_restarts_cluster_instead_of_leaving_dead_process_reference(manager):

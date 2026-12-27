@@ -1,16 +1,16 @@
 import hashlib
 import struct
-from types import SimpleNamespace
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.usb_display import turing_protocol
 
 
 def test_h264_command_matches_the_previous_vendor_wire_packet(monkeypatch):
   # Golden packet captured from the previous vendor implementation with this
   # clock and a 32 KiB H.264 chunk. Keep the panel protocol unchanged.
-  monkeypatch.setattr(turing_protocol, "time", SimpleNamespace(
+  monkeypatch.setattr(turing_protocol, "time", stub(
     time=lambda: 12345.125, mktime=lambda _date: 10000.0,
     localtime=lambda _now: (2026, 10, 17, 0, 0, 0, 0, 0, 0),
   ))

@@ -1,45 +1,59 @@
 """Read-only TBT diagnostics for the cluster and log replay. No control messages or device dependencies."""
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
-from types import SimpleNamespace
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from openpilot.selfdrive.controls.lib.atc_labels import LABEL, REASON as R
 from openpilot.selfdrive.controls.lib.atc_checks import CLEARANCE, COMMAND, LANE_LINE, SIGNAL, front_gap_blocked
 from openpilot.selfdrive.navigation.tbt import TBT
 
-# Diagnostic windows only. A status update can repeat an earlier guidance fix.
-OBSERVER = SimpleNamespace(
-  services=("naviTbt", "carState", "carControl", "modelV2", "radarState"),
-  publish_timeout_ns=1_500_000_000,
-  guidance_timeout_s=5.,
-  car_timeout_ns=100_000_000,
-  sample_timeout_ns=350_000_000,
-  lever_hold_ns=1_000_000_000,
-  phase_reasons={"signal": R.signal_request, "change": R.change_request, "turn": R.turn_request},
-)
 
-ROUTE = SimpleNamespace(
-  review_distance_m=350,
-  progress_tolerance_m=15.,
-  point_tolerance_m=50.,
-  right_candidates=("forkRight", "exitRight"),
-  maneuvers_by_source={0: TBT.tmap, 1: TBT.naver},
-  commands={
+# Diagnostic windows only. A status update can repeat an earlier guidance fix.
+@dataclass(frozen=True, slots=True)
+class ObserverConfig:
+  services: tuple[str, ...] = ("naviTbt", "carState", "carControl", "modelV2", "radarState")
+  publish_timeout_ns: int = 1_500_000_000
+  guidance_timeout_s: float = 5.
+  car_timeout_ns: int = 100_000_000
+  sample_timeout_ns: int = 350_000_000
+  lever_hold_ns: int = 1_000_000_000
+  phase_reasons: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
+    "signal": R.signal_request, "change": R.change_request, "turn": R.turn_request,
+  }))
+
+
+OBSERVER = ObserverConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RouteConfig:
+  review_distance_m: int = 350
+  progress_tolerance_m: float = 15.
+  point_tolerance_m: float = 50.
+  right_candidates: tuple[str, ...] = ("forkRight", "exitRight")
+  maneuvers_by_source: Mapping[int, Mapping[int, str]] = field(default_factory=lambda: MappingProxyType({0: TBT.tmap, 1: TBT.naver}))
+  commands: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({
     "turnRight": COMMAND.turn_right, "turnLeft": COMMAND.turn_left,
     "exitRight": COMMAND.exit_right, "forkRight": COMMAND.fork_right,
-  },
-)
+  }))
 
-EVIDENCE = SimpleNamespace(
-  min_speed_mps=50 / 3.6,
-  side_gap_m=7,
-  rear_gap_m=5.,
-  rear_prediction_s=3.,
-  max_edge_std=0.5,
-  min_lane_prob=0.5,
-  edge_prob_threshold=0.35,
-)
+
+ROUTE = RouteConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceConfig:
+  min_speed_mps: float = 50 / 3.6
+  side_gap_m: int = 7
+  rear_gap_m: float = 5.
+  rear_prediction_s: float = 3.
+  max_edge_std: float = 0.5
+  min_lane_prob: float = 0.5
+  edge_prob_threshold: float = 0.35
+
+
+EVIDENCE = EvidenceConfig()
 
 
 @dataclass(frozen=True, slots=True)

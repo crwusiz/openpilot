@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from types import SimpleNamespace
 import logging
 import time
 
@@ -13,66 +12,85 @@ from openpilot.common.constants import UnitConverter
 from openpilot.common.logging_extra import queued_file_logging
 
 
-DEBUG = SimpleNamespace(
-  log_path="/data/log/traffic_debug.log",
-  max_bytes=10 * 1024 * 1024,
-  backup_count=2,
-  interval_s=0.5,
-)
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+  log_path: str = "/data/log/traffic_debug.log"
+  max_bytes: int = 10 * 1024 * 1024
+  backup_count: int = 2
+  interval_s: float = 0.5
 
-MOTION = SimpleNamespace(
-  terminal_speed_filter_window=10,
-  stop_confirm_s=0.2,
-  go_confirm_s=1.0,
-  evidence_decay_rate=2.0,
-  standstill_speed_kph=1.0,
-  lead_margin_m=3.0,
-  standstill_stop_distance_m=20.0,
-  standstill_terminal_speed_ms=10.0,
-  max_stop_detection_speed_kph=82.0,
-  stop_distance_speed_bp_ms=(UnitConverter.kph_to_ms(60.0), UnitConverter.kph_to_ms(80.0)),
-  stop_distance_thresholds_m=(120.0, 150.0),
-  stop_terminal_speed_ms=3.0,
-  stop_speed_ratio=0.7,
-  max_lateral_offset_m=5.0,
-  go_distance_m=20.0,
-  go_terminal_speed_ms=5.0,
-  go_speed_increase_ms=2.0,
-)
 
-STOP_DISTANCE = SimpleNamespace(
-  model_position_index=31,
-  sample_count=8,  # 0.4 s at the 20 Hz model rate
-  advance_speed_bp_kph=(0.0, 100.0),
-  advance_distance_ratios=(1.0, 0.7),
-  fade_distance_bp_m=(0.0, 50.0),
-  line_buffer_m=1.0,
-  inactive_distance_m=1000.0,
-)
+DEBUG = DebugConfig()
 
-STOP_CONTROL = SimpleNamespace(
-  max_entry_steering_angle_deg=50.0,
-  entry_suppression_s=10.0,
-  moving_release_min_speed_kph=5.0,
-  moving_release_confirm_s=1.0,
-  state_transition_speed_kph=5.0,
-  initial_prepare_stop_distance_m=5.0,
-  adjusted_stop_distance_min_m=10.0,
-  lead_near_stop_margin_m=2.0,
-  stopped_speed_ms=0.3,
-  stopped_hold_s=0.5,
-)
 
-BRAKING = SimpleNamespace(
+@dataclass(frozen=True, slots=True)
+class MotionConfig:
+  terminal_speed_filter_window: int = 10
+  stop_confirm_s: float = 0.2
+  go_confirm_s: float = 1.0
+  evidence_decay_rate: float = 2.0
+  standstill_speed_kph: float = 1.0
+  lead_margin_m: float = 3.0
+  standstill_stop_distance_m: float = 20.0
+  standstill_terminal_speed_ms: float = 10.0
+  max_stop_detection_speed_kph: float = 82.0
+  stop_distance_speed_bp_ms: tuple[float, ...] = (UnitConverter.kph_to_ms(60.0), UnitConverter.kph_to_ms(80.0))
+  stop_distance_thresholds_m: tuple[float, ...] = (120.0, 150.0)
+  stop_terminal_speed_ms: float = 3.0
+  stop_speed_ratio: float = 0.7
+  max_lateral_offset_m: float = 5.0
+  go_distance_m: float = 20.0
+  go_terminal_speed_ms: float = 5.0
+  go_speed_increase_ms: float = 2.0
+
+
+MOTION = MotionConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StopDistanceConfig:
+  model_position_index: int = 31
+  sample_count: int = 8  # 0.4 s at the 20 Hz model rate
+  advance_speed_bp_kph: tuple[float, ...] = (0.0, 100.0)
+  advance_distance_ratios: tuple[float, ...] = (1.0, 0.7)
+  fade_distance_bp_m: tuple[float, ...] = (0.0, 50.0)
+  line_buffer_m: float = 1.0
+  inactive_distance_m: float = 1000.0
+
+
+STOP_DISTANCE = StopDistanceConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StopControlConfig:
+  max_entry_steering_angle_deg: float = 50.0
+  entry_suppression_s: float = 10.0
+  moving_release_min_speed_kph: float = 5.0
+  moving_release_confirm_s: float = 1.0
+  state_transition_speed_kph: float = 5.0
+  initial_prepare_stop_distance_m: float = 5.0
+  adjusted_stop_distance_min_m: float = 10.0
+  lead_near_stop_margin_m: float = 2.0
+  stopped_speed_ms: float = 0.3
+  stopped_hold_s: float = 0.5
+
+
+STOP_CONTROL = StopControlConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class BrakingConfig:
   # Positive deceleration magnitudes, from comfortable to maximum braking.
-  soft_decel_mps2=2.2,
-  max_decel_mps2=4.0,
-  urgency_bp_mps2=(4.0, 5.0),
-  response_time_s=0.5,
-  distance_uncertainty_m=5.0,
-  decel_safety_buffer_mps2=0.2,
-  mpc_sources=("cruise", "e2e"),
-)
+  soft_decel_mps2: float = 2.2
+  max_decel_mps2: float = 4.0
+  urgency_bp_mps2: tuple[float, ...] = (4.0, 5.0)
+  response_time_s: float = 0.5
+  distance_uncertainty_m: float = 5.0
+  decel_safety_buffer_mps2: float = 0.2
+  mpc_sources: tuple[str, ...] = ("cruise", "e2e")
+
+
+BRAKING = BrakingConfig()
 
 traffic_log = logging.getLogger("traffic")
 traffic_log.setLevel(logging.DEBUG)
@@ -219,7 +237,7 @@ class TrafficMotionDetector:
       filtered_terminal_speed_ms,
       terminal_distance,
       lateral_offset,
-      stop_evidence,
+      bool(stop_evidence),
       go_evidence,
     )
     self._update_motion(observation)

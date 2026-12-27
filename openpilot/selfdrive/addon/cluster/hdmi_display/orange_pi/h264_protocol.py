@@ -4,41 +4,72 @@ import math
 import secrets
 import struct
 import zlib
-from types import SimpleNamespace
+from dataclasses import astuple, dataclass, field
+
 
 # Pi asks on the Wi-Fi broadcast address. The C4 replies only to the sender.
 # Each search has its own token so replies from a previous attempt are ignored.
-DISCOVERY = SimpleNamespace(query=b"OPCH-D1?", reply=b"OPCH-D1!", token_bytes=12)
-GAP_PROBE = SimpleNamespace(query=b"OPCH-P1?", reply=b"OPCH-P1!", token_bytes=12, serial_bytes=4, min_interval_s=0.09)
+@dataclass(frozen=True, slots=True)
+class DiscoveryConfig:
+  query: bytes = b"OPCH-D1?"
+  reply: bytes = b"OPCH-D1!"
+  token_bytes: int = 12
 
-KIND = SimpleNamespace(
-  hello=1,
-  offer=2,
-  answer=3,
-  state=4,
-  feedback=5,
-  error=6,
-  state_zlib=7,
-  prepare=8,
-  state_delta_zlib=9,
-)
-CONTROL = SimpleNamespace(
-  magic=b"OPCH",
-  header=struct.Struct("!4sBB2xII"),
-  version=1,
-  max_size=64 * 1024,
-  max_fields=96,
-  max_key_chars=96,
-  max_array_items=128,
-  max_value_depth=7,
-  max_number=1e30,
-  kinds=frozenset(vars(KIND).values()),
-)
+
+DISCOVERY = DiscoveryConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class GapProbeConfig:
+  query: bytes = b"OPCH-P1?"
+  reply: bytes = b"OPCH-P1!"
+  token_bytes: int = 12
+  serial_bytes: int = 4
+  min_interval_s: float = 0.09
+
+
+GAP_PROBE = GapProbeConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class KindConfig:
+  hello: int = 1
+  offer: int = 2
+  answer: int = 3
+  state: int = 4
+  feedback: int = 5
+  error: int = 6
+  state_zlib: int = 7
+  prepare: int = 8
+  state_delta_zlib: int = 9
+
+
+KIND = KindConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ControlConfig:
+  magic: bytes = b"OPCH"
+  header: struct.Struct = field(default_factory=lambda: struct.Struct("!4sBB2xII"))
+  version: int = 1
+  max_size: int = 64 * 1024
+  max_fields: int = 96
+  max_key_chars: int = 96
+  max_array_items: int = 128
+  max_value_depth: int = 7
+  max_number: float = 1e30
+  kinds: frozenset[int] = frozenset(astuple(KIND))
+
+
+CONTROL = ControlConfig()
+
+
 # A Linux feedback tick can contain kernel timestamps, probe counters, a
 # completed display stall and a resource snapshot together. Older peers
 # accept nested metrics and still use the top-level health and IDR fields.
-FEEDBACK = SimpleNamespace(
-  details=frozenset((
+@dataclass(frozen=True, slots=True)
+class FeedbackConfig:
+  details: frozenset[str] = frozenset((
     "camera_gap_rtp_count", "camera_gap_rtp_total_ms", "camera_gap_rtp_max_ms", "camera_gap_rtp_to_decode_ms",
     "camera_gap_decode_to_display_ms", "camera_delay_samples", "camera_extra_delay_sum_ms", "camera_extra_delay_max_ms",
     "camera_extra_delay_250ms", "camera_extra_delay_500ms", "camera_yuv_frames", "camera_rgb_frames",
@@ -49,34 +80,46 @@ FEEDBACK = SimpleNamespace(
     "hud_prepare_jobs", "hud_prepared", "hud_reused", "render_avg_ms", "display_avg_ms", "queue_wait_avg_ms",
     "rgb_convert_avg_ms", "rgb_dispatch_wait_avg_ms", "rgb_worker_avg_ms", "rgb_resume_wait_avg_ms",
     "pi_resource_age_ms", "pi_system_cpu_pct", "pi_cpu_pct", "pi_gpu_pct", "pi_wifi_freq_mhz", "pi_wifi_signal_dbm",
-  )),
-  essential=frozenset((
+  ))
+  essential: frozenset[str] = frozenset((
     "screen_off", "state_stale", "video_stale", "state_age_ms", "video_age_ms", "decode_age_ms", "latest_rtp_age_ms",
     "display_fps", "camera_display_fps", "camera_display_gap_max_ms", "camera_stalls_500ms", "camera_intervals",
     "camera_interval_sum_ms", "camera_gaps_100ms", "camera_gaps_250ms", "camera_view_hidden", "hidden_camera_fps",
     "park_page_visible", "decoded_fps", "decoder_errors", "keyframe_request", "recovery_reason",
-  )),
-)
-SCENE = SimpleNamespace(
-  path_keys=(
+  ))
+
+
+FEEDBACK = FeedbackConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SceneConfig:
+  path_keys: tuple[str, ...] = (
     "path_x", "path_y", "path_z", "model_frame_id", "velocity_x", "acceleration_x", "lane_lines", "lane_line_probs",
     "road_edges", "road_edge_stds", "leads", "camera_height", "calib_transform",
-  ),
-  park_weather_fields=("code", "temperature_c", "max_c", "min_c", "dust_grade"),
-  state_freshness_s=0.5,
-  dictionary_encoding="zlib-prev",
-  delta_encoding="zlib-prev-d2",
-  delta_scale=1000,
-  delta_limit=1_000_000_000,
-  dictionary_reset_interval=20,
-)
-VIDEO = SimpleNamespace(
-  max_output_width=4096,
-  max_output_height=2160,
-  max_decoded_dimension=4096,
-  max_pixels=4 * 1024 * 1024,
-  max_fps=60,
-)
+  )
+  park_weather_fields: tuple[str, ...] = ("code", "temperature_c", "max_c", "min_c", "dust_grade")
+  state_freshness_s: float = 0.5
+  dictionary_encoding: str = "zlib-prev"
+  delta_encoding: str = "zlib-prev-d2"
+  delta_scale: int = 1000
+  delta_limit: int = 1_000_000_000
+  dictionary_reset_interval: int = 20
+
+
+SCENE = SceneConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class VideoConfig:
+  max_output_width: int = 4096
+  max_output_height: int = 2160
+  max_decoded_dimension: int = 4096
+  max_pixels: int = 4 * 1024 * 1024
+  max_fps: int = 60
+
+
+VIDEO = VideoConfig()
 
 
 def discovery_query() -> bytes:

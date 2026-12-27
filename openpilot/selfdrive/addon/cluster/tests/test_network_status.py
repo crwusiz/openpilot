@@ -1,17 +1,18 @@
 import json
-from types import SimpleNamespace
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_status
 
 
 @pytest.fixture
 def status_file(tmp_path, monkeypatch):
   path = tmp_path / "network-status.json"
-  clock = SimpleNamespace(monotonic=Mock(return_value=100.0))
-  monkeypatch.setattr(network_status.STATUS, "path", path)
+  clock = stub(monotonic=Mock(return_value=100.0))
+  monkeypatch.setattr(network_status, "STATUS", replace(network_status.STATUS, path=path))
   monkeypatch.setattr(network_status, "time", clock)
   return path, clock
 

@@ -11,49 +11,56 @@ import struct
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from teleoprtc.stream import RTCSessionDescription, RtcpNackResponder, WebRTCAnswerStream
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-H264 = SimpleNamespace(
-  start_code=re.compile(b"\x00\x00\x00\x01|\x00\x00\x01"),
-  annex_b=b"\x00\x00\x00\x01",
-  max_payload_bytes=1200,
-  max_access_unit_bytes=4 * 1024 * 1024,
-  max_nal_units=256,
-)
+@dataclass(frozen=True, slots=True)
+class H264Config:
+  start_code: re.Pattern[bytes] = re.compile(b"\x00\x00\x00\x01|\x00\x00\x01")
+  annex_b: bytes = b"\x00\x00\x00\x01"
+  max_payload_bytes: int = 1200
+  max_access_unit_bytes: int = 4 * 1024 * 1024
+  max_nal_units: int = 256
 
-RTP = SimpleNamespace(
-  clock_hz=90_000,
-  frame_ticks=4_500,  # One camera period at 20 Hz.
-  max_rtcp_bytes=8192,
-  max_rtcp_blocks=64,
-  max_nack_requests=512,
+
+H264 = H264Config()
+
+
+@dataclass(frozen=True, slots=True)
+class RtpConfig:
+  clock_hz: int = 90_000
+  frame_ticks: int = 4_500  # One camera period at 20 Hz.
+  max_rtcp_bytes: int = 8192
+  max_rtcp_blocks: int = 64
+  max_nack_requests: int = 512
   # A late original-sequence retransmission can reset aiortc's video buffer
   # after it has advanced by 100 packets. Keep recent repairs, without sending
   # a much older reference chain back into an already recovered live stream.
-  nack_history_packets=96,
+  nack_history_packets: int = 96
   # Use only recent native write results. A source stall can leave the sender
   # waiting on recv() long after its last failed write.
-  send_pressure_max_age_s=0.25,
+  send_pressure_max_age_s: float = 0.25
   # Two packets per turn on typical frames. Bound wakeups on large IDRs.
-  small_batch_packets=2,
-  small_frame_packets=20,
-  parameter_copy_slot=4,
-  parameter_packet_bytes=192,
-  burst_packets=4,
-  burst_interval_s=0.004,
+  small_batch_packets: int = 2
+  small_frame_packets: int = 20
+  parameter_copy_slot: int = 4
+  parameter_packet_bytes: int = 192
+  burst_packets: int = 4
+  burst_interval_s: float = 0.004
   # Large access units need more time even with balanced fragments.
   # Spread the excess bytes while keeping at least half a frame period free.
-  burst_credit_bytes=8_000,
-  excess_bytes_per_s=500_000,
-  max_span_s=0.025,
-  queue_deadline_s=0.030,
-  write_history=4096,  # Ring of send times only. No payloads.
-)
+  burst_credit_bytes: int = 8_000
+  excess_bytes_per_s: int = 500_000
+  max_span_s: float = 0.025
+  queue_deadline_s: float = 0.030
+  write_history: int = 4096  # Ring of send times only. No payloads.
+
+
+RTP = RtpConfig()
 
 
 def parse_nack_feedback(message, media_ssrc):

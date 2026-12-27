@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import numpy as np
@@ -19,12 +19,48 @@ from openpilot.selfdrive.navigation.offline_map import MapLabels
 from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
 from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_route_id
 
-DISPLAY = SimpleNamespace(interval_s=0.25, retry_s=5., idle_s=15., max_age_s=2., nice=10)
-ZOOM = SimpleNamespace(close=0.9, urban=1.2, highway=3., full_speed=28., turn_pixels=70., smoothing_s=0.45, deadband=0.04)
+
+@dataclass(frozen=True, slots=True)
+class DisplayConfig:
+  interval_s: float = 0.25
+  retry_s: float = 5.
+  idle_s: float = 15.
+  max_age_s: float = 2.
+  nice: int = 10
+
+
+DISPLAY = DisplayConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ZoomConfig:
+  close: float = 0.9
+  urban: float = 1.2
+  highway: float = 3.
+  full_speed: float = 28.
+  turn_pixels: float = 70.
+  smoothing_s: float = 0.45
+  deadband: float = 0.04
+
+
+ZOOM = ZoomConfig()
+
+
 # One fixed-length message ties labels to the exact same route ID, GPS timestamp and pixels.
-PACKET = SimpleNamespace(header=struct.Struct('!QQBB96s32s96s32s'))
-PACKET.size = PACKET.header.size + FRAME.pixels
-PACKET.blank = bytes(PACKET.size)
+@dataclass(frozen=True, slots=True)
+class PacketConfig:
+  header: struct.Struct = field(default_factory=lambda: struct.Struct('!QQBB96s32s96s32s'))
+  blank: bytes = field(init=False, repr=False)
+
+  def __post_init__(self):
+    object.__setattr__(self, "blank", bytes(self.size))
+
+  @property
+  def size(self) -> int:
+    return self.header.size + FRAME.pixels
+
+
+PACKET = PacketConfig()
 
 
 class DisplayFrame(NamedTuple):

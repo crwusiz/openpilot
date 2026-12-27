@@ -1,15 +1,19 @@
 """Planar geometry for routes, and route-relative map pose and progress tracking."""
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import numpy as np
 
+
 # Model training uses the projection of the ego onto the route and the route's tangent.
-TRACKING = SimpleNamespace(
-  coordinate_limits=(180., 85.),  # absolute longitude and latitude bounds for Web Mercator
-  meters_per_degree=2 * np.pi * 6371008.8 / 360,  # mean Earth radius used by Mapbox
-  projection_window_m=(-30., 100.),  # around the previous progress so a loop cannot capture the ego
-  heading_half_window_m=50.,  # heading is the chord between points this far behind and ahead
-)
+@dataclass(frozen=True, slots=True)
+class TrackingConfig:
+  coordinate_limits: tuple[float, ...] = (180., 85.)  # absolute longitude and latitude bounds for Web Mercator
+  meters_per_degree: float = 2 * np.pi * 6371008.8 / 360  # mean Earth radius used by Mapbox
+  projection_window_m: tuple[float, ...] = (-30., 100.)  # around the previous progress so a loop cannot capture the ego
+  heading_half_window_m: float = 50.  # heading is the chord between points this far behind and ahead
+
+
+TRACKING = TrackingConfig()
 
 
 def local_meters(points, origin) -> np.ndarray:

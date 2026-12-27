@@ -1,9 +1,9 @@
 import struct
 import sys
-from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
+from openpilot.common.testing import stub
 import openpilot.system.manager.modeld_recovery as recovery
 
 
@@ -29,10 +29,10 @@ class TestChestnutPower(unittest.TestCase):
       return (vendor_id, product_id) in ids
 
     modules = {
-      'usb1': SimpleNamespace(USBError=USBError, USBContext=self.usb_context),
-      'openpilot.common.hardware.usb': SimpleNamespace(CHESTNUT_USB_PRODUCT='custom test-CLEAN',
+      'usb1': stub(USBError=USBError, USBContext=self.usb_context),
+      'openpilot.common.hardware.usb': stub(CHESTNUT_USB_PRODUCT='custom test-CLEAN',
                                                      get_usb_state=self.devices, is_chestnut_usb_id=is_chestnut),
-      'openpilot.system.hardware.chestnut.status': SimpleNamespace(CHESTNUT_POWERED_VOLTAGE=5000),
+      'openpilot.system.hardware.chestnut.status': stub(CHESTNUT_POWERED_VOLTAGE=5000),
     }
     self.module_patch = patch.dict(sys.modules, modules)
     self.module_patch.start()

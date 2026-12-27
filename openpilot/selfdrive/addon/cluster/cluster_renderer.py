@@ -2,9 +2,11 @@ import math
 import os
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from functools import lru_cache
 from time import thread_time
-from types import SimpleNamespace
+from types import MappingProxyType
 from typing import NamedTuple
 import cv2
 import numpy as np
@@ -43,83 +45,114 @@ except ImportError:
   cloudlog = logging.getLogger("cluster_renderer")
 
 
-ICONS = SimpleNamespace(
-  wifi={1: "wifi_strength_low", 2: "wifi_strength_medium", 3: "wifi_strength_high", 4: "wifi_strength_full"},
-  wheel={"default": "steer", "enabled": "steer_green", "steering": "steer_blue", "critical": "steer_critical"},
-  traffic={0: "traffic_off", 1: "traffic_red", 2: "traffic_green"},
-  park_car="ioniq5_park.png",
-  camera_overlay_height=94,
-  pedal_wheel_size=94,
-  connectivity_size=88,
-  inactive_alpha=70,
-  rotation_step_deg=2,
-)
-ICONS.paths = {
-  **{name: f"icons/{name}.png" for name in (
-    *ICONS.wheel.values(), *ICONS.wifi.values(), *ICONS.traffic.values(),
-    "accel_pressed", "brake_pressed", "autohold_active", "autohold_warning", "tpms", "gps", "compass",
-    "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
-  )},
-  **hud_render_support.SDI_ICON_PATHS,
-  "road_speed_limit": "nav_sdi/roadLlimit_speed.png",
-  "speed_camera": "icons/speed_camera.png",
-  **{name: f"{hud_render_support.LONG_INDICATOR_ASSET_DIR}/{name}.png" for name, _, _ in hud_render_support.LONG_INDICATOR_ICONS},
-}
+@dataclass(frozen=True, slots=True)
+class IconsConfig:
+  wifi: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({
+    1: "wifi_strength_low", 2: "wifi_strength_medium", 3: "wifi_strength_high", 4: "wifi_strength_full",
+  }))
+  wheel: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
+    "default": "steer", "enabled": "steer_green", "steering": "steer_blue", "critical": "steer_critical",
+  }))
+  traffic: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({0: "traffic_off", 1: "traffic_red", 2: "traffic_green"}))
+  park_car: str = "ioniq5_park.png"
+  camera_overlay_height: int = 94
+  pedal_wheel_size: int = 94
+  connectivity_size: int = 88
+  inactive_alpha: int = 70
+  rotation_step_deg: int = 2
+  paths: Mapping[str, str] = field(init=False)
 
-CACHE = SimpleNamespace(
-  text_entries=256,
-  text_bytes=8 * 1024 * 1024,
-  icon_entries=256,
-  font_variants=16,
-  alpha_tables=128,
-)
+  def __post_init__(self):
+    object.__setattr__(self, "paths", MappingProxyType({
+      **{name: f"icons/{name}.png" for name in (
+        *self.wheel.values(), *self.wifi.values(), *self.traffic.values(),
+        "accel_pressed", "brake_pressed", "autohold_active", "autohold_warning", "tpms", "gps", "compass",
+        "turnsignal_l", "turnsignal_r", "blind_spot_left", "blind_spot_right",
+      )},
+      **hud_render_support.SDI_ICON_PATHS,
+      "road_speed_limit": "nav_sdi/roadLlimit_speed.png",
+      "speed_camera": "icons/speed_camera.png",
+      **{name: f"{hud_render_support.LONG_INDICATOR_ASSET_DIR}/{name}.png" for name, _, _ in hud_render_support.LONG_INDICATOR_ICONS},
+    }))
 
-BLINKER = SimpleNamespace(
-  draw_count=10,
-  spacing_ratio=0.6,
-  sequence_ms=400.0,
-  pause_ms=250.0,
-)
 
-PATH_DRAW = SimpleNamespace(
-  gradient_bands=8,
-  blend_strip_height=64,
-  radar_to_camera_m=1.52,  # Matches radard for the standalone renderer.
-  lead_position_rc=0.2,
-  lead_fade_rc=0.1,
-  min_interval_s=0.001,
-)
+ICONS = IconsConfig()
 
-SPEED = SimpleNamespace(mps_to_kph=3.6, mps_to_mph=2.236936)
 
-PARK = SimpleNamespace(
-  text=(241, 246, 255),
-  muted=(172, 191, 218),
-  accent=(98, 187, 255),
-  trip_icon_x=1468,
-  trip_label_x=1504,
-  trip_title_y=92,
-  trip_distance_y=181,
-  trip_duration_y=268,
-  trip_label_size=28,
-  pairing_colors={
+@dataclass(frozen=True, slots=True)
+class CacheConfig:
+  text_entries: int = 256
+  text_bytes: int = 8 * 1024 * 1024
+  icon_entries: int = 256
+  font_variants: int = 16
+  alpha_tables: int = 128
+
+
+CACHE = CacheConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class BlinkerConfig:
+  draw_count: int = 10
+  spacing_ratio: float = 0.6
+  sequence_ms: float = 400.0
+  pause_ms: float = 250.0
+
+
+BLINKER = BlinkerConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class PathDrawConfig:
+  gradient_bands: int = 8
+  blend_strip_height: int = 64
+  radar_to_camera_m: float = 1.52  # Matches radard for the standalone renderer.
+  lead_position_rc: float = 0.2
+  lead_fade_rc: float = 0.1
+  min_interval_s: float = 0.001
+
+
+PATH_DRAW = PathDrawConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SpeedConfig:
+  mps_to_kph: float = 3.6
+  mps_to_mph: float = 2.236936
+
+
+SPEED = SpeedConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ParkConfig:
+  text: tuple[int, ...] = (241, 246, 255)
+  muted: tuple[int, ...] = (172, 191, 218)
+  accent: tuple[int, ...] = (98, 187, 255)
+  trip_icon_x: int = 1468
+  trip_label_x: int = 1504
+  trip_title_y: int = 92
+  trip_distance_y: int = 181
+  trip_duration_y: int = 268
+  trip_label_size: int = 28
+  pairing_colors: Mapping[str, tuple[int, int, int]] = field(default_factory=lambda: MappingProxyType({
     "pending": (255, 197, 101),
     "open": (98, 187, 255),
     "paired": (117, 211, 158),
     "error": (255, 145, 133),
-  },
-  dust_grades=(
+  }))
+  dust_grades: tuple[tuple[str, tuple[int, ...]], ...] = (
     ("좋음", (117, 211, 158)), ("보통", (255, 197, 101)),
     ("나쁨", (255, 145, 133)), ("매우 나쁨", (210, 157, 255)),
-  ),
-  upload_labels={
+  )
+  upload_labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     "checking": "전송 준비 중…",
     "running": "로그 전송 중…",
     "succeeded": "로그 전송 완료",
     "warning": "일부 전송 완료 · 재시도",
     "failed": "전송 실패 · 다시 시도",
-  },
-  upload_reason_labels={
+  }))
+  upload_reason_labels: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({
     "park_required": "P에서 다시 시도",
     "not_connected": "C4 연결 확인",
     "connection": "C4 연결 확인",
@@ -135,8 +168,10 @@ PARK = SimpleNamespace(
     "partial_upload": "일부 전송 완료 · 재시도",
     "upload_failed": "전송 실패 · 다시 시도",
     "update_c4": "C4 업데이트 필요",
-  },
-)
+  }))
+
+
+PARK = ParkConfig()
 
 
 def _navdy_tbt_text(hud):

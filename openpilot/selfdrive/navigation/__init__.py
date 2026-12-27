@@ -1,6 +1,18 @@
 """Shared shape of a single-channel navigation frame."""
-from types import SimpleNamespace
+from dataclasses import dataclass
 
-FRAME = SimpleNamespace(size=256)
-FRAME.shape = (FRAME.size, FRAME.size)
-FRAME.pixels = FRAME.size * FRAME.size
+
+@dataclass(frozen=True, slots=True)
+class FrameConfig:
+  size: int = 256
+
+  @property
+  def shape(self) -> tuple[int, int]:
+    return (self.size, self.size)
+
+  @property
+  def pixels(self) -> int:
+    return self.size * self.size
+
+
+FRAME = FrameConfig()

@@ -7,23 +7,27 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.log_paths import LOG_PATHS
 from openpilot.common.swaglog import cloudlog
 
-CRASH = SimpleNamespace(
-  log_path=LOG_PATHS.log_dir / 'tmux_error.log',
-  upload_flag=LOG_PATHS.log_dir / 'tmux_error.log.uploaded',
-  upload_script=os.path.join(BASEDIR, 'scripts', 'log_upload.sh'),
-  upload_retry_interval_s=60,
-  upload_timeout_s=120,
-  timestamp_format='[%Y-%m-%d %H:%M:%S]',
-  token_time_format='%y-%m-%d-%H:%M:%S',
-  token_hash_length=16,
-)
+
+@dataclass(frozen=True, slots=True)
+class CrashConfig:
+  log_path: Path = LOG_PATHS.log_dir / 'tmux_error.log'
+  upload_flag: Path = LOG_PATHS.log_dir / 'tmux_error.log.uploaded'
+  upload_script: str = os.path.join(BASEDIR, 'scripts', 'log_upload.sh')
+  upload_retry_interval_s: int = 60
+  upload_timeout_s: int = 120
+  timestamp_format: str = '[%Y-%m-%d %H:%M:%S]'
+  token_time_format: str = '%y-%m-%d-%H:%M:%S'
+  token_hash_length: int = 16
+
+
+CRASH = CrashConfig()
 
 _upload_process: subprocess.Popen | None = None
 

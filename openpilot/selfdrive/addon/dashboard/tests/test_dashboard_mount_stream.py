@@ -1,11 +1,12 @@
 from collections import defaultdict, deque
 import math
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 
 from capnp import KjException
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.dashboard import dashboard_mount_stream as mount_stream
 
 
@@ -18,7 +19,7 @@ class FakeMessaging:
     self.sockets = defaultdict(list)
 
   def sub_sock(self, service, *, conflate=False):
-    socket = SimpleNamespace(conflate=conflate, queue=deque())
+    socket = stub(conflate=conflate, queue=deque())
     self.sockets[service].append(socket)
     return socket
 
@@ -33,16 +34,16 @@ class FakeMessaging:
 
   def car(self, age_ns=0, valid=True, **overrides):
     state = {'canValid': True, 'canTimeout': False, 'standstill': True, 'vEgo': 0., 'vEgoRaw': 0.} | overrides
-    self.publish('carState', SimpleNamespace(logMonoTime=self.now_ns - age_ns, valid=valid, carState=SimpleNamespace(**state)))
+    self.publish('carState', stub(logMonoTime=self.now_ns - age_ns, valid=valid, carState=stub(**state)))
 
   def device(self, age_ns=0, valid=True, started=True):
-    self.publish('deviceState', SimpleNamespace(logMonoTime=self.now_ns - age_ns, valid=valid,
-                                                deviceState=SimpleNamespace(started=started)))
+    self.publish('deviceState', stub(logMonoTime=self.now_ns - age_ns, valid=valid,
+                                     deviceState=stub(started=started)))
 
   def imu(self, service, timestamp_ns, vector=(1., 2., 3.), valid=True, field=None, log_ns=None):
     field = field or ('acceleration' if service == 'accelerometer' else 'gyroUncalibrated')
-    sample = SimpleNamespace(timestamp=timestamp_ns, which=lambda: field, **{field: SimpleNamespace(v=vector)})
-    self.publish(service, SimpleNamespace(valid=valid, logMonoTime=self.now_ns if log_ns is None else log_ns, **{service: sample}))
+    sample = stub(timestamp=timestamp_ns, which=lambda: field, **{field: stub(v=vector)})
+    self.publish(service, stub(valid=valid, logMonoTime=self.now_ns if log_ns is None else log_ns, **{service: sample}))
 
 
 @pytest.fixture
@@ -52,7 +53,7 @@ def sensor_stream(monkeypatch):
   package.messaging = messaging
   monkeypatch.setitem(sys.modules, 'openpilot.cereal', package)
   monkeypatch.setitem(sys.modules, 'openpilot.cereal.messaging', messaging)
-  monkeypatch.setattr(mount_stream, 'time', SimpleNamespace(monotonic_ns=lambda: messaging.now_ns))
+  monkeypatch.setattr(mount_stream, 'time', stub(monotonic_ns=lambda: messaging.now_ns))
   return mount_stream.MountSensorStream(), messaging
 
 

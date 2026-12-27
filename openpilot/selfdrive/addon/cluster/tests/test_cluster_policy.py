@@ -1,15 +1,16 @@
 import importlib.util
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
+
 
 @pytest.fixture
 def policy(monkeypatch):
-  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", SimpleNamespace(cloudlog=Mock()))
+  monkeypatch.setitem(sys.modules, "openpilot.common.swaglog", stub(cloudlog=Mock()))
   # Exercise the real sysfs/VID-PID helpers without importing device hardware
   # backends and compiled cereal bindings on the desktop test interpreter.
   usb_spec = importlib.util.spec_from_file_location("cluster_policy_usb_under_test",

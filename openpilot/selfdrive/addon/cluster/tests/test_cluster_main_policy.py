@@ -1,11 +1,11 @@
 import importlib.util
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster import cluster_run
 from openpilot.selfdrive.addon.cluster.cluster_config import DISPLAY, NETWORK, USB, selected_transport
 from openpilot.selfdrive.addon.cluster.cluster_frame_clock import ClusterFrameClock
@@ -13,7 +13,7 @@ from openpilot.selfdrive.addon.cluster.cluster_frame_clock import ClusterFrameCl
 
 @pytest.fixture
 def cluster(monkeypatch):
-  config = SimpleNamespace(params=Mock(), display_transport="usb", fps=20, width=10, height=10)
+  config = mutable_stub(params=Mock(), display_transport="usb", fps=20, width=10, height=10)
   config.params.get.return_value = "usb"
   display = Mock(connected=True)
   pipeline = Mock()
@@ -26,19 +26,19 @@ def cluster(monkeypatch):
   logs = Mock()
   prefix = "openpilot.selfdrive.addon.cluster."
   modules = {
-    "setproctitle": SimpleNamespace(setproctitle=Mock()),
-    "openpilot.common.realtime": SimpleNamespace(set_core_affinity=Mock()),
-    "openpilot.common.swaglog": SimpleNamespace(cloudlog=Mock()),
-    prefix + "cluster_config": SimpleNamespace(ClusterConfig=lambda: config, DISPLAY=DISPLAY, NETWORK=NETWORK,
-                                               USB=USB, selected_transport=selected_transport),
+    "setproctitle": stub(setproctitle=Mock()),
+    "openpilot.common.realtime": stub(set_core_affinity=Mock()),
+    "openpilot.common.swaglog": stub(cloudlog=Mock()),
+    prefix + "cluster_config": mutable_stub(ClusterConfig=lambda: config, DISPLAY=DISPLAY, NETWORK=NETWORK,
+                                            USB=USB, selected_transport=selected_transport),
     prefix + "cluster_logging": logs,
-    prefix + "cluster_display_pipeline": SimpleNamespace(ClusterDisplayPipeline=lambda d: pipeline),
-    prefix + "cluster_live_camera": SimpleNamespace(ClusterLiveCamera=camera_factory),
-    prefix + "cluster_models": SimpleNamespace(ClusterModels=lambda: models),
-    prefix + "cluster_renderer": SimpleNamespace(ClusterRenderer=lambda c: renderer),
-    prefix + "cluster_policy": SimpleNamespace(enforce_cluster_transport=policy),
-    prefix + "dependencies": SimpleNamespace(ensure_cluster_dependencies=Mock(return_value=True)),
-    prefix + "cluster_frame_clock": SimpleNamespace(ClusterFrameClock=lambda fps: module.ClusterFrameClock(fps)),
+    prefix + "cluster_display_pipeline": stub(ClusterDisplayPipeline=lambda d: pipeline),
+    prefix + "cluster_live_camera": stub(ClusterLiveCamera=camera_factory),
+    prefix + "cluster_models": stub(ClusterModels=lambda: models),
+    prefix + "cluster_renderer": stub(ClusterRenderer=lambda c: renderer),
+    prefix + "cluster_policy": stub(enforce_cluster_transport=policy),
+    prefix + "dependencies": stub(ensure_cluster_dependencies=Mock(return_value=True)),
+    prefix + "cluster_frame_clock": stub(ClusterFrameClock=lambda fps: module.ClusterFrameClock(fps)),
   }
   for name, module in modules.items():
     monkeypatch.setitem(sys.modules, name, module)
@@ -63,9 +63,9 @@ def cluster(monkeypatch):
   monkeypatch.setattr(sys.modules[prefix + "usb_display.main"], "run_usb_cluster", run_usb)
   monkeypatch.setattr(cluster_run, "configure_cluster_runtime", Mock())
   monkeypatch.setattr(module.signal, "signal", Mock())
-  return SimpleNamespace(module=module, config=config, display=display, pipeline=pipeline, policy=policy,
-                         camera=camera, camera_factory=camera_factory, display_factory=display_factory, models=models,
-                         run=cluster_run.main, logs=logs, dependencies=modules[prefix + "dependencies"].ensure_cluster_dependencies)
+  return stub(module=module, config=config, display=display, pipeline=pipeline, policy=policy,
+              camera=camera, camera_factory=camera_factory, display_factory=display_factory, models=models,
+              run=cluster_run.main, logs=logs, dependencies=modules[prefix + "dependencies"].ensure_cluster_dependencies)
 
 
 def test_existing_egpu_prevents_opening_usb_display(cluster):
@@ -133,7 +133,7 @@ def test_hotplug_stops_workers_without_sending_clear_frame(cluster):
 def test_usb_readiness_requires_advancing_successful_sends(cluster, monkeypatch):
   cluster.config.fps = 1
   now = [0.0]
-  monkeypatch.setattr(cluster.module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster.module, "time", stub(monotonic=lambda: now[0]))
   cluster.models.get_health_data.return_value = {}
   cluster.module.ClusterRenderer(cluster.config).last_frame_timings = {}
   cluster.policy.side_effect = [True] * 4 + [False]
@@ -152,7 +152,7 @@ def test_usb_readiness_requires_advancing_successful_sends(cluster, monkeypatch)
 def test_network_dispatch_does_not_start_composition_pipeline_or_raw_rgb_camera(cluster, monkeypatch):
   cluster.config.display_transport = "network"
   runner = Mock()
-  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.hdmi_display.network_h264", SimpleNamespace(run_h264_cluster=runner))
+  monkeypatch.setitem(sys.modules, "openpilot.selfdrive.addon.cluster.hdmi_display.network_h264", stub(run_h264_cluster=runner))
   cluster.run()
   runner.assert_called_once_with(cluster.config)
   cluster.display_factory.assert_not_called()
@@ -169,9 +169,9 @@ def _set_frame_clock(cluster, monkeypatch):
     ticks[0] += 1
     return ticks[0]
 
-  monkeypatch.setattr(cluster.module, "time", SimpleNamespace(monotonic=lambda: ticks[0] / fps))
-  monkeypatch.setattr(cluster.module, "ClusterFrameClock", lambda _fps: SimpleNamespace(wait=wait))
-  monkeypatch.setattr(cluster.module, "ClusterRuntimeMetrics", lambda: SimpleNamespace(sample=lambda _health: None))
+  monkeypatch.setattr(cluster.module, "time", stub(monotonic=lambda: ticks[0] / fps))
+  monkeypatch.setattr(cluster.module, "ClusterFrameClock", lambda _fps: stub(wait=wait))
+  monkeypatch.setattr(cluster.module, "ClusterRuntimeMetrics", lambda: stub(sample=lambda _health: None))
   cluster.camera.wait_for_frame.side_effect = wait
   renderer = cluster.module.ClusterRenderer(cluster.config)
   renderer.last_frame_timings = dict.fromkeys(("camera_copy", "snapshot", "path", "hud"), 0.0)
@@ -201,13 +201,13 @@ def test_usb_skips_render_and_encode_while_transport_is_full(cluster, monkeypatc
 def test_render_cpu_statistics_exclude_waiting_and_reset_each_window(cluster, monkeypatch):
   renderer = _set_frame_clock(cluster, monkeypatch)
   now, cpu = [0.0], [0.0]
-  monkeypatch.setattr(cluster.module, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(cluster.module, "time", stub(monotonic=lambda: now[0]))
   monkeypatch.setattr(cluster.module, "thread_time", lambda: cpu[0])
 
   def wait():
     now[0] += 0.05
 
-  monkeypatch.setattr(cluster.module, "ClusterFrameClock", lambda _fps: SimpleNamespace(wait=wait))
+  monkeypatch.setattr(cluster.module, "ClusterFrameClock", lambda _fps: stub(wait=wait))
   cluster.policy.side_effect = lambda *_args: now[0] < 21.0
   cluster.models.get_health_data.return_value = {}
   cluster.pipeline.get_stats.return_value = dict.fromkeys(("sent", "dropped_raw", "dropped_prepared", "dropped_stale", "send_failures"), 0)

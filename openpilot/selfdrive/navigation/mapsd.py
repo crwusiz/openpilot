@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -11,12 +11,32 @@ from openpilot.selfdrive.navigation.renderer import MapRenderer
 from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
-MAPSD = SimpleNamespace(
-  retry_s=10, max_retry_s=60, max_route_points=65536, max_off_route_m=25.,
-  prefetch_m=2000., sample_step_m=100., route_radius_m=500., reset_after_s=2., instruction_age_s=2.,
-  frequency_hz=20., buffer_count=4,
-)
-STATUS = SimpleNamespace(sample_s=1., heartbeat_s=30.)
+
+@dataclass(frozen=True, slots=True)
+class MapsdConfig:
+  retry_s: int = 10
+  max_retry_s: int = 60
+  max_route_points: int = 65536
+  max_off_route_m: float = 25.
+  prefetch_m: float = 2000.
+  sample_step_m: float = 100.
+  route_radius_m: float = 500.
+  reset_after_s: float = 2.
+  instruction_age_s: float = 2.
+  frequency_hz: float = 20.
+  buffer_count: int = 4
+
+
+MAPSD = MapsdConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StatusConfig:
+  sample_s: float = 1.
+  heartbeat_s: float = 30.
+
+
+STATUS = StatusConfig()
 
 
 class MapInputStatus:

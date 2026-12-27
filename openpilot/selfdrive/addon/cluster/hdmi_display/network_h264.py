@@ -5,7 +5,9 @@ or cluster composition. The Pi renders the HUD locally.
 """
 import asyncio
 from collections import deque
+from collections.abc import Callable
 import contextlib
+from dataclasses import dataclass
 import json
 import math
 import secrets
@@ -15,7 +17,6 @@ import struct
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 from openpilot.common.cluster_connection import publish_cluster_connection
 from openpilot.selfdrive.addon.cluster.cluster_config import IMAGE, selected_transport
@@ -33,47 +34,59 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol impo
   decode_payload, discovery_reply, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
-STATE = SimpleNamespace(
-  drain_warn_s=BITRATE.video_tcp_pressure_s,
-  drain_timeout_s=5.0,
-  drain_grace_s=3.0,
-  send_buffer_bytes=16 * 1024,
-  invalid_log_interval_s=5.0,
-  congestion_hz=10,
-  backlog_poll_s=0.010,
-  congestion_hold_s=4.0,
+
+@dataclass(frozen=True, slots=True)
+class StateConfig:
+  drain_warn_s: float = BITRATE.video_tcp_pressure_s
+  drain_timeout_s: float = 5.0
+  drain_grace_s: float = 3.0
+  send_buffer_bytes: int = 16 * 1024
+  invalid_log_interval_s: float = 5.0
+  congestion_hz: int = 10
+  backlog_poll_s: float = 0.010
+  congestion_hold_s: float = 4.0
   # Keep fresh HUD snapshots every 200 ms when the link remains congested
   # even below the normal encoder floor. Step through 10 Hz on recovery.
-  low_bandwidth_hz=5,
-  low_bandwidth_hold_s=12.0,
-)
+  low_bandwidth_hz: int = 5
+  low_bandwidth_hold_s: float = 12.0
 
-VIDEO = SimpleNamespace(
-  keyframe_request_interval_s=1.0,
-  probe_history=32,
-  probe_clock=time.perf_counter,  # Same clock as the native RTP write history.
+
+STATE = StateConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class VideoConfig:
+  keyframe_request_interval_s: float = 1.0
+  probe_history: int = 32
+  probe_clock: Callable[[], float] = time.perf_counter  # Same clock as the native RTP write history.
   # Pi requests video_stale recovery after 350ms without a decoded picture.
-  receiver_stall_min_ms=350,
-  receiver_stall_max_ms=2000,
-  receiver_stall_feedback_ttl_s=0.75,
+  receiver_stall_min_ms: int = 350
+  receiver_stall_max_ms: int = 2000
+  receiver_stall_feedback_ttl_s: float = 0.75
   # Two camera periods at 20 Hz. An older source or RTP packet leaves the
   # decoder feedback ambiguous when deciding whether to lower the shared bitrate.
-  decoder_media_max_age_ms=100,
-)
+  decoder_media_max_age_ms: int = 100
 
-SESSION = SimpleNamespace(
-  control_read_timeout_s=8.0,
-  control_write_timeout_s=0.25,
-  handshake_write_timeout_s=2,
-  initial_offer_timeout_s=30.0,
-  scene_preparation_timeout_s=90.0,
-  negotiation_timeout_s=15,
-  feedback_timeout_s=8.0,
-  feedback_grace_s=8.0,
-  control_grace_windows=2,
-  stream_stop_timeout_s=3,
-  writer_close_timeout_s=1,
-)
+
+VIDEO = VideoConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SessionConfig:
+  control_read_timeout_s: float = 8.0
+  control_write_timeout_s: float = 0.25
+  handshake_write_timeout_s: int = 2
+  initial_offer_timeout_s: float = 30.0
+  scene_preparation_timeout_s: float = 90.0
+  negotiation_timeout_s: int = 15
+  feedback_timeout_s: float = 8.0
+  feedback_grace_s: float = 8.0
+  control_grace_windows: int = 2
+  stream_stop_timeout_s: int = 3
+  writer_close_timeout_s: int = 1
+
+
+SESSION = SessionConfig()
 
 
 def configure_state_transport(writer):

@@ -5,25 +5,26 @@ import runpy
 import signal
 import sys
 import time
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import MagicMock, Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.common import spinner as spinner_module
 
 
 @pytest.fixture
 def build_module(monkeypatch):
   hardware = ModuleType("openpilot.common.hardware")
-  hardware.HARDWARE = SimpleNamespace(set_power_save=Mock())
+  hardware.HARDWARE = stub(set_power_save=Mock())
   hardware.AGNOS = False
   monkeypatch.setitem(sys.modules, "openpilot.common.hardware", hardware)
   spec = importlib.util.spec_from_file_location("build_under_test", Path(__file__).resolve().parents[1] / "build.py")
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
-  monkeypatch.setattr(module, "os", SimpleNamespace(environ={}, getenv=lambda _: None, sync=Mock()))
-  monkeypatch.setattr(module, "subprocess", SimpleNamespace(PIPE=-1, Popen=Mock()))
+  monkeypatch.setattr(module, "os", stub(environ={}, getenv=lambda _: None, sync=Mock()))
+  monkeypatch.setattr(module, "subprocess", stub(PIPE=-1, Popen=Mock()))
 
   spinner = MagicMock()
   spinner.active = True

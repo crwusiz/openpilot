@@ -1,3 +1,4 @@
+from dataclasses import replace
 from io import BytesIO
 import json
 import socket
@@ -295,7 +296,7 @@ def test_relay_leaves_small_invalid_inactive_or_oversized_guidance_untouched(pay
 
 
 def test_ignored_bluetooth_images_are_drained_in_chunks_before_guidance(monkeypatch):
-  monkeypatch.setattr(WIRE, "discard_chunk_size", 7)
+  monkeypatch.setattr(navdy_protocol, "WIRE", replace(navdy_protocol.WIRE, discard_chunk_size=7))
   discarded = []
 
   class ShortReads(BytesIO):
@@ -316,7 +317,7 @@ def test_ignored_bluetooth_images_are_drained_in_chunks_before_guidance(monkeypa
 
 
 def test_stalled_tcp_retains_latest_updates_in_order_between_route_changes(monkeypatch):
-  monkeypatch.setattr(bridge.RELAY, "max_pending_frames", 5)
+  monkeypatch.setattr(bridge, "RELAY", replace(bridge.RELAY, max_pending_frames=5))
   session = bridge.NavdySession(Mock(), ("127.0.0.1", WIRE.port))
   session.forwarding = True
   session.queue_frame(COMMAND.guidance, b"before route", 0)
@@ -377,8 +378,8 @@ def test_bridge_reports_windowed_cpu_and_image_bytes_even_with_only_ignored_traf
 
 
 def test_chunked_route_uses_the_same_wire_format_and_size_limit(monkeypatch):
-  monkeypatch.setattr(bridge.RELAY, "send_chunk_bytes", 3)
-  monkeypatch.setattr(WIRE, "max_frame_size", 8)
+  monkeypatch.setattr(bridge, "RELAY", replace(bridge.RELAY, send_chunk_bytes=3))
+  monkeypatch.setattr(navdy_protocol, "WIRE", replace(navdy_protocol.WIRE, max_frame_size=8))
   conn = Mock()
   point = WIRE.route_point.pack(37., 127.)
   bridge.send_frame(conn, COMMAND.route, point)
@@ -390,8 +391,7 @@ def test_chunked_route_uses_the_same_wire_format_and_size_limit(monkeypatch):
 
 
 def test_bridge_keeps_phone_connected_until_cluster_discovers_or_changes_comma(tmp_path, monkeypatch):
-  monkeypatch.setattr(bridge.RELAY, "heartbeat_s", 0.05)
-  monkeypatch.setattr(bridge.RELAY, "retry_s", 0.01)
+  monkeypatch.setattr(bridge, "RELAY", replace(bridge.RELAY, heartbeat_s=0.05, retry_s=0.01))
   peer_file = tmp_path / "c4-address"
   route = (COMMAND.route, WIRE.route_point.pack(37., 127.))
   heartbeat = (COMMAND.heartbeat, b"")
@@ -430,8 +430,7 @@ def test_bridge_keeps_phone_connected_until_cluster_discovers_or_changes_comma(t
 
 
 def test_bridge_reconnect_replays_route_but_waits_for_fresh_guidance(monkeypatch):
-  monkeypatch.setattr(bridge.RELAY, "heartbeat_s", 0.05)
-  monkeypatch.setattr(bridge.RELAY, "retry_s", 0.01)
+  monkeypatch.setattr(bridge, "RELAY", replace(bridge.RELAY, heartbeat_s=0.05, retry_s=0.01))
   route = WIRE.route_point.pack(37., 127.) + WIRE.route_point.pack(37.1, 127.1)
   active = (COMMAND.active, b"\x01")
   inactive = (COMMAND.active, b"\x00")

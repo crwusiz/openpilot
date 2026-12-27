@@ -5,33 +5,44 @@ import logging
 import secrets
 import time
 from contextlib import asynccontextmanager, suppress
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_protocol
 
 
-TCP = SimpleNamespace(
-  listen_host="0.0.0.0",
-  backlog=4,
-  frame_timeout_s=10.0,
-)
+@dataclass(frozen=True, slots=True)
+class TcpConfig:
+  listen_host: str = "0.0.0.0"
+  backlog: int = 4
+  frame_timeout_s: float = 10.0
 
-STATUS = SimpleNamespace(
-  publish_interval_s=0.5,
-  guidance_timeout_s=5.0,
-  route_resend_s=10.0,
-  max_route_points=65536,
-  unknown_guidance_age_s=-1.0,
-  unknown_turn_type=0,
-  unknown_distance_m=-1,
-)
 
-DEBUG = SimpleNamespace(
-  log_path="/data/log/navi_tbt_debug.log",
-  interval_s=5.0,
-  max_bytes=1024 * 1024,
-  backup_count=2,
-)
+TCP = TcpConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StatusConfig:
+  publish_interval_s: float = 0.5
+  guidance_timeout_s: float = 5.0
+  route_resend_s: float = 10.0
+  max_route_points: int = 65536
+  unknown_guidance_age_s: float = -1.0
+  unknown_turn_type: int = 0
+  unknown_distance_m: int = -1
+
+
+STATUS = StatusConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+  log_path: str = "/data/log/navi_tbt_debug.log"
+  interval_s: float = 5.0
+  max_bytes: int = 1024 * 1024
+  backup_count: int = 2
+
+
+DEBUG = DebugConfig()
 
 log = logging.getLogger("navi_tbt")
 

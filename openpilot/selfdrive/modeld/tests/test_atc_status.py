@@ -1,8 +1,8 @@
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.modeld.atc_status import AtcStatus
@@ -15,7 +15,7 @@ FRAME = 50_000_000
 
 
 def test_requested_but_missing_model_reports_periodically():
-  params = SimpleNamespace(get_bool=lambda k: True, get=lambda k: "network")
+  params = stub(get_bool=lambda k: True, get=lambda k: "network")
   publish = Mock()
   logger = AtcStatus(params, publish, "missing")
   sm = {"carControl": log.Event.new_message().init("carControl")}
@@ -31,7 +31,7 @@ def test_requested_but_missing_model_reports_periodically():
 
 @pytest.mark.parametrize("code,command,direction,desire", [(13, 10, 2, log.Desire.turnRight), (12, 15, 1, log.Desire.turnLeft)])
 def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire):
-  params = SimpleNamespace(get_bool=lambda k: True, get=lambda k: "ready")
+  params = stub(get_bool=lambda k: True, get=lambda k: "ready")
   publish = Mock()
   logger = AtcStatus(params, publish, "loaded")
   services = ("carState", "carControl", "radarState", "atcSensors", "navInstruction", "naviTbt")
@@ -49,7 +49,7 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   route = tbt_route_id(tbt)
   data["navInstruction"].external, data["navInstruction"].routeId = True, route
   client = Mock(timestamp_sof=route)
-  client.recv.return_value = SimpleNamespace(width=256, height=256, data=bytes(65536))
+  client.recv.return_value = stub(width=256, height=256, data=bytes(65536))
   control = NavControl(params, NavigationInput(client), AutoTurn())
 
   def frame(index):

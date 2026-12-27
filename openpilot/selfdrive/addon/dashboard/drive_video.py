@@ -7,21 +7,24 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from urllib.parse import quote
 
 from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
 
 
-PLAYBACK = SimpleNamespace(
-  api_prefix='/api/drives',
-  source_names=('qcamera.mp4', 'qcamera.ts'),
-  max_cache_bytes=256 * 1024 * 1024,
-  max_cache_files=8,
-  remux_timeout_s=90,
-)
+@dataclass(frozen=True, slots=True)
+class PlaybackConfig:
+  api_prefix: str = '/api/drives'
+  source_names: tuple[str, ...] = ('qcamera.mp4', 'qcamera.ts')
+  max_cache_bytes: int = 256 * 1024 * 1024
+  max_cache_files: int = 8
+  remux_timeout_s: int = 90
+
+
+PLAYBACK = PlaybackConfig()
 
 
 class DriveVideoError(Exception):

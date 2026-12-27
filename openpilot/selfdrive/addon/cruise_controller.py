@@ -1,9 +1,9 @@
 import math
 import logging
 import time
+from dataclasses import dataclass
 import numpy as np
 from contextlib import contextmanager
-from types import SimpleNamespace
 
 from opendbc.car import structs
 from openpilot.common.params import Params
@@ -18,83 +18,123 @@ from openpilot.selfdrive.addon.navi_helpers import camera_limit_active
 ButtonType = structs.CarState.ButtonEvent.Type
 GearShifter = structs.CarState.GearShifter
 
-DEBUG = SimpleNamespace(
-  log_path="/data/log/cruise_debug.log",
-  interval_s=2.0,
-)
 
-SPEED_LIMIT = SimpleNamespace(
-  no_active=255.,
-  stock_navi_unlimited=253.0,  # Hyundai DBC: 253 unlimited, 254 reserved, 255 invalid
-  school_zone_kph=30.0,
-  school_zone_max_kph=50.0,
-  release_rise_rate_kph=10.0,
-  abs_tol=0.05,
-)
+@dataclass(frozen=True, slots=True)
+class DebugConfig:
+  log_path: str = "/data/log/cruise_debug.log"
+  interval_s: float = 2.0
 
-TIMING = SimpleNamespace(
-  control_dt_s=0.01,  # update_v_cruise runs at 100 Hz
-  ignore_limit_ticks=3000,  # 30 seconds
-  limit_change_ticks=300,  # 3 seconds
-  available_ticks=300,  # 3 seconds
-)
 
-BUTTON = SimpleNamespace(
-  spam_ticks=20,
-  double_press_ticks=40,
-  speed_step_clu=1.,
-  long_step_metric=10.,
-  long_step_imperial=5.,
-  adjust_tolerance_clu=0.9,
-)
+DEBUG = DebugConfig()
 
-GAS_OVERRIDE = SimpleNamespace(
-  pressed_ticks=100,  # 1 second at 100 Hz
-  sync_margin_clu=3.,
-)
 
-ROAD_LIMIT = SimpleNamespace(
-  low_speed_kph=10.0,
-  high_speed_kph=100.0,
-  low_speed_ratio=1.30,
-  high_speed_ratio=1.10,
-)
+@dataclass(frozen=True, slots=True)
+class SpeedLimitConfig:
+  no_active: float = 255.
+  stock_navi_unlimited: float = 253.0  # Hyundai DBC: 253 unlimited, 254 reserved, 255 invalid
+  school_zone_kph: float = 30.0
+  school_zone_max_kph: float = 50.0
+  release_rise_rate_kph: float = 10.0
+  abs_tol: float = 0.05
 
-LEAD_DECEL = SimpleNamespace(
-  entry_relative_speed_ms=-1.0,
-  release_relative_speed_ms=-0.5,
-  entry_ttc_s=22.0,
-  release_ttc_s=25.0,
-  distance_buffer_m=5.,
-  speed_gain=1.2,
-)
 
-CURVE = SimpleNamespace(
-  min_speed_clu=30.0,
-  min_confidence=0.01,
-  strong_reduction_ratio=1.3,
-  strong_reduction_factor=0.9,
-  limit_fall_rate_kph=20.0,
-)
+SPEED_LIMIT = SpeedLimitConfig()
 
-STOCK_CURVE = SimpleNamespace(
-  model_window_m=15.0,
-  min_model_ratio=0.25,
-  control=True,
-  mpp_control=True,
-  speed_factor=1.0,
-  control_end_s=3.0,
-  min_speed_kph=30.0,
-  decel_rate_mps2=2.0,
-)
 
-STEER_DECEL = SimpleNamespace(
-  start_angle_deg=45.0,
-  activation_angle_deg=60.0,
-  end_angle_deg=120.0,
-  activation_delta_deg=5.0,
-  min_speed_clu=25.0,
-)
+@dataclass(frozen=True, slots=True)
+class TimingConfig:
+  control_dt_s: float = 0.01  # update_v_cruise runs at 100 Hz
+  ignore_limit_ticks: int = 3000  # 30 seconds
+  limit_change_ticks: int = 300  # 3 seconds
+  available_ticks: int = 300  # 3 seconds
+
+
+TIMING = TimingConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ButtonConfig:
+  spam_ticks: int = 20
+  double_press_ticks: int = 40
+  speed_step_clu: float = 1.
+  long_step_metric: float = 10.
+  long_step_imperial: float = 5.
+  adjust_tolerance_clu: float = 0.9
+
+
+BUTTON = ButtonConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class GasOverrideConfig:
+  pressed_ticks: int = 100  # 1 second at 100 Hz
+  sync_margin_clu: float = 3.
+
+
+GAS_OVERRIDE = GasOverrideConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RoadLimitConfig:
+  low_speed_kph: float = 10.0
+  high_speed_kph: float = 100.0
+  low_speed_ratio: float = 1.30
+  high_speed_ratio: float = 1.10
+
+
+ROAD_LIMIT = RoadLimitConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LeadDecelConfig:
+  entry_relative_speed_ms: float = -1.0
+  release_relative_speed_ms: float = -0.5
+  entry_ttc_s: float = 22.0
+  release_ttc_s: float = 25.0
+  distance_buffer_m: float = 5.
+  speed_gain: float = 1.2
+
+
+LEAD_DECEL = LeadDecelConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CurveConfig:
+  min_speed_clu: float = 30.0
+  min_confidence: float = 0.01
+  strong_reduction_ratio: float = 1.3
+  strong_reduction_factor: float = 0.9
+  limit_fall_rate_kph: float = 20.0
+
+
+CURVE = CurveConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class StockCurveConfig:
+  model_window_m: float = 15.0
+  min_model_ratio: float = 0.25
+  control: bool = True
+  mpp_control: bool = True
+  speed_factor: float = 1.0
+  control_end_s: float = 3.0
+  min_speed_kph: float = 30.0
+  decel_rate_mps2: float = 2.0
+
+
+STOCK_CURVE = StockCurveConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SteerDecelConfig:
+  start_angle_deg: float = 45.0
+  activation_angle_deg: float = 60.0
+  end_angle_deg: float = 120.0
+  activation_delta_deg: float = 5.0
+  min_speed_clu: float = 25.0
+
+
+STEER_DECEL = SteerDecelConfig()
 
 
 cruise_log = logging.getLogger("cruise_controller")

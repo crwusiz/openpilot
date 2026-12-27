@@ -1,10 +1,10 @@
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock
 from dataclasses import replace
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.cluster_display_pipeline import ClusterDisplayPipeline
 from openpilot.selfdrive.addon.cluster.usb_display import h264_display as adapter_module
 from openpilot.selfdrive.addon.cluster.usb_display.h264_encoder import PreparedH264Frame
@@ -16,19 +16,19 @@ def prepared_frame(created_at=10.0, data=b"SPS/PPS/IDR"):
 
 @pytest.fixture
 def state(monkeypatch):
-  clock = SimpleNamespace(now=10.0)
+  clock = mutable_stub(now=10.0)
   logs = []
   monkeypatch.setattr(adapter_module, "flog", logs.append)
-  monkeypatch.setattr(adapter_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
+  monkeypatch.setattr(adapter_module, "time", stub(monotonic=lambda: clock.now))
   encoder = Mock()
-  transport = SimpleNamespace(connected=True, open=Mock(), close=Mock(), send_access_unit=Mock(return_value=True))
+  transport = mutable_stub(connected=True, open=Mock(), close=Mock(), send_access_unit=Mock(return_value=True))
 
   def close_transport():
     transport.connected = False
 
   transport.close.side_effect = close_transport
-  adapter = adapter_module.H264DisplayAdapter(SimpleNamespace(usb_max_frame_age=0.25), encoder=encoder, transport=transport)
-  return SimpleNamespace(adapter=adapter, encoder=encoder, transport=transport, clock=clock, logs=logs)
+  adapter = adapter_module.H264DisplayAdapter(stub(usb_max_frame_age=0.25), encoder=encoder, transport=transport)
+  return stub(adapter=adapter, encoder=encoder, transport=transport, clock=clock, logs=logs)
 
 
 @pytest.mark.parametrize("opened", [True, False])

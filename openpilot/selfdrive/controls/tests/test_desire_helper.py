@@ -1,6 +1,6 @@
 import unittest
-from types import SimpleNamespace
 
+from openpilot.common.testing import stub
 from opendbc.car import structs
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
@@ -13,8 +13,8 @@ class TestLaneChangeAvailability(unittest.TestCase):
     self.carstate = structs.CarState(vEgo=20., leftLaneLine=10, rightLaneLine=10)
     self.model_data = {
       'laneLineProbs': [0.9, 0.9, 0.9, 0.9], 'roadEdgeStds': [1., 1.],
-      'laneLines': [SimpleNamespace(x=[0., 30., 60.], y=[y] * 3) for y in (-5.4, -1.8, 1.8, 5.4)],
-      'roadEdges': [SimpleNamespace(x=[0., 30., 60.], y=[y] * 3) for y in (-8., 8.)],
+      'laneLines': [stub(x=[0., 30., 60.], y=[y] * 3) for y in (-5.4, -1.8, 1.8, 5.4)],
+      'roadEdges': [stub(x=[0., 30., 60.], y=[y] * 3) for y in (-8., 8.)],
     }
     self.radar_state = log.RadarState.new_message()
     self.warmup(self.model_data)

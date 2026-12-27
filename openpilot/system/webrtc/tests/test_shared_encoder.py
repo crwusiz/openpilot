@@ -4,14 +4,15 @@ import importlib.util
 from pathlib import Path
 import sys
 import threading
-from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
+from openpilot.common.testing import stub
+
 
 def load_device(name, monkeypatch, params):
-  monkeypatch.setitem(sys.modules, "openpilot.common.params", SimpleNamespace(Params=lambda: params))
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", stub(Params=lambda: params))
   spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "device" / (name + ".py"))
   module = importlib.util.module_from_spec(spec)
   spec.loader.exec_module(module)
@@ -78,13 +79,13 @@ def camera(monkeypatch):
     def log_debug(self, *args):
       pass
 
-  monkeypatch.setitem(sys.modules, "teleoprtc.tracks", SimpleNamespace(TiciVideoStreamTrack=Track))
-  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(messaging=messages))
-  monkeypatch.setitem(sys.modules, "openpilot.common.realtime", SimpleNamespace(DT_MDL=0.05))
+  monkeypatch.setitem(sys.modules, "teleoprtc.tracks", stub(TiciVideoStreamTrack=Track))
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", stub(messaging=messages))
+  monkeypatch.setitem(sys.modules, "openpilot.common.realtime", stub(DT_MDL=0.05))
   video = load_device("video", monkeypatch, params)
   track = video.LiveStreamVideoStreamTrack("driver", video_enabled=False)
-  messages.recv_one_or_none.return_value = SimpleNamespace(which=lambda: "frame", frame=SimpleNamespace(
-    idx=SimpleNamespace(flags=8), header=b"header", data=b"frame"))
+  messages.recv_one_or_none.return_value = stub(which=lambda: "frame", frame=stub(
+    idx=stub(flags=8), header=b"header", data=b"frame"))
   return track, params, messages
 
 

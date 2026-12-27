@@ -1,11 +1,11 @@
 import importlib.util
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub
 from openpilot.selfdrive.addon.cluster.hdmi_display import network_bitrate as budget
 
 
@@ -127,7 +127,7 @@ def test_initial_rate_never_raises_a_lower_environment_cap(monkeypatch):
 
 
 def report(sequence, fraction=0, ssrc=1, *, lost=0):
-  return SimpleNamespace(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction, packets_lost=lost)
+  return mutable_stub(ssrc=ssrc, highest_seq_no=sequence, fraction_lost=fraction, packets_lost=lost)
 
 
 def delivery_report(**changes):

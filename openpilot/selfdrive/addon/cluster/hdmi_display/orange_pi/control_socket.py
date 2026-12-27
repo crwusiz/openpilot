@@ -7,10 +7,15 @@ import select
 import sys
 import time
 from dataclasses import dataclass
-from types import SimpleNamespace
 
 
-POLL = SimpleNamespace(interval_s=0.05, address_interval_s=0.5)
+@dataclass(frozen=True, slots=True)
+class PollConfig:
+  interval_s: float = 0.05
+  address_interval_s: float = 0.5
+
+
+POLL = PollConfig()
 
 
 def interface_ipv4(sock, name: bytes, command: int) -> bytes:

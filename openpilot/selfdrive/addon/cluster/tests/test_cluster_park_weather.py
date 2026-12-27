@@ -1,7 +1,7 @@
 import io
-from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster import cluster_park_weather as weather
 
 
@@ -19,19 +19,19 @@ def test_park_weather_uses_valid_readings_and_worst_pollutant_grade():
 
 def test_park_weather_queues_one_fetch_and_expires_stale_and_distant_data(monkeypatch):
   pending = []
-  clock = SimpleNamespace(now=10.0)
+  clock = mutable_stub(now=10.0)
   queries = []
 
   def make_thread(target, args, **_kwargs):
-    return SimpleNamespace(start=lambda: pending.append((target, args)))
+    return stub(start=lambda: pending.append((target, args)))
 
   def get_json(url):
     parsed = urlparse(url)
     queries.append((parsed.netloc, parse_qs(parsed.query)))
     return {'current': {'temperature_2m': 17, 'pm10': 30}}
 
-  monkeypatch.setattr(weather, 'threading', SimpleNamespace(Lock=weather.threading.Lock, Thread=make_thread))
-  monkeypatch.setattr(weather, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+  monkeypatch.setattr(weather, 'threading', stub(Lock=weather.threading.Lock, Thread=make_thread))
+  monkeypatch.setattr(weather, 'time', stub(monotonic=lambda: clock.now))
   monkeypatch.setattr(weather, '_get_json', get_json)
 
   reader = weather.ParkWeather(lambda: (37.56, 126.98))

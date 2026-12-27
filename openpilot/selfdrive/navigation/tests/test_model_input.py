@@ -1,15 +1,22 @@
-from types import SimpleNamespace
+from dataclasses import dataclass
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import mutable_stub
 from openpilot.cereal import log
 from openpilot.selfdrive.navigation.helpers import navigation_input
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.navigation.tbt import Maneuver, tbt_route_id
 
-CLOCK = SimpleNamespace(now_ns=100_000_000_000)
+
+@dataclass(frozen=True, slots=True)
+class ClockConfig:
+  now_ns: int = 100_000_000_000
+
+
+CLOCK = ClockConfig()
 
 
 class Messages(dict):
@@ -31,7 +38,7 @@ def sample():
   sm = Messages()
   client = MagicMock()
   client.is_connected.return_value = True
-  client.recv.return_value = SimpleNamespace(width=256, height=256, data=bytearray([128] * 65536))
+  client.recv.return_value = mutable_stub(width=256, height=256, data=bytearray([128] * 65536))
   client.timestamp_sof = sm['navInstruction'].routeId
   client.timestamp_eof = CLOCK.now_ns
   return sm, NavigationInput(client)

@@ -1,6 +1,6 @@
 """Portable rendering primitives shared by C4 and the standalone Pi bundle."""
 
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 try:
   from openpilot.selfdrive.color_support import ClusterColors as Colors, RGBColor, RGBAColor, colors_alpha
@@ -12,17 +12,44 @@ __all__ = ["CALIBRATION", "IMAGE", "LAYOUT", "PARK_LAYOUT", "Colors", "FirstOrde
            "park_layout", "park_pairing_button_bounds", "park_upload_button_bounds"]
 
 
-CALIBRATION = SimpleNamespace(default_camera_height_m=1.22)
-IMAGE = SimpleNamespace(camera_contrast=1.08, min_contrast=0.5, max_contrast=2.0)
-LAYOUT = SimpleNamespace(border_px=10, rows=3, side_columns=4)
+@dataclass(frozen=True, slots=True)
+class CalibrationConfig:
+  default_camera_height_m: float = 1.22
 
-PARK_LAYOUT = SimpleNamespace(
-  width=1920,
-  height=480,
-  button_left=1434,
-  button_right=1808,
-  single_button_y=(321, 401),
-)
+
+CALIBRATION = CalibrationConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ImageConfig:
+  camera_contrast: float = 1.08
+  min_contrast: float = 0.5
+  max_contrast: float = 2.0
+
+
+IMAGE = ImageConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LayoutConfig:
+  border_px: int = 10
+  rows: int = 3
+  side_columns: int = 4
+
+
+LAYOUT = LayoutConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class ParkLayoutConfig:
+  width: int = 1920
+  height: int = 480
+  button_left: int = 1434
+  button_right: int = 1808
+  single_button_y: tuple[int, ...] = (321, 401)
+
+
+PARK_LAYOUT = ParkLayoutConfig()
 
 
 def park_layout(size):

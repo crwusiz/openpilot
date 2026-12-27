@@ -1,7 +1,7 @@
 """Large-screen layout for the same TBT and offline map used on MICI."""
 from collections.abc import Generator
 from contextlib import contextmanager
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import raylib_nb as rl
 
@@ -9,7 +9,17 @@ from openpilot.selfdrive.ui.mici.onroad.navigation import LAYOUT, PANEL_WIDTH, N
 from openpilot.system.ui.lib.application import NOTO_FONTS
 from openpilot.system.ui.lib.multilang import multilang, tr
 
-SPLIT = SimpleNamespace(panel_fraction=0.5, pixel_density=4, caption_size=96, value_size=200, value_chars='0123456789.: kmift')
+
+@dataclass(frozen=True, slots=True)
+class SplitConfig:
+  panel_fraction: float = 0.5
+  pixel_density: int = 4
+  caption_size: int = 96
+  value_size: int = 200
+  value_chars: str = '0123456789.: kmift'
+
+
+SPLIT = SplitConfig()
 
 
 @contextmanager

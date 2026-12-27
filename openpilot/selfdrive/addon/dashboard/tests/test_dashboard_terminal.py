@@ -1,11 +1,11 @@
 import asyncio
 import unittest
 from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from nicegui import Client, core, ui
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.dashboard import dashboard
 
 
@@ -17,7 +17,7 @@ class TestDashboardTerminal(unittest.IsolatedAsyncioTestCase):
 
   @contextmanager
   def terminal_page(self):
-    tabs = SimpleNamespace(value='TERMINAL')
+    tabs = mutable_stub(value='TERMINAL')
     client = Client(ui.page(f'/test-dashboard-terminal-{id(tabs)}'))
     self.addCleanup(lambda: client.delete() if not client.is_deleted else None)
     with client, patch.object(ui, 'timer') as timer, patch.object(ui, 'run_javascript') as javascript:
@@ -27,7 +27,7 @@ class TestDashboardTerminal(unittest.IsolatedAsyncioTestCase):
       html_elements = [element for element in client.elements.values() if isinstance(element, ui.html)]
       viewer = next(element for element in html_elements if element.content == 'Loading...')
       statusbar = next(element for element in html_elements if 'log-statusbar' in element.content)
-      yield SimpleNamespace(client=client, tabs=tabs, tick=tick, viewer=viewer, statusbar=statusbar, javascript=javascript)
+      yield stub(client=client, tabs=tabs, tick=tick, viewer=viewer, statusbar=statusbar, javascript=javascript)
 
   async def test_overlapping_ticks_are_skipped_and_next_tick_can_refresh(self):
     entered, finish = asyncio.Event(), asyncio.Event()

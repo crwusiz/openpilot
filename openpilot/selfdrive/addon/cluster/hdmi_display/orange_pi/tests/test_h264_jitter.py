@@ -1,10 +1,10 @@
 import asyncio
 from fractions import Fraction
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_jitter import (
   JITTER, H264JitterRecovery, h264_offer_codecs, install_h264_jitter_recovery,
 )
@@ -73,7 +73,7 @@ def encoded_video():
 
 def replay(stream, recover, *, loss_at=None, repair=False):
   clock = [0.0]
-  native = aiortc.RTCRtpReceiver("video", SimpleNamespace(state="connected"))._RTCRtpReceiver__jitter_buffer
+  native = aiortc.RTCRtpReceiver("video", stub(state="connected"))._RTCRtpReceiver__jitter_buffer
   jitter = H264JitterRecovery(native, lambda: clock[0]) if recover else native
   decoder = H264Decoder()
   presentation_times = []
@@ -320,8 +320,8 @@ def _install(receiver):
 
 
 def nack_adapter(clock):
-  receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True),
-                             _RTCRtpReceiver__nack_generator=NackGenerator())
+  receiver = mutable_stub(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True),
+                          _RTCRtpReceiver__nack_generator=NackGenerator())
   recovery = _install(receiver)
   recovery.clock = lambda: clock[0]
   return recovery, receiver._RTCRtpReceiver__nack_generator
@@ -389,6 +389,8 @@ def test_single_live_slice_burst_requests_exactly_one_range_and_counts_fills_acr
   assert nack.add(tail) and nack.pending is None
   expected = {(start + i) & 0xffff for i in range(1, lost + 1)}
   assert nack.missing == expected and recovery.take_metrics()["jitter_slice_nacks"] == 1
+  initial = recovery.slice_pending
+  assert initial is not None and isinstance(initial.missing, frozenset)
   recovery.add(tail)
   clock[0] += 0.035
   for seq in sorted(expected):
@@ -397,6 +399,7 @@ def test_single_live_slice_burst_requests_exactly_one_range_and_counts_fills_acr
     assert not nack.add(part)
     recovery.add(part)
   assert recovery.take_metrics()["jitter_slice_fills"] == 1
+  assert recovery.slice_pending is None and initial.missing == expected
   # Another burst in the same second must not add load to a struggling link.
   first = packet(start + lost + 2, 9000, b"\x7c\x81\x01", False)
   assert not nack.add(first)
@@ -618,18 +621,18 @@ def test_partial_headers_predicted_and_truncated_frames_cannot_skip_a_gap(payloa
 
 
 def test_install_is_scoped_to_supported_unstarted_video_buffers(monkeypatch):
-  receiver = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True))
+  receiver = mutable_stub(_RTCRtpReceiver__jitter_buffer=JitterBuffer(128, is_video=True))
   if aiortc.__version__ in JITTER.supported_versions:
     _install(receiver)
-  assert install_h264_jitter_recovery(SimpleNamespace(_RTCRtpReceiver__jitter_buffer=JitterBuffer(16))) is None
+  assert install_h264_jitter_recovery(stub(_RTCRtpReceiver__jitter_buffer=JitterBuffer(16))) is None
   monkeypatch.setattr(aiortc, "__version__", "unknown")
   original = JitterBuffer(128, is_video=True)
-  untouched = SimpleNamespace(_RTCRtpReceiver__jitter_buffer=original)
+  untouched = stub(_RTCRtpReceiver__jitter_buffer=original)
   assert install_h264_jitter_recovery(untouched) is None and untouched._RTCRtpReceiver__jitter_buffer is original
 
 
 def test_incompatible_receiver_keeps_both_native_objects(monkeypatch):
-  rtc = aiortc.RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  rtc = aiortc.RTCRtpReceiver("video", stub(state="connected"))
   native = rtc._RTCRtpReceiver__jitter_buffer
   nack = rtc._RTCRtpReceiver__nack_generator
   if hasattr(rtc, "_retry_feedback"):
@@ -643,7 +646,7 @@ def test_incompatible_receiver_keeps_both_native_objects(monkeypatch):
 def _rtc_receiver():
   from aiortc import RTCRtpReceiver
   from aiortc.rtcrtpparameters import RTCRtpCodecParameters
-  rtc = RTCRtpReceiver("video", SimpleNamespace(state="connected"))
+  rtc = RTCRtpReceiver("video", stub(state="connected"))
   recovery = _install(rtc)
   assert recovery.nack is not None and rtc._RTCRtpReceiver__nack_generator is recovery.nack
   assert recovery.loop is asyncio.get_running_loop()

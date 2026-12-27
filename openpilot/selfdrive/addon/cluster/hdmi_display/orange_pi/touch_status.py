@@ -1,4 +1,5 @@
 """Small, dependency-free Pi samples and C4 jobs, used off SDL's owner thread."""
+from dataclasses import dataclass
 import http.client
 import ipaddress
 import json
@@ -12,7 +13,6 @@ import sys
 import tempfile
 import time
 import uuid
-from types import SimpleNamespace
 
 try:
   from .receiver_build import ReceiverVersion
@@ -23,24 +23,32 @@ except ImportError:
   from receiver_dependencies import repair_needed
   from receiver_resources import cpu_percent, read_cpu_times
 
-DASHBOARD = SimpleNamespace(
-  action_path="/api/cluster/actions",
-  park_upload_actions=("park_upload_logs", "upload_segments"),
-  port=7000,
-  max_response_bytes=4096,
-  request_timeout_s=1.0,
-  version_check_interval_s=60.0,
-)
 
-SENSOR = SimpleNamespace(
-  max_bytes=4096,
-  max_entries=32,
-  cpu_sample_gap_s=3.0,
-  gpu_read_timeout_s=0.5,
-  gpu_setup_timeout_s=5,
-  gpu_permission_retry_s=60,
-  gpu_rule_marker="# Managed by cluster receiver GPU telemetry.\n",
-)
+@dataclass(frozen=True, slots=True)
+class DashboardConfig:
+  action_path: str = "/api/cluster/actions"
+  park_upload_actions: tuple[str, ...] = ("park_upload_logs", "upload_segments")
+  port: int = 7000
+  max_response_bytes: int = 4096
+  request_timeout_s: float = 1.0
+  version_check_interval_s: float = 60.0
+
+
+DASHBOARD = DashboardConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class SensorConfig:
+  max_bytes: int = 4096
+  max_entries: int = 32
+  cpu_sample_gap_s: float = 3.0
+  gpu_read_timeout_s: float = 0.5
+  gpu_setup_timeout_s: int = 5
+  gpu_permission_retry_s: int = 60
+  gpu_rule_marker: str = "# Managed by cluster receiver GPU telemetry.\n"
+
+
+SENSOR = SensorConfig()
 LOG = logging.getLogger("cluster_receiver.touch")
 
 

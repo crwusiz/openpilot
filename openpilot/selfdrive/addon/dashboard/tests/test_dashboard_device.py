@@ -4,12 +4,12 @@ import math
 import re
 import unittest
 from contextlib import contextmanager
-from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import pytest
 from nicegui import Client, core, ui
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.cereal import log
 from openpilot.selfdrive.addon.dashboard import dashboard
 
@@ -109,7 +109,7 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
     client = Client(ui.page(f'/test-dashboard-device-{self._testMethodName}'))
     client.tab_id = 'device-test'
     self.addCleanup(client.delete)
-    tabs = SimpleNamespace(value='FUNCTIONS', on_value_change=Mock())
+    tabs = mutable_stub(value='FUNCTIONS', on_value_change=Mock())
     payload = calibration_bytes([0.0, math.radians(-1.5), math.radians(-3.2)])
     values = {'CalibrationParams': payload} if with_calibration else {}
     params = Mock(get=Mock(side_effect=values.get), get_bool=Mock(return_value=False),
@@ -126,14 +126,14 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       handle = Mock(active=active)
       handle.activate.side_effect = lambda: setattr(handle, 'active', True)
       handle.deactivate.side_effect = lambda: setattr(handle, 'active', False)
-      timers[interval] = SimpleNamespace(tick=callback, initially_active=active, handle=handle)
+      timers[interval] = stub(tick=callback, initially_active=active, handle=handle)
       return handle
 
     with client, patch.object(core, 'loop', asyncio.get_running_loop()), patch.object(dashboard, 'params', params), \
          patch.object(ui, 'timer', side_effect=capture_timer), patch.object(ui, 'notify') as notify, \
          patch.object(ui.button, 'on_click', capture):
       dashboard.render_tab_device(tabs)
-      yield SimpleNamespace(
+      yield stub(
         client=client, tabs=tabs, params=params, values=values, callbacks=callbacks, timers=timers, notify=notify,
         position=next(element for element in client.elements.values()
                       if isinstance(element, ui.html) and element.props.get('id') == 'device-position'),
@@ -181,7 +181,7 @@ class TestDashboardDevice(unittest.IsolatedAsyncioTestCase):
       OSError('CPU counters unavailable'),
     ]
     with (self.device_page() as page,
-          patch.object(dashboard, 'sys', SimpleNamespace(platform='linux')),
+          patch.object(dashboard, 'sys', stub(platform='linux')),
           patch.object(dashboard.LinuxSystemStats, '_read_cpu_times', side_effect=counts) as read_times):
       timer = page.timers[1.0]
       await invoke(timer.tick)

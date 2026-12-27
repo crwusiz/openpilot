@@ -3,11 +3,11 @@ import os
 from pathlib import Path
 import signal
 import sys
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ClusterActions
 from openpilot.selfdrive.addon.cluster.hdmi_display import maintenance
 
@@ -63,13 +63,13 @@ def test_stale_pi_receivers_cannot_start_touch_uploads(actions):
 ])
 def test_car_is_parked_requires_latest_valid_car_state(monkeypatch, valid, service, gear, age, parked):
   socket = object()
-  event = SimpleNamespace(valid=valid, which=lambda: service, logMonoTime=int((10.0 - age) * 1e9),
-                          carState=SimpleNamespace(gearShifter=gear)) if service else None
-  messaging = SimpleNamespace(sub_sock=Mock(return_value=socket), recv_one=Mock(return_value=event))
-  structs = SimpleNamespace(CarState=SimpleNamespace(GearShifter=SimpleNamespace(park="park")))
-  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(messaging=messaging))
-  monkeypatch.setitem(sys.modules, "opendbc.car", SimpleNamespace(structs=structs))
-  monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: 10.0))
+  event = stub(valid=valid, which=lambda: service, logMonoTime=int((10.0 - age) * 1e9),
+               carState=stub(gearShifter=gear)) if service else None
+  messaging = stub(sub_sock=Mock(return_value=socket), recv_one=Mock(return_value=event))
+  structs = stub(CarState=stub(GearShifter=stub(park="park")))
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", stub(messaging=messaging))
+  monkeypatch.setitem(sys.modules, "opendbc.car", stub(structs=structs))
+  monkeypatch.setattr(maintenance, "time", stub(monotonic=lambda: 10.0))
 
   assert maintenance.car_is_parked() is parked
   messaging.sub_sock.assert_called_once_with("carState", timeout=200, conflate=True)
@@ -335,12 +335,12 @@ def test_expired_command_kills_its_linux_process_group_including_ssh_children(mo
   async def run():
     async def blocked_read(_size):
       await asyncio.Event().wait()
-    process = SimpleNamespace(pid=12345, returncode=None, stdout=SimpleNamespace(read=blocked_read),
-                              wait=AsyncMock(side_effect=[TimeoutError(), 0]))
+    process = stub(pid=12345, returncode=None, stdout=stub(read=blocked_read),
+                   wait=AsyncMock(side_effect=[TimeoutError(), 0]))
     create = AsyncMock(return_value=process)
     kill = Mock()
     monkeypatch.setattr(maintenance.asyncio, "create_subprocess_exec", create)
-    monkeypatch.setattr(maintenance, "os", SimpleNamespace(environ=os.environ, name="posix", killpg=kill))
+    monkeypatch.setattr(maintenance, "os", stub(environ=os.environ, name="posix", killpg=kill))
     with pytest.raises(TimeoutError):
       await maintenance.run_command(["bash", "pi_update.sh", PEER], 0.001)
     assert kill.call_args_list[0].args == (12345, signal.SIGTERM)
@@ -352,7 +352,7 @@ def test_expired_command_kills_its_linux_process_group_including_ssh_children(mo
 def test_command_output_is_bounded_while_the_pipe_is_fully_drained(monkeypatch):
   async def run():
     chunks = [b"x" * 4096] * 20 + [b"latest error", b""]
-    process = SimpleNamespace(returncode=0, stdout=SimpleNamespace(read=AsyncMock(side_effect=chunks)), wait=AsyncMock(return_value=0))
+    process = stub(returncode=0, stdout=stub(read=AsyncMock(side_effect=chunks)), wait=AsyncMock(return_value=0))
     create = AsyncMock(return_value=process)
     monkeypatch.setattr(maintenance.asyncio, "create_subprocess_exec", create)
     code, output = await maintenance.run_command(["bash", "log_upload.sh"], 1.0)
@@ -517,11 +517,11 @@ def test_live_reboot_interlock_allows_offroad_and_disengaged(monkeypatch, starte
     state = started if service == "deviceState" else enabled
     if state is None:
       return None
-    payload = SimpleNamespace(started=state, enabled=state)
-    return SimpleNamespace(valid=True, which=lambda: service, logMonoTime=1_000_000_000, **{service: payload})
+    payload = stub(started=state, enabled=state)
+    return stub(valid=True, which=lambda: service, logMonoTime=1_000_000_000, **{service: payload})
 
-  messaging = SimpleNamespace(sub_sock=lambda service, **kwargs: service, recv_one=receive)
-  monkeypatch.setitem(sys.modules, "openpilot.cereal", SimpleNamespace(messaging=messaging))
+  messaging = stub(sub_sock=lambda service, **kwargs: service, recv_one=receive)
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", stub(messaging=messaging))
   monkeypatch.setattr(maintenance.time, "monotonic", lambda: 1.1)
   assert maintenance.reboot_block_reason() == expected
 

@@ -1,15 +1,18 @@
 """Resolve only the current loggerd route for the parked segment-log upload."""
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import stat
-from types import SimpleNamespace
 
 
-ROUTE_LOG = SimpleNamespace(
-  route_pattern=re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}"),
-  segment_pattern=re.compile(r"(?:0|[1-9][0-9]{0,9})"),
-  suffixes=(".zst", ".bz2"),
-)
+@dataclass(frozen=True, slots=True)
+class RouteLogConfig:
+  route_pattern: re.Pattern[str] = re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}")
+  segment_pattern: re.Pattern[str] = re.compile(r"(?:0|[1-9][0-9]{0,9})")
+  suffixes: tuple[str, ...] = (".zst", ".bz2")
+
+
+ROUTE_LOG = RouteLogConfig()
 
 
 def _has_log(segment: Path, basename: str) -> bool:

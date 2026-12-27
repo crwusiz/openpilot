@@ -1,29 +1,39 @@
 """Limit auxiliary display work during input faults; leave driving alerts intact."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import json
 import math
 import re
-from types import SimpleNamespace
 
 
-GUARD = SimpleNamespace(
-  fault_alerts=frozenset({
+@dataclass(frozen=True, slots=True)
+class GuardConfig:
+  fault_alerts: frozenset[str] = frozenset({
     "commIssue", "commIssueAvgFreq", "selfdrivedLagging", "modeldLagging",
     "processNotRunning", "cameraMalfunction", "cameraFrameRate",
-  }),
-  degraded_fps=5,
-  recovery_s=1.0,
-  stale_age_ms=500,
-  age_fields=(("model_seen", "model_age_ms", "model_stale"),
-              ("device_motion_seen", "device_motion_age_ms", "motion_stale")),
-)
-COMM_ISSUE = SimpleNamespace(
-  max_record_chars=16384,
-  max_services=32,
-  service_name=re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}"),
-  service_fields=("invalid", "not_alive", "not_freq_ok"),
-)
+  })
+  degraded_fps: int = 5
+  recovery_s: float = 1.0
+  stale_age_ms: int = 500
+  age_fields: tuple[tuple[str, str, str], ...] = (
+    ("model_seen", "model_age_ms", "model_stale"),
+    ("device_motion_seen", "device_motion_age_ms", "motion_stale"),
+  )
+
+
+GUARD = GuardConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class CommIssueConfig:
+  max_record_chars: int = 16384
+  max_services: int = 32
+  service_name: re.Pattern[str] = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+  service_fields: tuple[str, ...] = ("invalid", "not_alive", "not_freq_ok")
+
+
+COMM_ISSUE = CommIssueConfig()
 
 
 def parse_comm_issue(record):

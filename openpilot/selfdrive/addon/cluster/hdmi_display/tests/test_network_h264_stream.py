@@ -1,13 +1,15 @@
 import asyncio
+from dataclasses import replace
 from fractions import Fraction
 import importlib.util
 from pathlib import Path
 import sys
 import struct
-from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+
+from openpilot.common.testing import mutable_stub, stub
 
 
 SPS, PPS, IDR, PFRAME = b"\x67\x42\x11", b"\x68\xce\x12", b"\x65\x88\x13", b"\x41\x99\x14"
@@ -46,8 +48,8 @@ def sender(monkeypatch):
     async def stop(self):
       self.stopped = True
 
-  monkeypatch.setitem(sys.modules, "teleoprtc.stream", SimpleNamespace(
-    RTCSessionDescription=SimpleNamespace, WebRTCAnswerStream=Base, RtcpNackResponder=NackResponder,
+  monkeypatch.setitem(sys.modules, "teleoprtc.stream", stub(
+    RTCSessionDescription=stub, WebRTCAnswerStream=Base, RtcpNackResponder=NackResponder,
   ))
   spec = importlib.util.spec_from_file_location("cluster_h264_sender_under_test",
                                                Path(__file__).parents[1] / "network_h264_stream.py")
@@ -112,10 +114,10 @@ def test_invalid_access_units_are_rejected_before_native_packetization(sender, d
 
 
 def test_access_unit_byte_and_nal_budgets_are_bounded(sender, monkeypatch):
-  monkeypatch.setattr(sender.H264, "max_access_unit_bytes", 80)
+  monkeypatch.setattr(sender, "H264", replace(sender.H264, max_access_unit_bytes=80))
   with pytest.raises(ValueError, match="byte budget"):
     sender.normalize_access_unit(START + IDR + b"\x11" * 80)
-  monkeypatch.setattr(sender.H264, "max_nal_units", 2)
+  monkeypatch.setattr(sender, "H264", replace(sender.H264, max_nal_units=2))
   with pytest.raises(ValueError, match="too many"):
     sender.normalize_access_unit(START + SPS + START + PPS + START + IDR)
 
@@ -141,8 +143,8 @@ class Packet(bytes):
 
 def make_tracks(packets, send_count):
   sent = []
-  config = SimpleNamespace(start_timestamp=0xFFFFFFF0, timestamp=0)
-  native = SimpleNamespace(closed=False, send_frame=Mock(side_effect=AssertionError("FrameInfo path must not be used")))
+  config = mutable_stub(start_timestamp=0xFFFFFFF0, timestamp=0)
+  native = mutable_stub(closed=False, send_frame=Mock(side_effect=AssertionError("FrameInfo path must not be used")))
   native.is_open = lambda: not native.closed
   native.is_closed = lambda: native.closed
 
@@ -152,7 +154,7 @@ def make_tracks(packets, send_count):
     return True
 
   native.send = Mock(side_effect=send)
-  producer = SimpleNamespace(readyState="live", request_keyframe=Mock(), note_video_submission=Mock(), video_timestamp_eof=None)
+  producer = mutable_stub(readyState="live", request_keyframe=Mock(), note_video_submission=Mock(), video_timestamp_eof=None)
   pending = iter(packets)
 
   async def receive():
@@ -234,7 +236,7 @@ def test_transient_native_send_false_keeps_the_session_and_live_dependent_pictur
 def test_sustained_native_send_false_does_not_reset_an_open_session_or_force_keyframes(sender, monkeypatch):
   producer, native, config, sent = make_tracks([(START + PFRAME, index * 50_000_000) for index in range(1, 7)], 6)
   clock = [0.0]
-  monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(sender, "time", stub(monotonic=lambda: clock[0]))
   receive, send = producer.recv, native.send.side_effect
   arrivals = iter([0.0, 0.9, 1.1, 2.1, 3.2, 3.3])
 
@@ -269,7 +271,7 @@ def test_sender_reports_actual_frame_peaks_idrs_and_request_deltas_even_during_f
   producer, native, config, sent = make_tracks([(idr, 1_000_000_000), (large_p, 1_050_000_000),
                                                (small_p, 1_100_000_000)], 3)
   clock = [0.0]
-  monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(sender, "time", stub(monotonic=lambda: clock[0]))
   receive, send = producer.recv, native.send.side_effect
   arrivals = iter(((0.1, (1, 4, 1, 0)), (10.1, (2, 6, 1, 1)), (20.2, (3, 8, 2, 1))))
 
@@ -320,7 +322,7 @@ def test_sender_pressure_requires_recent_failed_writes_without_a_source_gap(send
   now = [0.0]
   arrivals = iter((0.0, 0.25, 0.375, 0.5, 0.625, 0.75))
   observed = []
-  monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: now[0]))
+  monkeypatch.setattr(sender, "time", stub(monotonic=lambda: now[0]))
   stream = sender.ClusterH264Stream("v=0", producer)
 
   async def receive_live():
@@ -338,7 +340,7 @@ def test_sender_pressure_requires_recent_failed_writes_without_a_source_gap(send
 
 
 def test_sender_cancellation_while_native_writes_are_false_stops_cleanly(sender, monkeypatch):
-  monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: 0.0))
+  monkeypatch.setattr(sender, "time", stub(monotonic=lambda: 0.0))
   async def scenario():
     producer, native, config, _sent = make_tracks([], 1)
     native.send.side_effect = None
@@ -388,7 +390,7 @@ def test_successful_transport_write_reports_separate_backpressure_recoveries(sen
     return await receive()
 
   producer.recv = receive_live
-  monkeypatch.setattr(sender, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+  monkeypatch.setattr(sender, "time", stub(monotonic=lambda: clock[0]))
   stream = sender.ClusterH264Stream("v=0", producer)
   asyncio.run(stream._send_track_loop(native, producer, config))
   assert len(sent) == 6
@@ -428,12 +430,12 @@ def test_pacing_deadlines_are_per_frame_and_include_encoder_wait(sender, monkeyp
     sent.append((packet, now[0]))
     return packet == packets[-1]
 
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
   pacer = sender.RtpFramePacer(lambda _: packets, object())
-  producer = SimpleNamespace(encoder_queue_age_s=queue_age, readyState="live")
-  track = SimpleNamespace(send=send, is_open=lambda: True)
-  result, elapsed = asyncio.run(pacer.send(track, producer, SimpleNamespace(sequence_number=7, timestamp=42), START + IDR))
+  producer = stub(encoder_queue_age_s=queue_age, readyState="live")
+  track = stub(send=send, is_open=lambda: True)
+  result, elapsed = asyncio.run(pacer.send(track, producer, stub(sequence_number=7, timestamp=42), START + IDR))
   assert result and elapsed == pytest.approx(0)
   assert [packet for packet, _ in sent] == packets
   assert sent[0][1] == 0 and sent[-1][1] * 1000 == pytest.approx(span)
@@ -457,12 +459,12 @@ def test_large_payload_uses_only_the_time_left_after_encoder_wait(sender, monkey
     sleeps.append(seconds)
     now[0] += seconds
 
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
-  track = SimpleNamespace(send=Mock(return_value=True), is_open=lambda: True)
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
+  track = stub(send=Mock(return_value=True), is_open=lambda: True)
   pacer = sender.RtpFramePacer(lambda _: [b"packet"] * 16, object())
-  producer = SimpleNamespace(readyState="live", encoder_queue_age_s=age)
-  asyncio.run(pacer.send(track, producer, SimpleNamespace(sequence_number=7, timestamp=42), bytes(size)))
+  producer = stub(readyState="live", encoder_queue_age_s=age)
+  asyncio.run(pacer.send(track, producer, stub(sequence_number=7, timestamp=42), bytes(size)))
   assert len(sleeps) == 7 and track.send.call_count == 16
   assert now[0] * 1000 == pytest.approx(span_ms)
   assert pacer.overdue_frames == int(span_ms == 0)
@@ -472,7 +474,7 @@ def test_large_payload_uses_only_the_time_left_after_encoder_wait(sender, monkey
 def test_pacing_rechecks_shutdown_and_never_adds_missed_waits(sender, monkeypatch, action):
   now = [0.0]
   packets = [bytes([index]) for index in range(28)]
-  track = SimpleNamespace(send=Mock(return_value=False), is_open=lambda: action != "close")
+  track = stub(send=Mock(return_value=False), is_open=lambda: action != "close")
 
   async def sleep(seconds):
     if action == "cancel":
@@ -480,10 +482,10 @@ def test_pacing_rechecks_shutdown_and_never_adds_missed_waits(sender, monkeypatc
     if seconds:
       now[0] += 0.035
 
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
   pacer = sender.RtpFramePacer(lambda _: packets, object())
-  send = pacer.send(track, SimpleNamespace(readyState="live"), SimpleNamespace(sequence_number=7, timestamp=42), START + IDR)
+  send = pacer.send(track, stub(readyState="live"), stub(sequence_number=7, timestamp=42), START + IDR)
   if action == "cancel":
     with pytest.raises(asyncio.CancelledError):
       asyncio.run(send)
@@ -514,12 +516,12 @@ def test_pacer_redistributes_late_slots_within_the_original_deadline(sender, mon
     sent.append((packet, now[0]))
     return True
 
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
   pacer = sender.RtpFramePacer(packetize, object())
-  track = SimpleNamespace(send=send, is_open=lambda: True)
-  result, elapsed = asyncio.run(pacer.send(track, SimpleNamespace(readyState="live"),
-                                         SimpleNamespace(sequence_number=65534, timestamp=7), START + IDR))
+  track = stub(send=send, is_open=lambda: True)
+  result, elapsed = asyncio.run(pacer.send(track, stub(readyState="live"),
+                                         stub(sequence_number=65534, timestamp=7), START + IDR))
   assert result and elapsed == pytest.approx(0.010 if delay_at == "packetize" else 0)
   assert [p for p, _ in sent] == packets and pacer.next_sequence == 30
   assert sent[-1][1] == pytest.approx(0.025)
@@ -529,15 +531,15 @@ def test_pacer_redistributes_late_slots_within_the_original_deadline(sender, mon
 
 def test_one_ms_counts_span_frame_and_report_boundaries(sender, monkeypatch):
   now = [0.0]
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
   stream = sender.ClusterH264Stream("v=0", object())
   pacer = stream._pacer = sender.RtpFramePacer(lambda _: [b"packet"] * 2, object())
-  track = SimpleNamespace(send=lambda _: True)
+  track = stub(send=lambda _: True)
   for i, at in enumerate((0.0, 0.0004, 0.0009, 0.001, 0.002)):
     now[0] = at
     pacer.reset_stats()
-    config = SimpleNamespace(sequence_number=i * 2, timestamp=i * 4500)
-    asyncio.run(pacer.send(track, SimpleNamespace(readyState="live"), config, START + IDR))
+    config = stub(sequence_number=i * 2, timestamp=i * 4500)
+    asyncio.run(pacer.send(track, stub(readyState="live"), config, START + IDR))
     assert pacer.peak_1ms == [2, 4, 6, 6, 2][i]
     assert pacer.over4_1ms == [0, 0, 2, 2, 0][i]
   assert stream.gap_packet_burst([3, 4500, 4, 9000]) == (4, 5)
@@ -546,7 +548,7 @@ def test_one_ms_counts_span_frame_and_report_boundaries(sender, monkeypatch):
 
 def test_nack_distance_uses_only_the_batches_already_submitted(sender, monkeypatch):
   stream = sender.ClusterH264Stream("v=0", object())
-  config = SimpleNamespace(ssrc=123, sequence_number=65532, timestamp=42)
+  config = mutable_stub(ssrc=123, sequence_number=65532, timestamp=42)
   stream._cluster_rtp_configs[123] = config
 
   def packetize(data):
@@ -558,11 +560,11 @@ def test_nack_distance_uses_only_the_batches_already_submitted(sender, monkeypat
     distances.append(stream.get_cluster_rtcp_stats()["nack_distance_max"])
 
   distances = []
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: 0.0))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: 0.0))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
   stream._pacer = sender.RtpFramePacer(packetize, object())
-  track = SimpleNamespace(send=lambda _: True, is_open=lambda: True)
-  asyncio.run(stream._pacer.send(track, SimpleNamespace(readyState="live"), config, START + IDR))
+  track = stub(send=lambda _: True, is_open=lambda: True)
+  asyncio.run(stream._pacer.send(track, stub(readyState="live"), config, START + IDR))
   assert distances == [0, 2, 4, 6, 8]
   assert stream._pacer.next_sequence == config.sequence_number == 8
   assert stream.gap_packet_write_ms([65535, 42, 0, 42]) == 0
@@ -572,12 +574,12 @@ def test_nack_distance_uses_only_the_batches_already_submitted(sender, monkeypat
 
 def test_two_original_rtp_writes_are_matched_across_reports_and_pts_wrap(sender, monkeypatch):
   now = [0.0]
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
   pacer = sender.RtpFramePacer(lambda _: [b"packet"], object())
-  track = SimpleNamespace(send=Mock(side_effect=[True, True, False]))
-  producer = SimpleNamespace(readyState="live")
+  track = stub(send=Mock(side_effect=[True, True, False]))
+  producer = stub(readyState="live")
   for seq, pts in ((65535, 2**32 - 4500), (0, 0), (1, 4500)):
-    asyncio.run(pacer.send(track, producer, SimpleNamespace(sequence_number=seq, timestamp=pts), START + IDR))
+    asyncio.run(pacer.send(track, producer, stub(sequence_number=seq, timestamp=pts), START + IDR))
     pacer.reset_stats()
     now[0] += 0.05
   assert pacer.write_gap_ms([65535, 2**32 - 4500, 0, 0]) == pytest.approx(50)
@@ -632,8 +634,8 @@ def test_disabled_pacer_uses_restored_track_without_reinstalling_handler(sender)
   packetize = Mock(side_effect=RuntimeError("packetization failed"))
   original = object()
   pacer = sender.RtpFramePacer(packetize, original)
-  track = SimpleNamespace(set_media_handler=Mock(), send=Mock(side_effect=[True, False]))
-  config = SimpleNamespace(sequence_number=42)
+  track = stub(set_media_handler=Mock(), send=Mock(side_effect=[True, False]))
+  config = mutable_stub(sequence_number=42)
 
   assert asyncio.run(pacer.send(track, None, config, START + IDR))[0] is True
   assert asyncio.run(pacer.send(track, None, config, START + PFRAME))[0] is False
@@ -651,7 +653,7 @@ def test_keyframe_parameter_copy_preserves_original_sequences_and_repairs_one_lo
   config.sequence_number, config.timestamp = 65534, 123
   picture = START + SPS + START + PPS + START + IDR + b"Z" * 6200
   pacer = sender.RtpFramePacer(sender._native_packetizer(config), None)
-  producer = SimpleNamespace(encoder_queue_age_s=age, readyState="live")
+  producer = stub(encoder_queue_age_s=age, readyState="live")
   now, sent = [0.0], []
 
   async def sleep(seconds):
@@ -661,9 +663,9 @@ def test_keyframe_parameter_copy_preserves_original_sequences_and_repairs_one_lo
     sent.append((now[0], raw))
     return True
 
-  monkeypatch.setattr(sender, "time", SimpleNamespace(perf_counter=lambda: now[0]))
-  monkeypatch.setattr(sender, "asyncio", SimpleNamespace(sleep=sleep))
-  track = SimpleNamespace(send=send, is_open=lambda: True)
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
+  track = stub(send=send, is_open=lambda: True)
   assert asyncio.run(pacer.send(track, producer, config, picture, protect_header=protect))[0]
   assert pacer.parameter_copies == int(repeat)
   assert len(sent) == pacer.packets == 7 + int(repeat)
@@ -743,8 +745,8 @@ def test_only_cluster_nack_history_is_replaced_before_sending_and_all_wrappers_s
   pli, reporter = Handler(old), Handler(None)
   reporter.set_next(pli)
   packetizer = Handler(reporter)
-  config = SimpleNamespace(ssrc=123)
-  stream._track_state = [(SimpleNamespace(get_media_handler=lambda: packetizer), None, config)]
+  config = stub(ssrc=123)
+  stream._track_state = [(stub(get_media_handler=lambda: packetizer), None, config)]
   stream._add_producer_tracks("offer")
   replacement = pli.next()
   assert replacement is not old and isinstance(replacement, sender.RtcpNackResponder)
@@ -775,8 +777,8 @@ def test_recent_repairs_keep_real_receiver_frames_intact_after_obsolete_requests
   jitter = pytest.importorskip("aiortc.jitterbuffer")
 
   def packet(sequence):
-    return SimpleNamespace(sequence_number=sequence & 0xFFFF, timestamp=(sequence // 10) * 4500,
-                           marker=sequence % 10 == 9, _data=bytes([sequence & 255]))
+    return stub(sequence_number=sequence & 0xFFFF, timestamp=(sequence // 10) * 4500,
+                marker=sequence % 10 == 9, _data=bytes([sequence & 255]))
 
   def released(result):
     # Newer aiortc releases all frames completed by a packet in one batch.
@@ -862,8 +864,8 @@ def test_nack_byte_block_and_request_budgets_have_explicit_limited_results(sende
 
 def test_request_distance_uses_public_config_and_wraps_without_claiming_future_packet_age(sender):
   stream = sender.ClusterH264Stream("v=0", object())
-  config = SimpleNamespace(ssrc=123, sequence_number=3)
-  stream._track_state = [(SimpleNamespace(get_media_handler=lambda: None), None, config)]
+  config = mutable_stub(ssrc=123, sequence_number=3)
+  stream._track_state = [(stub(get_media_handler=lambda: None), None, config)]
   stream._add_producer_tracks("remote SDP")
   assert stream.remote_sdp == "remote SDP"
   assert stream.get_cluster_rtcp_stats()["nack_distance_max"] is None
@@ -886,7 +888,7 @@ def test_request_distance_uses_public_config_and_wraps_without_claiming_future_p
 def test_unavailable_or_invalid_native_sequence_is_unknown_not_a_zero_distance(sender, sequence):
   stream = sender.ClusterH264Stream("v=0", object())
   if sequence is not None:
-    stream._cluster_rtp_configs[123] = SimpleNamespace(sequence_number=sequence)
+    stream._cluster_rtp_configs[123] = stub(sequence_number=sequence)
   stream._update_receiver_report("road", 123, nack_packet())
   stats = stream.get_cluster_rtcp_stats()
   assert stats["nack_requested"] == stats["nack_distance_unavailable"] == 1
@@ -895,7 +897,7 @@ def test_unavailable_or_invalid_native_sequence_is_unknown_not_a_zero_distance(s
 
 def test_missing_rtp_config_does_not_borrow_pacer_sequence_for_nacks(sender):
   stream = sender.ClusterH264Stream("v=0", object())
-  stream._pacer = SimpleNamespace(next_sequence=103)
+  stream._pacer = stub(next_sequence=103)
   message = nack_packet(pairs=((100, 0b11),))
   stream._update_receiver_report("road", 123, message)
   stats = stream.get_cluster_rtcp_stats()

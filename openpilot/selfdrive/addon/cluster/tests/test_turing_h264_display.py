@@ -1,12 +1,12 @@
 import struct
 import zlib
 from collections import deque
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import usb.core
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.selfdrive.addon.cluster.usb_display import turing_h264_display as display_module
 from openpilot.selfdrive.addon.cluster.usb_display import turing_protocol
 
@@ -20,13 +20,13 @@ def response(*, queue=0, ok=True):
 
 @pytest.fixture
 def panel(monkeypatch):
-  clock = SimpleNamespace(now=10.0)
+  clock = mutable_stub(now=10.0)
   logs = []
   sleeps = []
   monkeypatch.setattr(display_module, "flog", logs.append)
-  monkeypatch.setattr(display_module, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleeps.append))
+  monkeypatch.setattr(display_module, "time", stub(monotonic=lambda: clock.now, sleep=sleeps.append))
   pending = deque()
-  state = SimpleNamespace(status=response(), ack=True, writes=[], pending=pending, clock=clock, logs=logs, sleeps=sleeps)
+  state = mutable_stub(status=response(), ack=True, writes=[], pending=pending, clock=clock, logs=logs, sleeps=sleeps)
 
   def read(_size, *, timeout):
     if pending:
@@ -42,8 +42,8 @@ def panel(monkeypatch):
       pending.append(response())
     return len(payload)
 
-  state.ep_out = SimpleNamespace(bEndpointAddress=0x01, write=Mock(side_effect=write))
-  state.ep_in = SimpleNamespace(bEndpointAddress=0x81, read=Mock(side_effect=read))
+  state.ep_out = stub(bEndpointAddress=0x01, write=Mock(side_effect=write))
+  state.ep_in = stub(bEndpointAddress=0x81, read=Mock(side_effect=read))
   state.device = Mock(idProduct=0x0092)
   state.device.is_kernel_driver_active.return_value = True
   state.find = Mock(return_value=state.device)
@@ -62,7 +62,7 @@ def panel(monkeypatch):
 
   monkeypatch.setattr(turing_protocol, "build_command_packet_header", header)
   monkeypatch.setattr(turing_protocol, "encrypt_command_packet", lambda packet: packet + bytes(12))
-  state.config = SimpleNamespace(usb_fps=20, usb_h264_fps=20, usb_write_timeout_ms=1000, usb_max_frame_age=0.25)
+  state.config = stub(usb_fps=20, usb_h264_fps=20, usb_write_timeout_ms=1000, usb_max_frame_age=0.25)
   state.display = display_module.TuringH264Display(state.config)
   return state
 

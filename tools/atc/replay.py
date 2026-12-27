@@ -11,9 +11,8 @@ import argparse
 import json
 import sys
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import capnp
 import zstandard as zstd
@@ -21,10 +20,14 @@ import zstandard as zstd
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.atc_observer import OBSERVER, ROUTE, ATCObserver, ATCResult
 
-TRACE = SimpleNamespace(
-  interval_ns=500_000_000,
-  time_precision=9,
-)
+
+@dataclass(frozen=True, slots=True)
+class TraceConfig:
+  interval_ns: int = 500_000_000
+  time_precision: int = 9
+
+
+TRACE = TraceConfig()
 
 
 def read_log(path: Path) -> bytes:

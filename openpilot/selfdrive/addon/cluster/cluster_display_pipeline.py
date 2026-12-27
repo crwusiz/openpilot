@@ -1,15 +1,18 @@
 import threading
 import time
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-PIPELINE = SimpleNamespace(
-  reconnect_delay_s=1.0,
-  error_retry_s=0.5,
-  shutdown_timeout_s=3.0,
-)
+@dataclass(frozen=True, slots=True)
+class PipelineConfig:
+  reconnect_delay_s: float = 1.0
+  error_retry_s: float = 0.5
+  shutdown_timeout_s: float = 3.0
+
+
+PIPELINE = PipelineConfig()
 
 
 class ClusterDisplayPipeline:

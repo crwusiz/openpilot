@@ -1,20 +1,28 @@
 """Navdy wire codes. Do not use display icons to infer a driving instruction."""
 import math
-from dataclasses import dataclass
-from types import SimpleNamespace
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
-TBT = SimpleNamespace(
-  max_age_s=2., route_flag=1 << 63, session_mask=0x7fffffff, epoch_bits=32,
-  naver={
+
+@dataclass(frozen=True, slots=True)
+class TbtConfig:
+  max_age_s: float = 2.
+  route_flag: int = 1 << 63
+  session_mask: int = 0x7fffffff
+  epoch_bits: int = 32
+  naver: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({
     6: "forkRight", 1070: "forkRight", 104: "exitRight", 1067: "exitRight",
     7: "forkLeft", 1061: "forkLeft", 105: "exitLeft", 1058: "exitLeft",
     12: "turnLeft", 1002: "turnLeft", 1008: "unprotectedLeft", 13: "turnRight", 1003: "turnRight",
-  },
+  }))
   # TMAP's direct nTBTTurnType identifiers have no Naver 1000-series aliases.
-  tmap={
+  tmap: Mapping[int, str] = field(default_factory=lambda: MappingProxyType({
     12: "turnLeft", 13: "turnRight", 104: "exitRight", 105: "exitLeft", 114: "exitRight", 115: "exitLeft",
-  },
-)
+  }))
+
+
+TBT = TbtConfig()
 
 
 def tbt_route_id(nav) -> int:

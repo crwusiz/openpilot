@@ -3,13 +3,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 from PIL import Image
 import pytest
 
+from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster.usb_display import h264_encoder
 
 
@@ -47,7 +47,7 @@ def native_rgb(tmp_path_factory):
   function.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_size_t,
                        ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
   function.restype = ctypes.c_int
-  return SimpleNamespace(library=library, function=function)
+  return stub(library=library, function=function)
 
 
 @pytest.mark.parametrize("rotate", [False, True])
@@ -99,10 +99,10 @@ def encoder_with_converter(monkeypatch, native_rgb):
   names = ("create", "open", "close", "destroy", "last_error", "encode_nv12_packed", "drain",
            "set_slice_max_bytes", "set_rate_control", "set_realtime_priority")
   functions = {name: Mock(return_value=0) for name in names}
-  library = SimpleNamespace(**{"cluster_h264_encoder_bridge_" + name: function for name, function in functions.items()},
-                            cluster_h264_encoder_bridge_convert_rgb=native_rgb.function)
+  library = stub(**{"cluster_h264_encoder_bridge_" + name: function for name, function in functions.items()},
+                 cluster_h264_encoder_bridge_convert_rgb=native_rgb.function)
   monkeypatch.setattr(h264_encoder, "flog", Mock())
-  encoder = h264_encoder.HardwareH264Encoder(SimpleNamespace(width=30, height=22), library=library)
+  encoder = h264_encoder.HardwareH264Encoder(stub(width=30, height=22), library=library)
   return encoder
 
 

@@ -4,15 +4,15 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 from openpilot import system
+from openpilot.common.testing import stub
 
 
 def mock_networkd(monkeypatch, ui):
-  monkeypatch.setattr(system, 'networkd', SimpleNamespace(SOCKET=Path(__file__)), raising=False)
-  monkeypatch.setitem(sys.modules, 'openpilot.common.params', SimpleNamespace(Params=None))
+  monkeypatch.setattr(system, 'networkd', stub(SOCKET=Path(__file__)), raising=False)
+  monkeypatch.setitem(sys.modules, 'openpilot.common.params', stub(Params=None))
   spec = importlib.util.spec_from_file_location('_wifi_client_test', Path(__file__).parents[1] / 'ui/lib/wifi_manager.py')
   client = importlib.util.module_from_spec(spec)
   monkeypatch.setitem(sys.modules, spec.name, client)

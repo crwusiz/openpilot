@@ -1,4 +1,5 @@
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 import errno
 import logging
 import math
@@ -7,22 +8,28 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
-from types import SimpleNamespace
 
 
-LOG_PATHS = SimpleNamespace(
-  log_dir=Path('/data/log'),
-  cluster_pull_state=Path('/data/params/.cluster-git-pull'),
-  boot_id=Path('/proc/sys/kernel/random/boot_id'),
+@dataclass(frozen=True, slots=True)
+class LogPathsConfig:
+  log_dir: Path = Path('/data/log')
+  cluster_pull_state: Path = Path('/data/params/.cluster-git-pull')
+  boot_id: Path = Path('/proc/sys/kernel/random/boot_id')
   # Detached uploaders and the new manager must keep locking the same files across a log reset.
-  crash_upload_lock=Path(tempfile.gettempdir()) / 'openpilot_crash_upload.lock',
-  log_upload_lock=Path(tempfile.gettempdir()) / 'openpilot_log_upload.lock',
-)
+  crash_upload_lock: Path = Path(tempfile.gettempdir()) / 'openpilot_crash_upload.lock'
+  log_upload_lock: Path = Path(tempfile.gettempdir()) / 'openpilot_log_upload.lock'
 
-LOG_RESET = SimpleNamespace(
-  timeout_s=150.0,
-  lock_retry_s=0.1,
-)
+
+LOG_PATHS = LogPathsConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class LogResetConfig:
+  timeout_s: float = 150.0
+  lock_retry_s: float = 0.1
+
+
+LOG_RESET = LogResetConfig()
 
 
 def current_boot_id() -> str:

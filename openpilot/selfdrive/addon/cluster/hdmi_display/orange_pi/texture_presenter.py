@@ -1,10 +1,10 @@
 import ctypes
+from dataclasses import dataclass
 import logging
 import math
 from pathlib import Path
 import threading
 import time
-from types import SimpleNamespace
 
 try:
   from .camera_frame import YuvCameraFrame
@@ -14,19 +14,22 @@ except ImportError:
   from hdmi_profiles import PROFILE, STARTUP
 
 
-SDL = SimpleNamespace(
-  argb_masks=(0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000),
-  texture_access_streaming=1,
-  scale_mode_linear=1,
-  blend_factor_one=2,
-  blend_factor_zero=1,
-  blend_factor_dst_color=7,
-  blend_factor_one_minus_src_alpha=6,
-  blend_operation_add=1,
-  blend_operation_subtract=2,
-  iyuv=int.from_bytes(b"IYUV", "little"),
-  renderer_accelerated=2,
-)
+@dataclass(frozen=True, slots=True)
+class SdlConfig:
+  argb_masks: tuple[int, ...] = (0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
+  texture_access_streaming: int = 1
+  scale_mode_linear: int = 1
+  blend_factor_one: int = 2
+  blend_factor_zero: int = 1
+  blend_factor_dst_color: int = 7
+  blend_factor_one_minus_src_alpha: int = 6
+  blend_operation_add: int = 1
+  blend_operation_subtract: int = 2
+  iyuv: int = int.from_bytes(b"IYUV", "little")
+  renderer_accelerated: int = 2
+
+
+SDL = SdlConfig()
 LOG = logging.getLogger("cluster_receiver.hdmi")
 
 

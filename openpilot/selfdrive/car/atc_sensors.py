@@ -1,6 +1,6 @@
 """Independent CAN freshness checks for Hyundai CAN-FD navigation assistance."""
 import math
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from opendbc.car import Bus
 from opendbc.car.hyundai.canfd_signals import BLINKER
@@ -8,24 +8,36 @@ from opendbc.car.hyundai.spas import STALK, stalk_pressed
 from opendbc.car.hyundai.values import HyundaiExFlags, HyundaiFlags
 from openpilot.selfdrive.controls.lib.atc_checks import LANE_LINE
 
-LANE = SimpleNamespace(
-  fields=tuple(f"{side}_LANE_{suffix}" for side in ("LEFT", "RIGHT") for suffix in ("TYPE", "COLOR", "PROB")),
-)
 
-BSD = SimpleNamespace(
-  message="BLINDSPOTS_REAR_CORNERS",
-  left_fields=("FL_INDICATOR", "INDICATOR_LEFT_TWO", "INDICATOR_LEFT_THREE", "INDICATOR_LEFT_FOUR"),
-  right_fields=("FR_INDICATOR", "INDICATOR_RIGHT_TWO", "INDICATOR_RIGHT_THREE", "INDICATOR_RIGHT_FOUR"),
-)
+@dataclass(frozen=True, slots=True)
+class LaneConfig:
+  fields: tuple[str, ...] = tuple(f"{side}_LANE_{suffix}" for side in ("LEFT", "RIGHT") for suffix in ("TYPE", "COLOR", "PROB"))
 
-REAR = SimpleNamespace(
-  max_age_ns=150_000_000,
-  fields=("LR_DETECT", "LR_DETECT_DISTANCE", "RR_DETECT", "RR_DETECT_DISTANCE"),
-  ccnc_max_state=14,
-  adrv_max_state=3,
-  min_clearance_m=20.0,
-  saturation_m=24.9,
-)
+
+LANE = LaneConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class BsdConfig:
+  message: str = "BLINDSPOTS_REAR_CORNERS"
+  left_fields: tuple[str, ...] = ("FL_INDICATOR", "INDICATOR_LEFT_TWO", "INDICATOR_LEFT_THREE", "INDICATOR_LEFT_FOUR")
+  right_fields: tuple[str, ...] = ("FR_INDICATOR", "INDICATOR_RIGHT_TWO", "INDICATOR_RIGHT_THREE", "INDICATOR_RIGHT_FOUR")
+
+
+BSD = BsdConfig()
+
+
+@dataclass(frozen=True, slots=True)
+class RearConfig:
+  max_age_ns: int = 150_000_000
+  fields: tuple[str, ...] = ("LR_DETECT", "LR_DETECT_DISTANCE", "RR_DETECT", "RR_DETECT_DISTANCE")
+  ccnc_max_state: int = 14
+  adrv_max_state: int = 3
+  min_clearance_m: float = 20.0
+  saturation_m: float = 24.9
+
+
+REAR = RearConfig()
 
 
 def rear_blocked(values, side, max_state):

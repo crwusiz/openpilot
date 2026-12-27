@@ -5,14 +5,23 @@ from dataclasses import dataclass
 from functools import cache
 from importlib.resources import files
 from itertools import pairwise
-from types import SimpleNamespace
 
 from openpilot.common.constants import CV
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance, tbt_symbol
 from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_route_id
 from openpilot.system.ui.lib.multilang import multilang, tr
 
-GUIDANCE = SimpleNamespace(max_age_s=2., match_distance_m=5., title_length=64, metric_cutoff_m=1000, imperial_cutoff_m=300)
+
+@dataclass(frozen=True, slots=True)
+class GuidanceConfig:
+  max_age_s: float = 2.
+  match_distance_m: float = 5.
+  title_length: int = 64
+  metric_cutoff_m: int = 1000
+  imperial_cutoff_m: int = 300
+
+
+GUIDANCE = GuidanceConfig()
 
 
 @dataclass(frozen=True, slots=True)

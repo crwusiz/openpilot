@@ -8,11 +8,12 @@ from queue import SimpleQueue
 import subprocess
 import sys
 import time
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.system.tests.wifi_helpers import mock_networkd, publish_ip
 
 
@@ -28,18 +29,18 @@ def home_module(monkeypatch):
       raise TypeError('point must be a Vector2')
     return rect.x <= point.x <= rect.x + rect.width and rect.y <= point.y <= rect.y + rect.height
 
-  colors = SimpleNamespace(WARNING='warning', RED='red', LIME='lime')
-  network_types = SimpleNamespace(none=0, wifi=1, cell2G=2, cell3G=3, cell4G=4, cell5G=5, ethernet=6)
+  colors = stub(WARNING='warning', RED='red', LIME='lime')
+  network_types = stub(none=0, wifi=1, cell2G=2, cell3G=3, cell4G=4, cell5G=5, ethernet=6)
   dependencies = {
     'raylib_nb': {'WHITE': 'white', 'Vector2': Vector2, 'check_collision_point_rec': check_collision_point_rec},
-    'openpilot.cereal': {'log': SimpleNamespace(DeviceState=SimpleNamespace(NetworkType=network_types))},
+    'openpilot.cereal': {'log': stub(DeviceState=stub(NetworkType=network_types))},
     'openpilot.system.ui.widgets': {'Widget': object},
     'openpilot.system.ui.widgets.layouts': {'HBoxLayout': object},
     'openpilot.system.ui.widgets.icon_widget': {'IconWidget': object},
     'openpilot.system.ui.widgets.label': {'UnifiedLabel': object, 'gui_label': Mock()},
     'openpilot.system.ui.lib.application': {
       'gui_app': Mock(), 'FontWeight': Mock(), 'MousePos': namedtuple('MousePos', 'x y'),
-      'TextAlignment': Mock(), 'TextAlignmentVertical': Mock(), 'DEFAULT_TEXT_COLOR': SimpleNamespace(a=229),
+      'TextAlignment': Mock(), 'TextAlignmentVertical': Mock(), 'DEFAULT_TEXT_COLOR': stub(a=229),
     },
     'openpilot.selfdrive.ui.ui_state': {'ui_state': Mock(), 'ChestnutState': Mock()},
     'openpilot.common.version': {'RELEASE_BRANCHES': []},
@@ -60,9 +61,9 @@ def home_module(monkeypatch):
 
   # Replace only this module's dependencies; other tests can still use the real
   # subprocess, threading, and time modules.
-  module.subprocess = SimpleNamespace(run=Mock(), Popen=Mock(), TimeoutExpired=subprocess.TimeoutExpired)
-  module.threading = SimpleNamespace(Thread=lambda *, target, daemon: SimpleNamespace(start=target))
-  module.time = SimpleNamespace(monotonic=time.monotonic, sleep=Mock())
+  module.subprocess = stub(run=Mock(), Popen=Mock(), TimeoutExpired=subprocess.TimeoutExpired)
+  module.threading = mutable_stub(Thread=lambda *, target, daemon: stub(start=target))
+  module.time = stub(monotonic=time.monotonic, sleep=Mock())
   return module
 
 
@@ -110,9 +111,9 @@ def home(home_module, tmp_path):
   ((400, 200), 1, False, 'settings'),
 ])
 def test_home_touch_routes_mousepos_to_the_correct_action(home_module, home, position, alert_count, update_available, expected_action):
-  home.rect = SimpleNamespace(x=200, y=100, width=640, height=200)
-  home._settings_icon = SimpleNamespace(rect=SimpleNamespace(x=208, y=108, width=48, height=48))
-  home._commit_btn_rect = SimpleNamespace(x=660, y=228, width=160, height=64)
+  home.rect = stub(x=200, y=100, width=640, height=200)
+  home._settings_icon = stub(rect=stub(x=208, y=108, width=48, height=48))
+  home._commit_btn_rect = stub(x=660, y=228, width=160, height=64)
   home._alert_count_callback = lambda: alert_count
   home._is_update_available = update_available
   actions = {action: Mock() for action in ('settings', 'alerts', 'check', 'pull')}

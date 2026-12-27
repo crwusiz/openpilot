@@ -5,11 +5,12 @@ from collections import namedtuple
 from pathlib import Path
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import Mock
 
 import pytest
 
+from openpilot.common.testing import mutable_stub, stub
 from openpilot.system.tests.wifi_helpers import mock_networkd, publish_ip
 
 
@@ -24,12 +25,12 @@ def sidebar_module(monkeypatch):
       raise TypeError('point must be a Vector2')
     return rect.x <= point.x <= rect.x + rect.width and rect.y <= point.y <= rect.y + rect.height
 
-  colors = SimpleNamespace(WARNING='warning', RED='red', LIME='lime')
-  network_types = SimpleNamespace(none=0, wifi=1, ethernet=2, cell2G=3, cell3G=4, cell4G=5, cell5G=6)
+  colors = stub(WARNING='warning', RED='red', LIME='lime')
+  network_types = stub(none=0, wifi=1, ethernet=2, cell2G=3, cell3G=4, cell4G=5, cell5G=6)
   dependencies = {
     'raylib_nb': {'WHITE': 'white', 'Color': object, 'Rectangle': rectangle, 'Vector2': vector2,
                   'check_collision_point_rec': check_collision_point_rec},
-    'openpilot.cereal': {'log': SimpleNamespace(DeviceState=SimpleNamespace(NetworkType=network_types, ThermalStatus=Mock()))},
+    'openpilot.cereal': {'log': stub(DeviceState=stub(NetworkType=network_types, ThermalStatus=Mock()))},
     'openpilot.selfdrive.ui.ui_state': {'ui_state': Mock(), 'ChestnutState': Mock()},
     'openpilot.system.ui.lib.application': {'gui_app': Mock(), 'FontWeight': Mock(), 'MousePos': mouse_pos, 'FONT_SCALE': 1},
     'openpilot.system.ui.lib.multilang': {'tr': lambda text: text, 'tr_noop': lambda text: text},
@@ -48,15 +49,15 @@ def sidebar_module(monkeypatch):
   module = importlib.util.module_from_spec(spec)
   monkeypatch.setitem(sys.modules, spec.name, module)
   spec.loader.exec_module(module)
-  module.subprocess = SimpleNamespace(run=Mock(), TimeoutExpired=subprocess.TimeoutExpired)
-  module.threading = SimpleNamespace(Thread=lambda *, target, daemon: SimpleNamespace(start=target))
+  module.subprocess = stub(run=Mock(), TimeoutExpired=subprocess.TimeoutExpired)
+  module.threading = mutable_stub(Thread=lambda *, target, daemon: stub(start=target))
   return module
 
 
 def test_sidebar_reads_current_ip_without_scanning(sidebar_module, monkeypatch):
   sock = mock_networkd(monkeypatch, sidebar_module)
   layout = sidebar_module.Sidebar()
-  state = SimpleNamespace(networkType=SimpleNamespace(raw=1), networkStrength=SimpleNamespace(raw=3))
+  state = stub(networkType=stub(raw=1), networkStrength=stub(raw=3))
   for address in ("192.168.43.15", "", "172.20.10.5"):
     publish_ip(sock, address)
     layout._update_network_status(state)

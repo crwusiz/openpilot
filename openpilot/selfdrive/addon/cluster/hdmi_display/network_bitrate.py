@@ -2,41 +2,44 @@
 
 import os
 from collections import deque
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 from openpilot.selfdrive.addon.cluster.cluster_logging import flog
 
 
-BITRATE = SimpleNamespace(
-  param="LivestreamEncoderBitrate",
-  minimum_bps=1_500_000,
-  stalled_minimum_bps=1_000_000,
-  congested_minimum_bps=600_000,
-  delivery_window_s=12.0,
-  delivery_spacing_s=0.75,
-  shared_gap_ms=300,
-  shared_gap_window_s=8.0,
-  shared_gap_write_max_ms=100,
-  pressure_history_s=5.0,
-  floor_stall_window_s=15.0,
-  default_bps=5_000_000,
-  max_bps=100_000_000,
-  sample_interval_s=0.5,
-  down_interval_s=2.0,
-  recovery_s=20.0,
-  recovery_probe_s=30.0,
+@dataclass(frozen=True, slots=True)
+class BitrateConfig:
+  param: str = "LivestreamEncoderBitrate"
+  minimum_bps: int = 1_500_000
+  stalled_minimum_bps: int = 1_000_000
+  congested_minimum_bps: int = 600_000
+  delivery_window_s: float = 12.0
+  delivery_spacing_s: float = 0.75
+  shared_gap_ms: int = 300
+  shared_gap_window_s: float = 8.0
+  shared_gap_write_max_ms: int = 100
+  pressure_history_s: float = 5.0
+  floor_stall_window_s: float = 15.0
+  default_bps: int = 5_000_000
+  max_bps: int = 100_000_000
+  sample_interval_s: float = 0.5
+  down_interval_s: float = 2.0
+  recovery_s: float = 20.0
+  recovery_probe_s: float = 30.0
   # Interruptions can reset the healthy streak while a raised rate is under
   # observation. Bound how long a subsequent cut can count against that raise.
-  recovery_probe_failure_s=60.0,
-  max_recovery_s=120.0,
-  report_max_age_s=3.0,
-  tcp_pressure_s=1.0,
-  video_tcp_pressure_s=0.25,
-  recovery_drain_limit_s=0.25,
-  decode_event_min_interval_s=0.25,
-  decode_event_pair_s=5.0,
-  decoder_loss_overlap_s=2.0,
-)
+  recovery_probe_failure_s: float = 60.0
+  max_recovery_s: float = 120.0
+  report_max_age_s: float = 3.0
+  tcp_pressure_s: float = 1.0
+  video_tcp_pressure_s: float = 0.25
+  recovery_drain_limit_s: float = 0.25
+  decode_event_min_interval_s: float = 0.25
+  decode_event_pair_s: float = 5.0
+  decoder_loss_overlap_s: float = 2.0
+
+
+BITRATE = BitrateConfig()
 
 
 def default_bitrate():
@@ -45,6 +48,14 @@ def default_bitrate():
     return value if 0 < value <= BITRATE.max_bps else BITRATE.default_bps
   except ValueError:
     return BITRATE.default_bps
+
+
+@dataclass(frozen=True, slots=True)
+class _DeliveryFreeze:
+  at: float
+  age_ms: float
+  advancing: bool
+  shared: bool
 
 
 class ClusterBitrateController:
@@ -63,7 +74,7 @@ class ClusterBitrateController:
     self.expected = self.pending = None
     self.pending_at = None
     self.startup_deferred = False
-    self.delivery_freeze: SimpleNamespace | None = None
+    self.delivery_freeze: _DeliveryFreeze | None = None
     self.changed = False
     self.last_change = None
     # Keep failed-probe history for this server's lifetime, like its reduced
@@ -209,7 +220,7 @@ class ClusterBitrateController:
       advancing = (previous is not None and BITRATE.delivery_spacing_s <= now - previous.at <= BITRATE.decoder_loss_overlap_s
                    and age - previous.age_ms >= 750 and age >= 1500 and payload["camera_display_fps"] == payload["decoded_fps"] == 0)
       shared = (within("state_age_ms", 450, 60_000) or within("state_gap_max_ms", 450, 60_000))
-      self.delivery_freeze = SimpleNamespace(at=now, age_ms=age, advancing=advancing, shared=shared)
+      self.delivery_freeze = _DeliveryFreeze(at=now, age_ms=age, advancing=advancing, shared=shared)
       self.healthy_since = None
       if payload["camera_display_fps"] == 0:
         return count
