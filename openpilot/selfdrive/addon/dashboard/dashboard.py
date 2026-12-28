@@ -457,7 +457,7 @@ def _create_params() -> _ParamsBackend:
 
 
 params: _ParamsBackend = _create_params()
-MAP_JOB = MapJob(lambda: params.get_bool("IsOffroad"))
+MAP_JOB = MapJob()
 
 def get_list_from_file(path: str | Path) -> list[str]:
   try:
@@ -1218,9 +1218,7 @@ def nav_preparation_text(korean):
   return "N16 · " + preparation_label(get_param_text("NavModelPrepState"), korean)
 
 
-def _map_status_text(status: MapStatus, korean: bool, offroad: bool) -> str:
-  if not offroad and not status.active:
-    return "주차 후 시동을 끈 상태에서 다운로드할 수 있습니다." if korean else "Downloads are available when parked with the ignition off."
+def _map_status_text(status: MapStatus, korean: bool) -> str:
   if status.state == "error":
     return SETTINGS.map_errors.get(status.error, ("Download failed.", "다운로드에 실패했습니다."))[int(korean)]
   if status.backup and status.state == "current":
@@ -1236,12 +1234,11 @@ def _render_offline_map(korean: bool, tabs):
     if panel.is_deleted:
       return
     status = job.status()
-    offroad = params.get_bool("IsOffroad")
     version.set_text(status.version or ("미설치" if korean else "Not installed"))
-    message = _map_status_text(status, korean, offroad)
+    message = _map_status_text(status, korean)
     notice.set_text(message)
     notice.set_visibility(bool(message))
-    notice.props('data-state="error"' if status.state == "error" and status.error != "cancelled" and offroad else 'data-state="info"')
+    notice.props('data-state="error"' if status.state == "error" and status.error != "cancelled" else 'data-state="info"')
     progress.set_value(status.percent / 100)
     progress.set_visibility(status.state in ("downloading", "verifying"))
     if status.state == "error":
@@ -1251,13 +1248,12 @@ def _render_offline_map(korean: bool, tabs):
     else:
       start.set_text("다운로드" if korean else "Download")
     start.set_visibility(not status.active)
-    start.set_enabled(offroad and not status.active)
+    start.set_enabled(not status.active)
     cancel.set_visibility(status.active)
     cancel.set_enabled(status.active and status.state != "cancelling")
 
   def download():
-    # The car may have started since the last timer tick.
-    if start.enabled and params.get_bool("IsOffroad"):
+    if start.enabled:
       job.start()
     refresh()
 

@@ -38,7 +38,7 @@ from pathlib import Path
 from openpilot.selfdrive.navigation import offline_job as jobs
 jobs.JOB = replace(jobs.JOB, root=Path(sys.argv[1]))
 jobs.map_path = lambda: jobs.JOB.root / 'korea.mbtiles'
-job = jobs.MapJob(lambda: True)
+job = jobs.MapJob()
 """
   subprocess.run([sys.executable, '-B', '-c', script + code, str(root)], check=True, timeout=10,
                  creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -115,7 +115,29 @@ os._exit(0)
   assert wait_for(shared.observer, 'error').error == 'network'
 
 
-def test_drive_transition_stops_active_download(shared, monkeypatch):
+@pytest.mark.parametrize('start_parked', [True, False])
+def test_dashboard_download_continues_onroad(shared, monkeypatch, start_parked):
+  dashboard = jobs.MapJob()
+  release = threading.Event()
+
+  def download(progress, cancelled, *, on_backup):
+    progress(1, 2)
+    assert release.wait(5)
+    assert not cancelled()
+    return True
+
+  monkeypatch.setattr(jobs, 'update_map', download)
+  if not start_parked:
+    shared.parked.clear()
+  assert dashboard.start()
+  wait_for(shared.observer, 'downloading')
+  shared.parked.clear()
+  assert not shared.observer.start()
+  release.set()
+  assert wait_for(shared.observer, 'installed').percent == 100
+
+
+def test_drive_transition_stops_device_initiated_download(shared, monkeypatch):
   def download(progress, cancelled, *, on_backup):
     progress(0, 1)
     deadline = time.monotonic() + 5

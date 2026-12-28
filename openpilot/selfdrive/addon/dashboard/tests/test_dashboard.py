@@ -375,12 +375,12 @@ class TestDashboardHelpers(unittest.TestCase):
           self.assertEqual(params.get_bool(key), not saved)
         self.assertFalse(params.get_bool('CanfdBlinkerControl'))
 
-  def test_offline_map_actions_recheck_ignition_without_changing_navigation(self):
+  def test_offline_map_actions_work_onroad_without_changing_navigation(self):
     client = Client(ui.page('/test-korea-map-actions'))
     self.addCleanup(client.delete)
     params = dashboard.MockParams()
     params.put('LanguageSetting', 'main_ko')
-    params.put_bool('IsOffroad', True)
+    params.put_bool('IsOffroad', False)
     saved = params.data.copy()
 
     def click(button):
@@ -397,24 +397,18 @@ class TestDashboardHelpers(unittest.TestCase):
       progress = next(e for e in client.elements.values() if isinstance(e, ui.linear_progress))
       notice = next(e for e in client.elements.values() if 'nav-map-status' in e.classes)
       self.assertTrue(start.visible and start.enabled)
-      self.assertFalse(cancel.visible or progress.visible)
+      self.assertFalse(cancel.visible or progress.visible or notice.visible)
       self.assertTrue(any(isinstance(e, ui.label) and '254–483 MB' in e.text for e in client.elements.values()))
       self.assertTrue(any(isinstance(e, ui.link) and 'openstreetmap.org/copyright' in e.props['href'] for e in client.elements.values()))
       self.assertTrue(any(isinstance(e, ui.link) and 'data.bbbike.org' in e.props['href'] for e in client.elements.values()))
 
-      # Onroad transition between a browser refresh and the click.
-      params.put_bool('IsOffroad', False)
-      click(start)
-      job.start.assert_not_called()
-      self.assertFalse(start.enabled)
-      self.assertIn('시동', notice.text)
-      params.put_bool('IsOffroad', True)
-      refresh()
       job.status.return_value = MapStatus('checking')
       click(start)
       job.start.assert_called_once()
       self.assertTrue(cancel.visible and cancel.enabled)
       self.assertFalse(start.visible or start.enabled)
+      click(start)
+      job.start.assert_called_once()
       job.status.return_value = MapStatus('downloading', 42, backup=True)
       refresh()
       self.assertTrue(progress.visible)
@@ -424,9 +418,12 @@ class TestDashboardHelpers(unittest.TestCase):
       job.status.return_value = MapStatus('current', version='2026-12-21', backup=True)
       refresh()
       self.assertIn('유지', notice.text)
+      self.assertEqual(start.text, '업데이트')
+      self.assertTrue(start.enabled)
       job.status.return_value = MapStatus('error', error='forbidden', backup=True)
       refresh()
       self.assertIn('HTTP 403', notice.text)
+      self.assertEqual(notice.props['data-state'], 'error')
       job.status.return_value = MapStatus('verifying', 100)
       refresh()
       self.assertIn('검증', notice.text)
@@ -456,6 +453,7 @@ class TestDashboardHelpers(unittest.TestCase):
       self.assertTrue(any(isinstance(e, ui.label) and 'Downloading · 63%' in e.text for e in client.elements.values()))
       refresh = timer.call_args.args[1]
       job.status.reset_mock()
+      params.put_bool('IsOffroad', False)
       tabs.value = 'DEVICE'
       refresh()
       tabs.value = 'TOGGLES'
@@ -465,11 +463,11 @@ class TestDashboardHelpers(unittest.TestCase):
       job.status.return_value = MapStatus('installed', 100, '2026-12-25')
       select_toggle_group(client, 'Navigation')
       self.assertTrue(any(isinstance(e, ui.label) and '2026-12-25' in e.text for e in client.elements.values()))
-      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.text == 'Update' for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.enabled and e.text == 'Update' for e in client.elements.values()))
       job.status.return_value = MapStatus('error', version='2026-12-25', error='storage')
       timer.call_args.args[1]()
       self.assertTrue(any(isinstance(e, ui.label) and 'storage' in e.text for e in client.elements.values()))
-      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.text == 'Retry' for e in client.elements.values()))
+      self.assertTrue(any(isinstance(e, ui.button) and e.visible and e.enabled and e.text == 'Retry' for e in client.elements.values()))
       job.start.assert_not_called()
       job.cancel.assert_not_called()
 

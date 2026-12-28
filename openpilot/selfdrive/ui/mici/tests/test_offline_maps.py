@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from openpilot.common.testing import mutable_stub
 from openpilot.selfdrive.ui.mici.layouts.settings import offline_maps as maps
@@ -8,7 +8,8 @@ from openpilot.system.ui.lib.application import gui_app
 
 class TestKoreaMapButton(unittest.TestCase):
   def setUp(self):
-    self.state = mutable_stub(started=False, is_offroad=lambda: not self.state.started, add_offroad_transition_callback=Mock())
+    self.transitions = []
+    self.state = mutable_stub(started=False, is_offroad=lambda: not self.state.started, add_offroad_transition_callback=self.transitions.append)
     self.enterContext(patch.object(maps, "ui_state", self.state))
     self.enterContext(patch.object(gui_app, "texture"))
     self.enterContext(patch.object(gui_app, "font"))
@@ -117,10 +118,10 @@ class TestKoreaMapButton(unittest.TestCase):
     self.job.status.assert_called_once()
     self.assertEqual(self.button.value, "42% • Cancel")
 
-  def test_onroad_cancels_while_hidden(self):
+  def test_onroad_does_not_cancel_dashboard_download_while_hidden(self):
     self.poll("downloading", 15)
     self.button.hide_event()
-    self.job.cancel.assert_not_called()
     self.state.started = True
-    self.state.add_offroad_transition_callback.call_args.args[0]()
-    self.job.cancel.assert_called_once()
+    for callback in self.transitions:
+      callback()
+    self.job.cancel.assert_not_called()

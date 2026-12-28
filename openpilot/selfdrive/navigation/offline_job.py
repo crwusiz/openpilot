@@ -56,8 +56,9 @@ def _try_lock(path: Path) -> BinaryIO | None:
 
 
 class MapJob:
-  def __init__(self, is_offroad: Callable[[], bool]):
-    self._offroad = is_offroad
+  def __init__(self, can_download: Callable[[], bool] = lambda: True):
+    # Only the initiating client applies its restrictions to a shared download.
+    self._can_download = can_download
     directory = JOB.root / ('openpilot-korea-map' + os.getenv('OPENPILOT_PREFIX', ''))
     self._lock = directory / 'worker.lock'
     self._status = directory / 'status.json'
@@ -111,7 +112,7 @@ class MapJob:
     return MapStatus(state, percent, version, error, backup)
 
   def start(self) -> bool:
-    if not self._offroad():
+    if not self._can_download():
       return False
     lock = None
     try:
@@ -160,7 +161,7 @@ class MapJob:
         self._publish(token, 'verifying' if percent == 100 else 'downloading', percent, backup=backup)
 
     def cancelled() -> bool:
-      return not self._offroad() or cancel.exists()
+      return not self._can_download() or cancel.exists()
 
     try:
       with lock:

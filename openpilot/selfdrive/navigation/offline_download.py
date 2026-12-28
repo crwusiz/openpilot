@@ -1,4 +1,4 @@
-"""Install a Korean Shortbread MBTiles archive on an explicit offroad request."""
+"""Install a Korean Shortbread MBTiles archive on user request."""
 import os
 import shutil
 import sqlite3

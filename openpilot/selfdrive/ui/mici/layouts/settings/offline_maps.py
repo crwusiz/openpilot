@@ -34,12 +34,11 @@ class KoreaMapButton(BigButton):
     sources = "Geofabrik • download.geofabrik.de\nBBBike • data.bbbike.org"
     super().__init__(tr("Korea map"), description=f"{description}\n{attribution}\nopenstreetmap.org/copyright\n{sources}")
     self._sub_label.set_font_size(BUTTON.subtitle_size)
-    self._job = MapJob(ui_state.is_offroad)
+    self._job = MapJob(can_download=ui_state.is_offroad)
     self._status: MapStatus | None = None
     self._next_poll = 0.
     self.set_enabled(ui_state.is_offroad)
     self.set_click_callback(self._on_click)
-    ui_state.add_offroad_transition_callback(self._on_transition)
 
   def show_event(self):
     super().show_event()
@@ -48,10 +47,6 @@ class KoreaMapButton(BigButton):
   def hide_event(self):
     super().hide_event()
     self._next_poll = float('inf')
-
-  def _on_transition(self):
-    if not ui_state.is_offroad():
-      self._job.cancel()
 
   def _on_click(self):
     if not ui_state.is_offroad() or self._status is None:
