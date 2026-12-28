@@ -90,6 +90,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"NavModelEnabled", {PERSISTENT, BOOL, "0"}},
     {"NavModelPrepState", {CLEAR_ON_MANAGER_START, STRING}},
+    {"NavModelPrepInfo", {CLEAR_ON_MANAGER_START, JSON}},
     {"AutoTurnControl", {PERSISTENT, BOOL, "0"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"NetworkMetered", {PERSISTENT, BOOL}},

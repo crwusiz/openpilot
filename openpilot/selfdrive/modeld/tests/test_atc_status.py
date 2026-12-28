@@ -29,6 +29,30 @@ def test_requested_but_missing_model_reports_periodically():
   assert (event["state"], event["model"], event["prep"], event["desire"]) == ("no_model", "missing", "network", 0)
 
 
+def test_optional_boot_diagnostics_do_not_block_model_startup():
+  def get(key):
+    if key == "NavModelPrepInfo":
+      raise KeyError(key)
+    return "ready"
+  logger = AtcStatus(stub(get_bool=lambda k: True, get=get), Mock(), "loaded")
+  assert logger.prep_info == {}
+
+
+def test_boot_diagnostics_in_heartbeat_include_only_summary_fields():
+  prep = {"prep_source": "onnx", "prep_error": "usb", "prep_code": 1, "prep_retry": True}
+  params = stub(get_bool=lambda k: True, get={"NavModelPrepInfo": {**prep, "stderr": "private"}, "NavModelPrepState": "compile_failed"}.get)
+  publish = Mock()
+  logger = AtcStatus(params, publish, "missing")
+  sm = {"carControl": log.Event.new_message().init("carControl")}
+  for now in (NOW, NOW + 31_000_000_000):
+    logger.update(now, None, sm, log.ModelDataV2.new_message().meta, True)
+  assert publish.call_count == 2
+  for event in publish.call_args_list:
+    assert event.kwargs["prep"] == "compile_failed"
+    assert {k: event.kwargs[k] for k in prep} == prep
+    assert "private" not in str(event)
+
+
 @pytest.mark.parametrize(("turn", "age", "route", "expected"), [
   (117, 0., True, "unsupported"), (151, 0., True, "unsupported"), (104, 0., True, "supported"),
   (13, 3., True, "stale"), (13, 0., False, "route_mismatch"),

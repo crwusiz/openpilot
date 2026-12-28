@@ -4,6 +4,8 @@ LABELS = {
   "connecting": ("Waiting for Chestnut", "Chestnut 연결 대기"),
   "checking": ("Checking saved model", "저장 모델 확인 중"),
   "restoring": ("Checking previous build", "이전 빌드 검증·복원 중"),
+  "recovering": ("Checking pre-update build", "업데이트 전 모델 검증·복원 중"),
+  "retrying": ("Retrying Chestnut connection", "Chestnut 연결 재시도 중"),
   "source": ("1/4 Checking ONNX", "1/4 ONNX 원본 검증"),
   "compiling": ("2/4 tinygrad build", "2/4 tinygrad 빌드"),
   "testing": ("3/4 JIT reload test", "3/4 추론 테스트"),
@@ -31,7 +33,8 @@ LABELS = {
 }
 
 BUILD_ERRORS = {
-  "checking": "check_failed", "restoring": "check_failed", "source": "source_failed", "compiling": "compile_failed",
+  "checking": "check_failed", "restoring": "check_failed", "recovering": "check_failed",
+  "source": "source_failed", "compiling": "compile_failed",
   "testing": "test_failed", "verifying": "verify_failed", "installing": "install_failed",
 }
 REJECTED_BUILD = frozenset(("source_invalid", "space", "failed", "timeout", "interrupted", *BUILD_ERRORS.values()))

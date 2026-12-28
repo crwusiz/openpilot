@@ -37,6 +37,18 @@ def test_atc_export_distinguishes_unsupported_guidance_without_phone_text(tmp_pa
   assert "private" not in text
 
 
+def test_atc_export_preserves_bounded_model_preparation_diagnostics(tmp_path):
+  good = {"state": "no_model", "model": "missing", "prep": "compile_failed", "prep_source": "onnx",
+          "prep_error": "usb", "prep_code": 1, "prep_retry": True}
+  messages = [{**good, "stderr": "private"}, {**good, "prep_error": "private"}, {**good, "prep_source": "private"},
+              {**good, "prep_code": "private"}, {**good, "prep_code": 999}]
+  write_log(tmp_path, 'swaglog.0001', '\n'.join(swag_record(1700000000 + i, {"event": "modeld.atc_status", **msg})
+                                               for i, msg in enumerate(messages)))
+  text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+  assert "private" not in text
+  assert [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line] == [good]
+
+
 def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monkeypatch):
   monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, atc=3))
   monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=3))

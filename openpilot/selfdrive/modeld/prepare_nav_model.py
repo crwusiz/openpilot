@@ -17,10 +17,13 @@ DEFAULT_SOURCE = MODELS_DIR / "big_nav_driving_supercombo.onnx"
 ONNX_SIZE = 814591107
 ONNX_SHA256 = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a"
 CHECKPOINT = "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182"
-TINYGRAD_DIR = Path(__file__).resolve().parents[3] / "tinygrad_repo"
+CHECKOUT = Path(__file__).resolve().parents[3]
+TINYGRAD_DIR = CHECKOUT / "tinygrad_repo"
 DEFAULT_OUTPUT = model_path("nav_driving", chestnut=True)
 # The checkout may be replaced during an update. Keep one local, same-filesystem pair on C4.
 SAVED_OUTPUT = Path("/data/nav_model") / DEFAULT_OUTPUT.name if Path("/AGNOS").is_file() else None
+# On the first boot after an overlay swap the previous release may predate the persistent cache.
+PREVIOUS_OUTPUT = Path("/data/safe_staging/old_openpilot") / DEFAULT_OUTPUT.relative_to(CHECKOUT) if SAVED_OUTPUT else None
 Progress = Callable[[str], None]
 
 
@@ -131,7 +134,8 @@ def _compile(source: Path, output: Path, progress: Progress) -> None:
   compiler = TINYGRAD_DIR / "examples/openpilot/compile_onnx.py"
   command = [sys.executable, "-u", str(compiler), str(source), str(output), "--retargetable", "--benchmark-runs", "1"]
   progress("compiling")
-  with subprocess.Popen(command, cwd=output.parent, env=env) as process:
+  # A pipe can deadlock while the parent polls the device. Keep the compiler's traceback local.
+  with tempfile.TemporaryFile(dir=output.parent) as errors, subprocess.Popen(command, cwd=output.parent, env=env, stderr=errors) as process:
     try:
       while process.poll() is None:
         try:
@@ -145,7 +149,10 @@ def _compile(source: Path, output: Path, progress: Progress) -> None:
     if process.returncode:
       if output.is_file():
         progress("testing")
-      raise subprocess.CalledProcessError(process.returncode, command)
+      errors.seek(max(0, errors.seek(0, os.SEEK_END) - 8192))
+      tail = errors.read().decode(errors="replace")
+      print(tail, file=sys.stderr, end="", flush=True)
+      raise subprocess.CalledProcessError(process.returncode, command, stderr=tail)
 
 
 @contextmanager
@@ -174,15 +181,17 @@ def prepare_nav_model(onnx: Path | None = None, *, progress: Progress) -> Path:
     else:
       print(f"[N16] Reusing verified {cached.name}", flush=True)
       return _save_model(cached)
-    if SAVED_OUTPUT is not None and SAVED_OUTPUT.is_file():
-      progress("restoring")
+    for stage, candidate in (("restoring", SAVED_OUTPUT), ("recovering", PREVIOUS_OUTPUT)):
+      if candidate is None or not candidate.is_file():
+        continue
+      progress(stage)
       try:
-        _link_model(_verified_path(SAVED_OUTPUT), DEFAULT_OUTPUT)
+        _link_model(_verified_path(candidate), DEFAULT_OUTPUT)
       except (OSError, ValueError) as exc:
-        print(f"[N16] Cannot restore saved build ({exc})", flush=True)
+        print(f"[N16] Cannot restore {candidate} ({exc})", flush=True)
       else:
-        print(f"[N16] Restored verified {DEFAULT_OUTPUT.name}", flush=True)
-        return DEFAULT_OUTPUT
+        print(f"[N16] Restored verified {candidate}", flush=True)
+        return _save_model(DEFAULT_OUTPUT)
     source = DEFAULT_SOURCE if onnx is None else onnx.resolve()
     verify_source(source, progress)
     return _save_model(_build(source, progress))

@@ -34,6 +34,15 @@ class AtcStatus:
     self.params = params
     self.publish = publish
     self.model_state = model_state
+    # Read the boot result once. The live prep state changes to "ready" after warmup.
+    self.prep_info = {}
+    try:
+      info = params.get("NavModelPrepInfo")
+    except Exception:
+      # A missing optional diagnostic key must never prevent modeld startup.
+      info = None
+    if isinstance(info, dict):
+      self.prep_info = {k: info[k] for k in ("prep_source", "prep_error", "prep_code", "prep_retry") if k in info}
     self.next_sample = self.next_report = 0
     self.previous = None
     self.request = (0, 0)
@@ -65,6 +74,7 @@ class AtcStatus:
       state = atc.status
 
     fields = {
+      **self.prep_info,
       "state": state, "navigation": navigation, "noo": noo, "requested": enabled,
       "model": self.model_state, "prep": self.params.get("NavModelPrepState") or "unknown",
       "available": atc is not None, "armed": bool(nav and nav.atc_enabled), "active": bool(valid and direction), "valid": valid,

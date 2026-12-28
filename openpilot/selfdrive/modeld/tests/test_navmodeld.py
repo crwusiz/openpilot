@@ -1,5 +1,6 @@
 from dataclasses import replace
 import errno
+import subprocess
 from unittest.mock import Mock, call
 
 import pytest
@@ -32,6 +33,10 @@ def build(_source, *, progress):
 
 def last_state(params):
   return params.put.call_args.args[1]
+
+
+def prep_info(params):
+  return next(c.args[1] for c in params.put.call_args_list if c.args[0] == "NavModelPrepInfo")
 
 
 def test_no_separate_offroad_worker():
@@ -139,6 +144,66 @@ def test_no_space_during_installation_is_reported(monkeypatch, params):
   assert last_state(params) == "space"
 
 
+@pytest.mark.parametrize("stage,source", [("checking", "local"), ("restoring", "saved"), ("recovering", "previous")])
+def test_verified_boot_source_survives_warmup(monkeypatch, params, stage, source):
+  def prepare(_source, *, progress):
+    progress(stage)
+    return boot.DEFAULT_OUTPUT
+  monkeypatch.setattr(boot, "prepare_nav_model", prepare)
+  boot.prepare_at_boot(params)
+  boot.report(params, "ready")
+  assert prep_info(params) == {"prep_source": source}
+  assert last_state(params) == "ready"
+
+
+@pytest.mark.parametrize("error,reason", [
+  (subprocess.CalledProcessError(1, [], stderr="RuntimeError: PCIe link not up"), "usb"),
+  (subprocess.CalledProcessError(1, [], stderr="TimeoutError: GPU"), "timeout"),
+  (boot.Pending("chestnut"), "usb"),
+])
+def test_transient_compiler_error_retries_once_at_boot(monkeypatch, params, spinner, error, reason):
+  def prepare(source, *, progress):
+    progress("source")
+    progress("compiling")
+    if job.call_count == 1:
+      raise error
+    return build(source, progress=progress)
+  job = Mock(side_effect=prepare)
+  monkeypatch.setattr(boot, "prepare_nav_model", job)
+  monkeypatch.setattr(boot, "time", stub(monotonic=lambda: 0., sleep=Mock()))
+  boot.prepare_at_boot(params)
+  assert job.call_count == 2 and last_state(params) == "prepared"
+  assert prep_info(params)["prep_retry"] and prep_info(params)["prep_error"] == reason
+  assert prep_info(params)["prep_source"] == "onnx"
+  spinner.assert_called_once()
+  spinner.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("code,message,reason,attempts", [
+  (1, "RuntimeError: libusb_open: device busy", "usb", 2),
+  (1, "AssertionError: output mismatch", "assertion", 1),
+  (1, "OSError: No space left on device", "space", 1),
+  (1, "MemoryError", "memory", 1),
+  (-9, "", "signal", 1),
+  (2, "unknown", "exit", 1),
+])
+def test_failed_compiler_records_code_without_exposing_traceback(monkeypatch, params, code, message, reason, attempts):
+  def prepare(_source, *, progress):
+    progress("source")
+    progress("compiling")
+    progress("testing")
+    raise subprocess.CalledProcessError(code, ["private"], stderr="private path\n" + message)
+  job = Mock(side_effect=prepare)
+  monkeypatch.setattr(boot, "prepare_nav_model", job)
+  monkeypatch.setattr(boot, "time", stub(monotonic=lambda: 0., sleep=Mock()))
+  boot.prepare_at_boot(params)
+  assert job.call_count == attempts
+  assert last_state(params) == ("space" if reason == "space" else "test_failed")
+  info = prep_info(params)
+  assert (info["prep_error"], info["prep_code"]) == (reason, abs(code))
+  assert "private" not in str(info)
+
+
 def test_enumeration_and_heartbeat(monkeypatch, params, capsys):
   clock = [1.]
   monkeypatch.setattr(boot, "time", stub(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
@@ -160,6 +225,36 @@ def test_enumeration_and_heartbeat(monkeypatch, params, capsys):
   clock[0] = 9.
   with pytest.raises(boot.Pending, match="chestnut"):
     job.check("compiling")
+
+
+@pytest.mark.parametrize("case", ["manual", "deadline", "disabled"])
+def test_retry_respects_manual_mode_remaining_time_and_navigation(monkeypatch, params, case):
+  enabled = True
+  clock = [0.]
+  def fail(_source, *, progress):
+    nonlocal enabled
+    progress("source")
+    progress("compiling")
+    enabled = case != "disabled"
+    clock[0] = boot.PREP.timeout_s - 0.1 if case == "deadline" else 0.
+    raise subprocess.CalledProcessError(1, [], stderr="RuntimeError: PCIe link not up")
+  job = Mock(side_effect=fail)
+  params.get_bool.side_effect = lambda k: k == "NavigationEnabled" and enabled
+  monkeypatch.setattr(boot, "prepare_nav_model", job)
+  monkeypatch.setattr(boot, "time", stub(monotonic=lambda: clock[0], sleep=Mock()))
+  assert boot.Preparation(params, manual=case == "manual").attempt() is None
+  job.assert_called_once()
+  assert last_state(params) == "compile_failed" and not prep_info(params).get("prep_retry")
+
+
+def test_diagnostic_write_failure_keeps_verified_result(monkeypatch, params):
+  def put(key, value, block):
+    if key == "NavModelPrepInfo":
+      raise OSError(errno.ENOSPC, "full")
+  params.put.side_effect = put
+  monkeypatch.setattr(boot, "prepare_nav_model", build)
+  assert boot.Preparation(params).attempt() == boot.DEFAULT_OUTPUT
+  assert last_state(params) == "prepared"
 
 
 @pytest.mark.parametrize("active", ["ChestnutActive", "ChestnutLoading"])

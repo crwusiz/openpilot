@@ -8,7 +8,8 @@
 
 1. Git LFS로 `openpilot/selfdrive/modeld/models/`의 `big_nav_driving_supercombo.onnx`(814,591,107바이트), 기본 Chestnut 모델과 두 해상도의 big warp 파일을 받는다. 기기 설치·업데이트 때 LFS 원본을 받을 네트워크가 필요하다.
 2. 첫 빌드 때는 Chestnut 전원과 USB 연결을 유지한다. 기기의 부팅 화면과 터미널의 `[N16]`에서 원본 확인, tinygrad 빌드, 추론·파일 검증, 설치 단계와 경과 시간을 볼 수 있다. 컴파일 중에는 약 5초마다 갱신한다. 빌드가 완료되거나 중단되면 일반 시작 절차가 계속된다.
-3. 결과 파일은 같은 폴더의 `big_nav_driving_tinygrad.safetensors`와 `big_nav_driving_tinygrad.safetensors.json`이다. 원본 해시, tinygrad 버전, 결과 파일의 크기·해시와 입력 규격을 확인한다. C4에서는 검증한 한 쌍을 `/data/nav_model/`에도 하드 링크로 유지한다. 업데이트로 설치 파일이 사라지면 이전 빌드를 다시 검증해 복원한다. 하드 링크가 지원되지 않아도 정상 파일은 사용할 수 있다. 유효한 파일이 없으면 다시 빌드한다.
+3. 결과 파일은 같은 폴더의 `big_nav_driving_tinygrad.safetensors`와 `big_nav_driving_tinygrad.safetensors.json`이다. 원본 해시, tinygrad 버전, 결과 파일의 크기·해시와 입력 규격을 확인한다. C4는 현재 설치본, `/data/nav_model/` 백업, 업데이트 직전의 `/data/safe_staging/old_openpilot/` 순으로 검사한다. 검증을 통과한 한 쌍을 현재 설치 경로에 복원하고 백업에도 하드 링크로 보관한다. 하드 링크를 지원하지 않아도 현재 설치본은 사용할 수 있다.
+   유효한 파일이 없으면 ONNX로 빌드한다. 자동 부팅 중 컴파일·추론 테스트에서 USB 연결 오류나 응답 시간 초과가 감지되면 한 번 더 시도한다. 두 시도의 전체 제한 시간은 15분이다. 원본·무결성 오류나 저장 공간 부족은 재시도하지 않는다.
 4. 주행 프로세스가 시작되면 검증한 N16을 불러오고 워밍업한다. 대시보드 **TOGGLES → Navigation**에서 빌드 결과와 실제 로드 상태를 확인한다. 실패하면 기본 모델을 사용한다. 원인을 해결한 뒤 재부팅하면 다시 확인한다.
 
 주행 화면의 Chestnut 아이콘은 N16을 불러오는 동안 회색 `NAV`로 깜박이고, 모델 출력이 확인되면 녹색 `NAV`로 바뀐다. 이 표시는 NOO·ATC 설정이나 지도 수신 여부와 무관하다. N16 사용 중 Chestnut 오류가 발생하면 주황색 `NAV!`가 표시된다. N16을 불러오지 못해 기본 Chestnut 모델이 정상 작동하면 녹색 `GPU`가 표시된다.
@@ -86,6 +87,7 @@ N16의 `mapsd`도 설치된 한국 지도를 먼저 연다. 같은 파일의 차
 - prep은 부팅 준비와 로드 상태, model은 이번 주행의 실제 모델이다. `prep=prepared`는 빌드 확인 완료, `prep=ready`는 워밍업 완료를 뜻한다. disabled는 Navigation 꺼짐, missing은 준비 파일 없음, load_failed는 검증·로드 실패, loaded는 N16 로드 완료, small·fallback은 소형 모델 사용을 뜻한다.
 - requested는 ATC 스위치, available은 로드된 모델과 차량 구성의 지원 여부, armed는 제어기의 스위치 조건 충족 여부다. active는 유효한 모델 메시지에 ATC 방향 요청이 들어간 상태다. 실제 점등과 차량의 기동 완료는 구분해서 확인한다.
 - no_model, unsupported, no_guidance, no_map 순으로 모델, 지원 차량, 안내, 지도를 확인한다. 부팅 실패 단계는 prep의 `source_failed`, `compile_failed`, `test_failed`, `verify_failed`, `install_failed`로 구분한다.
+- `prep_source`는 부팅 시 확인한 현재 설치본(`local`), 백업(`saved`), 업데이트 직전 설치본(`previous`), 원본 빌드(`onnx`)를 구분한다. 오류가 있으면 `prep_error`에 종류를 기록하고, 확인 가능한 경우 `prep_code`에 종료 코드·시그널 번호·운영체제 오류 번호를 기록한다. `prep_retry=true`와 `prep=ready`가 함께 있으면 재시도 후 로드에 성공한 것이다. 오류 원문과 파일 경로는 기본 로그에 넣지 않는다.
 - `tbt_source`는 TMAP 0, 네이버 1이며 `tbt_turn`은 휴대폰의 원본 안내 코드다. `tbt=unsupported`는 제어 대상에서 제외되는 안내, `stale`은 만료된 안내, `route_mismatch`는 경로 불일치다. 예를 들어 TMAP의 117과 151은 화면에 표시되지만 ATC 요청을 만들지 않는다. `supported`여도 거리, 차로, 센서와 램프 조건을 모두 충족해야 한다.
 - [MAPSD] mapsd.input_status는 N16이 로드되지 않아도 최근 2초 이내 유효한 GPS 위치(gps_fix), 경로 좌표 수신(route), 지도 출력(rendered)을 기록한다. `source=osm`은 한국 지도, `remote`는 원격 타일, `none`은 지도 선택 전이다. 위치 좌표는 포함하지 않는다. 지도 타일 요청 실패 시 mapsd.tiles_unavailable에서 요청 단계와 HTTP 상태를 확인한다.
 - wait_lamp와 signal은 방향등 확인 과정, turn과 lane_change는 실제 모델 요청이다. direction은 없음 0, 좌측 1, 우측 2다. signal_active는 SPAS 세션, lamp는 차량 램프 상태다. ended는 요청이 종료된 시점이고 reason은 해당 프레임의 판단이다.

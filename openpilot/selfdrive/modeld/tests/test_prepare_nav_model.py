@@ -17,7 +17,8 @@ class TestPrepareNavModel(unittest.TestCase):
     self.output = self.root / nav.DEFAULT_OUTPUT.name
     self.output.write_bytes(b"previous")
     self.stages = []
-    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, SAVED_OUTPUT=None, TINYGRAD_DIR=self.root, DEFAULT_SOURCE=self.source,
+    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, SAVED_OUTPUT=None, PREVIOUS_OUTPUT=None,
+                                     TINYGRAD_DIR=self.root, DEFAULT_SOURCE=self.source,
                                      ONNX_SIZE=self.source.stat().st_size, ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
     self.compiler = self.root / "examples/openpilot/compile_onnx.py"
     self.compiler.parent.mkdir(parents=True)
@@ -89,6 +90,39 @@ Path(sys.argv[2]).write_bytes(len(header).to_bytes(8, "little") + header + bytes
         self.assertTrue(nav._manifest_path(saved).samefile(nav._manifest_path(self.output)))
         self.assertEqual(self.stages[-1], "restoring")
 
+  def test_first_update_recovers_previous_checkout_and_seeds_cache(self):
+    self.build()
+    previous = self.root / "old_openpilot" / self.output.name
+    previous.parent.mkdir()
+    self.output.rename(previous)
+    nav._manifest_path(self.output).rename(nav._manifest_path(previous))
+    saved = self.root / "cache" / self.output.name
+    self.source.unlink()
+    with patch.multiple(nav, SAVED_OUTPUT=saved, PREVIOUS_OUTPUT=previous), patch.object(nav, "_compile", side_effect=AssertionError):
+      self.stages.clear()
+      self.assertEqual(self.build(), self.output)
+      self.assertEqual(self.stages, ["checking", "recovering"])
+      self.assertTrue(self.output.samefile(previous))
+      self.assertTrue(self.output.samefile(saved))
+      self.assertTrue(nav._manifest_path(self.output).samefile(nav._manifest_path(saved)))
+      previous.unlink()
+      nav._manifest_path(previous).unlink()
+      self.assertEqual(nav.verified_nav_model_path(), self.output)
+
+  def test_reject_incompatible_previous_checkout(self):
+    previous = self.root / "old_openpilot" / self.output.name
+    with patch.object(nav, "SAVED_OUTPUT", previous):
+      self.build()
+    self.output.unlink()
+    self.compiler.write_text(self.compiler.read_text() + "\n# different tinygrad\n")
+    with patch.object(nav, "PREVIOUS_OUTPUT", previous):
+      self.stages.clear()
+      self.build()
+      self.assertIn("recovering", self.stages)
+      self.assertIn("compiling", self.stages)
+      self.assertFalse(self.output.samefile(previous))
+      self.assertEqual(nav.verified_nav_model_path(), self.output)
+
   def test_corrupt_or_incompatible_previous_build_is_never_restored(self):
     saved = self.root / "cache" / self.output.name
     with patch.object(nav, "SAVED_OUTPUT", saved):
@@ -139,6 +173,14 @@ Path(sys.argv[2]).write_bytes(len(header).to_bytes(8, "little") + header + bytes
         self.assertEqual(self.output.read_bytes(), b"previous")
         self.assertFalse(list(self.root.glob(".nav-*")))
         self.assertFalse(self.output.with_suffix(".safetensors.json").exists())
+
+  def test_compiler_failure_keeps_only_the_stderr_tail(self):
+    self.compiler.write_text("import sys\nsys.stderr.write('x' * 100000)\nraise RuntimeError('PCIe link not up')")
+    with self.assertRaises(subprocess.CalledProcessError) as error:
+      self.build()
+    self.assertIn("PCIe link not up", error.exception.stderr)
+    self.assertLessEqual(len(error.exception.stderr), 8192)
+    self.assertEqual(self.output.read_bytes(), b"previous")
 
   def test_interruption_before_publish_preserves_installed_files(self):
     for stage in ("source", "compiling", "verifying", "installing"):

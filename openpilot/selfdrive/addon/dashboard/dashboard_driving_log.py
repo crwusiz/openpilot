@@ -63,6 +63,7 @@ EVENT = EventConfig()
 class FieldsConfig:
   atc: frozenset[str] = frozenset({
     'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
+    'prep_source', 'prep_error', 'prep_code', 'prep_retry',
     'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
     'tbt', 'tbt_source', 'tbt_turn',
   })
@@ -273,10 +274,17 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
       label, allowed_fields = LOG.swaglog_events[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
       if event == EVENT.atc:
+        if 'prep_source' in fields and fields['prep_source'] not in ('local', 'saved', 'previous', 'onnx'):
+          continue
+        if 'prep_error' in fields and fields['prep_error'] not in (
+          'usb', 'timeout', 'memory', 'space', 'signal', 'exit', 'assertion', 'io', 'invalid', 'runtime',
+        ):
+          continue
         if 'tbt' in fields and fields['tbt'] not in ('inactive', 'stale', 'route_mismatch', 'invalid_distance', 'unprotected', 'supported', 'unsupported'):
           continue
         if 'state' not in fields or any(
-          not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value)) if key in ('state', 'reason', 'model', 'prep', 'tbt')
+          not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value))
+          if key in ('state', 'reason', 'model', 'prep', 'tbt', 'prep_source', 'prep_error')
           else not (type(value) in (bool, int) and 0 <= value <= 255) for key, value in fields.items()
         ):
           continue
