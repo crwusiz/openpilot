@@ -177,6 +177,9 @@ class HudRenderer(Widget):
     self.chestnut_img = gui_app.texture("icons_mici/chestnut.png", 96, 71)
     self.chestnut_green_img = gui_app.texture("icons_mici/chestnut_green.png", 96, 71)
     self.chestnut_orange_img = gui_app.texture("icons_mici/chestnut_orange.png", 120, 71)
+    self.chestnut_nav_gray_img = gui_app.texture("icons_mici/chestnut_nav_gray.png", 96, 71)
+    self.chestnut_nav_green_img = gui_app.texture("icons_mici/chestnut_nav_green.png", 96, 71)
+    self.chestnut_nav_orange_img = gui_app.texture("icons_mici/chestnut_nav_orange.png", 120, 71)
 
     # Turn signals
     self.turnsignal_l_img = gui_app.texture("icons/turnsignal_l.png", icon_size, icon_size)
@@ -371,11 +374,12 @@ class HudRenderer(Widget):
 
   def _draw_upper_icons(self, rect: rl.Rectangle) -> None:
     chestnut_state = ui_state.chestnut_state
-    texture, opacity = self.chestnut_img, 0.2
+    nav = ui_state.chestnut_nav
+    texture, opacity = (self.chestnut_nav_gray_img if nav else self.chestnut_img), 0.2
     if chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE):
-      texture, opacity = self.chestnut_green_img, 0.8
+      texture, opacity = (self.chestnut_nav_green_img if nav else self.chestnut_green_img), 0.8
     elif chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED):
-      texture, opacity = self.chestnut_orange_img, 0.8
+      texture, opacity = (self.chestnut_nav_orange_img if nav else self.chestnut_orange_img), 0.8
     elif chestnut_state == ChestnutState.LOADING:
       opacity = 0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0))
     self._chestnut_indicator.set_texture(texture)

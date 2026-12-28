@@ -281,11 +281,15 @@ def load_chestnut(params, cam_w: int, cam_h: int, navigation: bool) -> tuple[Mod
   state = "missing" if navigation else "disabled"
   use_nav = navigation and NAV_MODEL_PATH.is_file()
   # A failed rebuild leaves the rejected file in place. Keep the actual cause visible in the ATC log.
-  if use_nav and params.get("NavModelPrepState") in REJECTED_BUILD:
+  prep_state = params.get("NavModelPrepState")
+  if use_nav and prep_state in REJECTED_BUILD:
     use_nav = False
     state = "load_failed"
   if use_nav:
     report(params, "loading")
+  elif prep_state in ("loading", "ready", "load_failed"):
+    # The manager can outlive a drive. Don't carry an old N16 result into a stock model session.
+    params.remove("NavModelPrepState")
   big_model = None
   def load_big():
     nonlocal big_model

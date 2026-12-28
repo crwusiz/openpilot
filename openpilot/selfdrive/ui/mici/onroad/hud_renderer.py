@@ -70,6 +70,9 @@ class HudRenderer(Widget):
     self._chestnut: rl.Texture = gui_app.texture('icons_mici/chestnut.png', 48, 35)
     self._chestnut_green: rl.Texture = gui_app.texture('icons_mici/chestnut_green.png', 48, 35)
     self._chestnut_orange: rl.Texture = gui_app.texture('icons_mici/chestnut_orange.png', 60, 35)
+    self._chestnut_nav_gray = gui_app.texture('icons_mici/chestnut_nav_gray.png', 48, 35)
+    self._chestnut_nav_green = gui_app.texture('icons_mici/chestnut_nav_green.png', 48, 35)
+    self._chestnut_nav_orange = gui_app.texture('icons_mici/chestnut_nav_orange.png', 60, 35)
 
     self._traffic_off = gui_app.texture("icons/traffic_off.png", 77, 154)
     self._traffic_green = gui_app.texture("icons/traffic_green.png", 77, 154)
@@ -201,13 +204,13 @@ class HudRenderer(Widget):
   def _draw_model_source(self, rect: rl.Rectangle) -> None:
     loading = ui_state.chestnut_state == ChestnutState.LOADING
     if loading:
-      icon = self._chestnut
+      icon = self._chestnut_nav_gray if ui_state.chestnut_nav else self._chestnut
       opacity = 0.35 + 0.65 * (0.5 - 0.5 * math.cos(rl.get_time() * 6.0))
     elif ui_state.chestnut_state in (ChestnutState.UNCOMPILED, ChestnutState.FAILED):
-      icon = self._chestnut_orange
+      icon = self._chestnut_nav_orange if ui_state.chestnut_nav else self._chestnut_orange
       opacity = 0.8
     elif ui_state.chestnut_state == ChestnutState.ACTIVE:
-      icon = self._chestnut_green
+      icon = self._chestnut_nav_green if ui_state.chestnut_nav else self._chestnut_green
       opacity = 0.8
     else:
       self._chestnut_alpha_filter.update(0.0)

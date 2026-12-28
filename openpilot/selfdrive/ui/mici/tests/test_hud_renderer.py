@@ -8,7 +8,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive import hud_render_support
 from openpilot.selfdrive.ui.mici.onroad import left_column_rect
 from openpilot.selfdrive.ui.mici.onroad import hud_renderer as hud
-from openpilot.selfdrive.ui.ui_state import ChestnutState, UIStatus
+from openpilot.selfdrive.ui.ui_state import ChestnutState, UIState, UIStatus
 
 
 class FakeSubMaster(dict):
@@ -19,7 +19,7 @@ class TestHudRenderer(unittest.TestCase):
   def setUp(self):
     self.ui_state = mutable_stub(is_metric=False, status=UIStatus.ACTIVE, started=True, engaged=True,
                                  started_frame=0, cluster_enabled=False, cluster_connected=False,
-                                 chestnut_state=ChestnutState.ACTIVE,
+                                 chestnut_state=ChestnutState.ACTIVE, chestnut_nav=False,
                                  received_since_started=lambda service: True)
     state_patch = patch.object(hud, 'ui_state', self.ui_state)
     state_patch.start()
@@ -45,6 +45,9 @@ class TestHudRenderer(unittest.TestCase):
     self.renderer._chestnut = stub(width=48, height=35)
     self.renderer._chestnut_green = stub(width=48, height=35)
     self.renderer._chestnut_orange = stub(width=60, height=35)
+    self.renderer._chestnut_nav_gray = stub(width=48, height=35)
+    self.renderer._chestnut_nav_green = stub(width=48, height=35)
+    self.renderer._chestnut_nav_orange = stub(width=60, height=35)
     self.renderer._wheel = stub(width=50, height=50)
     self.renderer._wheel_blue = stub(width=50, height=50)
     self.renderer._wheel_green = stub(width=50, height=50)
@@ -184,6 +187,33 @@ class TestHudRenderer(unittest.TestCase):
     self.renderer._draw_model_source(self.rect)
     self.assertLess(self.renderer._chestnut_alpha_filter.x, loading_alpha)
     self.draws['draw_texture_ex'].assert_not_called()
+
+  def test_chestnut_icon_tracks_the_loaded_model(self):
+    state = object.__new__(UIState)
+    state.started = True
+    state.status = UIStatus.ACTIVE
+    state.nav_model_enabled = False
+    renderer = self.renderer
+    with patch.object(hud, 'ui_state', state):
+      for status, prep, active, expected in (
+        (ChestnutState.LOADING, 'prepared', None, renderer._chestnut),
+        (ChestnutState.LOADING, 'ready', None, renderer._chestnut),
+        (ChestnutState.LOADING, 'loading', None, renderer._chestnut_nav_gray),
+        (ChestnutState.LOADING, 'ready', True, renderer._chestnut_nav_gray),
+        (ChestnutState.ACTIVE, 'ready', True, renderer._chestnut_nav_green),
+        (ChestnutState.FAILED, 'ready', False, renderer._chestnut_nav_orange),
+        (ChestnutState.FAILED, 'load_failed', False, renderer._chestnut_nav_orange),
+        (ChestnutState.ACTIVE, 'load_failed', True, renderer._chestnut_green),
+        (ChestnutState.ACTIVE, 'prepared', True, renderer._chestnut_green),
+        (ChestnutState.ACTIVE, None, True, renderer._chestnut_green),
+      ):
+        with self.subTest(status=status, prep=prep, active=active):
+          state.chestnut_state, state.nav_model_prep_state, state.chestnut_active = status, prep, active
+          renderer._draw_model_source(self.rect)
+          self.assertIs(self.draws['draw_texture_ex'].call_args.args[0], expected)
+      state.started = False
+      state.chestnut_state, state.nav_model_prep_state = ChestnutState.FAILED, 'ready'
+      self.assertFalse(state.chestnut_nav)
 
   def _draw_wheel(self):
     self.ui_state.sm = FakeSubMaster(carState=stub(steeringAngleDeg=15.0))

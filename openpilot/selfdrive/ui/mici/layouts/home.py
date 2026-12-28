@@ -148,6 +148,16 @@ class NetworkIcon(Widget):
     rl.draw_texture_ex(draw_net_txt, rl.Vector2(draw_x, draw_y), 0.0, 1.0, colors_alpha(rl.WHITE, int(255 * 0.9)))
 
 
+class ChestnutIcon(IconWidget):
+  def __init__(self, color: str, size: tuple[int, int]):
+    super().__init__("icons_mici/chestnut.png" if color == "gray" else f"icons_mici/chestnut_{color}.png", size)
+    self._gpu = self._texture
+    self._nav = gui_app.texture(f"icons_mici/chestnut_nav_{color}.png", *size)
+
+  def _update_state(self):
+    self._texture = self._nav if ui_state.chestnut_nav else self._gpu
+
+
 class MiciHomeLayout(Widget):
   def __init__(self):
     super().__init__()
@@ -163,9 +173,9 @@ class MiciHomeLayout(Widget):
 
     self._settings_icon = IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9)
     self._usb_icon = IconWidget("icons_mici/usb.png", (62, 40))
-    self._chestnut_icon = IconWidget("icons_mici/chestnut_green.png", (54, 40))
-    self._chestnut_loading_icon = IconWidget("icons_mici/chestnut.png", (68, 40))
-    self._chestnut_failed_icon = IconWidget("icons_mici/chestnut_orange.png", (68, 40))
+    self._chestnut_icon = ChestnutIcon("green", (54, 40))
+    self._chestnut_loading_icon = ChestnutIcon("gray", (68, 40))
+    self._chestnut_failed_icon = ChestnutIcon("orange", (68, 40))
     self._mic_icon = IconWidget("icons_mici/microphone.png", (32, 46))
     self._body_icon = IconWidget("icons_mici/body.png", (54, 37))
 

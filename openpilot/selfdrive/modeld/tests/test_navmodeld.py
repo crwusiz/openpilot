@@ -199,6 +199,20 @@ def test_loader_uses_verified_model_or_stock_without_compiling(monkeypatch, para
   prepare.assert_not_called()
 
 
+@pytest.mark.parametrize("enabled,exists", [(False, True), (True, False)])
+@pytest.mark.parametrize("previous", ["loading", "ready", "load_failed"])
+def test_stock_session_clears_previous_nav_load(monkeypatch, params, enabled, exists, previous):
+  from openpilot.selfdrive.modeld import modeld
+  monkeypatch.setattr(modeld, "wait_for_chestnut", Mock())
+  monkeypatch.setattr(modeld, "NAV_MODEL_PATH", Mock(is_file=Mock(return_value=exists)))
+  params.get.return_value = previous
+  factory = Mock()
+  monkeypatch.setattr(modeld, "ModelState", factory)
+  loaded, state = modeld.load_chestnut(params, 1344, 760, enabled)
+  assert loaded is factory.return_value and state == ("missing" if enabled else "disabled")
+  params.remove.assert_called_once_with("NavModelPrepState")
+
+
 @pytest.mark.parametrize("reason", ["source_invalid", "space", "failed", "timeout", "interrupted", *set(boot.BUILD_ERRORS.values())])
 def test_rejected_artifact_does_not_hide_boot_failure(monkeypatch, params, reason):
   from openpilot.selfdrive.modeld import modeld
@@ -212,3 +226,4 @@ def test_rejected_artifact_does_not_hide_boot_failure(monkeypatch, params, reaso
   factory.assert_called_once_with(1344, 760, True)
   loaded.warmup.assert_called_once()
   params.put.assert_not_called()
+  params.remove.assert_not_called()

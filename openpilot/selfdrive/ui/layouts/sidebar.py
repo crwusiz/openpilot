@@ -75,6 +75,7 @@ class Sidebar(Widget):
     self._settings_img = gui_app.texture("images/button_settings.png", SETTINGS_BTN.width, SETTINGS_BTN.height)
     self._c3x_img = gui_app.texture("icons/c3x.png")
     self._egpu_img = gui_app.texture("icons_mici/chestnut_green.png")
+    self._egpu_nav_img = gui_app.texture("icons_mici/chestnut_nav_green.png")
     self._mic_img = gui_app.texture("icons/microphone.png", 30, 30)
     self._mic_indicator_rect = rl.Rectangle(0, 0, 0, 0)
     self._font_regular = gui_app.font(FontWeight.NORMAL)
@@ -385,7 +386,8 @@ class Sidebar(Widget):
     #rl.draw_texture_ex(button_img, rl.Vector2(HOME_BTN.x, HOME_BTN.y), 0.0, 1.0, tint)
 
     # Show the eGPU icon when Chestnut is connected and ready; otherwise show C3X.
-    device_img = self._egpu_img if ui_state.chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE) else self._c3x_img
+    egpu_img = self._egpu_nav_img if ui_state.chestnut_nav else self._egpu_img
+    device_img = egpu_img if ui_state.chestnut_state in (ChestnutState.READY, ChestnutState.ACTIVE) else self._c3x_img
     device_scale = HOME_BTN.width / device_img.width if device_img.width > 0 else 1.0
     device_y = HOME_BTN.y + (HOME_BTN.height - (device_img.height * device_scale)) / 2
     rl.draw_texture_ex(device_img, rl.Vector2(HOME_BTN.x, device_y), 0.0, device_scale, rl.WHITE)

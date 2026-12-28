@@ -102,6 +102,7 @@ class UIState:
     self.chestnut_compiled: bool = chestnut_compiled()
     self.chestnut_active: bool | None = None
     self.chestnut_loading: bool = False
+    self.nav_model_prep_state: str | None = None
     self.chestnut_alert: bool = False
     self.usb_connected: bool = False
     self.usb_connected_ts: float | None = None
@@ -239,6 +240,17 @@ class UIState:
 
       self._started_prev = self.started
 
+  @property
+  def chestnut_nav(self) -> bool:
+    # meta.navModel follows the NOO switch. The loaded model stays the same when NOO is toggled.
+    if not self.started:
+      return False
+    if self.chestnut_state == ChestnutState.LOADING:
+      return self.nav_model_prep_state == "loading" or (self.nav_model_prep_state == "ready" and self.chestnut_active is True)
+    if self.chestnut_state == ChestnutState.FAILED:
+      return self.nav_model_prep_state in ("ready", "load_failed")
+    return self.chestnut_state == ChestnutState.ACTIVE and self.nav_model_prep_state == "ready"
+
   def _update_chestnut_state(self) -> None:
     detected = self.sm["deviceState"].chestnutPresent
     if not self.started:
@@ -282,6 +294,7 @@ class UIState:
     self.nav_destination_set = self.params.get("NavDestination") is not None
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.nav_model_prep_state = self.params.get("NavModelPrepState")
     self.chestnut_alert = any(self.params.get(k) is not None for k, a in OFFROAD_ALERTS.items() if k.startswith("Offroad_Chestnut") and a["severity"] >= 0)
 
     self.cluster_enabled = self.params.get_bool("ClusterEnable")
