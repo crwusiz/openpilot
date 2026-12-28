@@ -23,6 +23,9 @@ class HighwayRecoveryConfig:
   deadband_kph: float = 1.
   full_gap_kph: float = 5.
   limit_fade_kph: float = 1.
+  # Road limit offset, must match ROAD_LIMIT in cruise_controller (110 -> 121 km/h).
+  offset_speed_bp_kph: tuple[float, float] = (10., 100.)
+  offset_ratio_v: tuple[float, float] = (1.30, 1.10)
   min_plan_ahead: float = 0.5
   max_extra_accel: float = 0.075
   max_request: float = 0.15
@@ -39,17 +42,17 @@ def _recovery_target(sm, nav, plan_ahead, base, bias):
   cs, radar = sm['carState'], sm['radarState']
   errors, meta = radar.radarErrors, sm['modelV2'].meta
   if (not cs.canValid or cs.canTimeout or cs.accFaulted or cs.steerFaultTemporary or cs.steerFaultPermanent or cs.vehicleSensorsInvalid
-      or errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary or len(radar.leadsCutIn)
-      or meta.atcDirection != log.LaneChangeDirection.none or meta.laneChangeState != log.LaneChangeState.off):
+    or errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary or len(radar.leadsCutIn)
+    or meta.atcDirection != log.LaneChangeDirection.none or meta.laneChangeState != log.LaneChangeState.off):
     return 0.
   if (not nav.isHighway or nav.active <= 0 or not cs.naviAvailable or nav.roadLimitSpeed != cs.naviLimitSpeed
-      or not 90 <= nav.roadLimitSpeed <= 130 or nav.ts.isRedLightOn
-      or nav.camType or nav.camLimitSpeed or nav.camLimitSpeedLeftDist > 0 or nav.sectionLimitSpeed or nav.sectionLeftDist > 0
-      or cs.naviActive or cs.naviSectionActive or cs.schoolZoneActive or cs.naviSpeed
-      or cs.speedLimitDistance > 0 or cs.speedBumpDistance > 0
-      or cs.naviCurveSpeed or cs.naviCurveDistance > 0 or (cs.speedLimit and cs.speedLimit < nav.roadLimitSpeed)
-      or radar.leadOne.present or radar.leadTwo.present or cs.leftBlinker or cs.rightBlinker or cs.leftBlindspot or cs.rightBlindspot
-      or cs.steeringPressed or cs.gasPressed or cs.brakePressed or not cs.cruiseState.enabled):
+    or not 90 <= nav.roadLimitSpeed <= 130 or nav.ts.isRedLightOn
+    or nav.camType or nav.camLimitSpeed or nav.camLimitSpeedLeftDist > 0 or nav.sectionLimitSpeed or nav.sectionLeftDist > 0
+    or cs.naviActive or cs.naviSectionActive or cs.schoolZoneActive or cs.naviSpeed
+    or cs.speedLimitDistance > 0 or cs.speedBumpDistance > 0
+    or cs.naviCurveSpeed or cs.naviCurveDistance > 0 or (cs.speedLimit and cs.speedLimit < nav.roadLimitSpeed)
+    or radar.leadOne.present or radar.leadTwo.present or cs.leftBlinker or cs.rightBlinker or cs.leftBlindspot or cs.rightBlindspot
+    or cs.steeringPressed or cs.gasPressed or cs.brakePressed or not cs.cruiseState.enabled):
     return 0.
   if not (math.isfinite(cs.vEgoCluster) and math.isfinite(cs.vEgo) and 0. < cs.vCruise <= V_CRUISE_MAX):
     return 0.
@@ -59,8 +62,9 @@ def _recovery_target(sm, nav, plan_ahead, base, bias):
     return 0.
   # vCruise already includes the road offset and active limits. The displayed SET can remain higher.
   scale = np.interp(cs.vCruise - speed, [RECOVERY.deadband_kph, RECOVERY.full_gap_kph], [0., 1.])
-  # The extra contribution must reach zero at the posted limit, even with a higher SET.
-  scale = min(scale, max(0., nav.roadLimitSpeed - speed) / RECOVERY.limit_fade_kph)
+  # The extra contribution must reach zero at the offset road limit, even with a higher SET.
+  target_limit = nav.roadLimitSpeed * np.interp(nav.roadLimitSpeed, RECOVERY.offset_speed_bp_kph, RECOVERY.offset_ratio_v)
+  scale = min(scale, max(0., target_limit - speed) / RECOVERY.limit_fade_kph)
   scale *= np.interp(plan_ahead, [RECOVERY.min_plan_ahead, PLAN_GATE[1]], [0., 1.])
   return min(min(bias, RECOVERY.max_extra_accel) * scale, RECOVERY.max_request - base)
 
