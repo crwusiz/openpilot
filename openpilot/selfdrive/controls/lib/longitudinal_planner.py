@@ -3,12 +3,14 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.addon.traffic_controller import TrafficState, XState
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.auto_turn import TIMING, TURN
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
@@ -32,6 +34,25 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_
   return target_accel
 
 
+def get_atc_turn_speed(sm, nav, v_cruise):
+  # plannerd supplies nav only for fresh, checked data with longitudinal control active.
+  # A city turn cap must never be inferred from a highway exit or a missing road feed.
+  model = sm['modelV2']
+  meta = model.meta
+  limit = meta.atcTurnSpeed
+  if (not np.float32(TURN.target_speed_mps) <= limit < v_cruise or nav is None or nav.active <= 0 or nav.isHighway
+      or not model.big or not meta.navModel or not meta.navMapValid or meta.navCommand not in (TURN.left_command, TURN.right_command)
+      or meta.laneChangeState != log.LaneChangeState.off):
+    return 0.
+  cs, cc = sm['carState'], sm['carControl']
+  if (not cc.enabled or not cc.latActive or not cc.longActive or cc.cruiseControl.cancel
+      or not cs.canValid or cs.canTimeout or cs.accFaulted or cs.standstill or cs.steeringPressed or cs.blinkerLever
+      or cs.gearShifter != 'drive' or not 0 < cs.vCruise <= V_CRUISE_MAX
+      or any(abs(sm.logMonoTime['modelV2'] - sm.logMonoTime[s]) >= TIMING.max_car_age_ns for s in ('carState', 'carControl', 'controlsState'))):
+    return 0.
+  return limit
+
+
 class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
@@ -43,6 +64,7 @@ class LongitudinalPlanner:
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
+    self.atc_turn_speed = 0.
     self.output_a_target = init_a
     self.output_should_stop = False
 
@@ -75,6 +97,14 @@ class LongitudinalPlanner:
     # PCM cruise speed may be updated a few cycles later, check if initialized
     v_cruise_initialized = car_state.vCruise != V_CRUISE_UNSET
     reset_state = reset_state or not v_cruise_initialized or car_state.gasPressed or car_state.brakePressed
+
+    self.atc_turn_speed = 0.
+    if self.CP.openpilotLongitudinalControl and not reset_state and not force_decel and controls_state.longControlState == LongCtrlState.pid:
+      self.atc_turn_speed = get_atc_turn_speed(sm, nav, v_cruise)
+      if self.atc_turn_speed:
+        # Already in physical m/s. Leave the driver SET and upstream camera/section limits untouched.
+        v_cruise = self.atc_turn_speed
+        a_cruise_min = -TURN.decel_mps2
 
     if reset_state:
       self.v_desired_filter.x = v_ego
@@ -156,6 +186,7 @@ class LongitudinalPlanner:
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
+    longitudinalPlan.atcTurnSpeed = self.atc_turn_speed
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
 

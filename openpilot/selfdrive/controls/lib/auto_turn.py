@@ -17,6 +17,10 @@ class TurnConfig:
   right_command: int = COMMAND.turn_right
   left_command: int = COMMAND.turn_left
   max_speed_mps: float = 35 / 3.6
+  target_speed_mps: float = 20 / 3.6
+  decel_mps2: float = 1.2
+  turn_end_s: float = 6.
+  buffer_s: float = 2.
   signal_distance_m: float = 45.0
   request_distance_m: float = 20.0
   edge_sample_m: float = 5.0
@@ -69,6 +73,16 @@ class TimingConfig:
 TIMING = TimingConfig()
 
 
+def turn_speed_limit(distance_m: float, delay_distance_m: float = 0.) -> float:
+  # carrot-wip update_auto_turn: reserve the turn-end distance and the final
+  # approach buffer at turn speed, then work backwards at constant deceleration.
+  if not math.isfinite(distance_m) or distance_m <= 0. or not math.isfinite(delay_distance_m) or delay_distance_m < 0.:
+    return 0.
+  target = TURN.target_speed_mps
+  remaining = max(0., distance_m - delay_distance_m - target * (TURN.turn_end_s + TURN.buffer_s))
+  return math.sqrt(target**2 + 2. * TURN.decel_mps2 * remaining)
+
+
 def outer_lane(model, left):
   # A missing adjacent lane alone is not evidence of an outer lane.
   index, side = (0, -1) if left else (1, 1)
@@ -98,9 +112,11 @@ def in_signal_range(cue, speed):
 
 
 class AutoTurn:
-  def __init__(self):
+  def __init__(self, longitudinal_delay_s: float = 0.):
+    self.longitudinal_delay_s = longitudinal_delay_s
     self.direction = Direction.none
     self.desire = Desire.none
+    self.turn_speed = 0.
     self.point: Guidance | None = None
     self.used = False
     self.approaching = False
@@ -130,6 +146,7 @@ class AutoTurn:
   def _stop(self, status="tracking", *, completed=False):
     self.status = status
     if self.direction:
+      self.turn_speed = 0.
       self.feedback_until = self.last_time + SIGNAL.feedback_hold_s
       self.canceled = not completed
       self.withdraw_desire = self.canceled and self.desire != Desire.none
@@ -173,6 +190,8 @@ class AutoTurn:
 
   def update(self, sm, cue: Guidance | None, model, now_ns: int, lane_change_min: float, *, enabled=True):
     self.withdraw_desire = False
+    was_limiting = self.turn_speed > 0.
+    self.turn_speed = 0.
     now = now_ns * 1e-9
     cs, cc, sensors = sm['carState'], sm['carControl'], sm['atcSensors']
     speed = cs.vEgo
@@ -204,7 +223,7 @@ class AutoTurn:
     self.last_time = now
     # Respect a driver's veto during confirmation even if the live map cue
     # disappears in the same frame. Ordinary traffic blocks remain retryable.
-    if (not self.used and self.approaching and self.point is not None and (self.clear_since or in_signal_range(self.point, speed))
+    if (not self.used and self.approaching and self.point is not None and (was_limiting or self.clear_since or in_signal_range(self.point, speed))
         and 0 <= now_ns - self.last_fix < TIMING.max_fix_age_ns and fresh(sm, 'carState', now_ns, TIMING.max_car_age_ns)):
       left = self.point.command == TURN.left_command
       countersteer = cs.steeringPressed and (cs.steeringTorque < 0 if left else cs.steeringTorque > 0)
@@ -237,11 +256,23 @@ class AutoTurn:
       self.used = True
     lane_stamp = sensors.laneMonoTime
     if (blocked or opposite or cs.blinkerLamp not in (0, lamp) or not clear_side(sm['radarState'], speed, left)
-        or (turn and speed >= TURN.max_speed_mps) or (not turn and speed < lane_change_min)
+        or (not turn and speed < lane_change_min)
         or (not turn and (not sensors.laneValid or not lane_stamp or not 0 <= now_ns - lane_stamp < LANE_LINE.max_age_ns
                           or lane_stamp < self.last_lane_stamp or cs.rightLaneLine % 10 in LANE_LINE.solid_types))
         or (not self.direction and (self.used or sensors.signalActive or cs.leftBlinker or cs.rightBlinker or cs.blinkerLamp))):
       self._stop("blocked")
+      return
+
+    # Preview a confirmed junction before the speed and distance gates for
+    # signaling. A speed request alone never owns a lamp or sends a desire.
+    if turn and cc.longActive and not cs.accFaulted and not changing:
+      # Guidance already accounts for the age of the phone fix. Project only
+      # the extra distance traveled before the longitudinal actuators respond.
+      limit = turn_speed_limit(cue.distance, speed * self.longitudinal_delay_s)
+      if limit <= max(speed, cs.vCruise / 3.6):
+        self.turn_speed = limit
+    if turn and speed >= TURN.max_speed_mps:
+      self._stop("approach" if self.turn_speed and not self.direction else "blocked")
       return
 
     self.last_lane_stamp = lane_stamp

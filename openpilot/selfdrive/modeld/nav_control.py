@@ -64,6 +64,8 @@ class NavControl:
     meta.navCommand = self.cue.command if self.cue else 0
     meta.navMapValid = self.map_valid
     if self.atc_enabled and self.atc is not None:
+      if valid and self.map_valid and self.cue is not None:
+        meta.atcTurnSpeed = self.atc.turn_speed
       if self.atc.direction:
         meta.atcDirection = self.atc.direction
         meta.desire = self.atc.desire

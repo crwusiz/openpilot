@@ -50,10 +50,11 @@ def test_atc_export_preserves_bounded_model_preparation_diagnostics(tmp_path):
 
 
 def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monkeypatch):
-  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, atc=3))
-  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=3))
+  monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, atc=4))
+  monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=4))
   records = [
-    {"state": "turn", "desire": 2, "direction": 2, "signal_active": True, "location": "private"},
+    {"state": "approach", "turn_limit_kph": 42, "direction": 0},
+    {"state": "turn", "desire": 2, "direction": 2, "signal_active": True, "turn_limit_kph": 20, "location": "private"},
     {"state": "canceled", "reason": "override", "ended": True},
     *[{"state": "no_map", "command": 10, "map": False} for _ in range(5)],
     {"state": "no_map", "reason": "https://private"}, {"state": "turn", "lamp": {"value": "private"}},
@@ -63,8 +64,9 @@ def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monk
   text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
   assert "private" not in text
   rows = [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line]
-  assert [row["state"] for row in rows] == ["turn", "canceled", "no_map"]
-  assert rows[0]["signal_active"] and rows[1]["ended"] and not rows[2]["map"]
+  assert [row["state"] for row in rows] == ["approach", "turn", "canceled", "no_map"]
+  assert rows[1]["signal_active"] and rows[2]["ended"] and not rows[3]["map"]
+  assert rows[0]["turn_limit_kph"] == 42 and rows[1]["turn_limit_kph"] == 20
 
 
 def test_driving_log_preserves_cluster_warning_transition_under_pressure(tmp_path, monkeypatch):

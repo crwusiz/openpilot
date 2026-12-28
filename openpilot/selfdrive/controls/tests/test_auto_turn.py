@@ -1,7 +1,7 @@
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, Desire, Direction, TURN
+from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, Desire, Direction, TURN, turn_speed_limit
 from openpilot.selfdrive.navigation.model_input import Guidance
 
 
@@ -51,6 +51,75 @@ class Approach(dict):
     self.cs.blinkerLamp = self.atc.direction
     self.cs.leftBlinker = self.atc.direction == Direction.left
     self.cs.rightBlinker = not self.cs.leftBlinker
+
+
+def test_turn_approach_profile_in_physical_units():
+  for invalid in (0., -1., float('nan'), float('inf')):
+    assert turn_speed_limit(invalid) == 0.
+  for speed in (20., 35., 40., 50., 60., 80.):
+    distance = 8. * (20. / 3.6) + ((speed / 3.6)**2 - (20. / 3.6)**2) / (2. * 1.2)
+    assert turn_speed_limit(distance) * 3.6 == pytest.approx(speed)
+  assert turn_speed_limit(10.) * 3.6 == pytest.approx(20.)
+  assert turn_speed_limit(110., 10.) == turn_speed_limit(100.)
+  assert turn_speed_limit(3., 10.) == TURN.target_speed_mps
+  assert not turn_speed_limit(100., float('nan'))
+
+
+@pytest.mark.parametrize('command', [10, 15])
+def test_preview_precedes_speed_and_signal_gates(command):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vEgo, a.cs.vCruise, a.distance = 50 / 3.6, 60., 100.
+  a.step(5, fix=a.now)
+  assert not a.atc.turn_speed
+  a.step(6)
+  assert TURN.max_speed_mps < a.atc.turn_speed < a.cs.vEgo
+  assert not a.atc.owns_signal and not a.atc.desire
+  while a.distance > 40.:
+    a.step()
+  assert a.atc.turn_speed == TURN.target_speed_mps
+  assert not a.atc.direction and not a.atc.desire
+  a.cs.vEgo = 30 / 3.6
+  a.step(6)
+  assert a.atc.direction and not a.atc.desire and a.atc.turn_speed == TURN.target_speed_mps
+  a.step(55)
+  assert a.atc.canceled and a.atc.used
+  assert not a.atc.turn_speed and not a.atc.direction and not a.atc.desire
+
+
+@pytest.mark.parametrize('reason', ['map', 'stale', 'disabled', 'long', 'brake', 'gas', 'cancel', 'steer', 'blindspot', 'route', 'fault'])
+def test_turn_preview_withdrawal(reason):
+  a = Approach(15)
+  a['carControl'].longActive = True
+  a.cs.vEgo, a.cs.vCruise, a.distance = 15., 60., 100.
+  a.step(6)
+  assert a.atc.turn_speed > 0.
+  if reason == 'long':
+    a['carControl'].longActive = False
+  elif reason == 'cancel':
+    a.sensors.cancelButtonCount += 1
+  elif reason == 'route':
+    a.route += 1
+  elif reason == 'fault':
+    a.cs.accFaulted = True
+  elif reason == 'blindspot':
+    a.cs.leftBlindspot = True
+  elif reason in ('brake', 'gas', 'steer'):
+    setattr(a.cs, {'brake': 'brakePressed', 'gas': 'gasPressed', 'steer': 'steeringPressed'}[reason], True)
+  a.step(map_ok=reason != 'map', stale='radarState' if reason == 'stale' else '', enabled=reason != 'disabled')
+  assert not a.atc.turn_speed and not a.atc.direction
+  if reason == 'cancel':
+    a.step(6)
+    assert a.atc.used and not a.atc.turn_speed
+
+
+@pytest.mark.parametrize('command', [0, 20, 23])
+def test_no_turn_speed_for_other_maneuvers(command):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 100.
+  a.step(10)
+  assert not a.atc.turn_speed
 
 
 @pytest.mark.parametrize('command,desire', [(10, Desire.turnRight), (15, Desire.turnLeft), (20, Desire.laneChangeRight),

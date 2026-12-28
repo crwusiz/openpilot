@@ -1,4 +1,5 @@
 import unittest
+from collections import deque
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
@@ -8,10 +9,12 @@ from opendbc.car.structs import car
 from openpilot.cereal import custom, log
 from openpilot.selfdrive.addon.traffic_controller import TrafficState, TrafficStopPlan, XState
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, TURN
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.navigation.model_input import Guidance
 
 
 def make_radar_lead(distance=20.0, speed=8.0, accel=0.0, prob=0.95):
@@ -342,6 +345,106 @@ class TestLongitudinalMpc(unittest.TestCase):
         self.assertEqual(planner.accel_boost.bias_filter.x, 0.0)
         self.assertEqual(planner.accel_boost.recovery_filter.x, 0.0)
         self.assertFalse(planner.accel_boost.plan_ahead_filter.initialized)
+
+  def turn_approach(self):
+    states = make_boost_inputs()
+    states['carControl'] = car.CarControl(enabled=True, latActive=True, longActive=True)
+    states['atcSensors'] = custom.AtcSensors(rearValid=True, signalsValid=True)
+    states['carState'] = car.CarState(vEgo=14., vCruise=60., vCluRatio=0.96, canValid=True, gearShifter='drive')
+    model = states['modelV2']
+    model.big = model.meta.navModel = model.meta.navMapValid = True
+    model.meta.navCommand, model.meta.atcTurnSpeed = TURN.left_command, TURN.target_speed_mps
+    sm = MagicMock(logMonoTime=dict.fromkeys(states, 1_000_000_000), valid=dict.fromkeys(states, True))
+    sm.__getitem__.side_effect = states.__getitem__
+    sm.all_checks.return_value = True
+    planner = LongitudinalPlanner(car.CarParams(openpilotLongitudinalControl=True, longitudinalActuatorDelay=.5), init_v=14.)
+    mpc = self.enterContext(patch('openpilot.selfdrive.controls.lib.longitudinal_planner.get_accel_from_plan', return_value=1.))
+    return planner, sm, custom.NaviData(active=1, roadLimitSpeed=60), mpc
+
+  def test_atc_brakes_before_lamp_and_turn_desire_with_actuator_delay(self):
+    planner, sm, nav, _ = self.turn_approach()
+    self.enterContext(patch.object(planner.mpc, 'update'))
+    cs, model = sm['carState'], sm['modelV2']
+    model.roadEdges = [{'x': [0., 10.], 'y': [y, y]} for y in (-2., 2.)]
+    model.roadEdgeStds, model.laneLineProbs = [.2, .2], [.1, .9, .9, .1]
+    cs.vCluRatio = 1.
+    speed = planner.v_desired_filter.x = 60. / 3.6
+    distance = 200.
+    delay = planner.CP.longitudinalActuatorDelay
+    pending = deque([0.] * round(delay / planner.dt))
+    atc = AutoTurn(delay)
+    for i in range(500):
+      now = 1_000_000_000 + round(i * planner.dt * 1e9)
+      sm.logMonoTime = dict.fromkeys(sm.logMonoTime, now)
+      cs.vEgo = speed
+      sm['atcSensors'].signalActive, cs.blinkerLamp = bool(atc.direction), atc.direction
+      cue = Guidance(1, TURN.left_command, distance, 1000, now)
+      atc.update(sm, cue, model, now, 50. / 3.6)
+      model.meta.atcTurnSpeed = atc.turn_speed
+      planner.update(sm, nav=nav)
+      if speed >= TURN.max_speed_mps or distance > TURN.signal_distance_m:
+        self.assertFalse(atc.direction)
+      if distance <= TURN.signal_distance_m:
+        self.assertLess(speed, TURN.max_speed_mps)
+      if atc.desire:
+        self.assertEqual(atc.desire, log.Desire.turnLeft)
+        self.assertLessEqual(distance, TURN.request_distance_m)
+        self.assertAlmostEqual(speed * 3.6, 20., delta=2.)
+        break
+      pending.append(float(planner.output_a_target))
+      speed += pending.popleft() * planner.dt
+      distance -= speed * planner.dt
+    else:
+      self.fail("No confirmed turn on a clear 60 km/h approach")
+
+  def test_atc_caps_cruise_with_jerk_limit_and_preserves_stronger_braking(self):
+    planner, sm, nav, mpc = self.turn_approach()
+    planner.update(sm, nav=nav)
+    self.assertLess(planner.output_a_target, 0.)
+    self.assertGreater(planner.output_a_target, -0.1)
+    for _ in range(30):
+      planner.update(sm, nav=nav)
+    self.assertAlmostEqual(planner.output_a_target, -TURN.decel_mps2)
+    self.assertEqual(sm['carState'].vCruise, 60.)
+    pm = Mock()
+    planner.publish(sm, pm)
+    plan = pm.send.call_args.args[1].longitudinalPlan
+    self.assertAlmostEqual(plan.atcTurnSpeed * 3.6, 20., places=4)
+    self.assertFalse(plan.shouldStop)
+    mpc.return_value = -2.
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.output_a_target, -2.)
+    sm['modelV2'].action.desiredAcceleration = -2.5
+    sm['modelV2'].action.shouldStop = True
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.output_a_target, -2.5)
+    self.assertTrue(planner.output_should_stop)
+
+  def test_atc_cap_release_and_control_exclusions(self):
+    planner, sm, nav, _ = self.turn_approach()
+    for obj, key, value in [
+      (sm['carState'], 'brakePressed', True), (sm['carState'], 'gasPressed', True), (sm['carState'], 'canValid', False),
+      (sm['carState'], 'vCruise', 18.), (sm['carState'], 'vCruise', 255.), (sm['carState'], 'steeringPressed', True),
+      (sm['carControl'], 'longActive', False), (sm['carControl'], 'latActive', False), (sm['carControl'].cruiseControl, 'cancel', True),
+      (sm['controlsState'], 'forceDecel', True), (sm['controlsState'], 'longControlState', LongCtrlState.off),
+      (sm['modelV2'], 'big', False), (sm['modelV2'].meta, 'navMapValid', False), (sm['modelV2'].meta, 'navModel', False),
+      (sm['modelV2'].meta, 'navCommand', 20), (sm['modelV2'].meta, 'atcTurnSpeed', float('nan')),
+      (sm['modelV2'].meta, 'atcTurnSpeed', 0.), (sm['modelV2'].meta, 'atcTurnSpeed', 1.),
+      (nav, 'isHighway', True), (nav, 'active', 0), (planner.CP, 'openpilotLongitudinalControl', False),
+    ]:
+      with self.subTest(key=key, value=value):
+        planner.update(sm, nav=nav)
+        self.assertGreater(planner.atc_turn_speed, 0.)
+        original = getattr(obj, key)
+        setattr(obj, key, value)
+        planner.update(sm, nav=nav)
+        self.assertEqual(planner.atc_turn_speed, 0.)
+        setattr(obj, key, original)
+    planner.update(sm, nav=None)
+    self.assertEqual(planner.atc_turn_speed, 0.)
+    sm.logMonoTime['carControl'] -= 200_000_000
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.atc_turn_speed, 0.)
 
   def test_highway_recovery_stays_below_mpc_and_cruise_and_cancels_on_traffic(self):
     sm, nav = TestAccelBoost.highway()

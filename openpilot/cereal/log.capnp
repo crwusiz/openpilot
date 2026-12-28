@@ -1160,6 +1160,7 @@ struct ModelDataV2 {
     navModel @16 :Bool;
     navCommand @17 :UInt8;
     navMapValid @18 :Bool;
+    atcTurnSpeed @19 :Float32;  # m/s, requested approach cap for a tracked turn, zero when inactive
 
     deprecated :group {
       brakeDisengageProb @2 :Float32;
@@ -1284,6 +1285,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
 
   xState @42: Int32;
   trafficState @41: Int32;
+  atcTurnSpeed @43 :Float32;  # m/s, ATC cap applied to cruise before arbitration, zero when inactive
 
   enum LongitudinalPlanSource {
     cruise @0;

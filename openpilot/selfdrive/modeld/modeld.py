@@ -419,7 +419,7 @@ def main(demo=False):
   if model.navigation and CP.brand == 'hyundai' and not CP.passive:
     from opendbc.car.hyundai.values import HyundaiFlags
     if CP.flags & HyundaiFlags.CANFD_SPAS_BLINKERS and not CP.flags & HyundaiFlags.CANFD_ENABLE_BLINKERS:
-      atc = AutoTurn()
+      atc = AutoTurn(CP.longitudinalActuatorDelay)
   nav = NavControl(params, NavigationInput(), atc) if model.navigation else None
   atc_status = AtcStatus(params, cloudlog.event, nav_model_state if model.chestnut else "small")
   # Availability is fixed at startup. Runtime switches and actual commands

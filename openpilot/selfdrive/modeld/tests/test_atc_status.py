@@ -87,7 +87,8 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   sm.__getitem__ = Mock(side_effect=data.__getitem__)
   cs, cc, sensors = data["carState"], data["carControl"], data["atcSensors"]
   cs.gearShifter, cs.canValid, cs.vEgo = "drive", True, 5.
-  cc.enabled = cc.latActive = True
+  cc.enabled = cc.latActive = cc.longActive = True
+  cs.vCruise = 50.
   sensors.rearValid = sensors.signalsValid = True
   tbt = data["naviTbt"]
   tbt.connected = tbt.active = tbt.guidanceValid = True
@@ -122,6 +123,9 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   for i in range(32):
     meta = frame(i)
     assert meta.desire == log.Desire.none
+    if i == 20:
+      assert meta.atcTurnSpeed * 3.6 == pytest.approx(20.) and not meta.atcDirection.raw
+      assert publish.call_args.kwargs["turn_limit_kph"] == 20 and not publish.call_args.kwargs["active"]
   assert meta.atcDirection.raw == direction
   assert publish.call_args.kwargs["state"] == "wait_lamp"
   sensors.signalActive, cs.blinkerLamp = True, direction
@@ -133,4 +137,5 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   cs.brakePressed = True
   canceled = frame(54)
   assert not canceled.atcDirection.raw and not canceled.navCommand and control.clear_atc
+  assert not canceled.atcTurnSpeed and not publish.call_args.kwargs["turn_limit_kph"]
   assert publish.call_args.kwargs["ended"] and publish.call_args.kwargs["reason"] == "override"

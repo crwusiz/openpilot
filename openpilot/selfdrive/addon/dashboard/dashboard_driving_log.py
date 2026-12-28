@@ -65,7 +65,7 @@ class FieldsConfig:
     'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
     'prep_source', 'prep_error', 'prep_code', 'prep_retry',
     'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
-    'tbt', 'tbt_source', 'tbt_turn',
+    'tbt', 'tbt_source', 'tbt_turn', 'turn_limit_kph',
   })
   tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
   map_inputs: frozenset[str] = frozenset({'gps_fix', 'route', 'rendered', 'source'})
@@ -288,8 +288,8 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
           else not (type(value) in (bool, int) and 0 <= value <= 255) for key, value in fields.items()
         ):
           continue
-        # Preserve short requests and withdrawals ahead of routine heartbeats.
-        priority_ms = float(bool(fields.get('direction') or fields.get('ended')))
+        # Keep lamp/turn transitions first, then approach caps ahead of idle heartbeats.
+        priority_ms = 2. if fields.get('direction') or fields.get('ended') else float(bool(fields.get('turn_limit_kph')))
       if event == EVENT.map_inputs and (not all(type(fields.get(k)) is bool for k in ('gps_fix', 'route', 'rendered'))
                                         or fields.get('source', 'none') not in ('none', 'osm', 'remote')):
         continue

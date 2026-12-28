@@ -45,12 +45,12 @@ class AtcStatus:
       self.prep_info = {k: info[k] for k in ("prep_source", "prep_error", "prep_code", "prep_retry") if k in info}
     self.next_sample = self.next_report = 0
     self.previous = None
-    self.request = (0, 0)
+    self.request = (0, 0, False)
 
   def update(self, now_ns, nav, sm, meta, valid):
     # Capture even a one-frame request or cancellation. A manual desire has no ATC direction.
     direction = meta.atcDirection.raw
-    request = direction, meta.desire.raw if direction else 0
+    request = direction, meta.desire.raw if direction else 0, meta.atcTurnSpeed > 0.
     if now_ns < self.next_sample and request == self.request:
       return
     self.next_sample = now_ns + STATUS.sample_ns
@@ -90,7 +90,8 @@ class AtcStatus:
     if atc is not None:
       sensors = sm["atcSensors"]
       fields.update(reason=atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,
-                    signal_active=sensors.signalActive, lamp=sm["carState"].blinkerLamp)
+                    signal_active=sensors.signalActive, lamp=sm["carState"].blinkerLamp,
+                    turn_limit_kph=round(meta.atcTurnSpeed * 3.6))
     if fields != self.previous or now_ns >= self.next_report:
       self.previous = fields
       self.next_report = now_ns + STATUS.heartbeat_ns
