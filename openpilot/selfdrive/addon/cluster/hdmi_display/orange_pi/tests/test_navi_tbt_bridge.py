@@ -8,10 +8,75 @@ from unittest.mock import Mock
 import pytest
 
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navi_tbt_bridge as bridge
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_confirmation as confirmation
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import navdy_protocol
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
   COMMAND, LIVE, WIRE, compact_guidance, decode_guidance, decode_live, encode_frame, encode_live, read_frame, unpack_live_guidance,
 )
+
+
+@pytest.mark.parametrize(("source", "turn", "point", "expected"), [
+  (0, 117, {"szCrossName": "  유성JC ", "szRoadName": "테스트고속도로"}, "유성JC"),
+  (0, 117, {"szTBTMainText": "유성JC"}, "유성JC"),
+  (0, 117, {"szCrossName": "-", "szRoadName": "시험\n도로"}, "시험 도로"),
+  (1, 12, {"szTBTMainText": "비보호 좌회전", "szRoadName": "시험로"}, "시험로"),
+])
+def test_current_title_stays_on_pi_and_matches_exact_hud(monkeypatch, tmp_path, caplog, source, turn, point, expected):
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
+  data = {"eRgStatus": 1, "naviType": source, "nGoPosDist": 35010,
+          "stGuidePoint": {"nTBTTurnType": turn, "nTBTDist": 19304, **point},
+          "stGuidePointNext": {"nTBTTurnType": 13, "nTBTDist": 22214, "szCrossName": "다른지점"}}
+  payload = json.dumps({"rgData": data}, ensure_ascii=False).encode()
+  session = bridge.NavdySession(Mock(), None)
+  with caplog.at_level("INFO"):
+    session.record_phone_frame(COMMAND.guidance, payload, 10.)
+  assert expected not in caplog.text
+  assert expected.encode() not in encode_live(b"k" * 16, 1, 1, 0, COMMAND.guidance, payload)
+  key = (source, 1008 if source else turn, 19304, 35010)
+  assert confirmation.read_guidance_title(key, 10.) == (expected, 15.)
+  for pos in range(len(key)):
+    changed = (*key[:pos], key[pos] + 1, *key[pos+1:])
+    assert not confirmation.read_guidance_title(changed, 10.)[0]
+  assert not confirmation.read_guidance_title(key, 15.)[0]
+  assert not confirmation.read_guidance_title(key, 9.)[0]
+  for command, body in ((COMMAND.active, b"\0"), (COMMAND.route, b""), (COMMAND.guidance, b"{}")):
+    session.record_phone_frame(COMMAND.guidance, payload, 10.)
+    session.record_phone_frame(command, body, 10.2)
+    assert not confirmation.read_guidance_title(key, 10.3)[0]
+
+
+def test_current_title_matches_in_flight_hud_until_the_junction_changes(monkeypatch, tmp_path):
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
+  session = bridge.NavdySession(Mock(), None)
+
+  def update(distance, when, title="유성JC"):
+    data = {"eRgStatus": 1, "naviType": 0, "nGoPosDist": 15000 + distance,
+            "stGuidePoint": {"nTBTTurnType": 117, "nTBTDist": distance, "szCrossName": title}}
+    session.record_phone_frame(COMMAND.guidance, json.dumps({"rgData": data}).encode(), when)
+    return 0, 117, distance, 15000 + distance
+
+  older = update(19262, 10.)
+  current = update(19237, 11.)
+  assert confirmation.read_guidance_title(older, 11.3) == ("유성JC", 15.)
+  assert confirmation.read_guidance_title(current, 11.3) == ("유성JC", 16.)
+  assert not confirmation.read_guidance_title((0, 117, 19250, 34250), 11.3)[0]
+  update(19212, 12., "다른JC")
+  assert not confirmation.read_guidance_title(current, 12.1)[0]
+  session.record_phone_frame(COMMAND.route, b"", 12.2)
+  update(19187, 13.)
+  assert not confirmation.read_guidance_title(older, 13.1)[0]
+
+
+@pytest.mark.parametrize("bad", [None, 0, "-", "   ", "이름\u202e", "a" * 129, "\ud800"])
+def test_never_uses_raw_instruction_or_destination_as_road_name(bad):
+  rg = {"eRgStatus": 1, "naviType": 0, "nGoPosDist": 40, "szGoalName": "목적지",
+        "stGuidePoint": {"nTBTTurnType": 117, "nTBTDist": 30, "szCrossName": bad, "szTBTMainText": "오른쪽 방향"}}
+  assert navdy_protocol.guidance_title(json.dumps({"rgData": rg}).encode()) is None
+  for instruction in ("우측 방향 유성JC", "MUSIC"):
+    rg["stGuidePoint"]["szTBTMainText"] = instruction
+    assert navdy_protocol.guidance_title(json.dumps({"rgData": rg}).encode()) is None
+  rg["stGuidePoint"].update(nTBTTurnType=201, szCrossName="목적지")
+  assert navdy_protocol.guidance_title(json.dumps({"rgData": rg}).encode()) is None
 
 
 @pytest.mark.parametrize("source", [0, 1])

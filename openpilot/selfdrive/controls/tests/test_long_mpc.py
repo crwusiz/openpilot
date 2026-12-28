@@ -5,8 +5,8 @@ import numpy as np
 
 from openpilot.common.testing import mutable_stub, stub
 from opendbc.car.structs import car
-from openpilot.cereal import log
-from openpilot.selfdrive.addon.traffic_controller import TrafficStopPlan
+from openpilot.cereal import custom, log
+from openpilot.selfdrive.addon.traffic_controller import TrafficState, TrafficStopPlan, XState
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
@@ -35,6 +35,116 @@ def make_boost_inputs(personality=log.LongitudinalPersonality.aggressive, plan_a
 
 
 class TestAccelBoost(unittest.TestCase):
+  @staticmethod
+  def highway():
+    sm = make_boost_inputs(log.LongitudinalPersonality.relaxed)
+    cs = car.CarState(vEgo=28., vEgoCluster=29., vCruise=121., vCruiseCluster=121., canValid=True, naviAvailable=True, naviLimitSpeed=110, speedLimit=110.)
+    cs.cruiseState.enabled = True
+    sm['carState'] = cs
+    sm['modelV2'].position.x = [0., 300.]
+    nav = custom.NaviData(active=2, isHighway=True, roadLimitSpeed=110)
+    return sm, nav
+
+  def test_highway_recovery_uses_applied_set_and_respects_posted_limit(self):
+    sm, nav = self.highway()
+    boost = AccelBoost()
+    baseline = AccelBoost()
+    for _ in range(200):
+      old = baseline.update(sm, -0.05, 0.)
+      new = boost.update(sm, -0.05, 0., nav=nav)
+      if old <= 0.:
+        self.assertEqual(old, new)
+      self.assertLessEqual(new - old, 0.075)
+    self.assertGreater(new, old + 0.07)
+    sm['carState'].vEgoCluster = 108 / 3.6
+    # With the same SET and plan, the slowly rising filter must not drop at 108.
+    at_108 = boost.update(sm, -0.05, 0., nav=nav) - baseline.update(sm, -0.05, 0.)
+    self.assertGreaterEqual(at_108, new - old)
+    self.assertLessEqual(at_108, 0.075)
+    sm['carState'].vEgoCluster = 109.5 / 3.6
+    self.assertAlmostEqual(boost.update(sm, -0.05, 0., nav=nav) - baseline.update(sm, -0.05, 0.), 0.075 / 2, places=5)
+    for speed in (110., 110.1, 116., 120., 121.):
+      sm['carState'].vEgoCluster = speed / 3.6
+      self.assertEqual(boost.update(sm, -0.05, 0., nav=nav), baseline.update(sm, -0.05, 0.))
+    boost.reset()
+    self.assertEqual(boost.recovery_filter.x, 0.)
+
+  def test_lower_applied_speed_wins_over_displayed_set_and_clears_bias(self):
+    sm, nav = self.highway()
+    cs = sm['carState']
+    boost = AccelBoost()
+    for _ in range(200):
+      boost.update(sm, 0.01, 0., nav=nav)
+    cs.vEgoCluster = 106. / 3.6
+    self.assertEqual(cs.vCruiseCluster, 121.)
+    for applied, expected in ((108., 0.075 / 4), (107., 0.), (100., 0.)):
+      cs.vCruise = applied
+      boost.update(sm, 0.01, 0., nav=nav)
+      self.assertAlmostEqual(boost.recovery_filter.x, expected, places=5)
+
+  def test_camera_and_section_cancel_until_both_clear_then_ramp_from_zero(self):
+    sm, nav = self.highway()
+    boost = AccelBoost()
+    for _ in range(200):
+      boost.update(sm, 0.01, 0., nav=nav)
+    before = boost.recovery_filter.x
+    self.assertGreater(before, 0.)
+    # The first camera notice can precede the new applied speed.
+    for camera, section, applied in ((110, 0, 121.), (110, 0, 110.), (110, 100, 100.), (0, 100, 100.), (0, 0, 100.)):
+      nav.camLimitSpeed, nav.sectionLimitSpeed = camera, section
+      nav.camLimitSpeedLeftDist = 300 if camera else 0
+      nav.sectionLeftDist = 2000 if section else 0
+      sm['carState'].vCruise = applied
+      boost.update(sm, 0.01, 0., nav=nav)
+      self.assertEqual(boost.recovery_filter.x, 0.)
+    sm['carState'].vCruise = 121.
+    boost.update(sm, 0.01, 0., nav=nav)
+    self.assertGreater(boost.recovery_filter.x, 0.)
+    self.assertLess(boost.recovery_filter.x, before / 10)
+
+  def test_recovery_exclusions_cancel_without_delay(self):
+    for field, value in (('active', 0), ('isHighway', False), ('roadLimitSpeed', 100), ('camLimitSpeed', 110), ('sectionLeftDist', 10),
+                         ('camType', 2), ('camLimitSpeedLeftDist', 250), ('sectionLimitSpeed', 100), ('naviSectionActive', True),
+                         ('schoolZoneActive', True), ('speedLimitDistance', 400.),
+                         ('naviLimitSpeed', 0), ('naviAvailable', False), ('speedLimit', 90.), ('speedBumpDistance', 300.),
+                         ('naviCurveSpeed', 90.), ('naviActive', True), ('leftBlinker', True), ('rightBlindspot', True),
+                         ('gasPressed', True), ('brakePressed', True), ('steeringPressed', True), ('vCruise', 104.),
+                         ('vCruise', 255.), ('vCruise', 146.), ('vCruise', float('nan')), ('vCruise', float('inf')),
+                         ('vEgoCluster', float('nan')), ('leadOne', True), ('leadTwo', True), ('isRedLightOn', True),
+                         ('canValid', False), ('canTimeout', True), ('accFaulted', True), ('steerFaultTemporary', True), ('radarFault', True),
+                         ('radarUnavailableTemporary', True), ('leadsCutIn', True), ('atcDirection', 'right'), ('laneChangeState', 'preLaneChange')):
+      with self.subTest(field=field):
+        sm, nav = self.highway()
+        boost = AccelBoost()
+        for _ in range(20):
+          boost.update(sm, 0.01, 0., nav=nav)
+        self.assertGreater(boost.recovery_filter.x, 0.)
+        if field in ('leadOne', 'leadTwo'):
+          getattr(sm['radarState'], field).present = value
+        elif field in ('radarFault', 'radarUnavailableTemporary'):
+          setattr(sm['radarState'].radarErrors, field, value)
+        elif field == 'leadsCutIn':
+          sm['radarState'].init(field, 1)
+        elif field in ('atcDirection', 'laneChangeState'):
+          setattr(sm['modelV2'].meta, field, value)
+        elif field == 'isRedLightOn':
+          nav.ts.isRedLightOn = True
+        else:
+          setattr(nav if hasattr(nav, field) else sm['carState'], field, value)
+        boost.update(sm, 0.01, 0., nav=nav)
+        self.assertEqual(boost.recovery_filter.x, 0.)
+
+  def test_recovery_never_relaxes_braking_curves_or_a_slowing_plan(self):
+    for raw, curve, distance, valid in ((-0.12, 0., 300., True), (0.01, -0.1, 300., True), (0.01, 0., 280., True), (0.01, 0., 300., False)):
+      sm, nav = self.highway()
+      boost, baseline = AccelBoost(), AccelBoost()
+      for _ in range(25):
+        baseline.update(sm, 0.01, 0.)
+        boost.update(sm, 0.01, 0., nav=nav)
+      sm['modelV2'].position.x = [0., distance]
+      self.assertEqual(boost.update(sm, raw, curve, nav=nav if valid else None), baseline.update(sm, raw, curve))
+      self.assertEqual(boost.recovery_filter.x, 0.)
+
   def test_curve_drops_bias_immediately_and_bias_recovers_gradually(self):
     boost = AccelBoost(dt=0.05)
     sm = make_boost_inputs()
@@ -227,9 +337,36 @@ class TestLongitudinalMpc(unittest.TestCase):
         setattr(target, field, True)
         planner.update(sm)
 
-        self.assertEqual(planner.output_a_target, -0.5)
+        # Forced deceleration can demand stronger braking than the model's -0.5.
+        self.assertEqual(planner.output_a_target, min(-0.5, planner.a_cruise) if field == 'forceDecel' else -0.5)
         self.assertEqual(planner.accel_boost.bias_filter.x, 0.0)
+        self.assertEqual(planner.accel_boost.recovery_filter.x, 0.0)
         self.assertFalse(planner.accel_boost.plan_ahead_filter.initialized)
+
+  def test_highway_recovery_stays_below_mpc_and_cruise_and_cancels_on_traffic(self):
+    sm, nav = TestAccelBoost.highway()
+    sm['modelV2'].action.desiredAcceleration = -0.05
+    planner = LongitudinalPlanner(car.CarParams(openpilotLongitudinalControl=True), init_v=28.)
+    self.enterContext(patch.object(planner.mpc, 'update'))
+    traffic = planner.mpc.traffic_controller
+    traffic.x_state, traffic.traffic_state = XState.e2eCruise, TrafficState.green
+    mpc = self.enterContext(patch('openpilot.selfdrive.controls.lib.longitudinal_planner.get_accel_from_plan', return_value=1.))
+    cruise = self.enterContext(patch('openpilot.selfdrive.controls.lib.longitudinal_planner.get_cruise_accel', return_value=1.))
+    for _ in range(200):
+      planner.update(sm, nav=nav)
+    self.assertGreater(planner.output_a_target, 0.09)
+    self.assertLessEqual(planner.output_a_target, 0.101)
+    mpc.return_value = -0.4
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.output_a_target, -0.4)
+    mpc.return_value, cruise.return_value = 1., -0.2
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.output_a_target, -0.2)
+    cruise.return_value = 1.
+    traffic.traffic_state = TrafficState.red
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.accel_boost.recovery_filter.x, 0.)
+    self.assertAlmostEqual(planner.output_a_target, 0.025, places=4)
 
   def test_traffic_stop_input_and_accel_floor(self):
     self.car_state.vEgo = 10.0

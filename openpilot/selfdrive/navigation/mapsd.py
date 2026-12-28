@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import sqlite3
 import time
 from dataclasses import dataclass
 
@@ -6,6 +7,8 @@ import numpy as np
 
 from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import latest_gps_source
+from openpilot.selfdrive.navigation.offline_download import map_path
+from openpilot.selfdrive.navigation.offline_map import ShortbreadTiles, model_roads, valid_metadata
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError
 from openpilot.selfdrive.navigation.renderer import MapRenderer
 from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
@@ -16,6 +19,7 @@ from openpilot.selfdrive.navigation.tbt import tbt_route_id
 class MapsdConfig:
   retry_s: int = 10
   max_retry_s: int = 60
+  installation_check_s: float = 2.
   max_route_points: int = 65536
   max_off_route_m: float = 25.
   prefetch_m: float = 2000.
@@ -46,16 +50,16 @@ class MapInputStatus:
     self.next_sample = self.next_report = 0.
     self.previous = None
 
-  def update(self, gps_fix: bool, route: bool, rendered: bool):
+  def update(self, gps_fix: bool, route: bool, rendered: bool, source: str):
     now = time.monotonic()
     if now < self.next_sample:
       return
     self.next_sample = now + STATUS.sample_s
-    state = gps_fix, route, rendered
+    state = gps_fix, route, rendered, source
     if state != self.previous or now >= self.next_report:
       self.previous = state
       self.next_report = now + STATUS.heartbeat_s
-      self.publish('mapsd.input_status', gps_fix=gps_fix, route=route, rendered=rendered)
+      self.publish('mapsd.input_status', gps_fix=gps_fix, route=route, rendered=rendered, source=source)
 
 
 def selected_route(sm, now: float) -> tuple[str | None, int]:
@@ -91,6 +95,8 @@ def route_points(service: str, msg) -> np.ndarray | None:
 class MapsD:
   def __init__(self):
     self.gps_fix = False
+    self.tile_source = 'none'
+    self.next_installation_check = 0.
     self.renderer = None
     self.tracker = None
     self.route_id = 0
@@ -98,6 +104,23 @@ class MapsD:
     self.last_render = 0.
     self.retry_at = 0.0
     self.tile_retry_seconds = MAPSD.retry_s
+
+  def _open_renderer(self) -> MapRenderer:
+    path = map_path()
+    if path.is_file():
+      # Use only road geometry. The display's colored and zoomed frames are not model inputs.
+      self.tile_source = 'osm'
+      archive = ShortbreadTiles(path)
+      try:
+        if not valid_metadata(archive.db):
+          raise ValueError('Invalid Shortbread metadata')
+        return MapRenderer(archive, model_roads)
+      except Exception:
+        archive.close()
+        raise
+    from openpilot.selfdrive.navigation.tiles import RemoteTiles
+    self.tile_source = 'remote'
+    return MapRenderer(PMTiles(RemoteTiles()))
 
   def _update_route(self, sm, now: float):
     service, route_id = selected_route(sm, now)
@@ -124,9 +147,8 @@ class MapsD:
     # As in training, center and orient on the route, advancing from the GPS fix to now.
     progress = min(progress + max(gps.speed, 0.) * age, tracker.distance[-1])
     if self.renderer is None:
-      from openpilot.selfdrive.navigation.tiles import RemoteTiles
-      self.renderer = MapRenderer(PMTiles(RemoteTiles()))
-    if progress >= self.prefetch_at:
+      self.renderer = self._open_renderer()
+    if self.tile_source != 'osm' and progress >= self.prefetch_at:
       # Bound tile requests even for sparse, long-distance phone routes.
       end = min(progress + MAPSD.prefetch_m, tracker.distance[-1])
       samples = np.r_[np.arange(progress, end, MAPSD.sample_step_m), end]
@@ -144,13 +166,26 @@ class MapsD:
     source = latest_gps_source(sm)
     self.gps_fix = source is not None
     try:
+      if self.tile_source == 'remote' and now >= self.next_installation_check:
+        # The dashboard can atomically install a local map while the remote reader is backing off.
+        self.next_installation_check = now + MAPSD.installation_check_s
+        if map_path().is_file():
+          self.close()
+          self.tile_source = 'none'
+          self.retry_at = 0.
+          self.tile_retry_seconds = MAPSD.retry_s
       if self.tracker is not None and source is not None and now >= self.retry_at:
         if now - self.last_render > MAPSD.reset_after_s:
           # The car can move beyond the 100 m projection window during a tile or GPS outage.
           self.tracker.progress = -np.inf
           self.prefetch_at = 0.
         self.last_render = now
-        image = self._render(self.tracker, sm[source], now - sm.recv_time[source])
+        try:
+          image = self._render(self.tracker, sm[source], now - sm.recv_time[source])
+        except (sqlite3.Error, OSError, ValueError) as exc:
+          if self.tile_source != 'osm':
+            raise
+          raise TileFetchError('osm', 'invalid_response') from exc
         if image is not None:
           self.tile_retry_seconds = MAPSD.retry_s
           return image, sm.logMonoTime[source]
@@ -200,7 +235,7 @@ def main():
       start_ns = time.monotonic_ns()
       image, timestamp = mapsd.update(sm)
       server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame, mapsd.route_id if timestamp else 0, start_ns)
-      status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(timestamp))
+      status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(timestamp), mapsd.tile_source)
       rk.keep_time()
   finally:
     mapsd.close()

@@ -165,6 +165,8 @@ class ParkConfig:
     "no_current_route": "전송할 주행 없음",
     "no_closed_segments": "완료된 주행구간 없음",
     "open_segment_skipped": "기록 중 구간 제외",
+    "missing_rlog": "rlog 누락 · 구간 확인",
+    "missing_qlog": "qlog 누락 · 구간 확인",
     "partial_upload": "일부 전송 완료 · 재시도",
     "upload_failed": "전송 실패 · 다시 시도",
     "update_c4": "C4 업데이트 필요",

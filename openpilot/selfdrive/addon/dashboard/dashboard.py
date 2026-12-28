@@ -11,7 +11,7 @@ import signal
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -49,6 +49,7 @@ from openpilot.common.linux import LinuxSystemStats
 from openpilot.selfdrive.addon.cluster.hdmi_display.maintenance import ACTION, ClusterActions
 from openpilot.selfdrive.addon.cluster.hdmi_display.network_status import get_connected_pi_ip
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import PROFILE, normalize_hdmi_profile
+from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import ROUTE_LOG
 from openpilot.selfdrive.addon.dashboard.dashboard_driving_log import read_driving_log
 from openpilot.selfdrive.addon.dashboard.dashboard_drives import render_tab_drives
 from openpilot.selfdrive.addon.dashboard.dashboard_mount import MountAdjustment
@@ -728,6 +729,27 @@ class Route:
   modified: float = 0.0
 
 
+def route_upload_detail(output: bytes, korean: bool) -> str:
+  # Only the fixed result record can be shown to clients. Never forward curl stderr or remote paths.
+  match = ROUTE_LOG.result_pattern.search(output.decode("utf-8", errors="replace"))
+  if not match:
+    return ''
+  uploaded, failed, skipped, issue, segment, status = match.groups()
+  counts = (f'전송 {uploaded}건, 실패 {failed}건, 제외 {skipped}건' if korean else
+            f'{uploaded} uploaded, {failed} failed, {skipped} skipped')
+  if issue == 'none':
+    return counts
+  reason = {
+    'recording': ('기록 중', 'still recording'), 'missing': ('기록 없음', 'missing files'),
+    'missing_rlog': ('rlog 없음', 'missing rlog'), 'missing_qlog': ('qlog 없음', 'missing qlog'),
+    'changed': ('기록 변경', 'recording changed'), 'transfer': (f'전송 실패 (curl {status})', f'transfer failed (curl {status})'),
+  }[issue][0 if korean else 1]
+  if segment == 'unknown':
+    return f'{counts} · {reason}'
+  where = f'{segment}번 구간' if korean else f'segment {segment}'
+  return f'{counts} · {where} {reason}'
+
+
 def get_routes(root: Path) -> list[Route]:
   routes: dict[str, Route] = {}
   try:
@@ -1269,8 +1291,8 @@ def _render_offline_map(korean: bool, tabs):
         ui.label("한국 오프라인 지도" if korean else "South Korea offline map").classes("toggle-name")
         version = ui.label().classes("nav-map-version")
       size = f"{DOWNLOAD.backup_mb}–{DOWNLOAD.approx_mb} MB"
-      ui.label(f"TBT 화면 표시용입니다. N16과 ATC는 별도 지도를 사용합니다. 약 {size} · Wi-Fi 권장" if korean else
-               f"For TBT display only. N16 and ATC use a separate map. ~{size} · Wi-Fi recommended").classes("toggle-description")
+      ui.label(f"TBT 화면과 N16·ATC의 도로 지도 입력에 사용합니다. 약 {size} · Wi-Fi 권장" if korean else
+               f"Used for the TBT display and N16/ATC road maps. ~{size} · Wi-Fi recommended").classes("toggle-description")
       notice = ui.label().props('role="status"').classes("nav-map-status")
       progress = ui.linear_progress(show_value=False, size="6px").props('rounded').classes("nav-map-progress")
       with ui.row().classes("nav-map-credits"):
@@ -1415,22 +1437,28 @@ def render_tab_logs(tabs, language: DashboardLanguage | None = None):
           targets = [str(path) for path in route.paths]
           upload_button.disable()
           try:
-            process = await asyncio.create_subprocess_exec(
-              *_script_command(f"{PATHS.scripts}/realdata_upload.sh", targets),
-              start_new_session=True, env=_subprocess_env(),
-            )
-            if not upload_button.is_deleted:
-              ui.notify(f"Uploading {route.name} ({len(targets)} segments)", type='info', position='top')
-            code = await process.wait()
+            # Keep the independent uploader writable if the browser disconnects during a long drive upload.
+            with TemporaryFile() as output:
+              process = await asyncio.create_subprocess_exec(
+                *_script_command(f"{PATHS.scripts}/realdata_upload.sh", ['--wait-closed', *targets]),
+                start_new_session=True, env=_subprocess_env(), stdout=output,
+              )
+              if not upload_button.is_deleted:
+                message = (f"{route.name} 전송 중 ({len(targets)}구간)" if language.korean else
+                           f"Uploading {route.name} ({len(targets)} segments)")
+                ui.notify(message, type='info', position='top')
+              code = await process.wait()
+              output.seek(max(0, output.seek(0, 2) - 2048))
+              detail = route_upload_detail(output.read(), language.korean)
             if upload_button.is_deleted:
               return
             if code == 0:
-              ui.notify(f"Route upload complete ({route.name})", type='positive', position='top')
+              level, message = 'positive', '주행 데이터 전송 완료' if language.korean else 'Route upload complete'
             elif code == 2:
-              ui.notify(f"Incomplete upload ({route.name}). Check for missing logs or active segments and retry.",
-                        type='warning', position='top')
+              level, message = 'warning', '주행 데이터 일부 미전송' if language.korean else 'Incomplete upload'
             else:
-              ui.notify(f"Route upload failed ({route.name}). Check the connection and recorded files.", type='negative', position='top')
+              level, message = 'negative', '주행 데이터 전송 실패' if language.korean else 'Route upload failed'
+            ui.notify(f"{message} ({route.name})" + (f" · {detail}" if detail else ''), type=level, position='top')
           except OSError as upload_error:
             if not upload_button.is_deleted:
               ui.notify(f"Failed to start upload: {upload_error}", type='negative', position='top')

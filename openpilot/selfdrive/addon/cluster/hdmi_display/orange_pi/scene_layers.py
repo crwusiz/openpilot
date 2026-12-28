@@ -9,7 +9,7 @@ import logging
 import os
 import time
 from time import thread_time
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import cv2
 import numpy as np
@@ -26,12 +26,19 @@ except ImportError:
   from cluster_render_support import Colors, colors_alpha
 
 
-try:
+if TYPE_CHECKING:
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.camera_frame import YuvCameraFrame
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_confirmation import read_guidance_title
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.path_worker import LatestPathWorker, PathRequest
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT, TMAP, tbt_symbol
+elif __package__:
   from .camera_frame import YuvCameraFrame
+  from .navdy_confirmation import read_guidance_title
   from .path_worker import LatestPathWorker, PathRequest
   from .tbt_icons import TBT, TMAP, tbt_symbol
-except ImportError:
+else:
   from camera_frame import YuvCameraFrame
+  from navdy_confirmation import read_guidance_title
   from path_worker import LatestPathWorker, PathRequest
   from tbt_icons import TBT, TMAP, tbt_symbol
 
@@ -39,6 +46,7 @@ except ImportError:
 @dataclass(frozen=True, slots=True)
 class LayerConfig:
   path_max_age_s: float = 0.5
+  title_refresh_s: float = 0.2
   palette_cache_size: int = 128
   max_lead_text_bytes: int = 2 * 1024 * 1024
   max_lead_text_entries: int = 64
@@ -284,6 +292,7 @@ class LayeredRenderer(ClusterRenderer):
     self._panel_cache = {}
     self._blinker_cache = {}
     self._tbt_cache_key = self._tbt_cache_image = None
+    self._title_key, self._title, self._title_refresh = None, "", 0.
     self.icons.update(_trip_icons())
     # Leave room for the speed readout and a blind spot warning on narrow screens.
     self._tbt_width = min(round(1.5 * self.panel_w), max(1, int(self.camera_w / 2 - self._bsd_speed_clearance - 40)))
@@ -340,6 +349,7 @@ class LayeredRenderer(ClusterRenderer):
     self.overlay_update = None
     self._overlay_storage = None
     self._tbt_cache_key = self._tbt_cache_image = None
+    self._title_key, self._title, self._title_refresh = None, "", 0.
 
   def configure_path_pipeline(self, asynchronous, received_at, valid_until, clock=time.monotonic):
     enabled = bool(asynchronous) and self._parallel_path and not self._async_path_failed
@@ -576,6 +586,23 @@ class LayeredRenderer(ClusterRenderer):
     hours, minutes = divmod((seconds + rounding) // 60, 60)
     return f"{hours}시간 {minutes}분" if hours else f"{minutes}분"
 
+  def _with_guidance_title(self, hud):
+    # Capture once before HUD cache lookup. The asynchronous painter must draw that same label.
+    if not all(hud.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")) or hud.get("_state_stale"):
+      self._title_key = None
+      return hud
+    key = tuple(hud.get(k) for k in ("navdy_navi_type", "navdy_turn_type", "navdy_distance", "navdy_destination_distance"))
+    if any(type(value) is not int for value in key):
+      return hud
+    now = time.monotonic()
+    if key != self._title_key or now >= self._title_refresh:
+      self._title_key = key
+      self._title, expires = read_guidance_title(key, now)
+      self._title_refresh = now + LAYER.title_refresh_s
+      if self._title:
+        self._title_refresh = min(self._title_refresh, expires)
+    return {**hud, "_tbt_title": self._title} if self._title else hud
+
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
       return
@@ -601,6 +628,14 @@ class LayeredRenderer(ClusterRenderer):
         if right - left <= width:
           self._centered(draw, x, y, text, font, color)
           return
+    # A long road name must not hide the distance or overlap the maneuver icon.
+    font = self._tbt_fonts[15]
+    for end in range(min(12, len(text) - 1), 0, -1):
+      short = text[:end] + "…"
+      left, _, right, _ = self._text_glyph(short, font, 0).bbox
+      if right - left <= width:
+        self._centered(draw, x, y, short, font, color)
+        return
 
   def _draw_navigation_panel(self, image, draw, data):
     guidance = self._tbt_display_value(data)
@@ -608,10 +643,12 @@ class LayeredRenderer(ClusterRenderer):
     if guidance is None:
       return 0
     current, following, clock, duration, distance = guidance
+    title = data.get("_tbt_title") or "현재 안내"
+    cache_key = guidance, title
     x, y, w, h = self.camera_x, self.content_y, self._tbt_width, self.row_h
     # Only the RGBA path completely replaces this rectangle. RGB blends with
     # a different camera image each time and must always draw it afresh.
-    if image.mode == "RGBA" and guidance == self._tbt_cache_key:
+    if image.mode == "RGBA" and cache_key == self._tbt_cache_key:
       image.paste(self._tbt_cache_image, (x, y))
       return w
     accent = (148, 214, 255)
@@ -624,7 +661,7 @@ class LayeredRenderer(ClusterRenderer):
     background_draw.rectangle((x, split, x + w - 1, y + self.content_h - 1), fill=panel)
     cx, text_x = x + 0.20 * w, x + 0.70 * w
     rows = (
-      ("현재 안내", current),
+      (title, current),
       ("다음 안내", following),
       ("남은 거리", ("trip_distance", distance)),
       ("남은 시간", ("trip_duration", duration)),
@@ -656,7 +693,7 @@ class LayeredRenderer(ClusterRenderer):
       top += height
     if image.mode == "RGBA":
       self._tbt_cache_image = image.crop((x, y, x + w, y + self.content_h))
-      self._tbt_cache_key = guidance
+      self._tbt_cache_key = cache_key
     return w
 
   def _hud_cache_values(self, hud, guidance):
@@ -807,6 +844,7 @@ class LayeredRenderer(ClusterRenderer):
     # Do not advance animations here. The display thread corrects changed
     # instruments or rejects the result on a warning or layout change.
     if self._hud_prefetch is not None and self._parallel_path:
+      hud = self._with_guidance_title(hud)
       key = self._hud_key(hud, True, preparing=True)
       if key is not None and key != self._hud_cache_key:
         # Only share the immutable pixels of a published HUD. The worker
@@ -823,6 +861,7 @@ class LayeredRenderer(ClusterRenderer):
     self._source_to_panel[0, 2] += self.camera_x
     self._source_to_panel[1, 2] += self.camera_y
     model_valid, hud, path = models.get_render_data()
+    hud = self._with_guidance_title(hud)
     self._update_long_indicator(hud, started)
     snapshot_at = time.monotonic()
     # Camera and metadata arrive independently. Reuse a complete immutable HUD

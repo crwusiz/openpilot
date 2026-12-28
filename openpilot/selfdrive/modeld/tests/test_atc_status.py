@@ -29,6 +29,29 @@ def test_requested_but_missing_model_reports_periodically():
   assert (event["state"], event["model"], event["prep"], event["desire"]) == ("no_model", "missing", "network", 0)
 
 
+@pytest.mark.parametrize(("turn", "age", "route", "expected"), [
+  (117, 0., True, "unsupported"), (151, 0., True, "unsupported"), (104, 0., True, "supported"),
+  (13, 3., True, "stale"), (13, 0., False, "route_mismatch"),
+])
+def test_diagnostics_distinguish_tmap_turn_from_map_availability(turn, age, route, expected):
+  logger = AtcStatus(stub(get_bool=lambda k: True, get=lambda k: "ready"), Mock(), "loaded")
+  services = ("carState", "carControl", "atcSensors", "navInstruction", "naviTbt")
+  data = {s: log.Event.new_message().init(s) for s in services}
+  sm = Mock(valid=dict.fromkeys(services, True), logMonoTime=dict.fromkeys(services, NOW))
+  sm.__getitem__ = Mock(side_effect=data.__getitem__)
+  tbt = data["naviTbt"]
+  tbt.connected = tbt.active = tbt.guidanceValid = True
+  tbt.sessionId, tbt.routeEpoch, tbt.guidanceSeq, tbt.naviType = 4, 2, 1, 0
+  tbt.guidanceMonoTime, tbt.guidanceAge = NOW, age
+  tbt.turnType, tbt.distance, tbt.destinationDistance = turn, 325, 610
+  data["navInstruction"].routeId = tbt_route_id(tbt) if route else 1
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  logger.update(NOW, control, sm, log.ModelDataV2.new_message().meta, True)
+  event = logger.publish.call_args.kwargs
+  assert (event["tbt"], event["tbt_source"], event["tbt_turn"]) == (expected, 0, turn)
+  assert not event["active"] and not event["map"]
+
+
 @pytest.mark.parametrize("code,command,direction,desire", [(13, 10, 2, log.Desire.turnRight), (12, 15, 1, log.Desire.turnLeft)])
 def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire):
   params = stub(get_bool=lambda k: True, get=lambda k: "ready")

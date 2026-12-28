@@ -14,7 +14,7 @@ import uuid
 
 from openpilot.common.log_paths import LOG_PATHS, current_boot_id, read_cluster_pull_state
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_build import package_digest
-from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import current_route_log_targets
+from openpilot.selfdrive.addon.cluster.hdmi_display.route_log_upload import ROUTE_LOG, current_route_log_targets
 
 LOG = logging.getLogger(__name__)
 
@@ -338,6 +338,7 @@ class ClusterActions:
     job["phase"] = "segment_logs"
     code = 1
     if targets:
+      output = ""
       script = self.scripts / "realdata_upload.sh"
       args = ["--logs-only"]
       if combined and recording:
@@ -345,13 +346,18 @@ class ClusterActions:
       try:
         if not script.is_file():
           raise FileNotFoundError(script)
-        code, _ = await self.runner(["bash", str(script), *args, *map(str, targets)], ACTION.segment_upload_timeout_s)
+        code, output = await self.runner(["bash", str(script), *args, *map(str, targets)], ACTION.segment_upload_timeout_s)
       except OSError:
         LOG.exception("Segment log upload did not finish")
       reason = "partial_upload" if code == 2 else "upload_failed" if code else None
       if not combined and not code and recording:
         reason = "open_segment_skipped"
-      LOG.info("[ROUTE_LOG_UPLOAD] job=%s targets=%d recording=%d exit=%d", job["job_id"], len(targets), recording, code)
+      # Never log the command's free-form output, which may contain server paths or contact details.
+      result = ROUTE_LOG.result_pattern.search(output)
+      if code and result and result["issue"] in ("missing_rlog", "missing_qlog", "recording"):
+        reason = "open_segment_skipped" if result["issue"] == "recording" else result["issue"]
+      LOG.info("[ROUTE_LOG_UPLOAD] job=%s targets=%d recording=%d exit=%d %s", job["job_id"], len(targets), recording, code,
+               result[0].strip() if result else "")
     job["segment_state"] = "failed" if code not in (0, 2) else "warning" if reason else "succeeded"
     if not combined:
       job["state"] = job["segment_state"]

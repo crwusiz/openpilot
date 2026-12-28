@@ -19,6 +19,8 @@ ONNX_SHA256 = "01effc679eb46d6036ce0302673a87fe2dcfcc95a679daeeb929679e53c3647a"
 CHECKPOINT = "2931d3d9-7c90-4988-a6af-654ed71e0af5/56320/96244b1f-6c4e-4adc-848d-eccd0b44b182"
 TINYGRAD_DIR = Path(__file__).resolve().parents[3] / "tinygrad_repo"
 DEFAULT_OUTPUT = model_path("nav_driving", chestnut=True)
+# The checkout may be replaced during an update. Keep one local, same-filesystem pair on C4.
+SAVED_OUTPUT = Path("/data/nav_model") / DEFAULT_OUTPUT.name if Path("/AGNOS").is_file() else None
 Progress = Callable[[str], None]
 
 
@@ -49,13 +51,41 @@ def _manifest_path(path: Path) -> Path:
 
 def verified_nav_model_path() -> Path:
   """Verify the local build once before loading it on Chestnut."""
-  path = DEFAULT_OUTPUT
+  return _verified_path(DEFAULT_OUTPUT)
+
+
+def _verified_path(path: Path) -> Path:
   manifest = json.loads(_manifest_path(path).read_text())
   if not isinstance(manifest, dict) or manifest.get("onnx") != ONNX_SHA256 or manifest.get("tinygrad") != _runtime_digest():
     raise ValueError("N16 model or tinygrad changed, rerun prepare_nav_model")
   if manifest.get("size") != path.stat().st_size or manifest.get("sha256") != _sha256(path):
     raise ValueError("N16 model checksum mismatch")
   _validate_artifact(path)
+  return path
+
+
+def _link_model(source: Path, target: Path) -> None:
+  # Never copy an 800 MB model during boot. Link both files before publishing either one.
+  pair = ((source, target), (_manifest_path(source), _manifest_path(target)))
+  if any(src.is_symlink() or dst.is_symlink() for src, dst in pair):
+    raise ValueError("Unexpected N16 symbolic link")
+  target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+  missing = [(src, dst) for src, dst in pair if not dst.is_file() or not dst.samefile(src)]
+  if missing:
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".nav-", suffix=".tmp") as tmp:
+      for src, dst in missing:
+        os.link(src, Path(tmp) / dst.name)
+      for _, dst in missing:
+        os.replace(Path(tmp) / dst.name, dst)
+
+
+def _save_model(path: Path) -> Path:
+  if SAVED_OUTPUT is not None:
+    try:
+      _link_model(path, SAVED_OUTPUT)
+    except (OSError, ValueError) as exc:
+      # A filesystem without hard links must not prevent the verified model from loading.
+      print(f"[N16] Cannot retain local build ({exc})", flush=True)
   return path
 
 
@@ -113,6 +143,8 @@ def _compile(source: Path, output: Path, progress: Progress) -> None:
       if process.poll() is None:
         process.kill()
     if process.returncode:
+      if output.is_file():
+        progress("testing")
       raise subprocess.CalledProcessError(process.returncode, command)
 
 
@@ -138,13 +170,22 @@ def prepare_nav_model(onnx: Path | None = None, *, progress: Progress) -> Path:
     try:
       cached = verified_nav_model_path()
     except (OSError, ValueError) as exc:
-      print(f"[N16] Rebuilding local artifact ({exc})", flush=True)
+      print(f"[N16] Local artifact unavailable ({exc})", flush=True)
     else:
       print(f"[N16] Reusing verified {cached.name}", flush=True)
-      return cached
+      return _save_model(cached)
+    if SAVED_OUTPUT is not None and SAVED_OUTPUT.is_file():
+      progress("restoring")
+      try:
+        _link_model(_verified_path(SAVED_OUTPUT), DEFAULT_OUTPUT)
+      except (OSError, ValueError) as exc:
+        print(f"[N16] Cannot restore saved build ({exc})", flush=True)
+      else:
+        print(f"[N16] Restored verified {DEFAULT_OUTPUT.name}", flush=True)
+        return DEFAULT_OUTPUT
     source = DEFAULT_SOURCE if onnx is None else onnx.resolve()
     verify_source(source, progress)
-    return _build(source, progress)
+    return _save_model(_build(source, progress))
 
 
 def _build(source: Path, progress: Progress) -> Path:

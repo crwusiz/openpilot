@@ -65,7 +65,7 @@ def _check_cancelled(cancelled: Callable[[], bool]):
 
 
 def _validate(path: Path, cancelled: Callable[[], bool]):
-  from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, decode_tile, street_lines
+  from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, decode_tile, street_lines, valid_metadata
 
   # SQLite checks its pages but not the gzip checksums of the vector tiles.
   try:
@@ -74,8 +74,7 @@ def _validate(path: Path, cancelled: Callable[[], bool]):
       db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SHORTBREAD.max_tile_bytes)
       if db.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
         raise DownloadError('invalid')
-      metadata = dict(db.execute('SELECT name, value FROM metadata'))
-      if metadata.get('name') != 'Shortbread' or metadata.get('format') != 'pbf' or metadata.get('maxzoom') != str(SHORTBREAD.zoom):
+      if not valid_metadata(db):
         raise DownloadError('invalid')
       # Check actual street geometry at Seoul City Hall (TMS), not just the file name.
       sample = db.execute('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=13970 AND tile_row=10039', (SHORTBREAD.zoom,)).fetchone()

@@ -1,10 +1,11 @@
-"""Exchange Bluetooth pairing requests and confirmations with the local HDMI touchscreen."""
+"""Share transient Navdy pairing and guidance display state with the local HDMI screen."""
 
 import os
 import secrets
 import stat
 import tempfile
 import time
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,9 @@ class ConfirmationConfig:
   answer: str = "navdy-answer"
   window_request: str = "navdy-window-request"
   window_status: str = "navdy-window-status"
+  title: str = "navdy-title"
+  title_timeout_s: float = 5.0
+  title_samples: int = 3
 
 
 CONFIRMATION = ConfirmationConfig()
@@ -28,6 +32,9 @@ def _write(name, message, mode):
   try:
     with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=CONFIRMATION.runtime_dir, delete=False) as stream:
       temporary = Path(stream.name)
+      if mode == 0o640 and hasattr(os, "fchown") and os.geteuid() == 0:
+        # The bridge runs as root. Only the HDMI service group needs the guide point.
+        os.fchown(stream.fileno(), -1, CONFIRMATION.runtime_dir.stat().st_gid)
       if hasattr(os, "fchmod"):
         os.fchmod(stream.fileno(), mode)
       stream.write(message)
@@ -37,15 +44,54 @@ def _write(name, message, mode):
       temporary.unlink(missing_ok=True)
 
 
-def _read(name):
+def _read(name, limit=128):
   try:
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(CONFIRMATION.runtime_dir / name, flags), "rb") as stream:
       if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-        return stream.read(128).decode("ascii").split()
+        return stream.read(limit).decode("ascii").split()
   except (OSError, UnicodeError):
     pass
   return []
+
+
+class GuidanceTitles:
+  """Keep exact distances for the same point while the HUD makes the C4 round trip."""
+  def __init__(self):
+    self.point = None
+    self.samples = deque(maxlen=CONFIRMATION.title_samples)
+
+  def clear(self):
+    self.point = None
+    self.samples.clear()
+    with suppress(OSError):
+      (CONFIRMATION.runtime_dir / CONFIRMATION.title).unlink(missing_ok=True)
+
+  def update(self, when, source, turn, distance, remaining, title):
+    point = source, turn, title
+    if self.point != point:
+      self.samples.clear()
+      self.point = point
+    self.samples.appendleft((when, distance, remaining))
+    samples = " ".join(f"{t} {d} {r}" for t, d, r in self.samples if 0 <= when - t < CONFIRMATION.title_timeout_s)
+    with suppress(OSError):
+      _write(CONFIRMATION.title, f"{source} {turn} {title.encode('utf-8').hex()} {samples}\n", 0o640)
+
+
+def read_guidance_title(key, now):
+  # Compare the exact C4 snapshot, including route distance, before associating a phone label.
+  fields = _read(CONFIRMATION.title, 512)
+  if 6 <= len(fields) <= 3 + 3 * CONFIRMATION.title_samples and len(fields) % 3 == 0:
+    with suppress(ValueError):
+      title = bytes.fromhex(fields[2]).decode("utf-8")
+      if not 0 < len(title) <= 32 or not title.isprintable():
+        return "", now
+      source, turn = int(fields[0]), int(fields[1])
+      for i in range(3, len(fields), 3):
+        when = float(fields[i])
+        if 0 <= now - when < CONFIRMATION.title_timeout_s and (source, turn, int(fields[i+1]), int(fields[i+2])) == key:
+          return title, when + CONFIRMATION.title_timeout_s
+  return "", now
 
 
 def request_pairing_window():

@@ -247,6 +247,18 @@ def test_existing_school_zone_still_exits_on_road_or_camera_change(limiter, new_
   assert not limiter.get_in_school_zone()
 
 
+@pytest.mark.parametrize("active", [1, 2])
+def test_nmirror_511_uses_the_reported_kph_with_or_without_a_route(monkeypatch, active):
+  # Build 511 already emits the TMAP limit in km/h when route guidance is off as well.
+  packet = {"active": active, "road_limit": {"road_limit_speed": 110, "is_highway": True}}
+  sock = stub(recvfrom=lambda size: (json.dumps(packet).encode(), ("192.0.2.1", 12345)))
+  monkeypatch.setattr(navi_controller.select, "select", lambda *args: ([sock], [], []))
+  server = navi_controller.NaviServer(start_broadcast=False)
+  assert server.udp_recv(sock) and server.active == active
+  assert server.get_limit_val("road_limit_speed", 0) == 110
+  assert server.get_limit_val("is_highway", False)
+
+
 @pytest.mark.parametrize("cam_type", REAR_CAMERA_TYPES)
 def test_udp_accepts_rear_camera_payload(monkeypatch, cam_type):
   road_limit = {

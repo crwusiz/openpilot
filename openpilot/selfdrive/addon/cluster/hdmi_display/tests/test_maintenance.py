@@ -135,6 +135,7 @@ def test_segment_upload_requires_current_route_and_closed_segments(actions, rout
 
 @pytest.mark.parametrize(("output", "state", "reason"), [
   ("uploaded", "succeeded", None), ("CLUSTER_PI_LOG_WARNING: retry", "warning", "pi_log_warning"),
+  ("CLUSTER_PI_LOG_HISTORY: previous report sent", "succeeded", None),
   ("CLUSTER_LOG_WARNING: retry", "warning", "partial_upload"),
 ])
 def test_park_upload_uses_fixed_cluster_log_and_deduplicates_retries(actions, output, state, reason):
@@ -168,6 +169,24 @@ def test_park_upload_runs_snapshot_retries_even_when_the_live_log_is_missing(act
     assert actions.runner.await_count == 2
     assert actions.status(PEER, PEER)["state"] == "failed"
   asyncio.run(run())
+
+
+@pytest.mark.parametrize(("issue", "reason"), [
+  ("missing_rlog", "missing_rlog"), ("missing_qlog", "missing_qlog"), ("recording", "open_segment_skipped"),
+  ("private", "partial_upload"),
+])
+def test_park_upload_records_only_the_fixed_summary(actions, caplog, issue, reason):
+  async def run():
+    text = f"private output\nROUTE_LOG_UPLOAD_RESULT uploaded=53 failed=1 skipped=0 issue={issue} segment=26 curl=0\n"
+    actions.runner.side_effect = [(0, "ok"), (2, text)]
+    actions.submit(maintenance.ACTION.park_upload, PEER, "a" * 32, PEER)
+    await asyncio.gather(*actions.tasks)
+    result = actions.status(PEER, None)
+    assert result["state"] == "warning" and result["reason"] == reason
+    assert "private" not in caplog.text and "private" not in str(result)
+    assert ("segment=26" in caplog.text) == (issue != "private")
+  with caplog.at_level("INFO", logger=maintenance.LOG.name):
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("summary,segments,state,reason", [

@@ -392,7 +392,8 @@ retry_pending() (
         touch "$job/pi_uploaded"
         trace_upload "$outbox" "$job" retry_pi_uploaded
         if [[ $(cat "$job/collection_status") != 0 ]]; then
-          printf '%s\n' 'CLUSTER_PI_LOG_WARNING: 이전 Pi 수집 실패 또는 중단 보고서를 기존 C4 파일명과 함께 전송했습니다.'
+          # A delivered failure report from a previous drive needs no further retry.
+          printf '%s\n' 'CLUSTER_PI_LOG_HISTORY: 이전 Pi 수집 중단 보고서 전송 완료'
         fi
       else
         trace_upload "$outbox" "$job" retry_pi_failed_saved

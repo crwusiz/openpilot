@@ -43,6 +43,7 @@ from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.modeld.navmodeld import report
+from openpilot.selfdrive.modeld.nav_model_status import REJECTED_BUILD
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT as NAV_MODEL_PATH, verified_nav_model_path, validate_nav_model
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
@@ -280,7 +281,7 @@ def load_chestnut(params, cam_w: int, cam_h: int, navigation: bool) -> tuple[Mod
   state = "missing" if navigation else "disabled"
   use_nav = navigation and NAV_MODEL_PATH.is_file()
   # A failed rebuild leaves the rejected file in place. Keep the actual cause visible in the ATC log.
-  if use_nav and params.get("NavModelPrepState") in ("source_invalid", "space", "failed", "timeout", "interrupted"):
+  if use_nav and params.get("NavModelPrepState") in REJECTED_BUILD:
     use_nav = False
     state = "load_failed"
   if use_nav:

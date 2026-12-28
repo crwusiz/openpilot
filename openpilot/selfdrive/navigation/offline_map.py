@@ -1,4 +1,4 @@
-"""Read-only Korean Shortbread vector tiles for the navigation panel."""
+"""Read-only Korean Shortbread vector tiles for the panel and the N16 road renderer."""
 import math
 import sqlite3
 import zlib
@@ -14,7 +14,7 @@ from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.offline_render import INK, paint
 from openpilot.selfdrive.navigation.renderer import VIEW, mercator, project
 from openpilot.selfdrive.navigation.route import nearest_segment
-from openpilot.selfdrive.navigation.vector_tile import MVT, decode_lines, decode_value, fields, integers, unzigzag
+from openpilot.selfdrive.navigation.vector_tile import MVT, Road, decode_lines, decode_value, fields, integers, unzigzag
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +65,8 @@ class MapLabels:
 
 def decode_tile(blob: bytes) -> bytes:
   """Read a single gzip member without trusting the expanded size in the archive."""
+  if not isinstance(blob, bytes):
+    raise ValueError("Invalid Shortbread tile data")
   decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
   try:
     tile = decoder.decompress(blob, SHORTBREAD.max_tile_bytes)
@@ -73,6 +75,11 @@ def decode_tile(blob: bytes) -> bytes:
   if not decoder.eof or decoder.unused_data:
     raise ValueError("Oversized or malformed Shortbread tile")
   return tile
+
+
+def valid_metadata(db: sqlite3.Connection) -> bool:
+  metadata = dict(db.execute("SELECT name, value FROM metadata WHERE name IN ('name', 'format', 'maxzoom')"))
+  return metadata == {'name': 'Shortbread', 'format': 'pbf', 'maxzoom': str(SHORTBREAD.zoom)}
 
 
 def _features(tile: bytes, *, streets_only: bool = False):
@@ -84,8 +91,9 @@ def _features(tile: bytes, *, streets_only: bool = False):
       continue
     entries = list(fields(layer))
     extent = next((v for n, w, v in entries if (n, w) == (5, 0)), SHORTBREAD.extent)
-    if not extent:
-      raise ValueError("Invalid MVT extent")
+    version = next((v for n, w, v in entries if (n, w) == (15, 0)), 1)
+    if not extent or version not in MVT.versions:
+      raise ValueError("Unsupported Shortbread layer version or extent")
     keys = [v for n, w, v in entries if (n, w) == (3, 2)]
     values = [decode_value(v) for n, w, v in entries if (n, w) == (4, 2)]
     for n, w, feature in entries:
@@ -147,6 +155,17 @@ def street_lines(tile: bytes):
   for _, props, geometry, extent in _features(tile, streets_only=True):
     for line, style, level in _streets(props, geometry):
       yield line / extent, style, level
+
+
+def model_roads(tile: bytes):
+  """Give the N16 renderer vehicle roads in tile coordinates, without any UI labels or colors."""
+  for _, props, geometry, extent in _features(tile, streets_only=True):
+    kind = props.get(b'kind')
+    if kind not in SHORTBREAD.styles or props.get(b'rail'):
+      continue
+    detail = kind + '_link' if props.get(b'link') else kind
+    for line in decode_lines(integers(geometry)):
+      yield Road(line / extent, '', detail, bool(props.get(b'tunnel')), bool(props.get(b'bridge')))
 
 
 def _text(value) -> str:
@@ -246,23 +265,44 @@ def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[t
   return MapLabels(road, ref, junction, exit_ref, x, y)
 
 
-class OfflineMap:
-  """The local database is an immutable snapshot until the private display worker exits."""
+class ShortbreadTiles:
+  """Each reader owns a read-only snapshot of the atomically installed database."""
+  min_zoom = max_zoom = SHORTBREAD.zoom
+
   def __init__(self, path: Path):
     self.db = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro&immutable=1', uri=True)
     self.db.execute('PRAGMA trusted_schema = OFF')
     self.db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, SHORTBREAD.max_tile_bytes)
+
+  def close(self):
+    self.db.close()
+
+  def get(self, z: int, x: int, y: int) -> bytes | None:
+    if z != SHORTBREAD.zoom:
+      return None
+    # MBTiles uses TMS (south to north). The projection uses XYZ (north to south).
+    row = self.db.execute('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?',
+                          (z, x, (1 << z) - 1 - y)).fetchone()
+    return None if row is None else decode_tile(row[0])
+
+  def prefetch(self, tiles):
+    # SQLite already has local random access. Only decode tiles inside the view.
+    pass
+
+
+class OfflineMap(ShortbreadTiles):
+  """The display worker keeps its own cache of colored map geometry."""
+  def __init__(self, path: Path):
+    super().__init__(path)
     self.tiles = lru_cache(maxsize=SHORTBREAD.cache_tiles)(self._load_tile)
 
   def close(self):
     self.tiles.cache_clear()
-    self.db.close()
+    super().close()
 
   def _load_tile(self, x: int, y: int) -> _Tile | None:
-    # MBTiles uses TMS (south to north). The projection uses XYZ (north to south).
-    row = self.db.execute('SELECT tile_data FROM tiles WHERE zoom_level=? AND tile_column=? AND tile_row=?',
-                          (SHORTBREAD.zoom, x, (1 << SHORTBREAD.zoom) - 1 - y)).fetchone()
-    return None if row is None else _Tile(decode_tile(row[0]), x, y)
+    tile = self.get(SHORTBREAD.zoom, x, y)
+    return None if tile is None else _Tile(tile, x, y)
 
   def render(self, longitude: float, latitude: float, bearing: float, route: np.ndarray, meters_per_pixel: float = 1.) -> tuple[np.ndarray, bool, MapLabels]:
     image = np.zeros(FRAME.shape, dtype=np.uint8)

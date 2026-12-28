@@ -1,4 +1,4 @@
-"""Deterministic CPU rasterization of Protomaps roads and a supplied route.
+"""Deterministic CPU rasterization of vector roads and a supplied route.
 
 Styled after the training map renderer: 1 m per pixel, the ego three quarters
 down the frame, pure white roads whose casings are part of the stroke, bridges cutting over the roads beneath
@@ -7,6 +7,7 @@ them, a grey route and a white ego arrow.
 import math
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -15,6 +16,9 @@ from openpilot.selfdrive.navigation.helpers import readonly_array
 from openpilot.selfdrive.navigation.pmtiles import PMTiles
 from openpilot.selfdrive.navigation.route import cumulative_distance, nearest_segment
 from openpilot.selfdrive.navigation.vector_tile import Road, decode_roads
+
+if TYPE_CHECKING:
+  from openpilot.selfdrive.navigation.offline_map import ShortbreadTiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,8 +173,9 @@ def draw_vehicle(image: np.ndarray):
 
 
 class MapRenderer:
-  def __init__(self, archive: PMTiles):
+  def __init__(self, archive: 'PMTiles | ShortbreadTiles', decode=decode_roads):
     self.archive = archive
+    self.decode = decode
     self.zoom = min(max(VIEW.tile_zoom, archive.min_zoom), archive.max_zoom)
     self.roads = lru_cache(maxsize=VIEW.cache_tiles)(self._load_roads)
 
@@ -180,7 +185,7 @@ class MapRenderer:
     if tile is None:
       return None
     starts, ends, styles, levels, caps = [np.empty((0, 2))], [np.empty((0, 2))], [np.empty(0, int)], [np.empty(0, int)], [np.empty((0, 2), bool)]
-    for road in decode_roads(tile):
+    for road in self.decode(tile):
       style = road_style(road)
       if style is None:
         continue

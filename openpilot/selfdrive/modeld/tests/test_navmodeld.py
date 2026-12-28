@@ -1,4 +1,5 @@
 from dataclasses import replace
+import errno
 from unittest.mock import Mock, call
 
 import pytest
@@ -121,6 +122,23 @@ def test_boot_continues_on_preparation_failure(monkeypatch, params, spinner, cas
     spinner.return_value.close.assert_called_once()
 
 
+@pytest.mark.parametrize(("stage", "reason"), list(boot.BUILD_ERRORS.items()))
+def test_failure_stage_survives_until_atc_reporting(monkeypatch, params, stage, reason):
+  def fail(_source, *, progress):
+    progress(stage)
+    raise ValueError("not exposed in status")
+  monkeypatch.setattr(boot, "prepare_nav_model", fail)
+  boot.prepare_at_boot(params)
+  assert last_state(params) == reason
+  assert "실패" in preparation_label(reason, True)
+
+
+def test_no_space_during_installation_is_reported(monkeypatch, params):
+  monkeypatch.setattr(boot, "prepare_nav_model", Mock(side_effect=OSError(errno.ENOSPC, "full")))
+  boot.prepare_at_boot(params)
+  assert last_state(params) == "space"
+
+
 def test_enumeration_and_heartbeat(monkeypatch, params, capsys):
   clock = [1.]
   monkeypatch.setattr(boot, "time", stub(monotonic=lambda: clock[0], sleep=lambda dt: clock.__setitem__(0, clock[0] + dt)))
@@ -181,7 +199,7 @@ def test_loader_uses_verified_model_or_stock_without_compiling(monkeypatch, para
   prepare.assert_not_called()
 
 
-@pytest.mark.parametrize("reason", ["source_invalid", "space", "failed", "timeout", "interrupted"])
+@pytest.mark.parametrize("reason", ["source_invalid", "space", "failed", "timeout", "interrupted", *set(boot.BUILD_ERRORS.values())])
 def test_rejected_artifact_does_not_hide_boot_failure(monkeypatch, params, reason):
   from openpilot.selfdrive.modeld import modeld
   monkeypatch.setattr(modeld, "wait_for_chestnut", Mock())

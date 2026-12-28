@@ -8,7 +8,7 @@
 
 1. Git LFS로 `openpilot/selfdrive/modeld/models/`의 `big_nav_driving_supercombo.onnx`(814,591,107바이트), 기본 Chestnut 모델과 두 해상도의 big warp 파일을 받는다. 기기 설치·업데이트 때 LFS 원본을 받을 네트워크가 필요하다.
 2. 첫 빌드 때는 Chestnut 전원과 USB 연결을 유지한다. 기기의 부팅 화면과 터미널의 `[N16]`에서 원본 확인, tinygrad 빌드, 추론·파일 검증, 설치 단계와 경과 시간을 볼 수 있다. 컴파일 중에는 약 5초마다 갱신한다. 빌드가 완료되거나 중단되면 일반 시작 절차가 계속된다.
-3. 결과 파일은 같은 폴더의 `big_nav_driving_tinygrad.safetensors`와 `big_nav_driving_tinygrad.safetensors.json`이다. 원본 해시, tinygrad 버전, 결과 파일의 크기·해시와 입력 규격을 확인한다. 유효한 파일은 재사용하고, 누락·손상 또는 호환성 변경이 있으면 다시 빌드한다.
+3. 결과 파일은 같은 폴더의 `big_nav_driving_tinygrad.safetensors`와 `big_nav_driving_tinygrad.safetensors.json`이다. 원본 해시, tinygrad 버전, 결과 파일의 크기·해시와 입력 규격을 확인한다. C4에서는 검증한 한 쌍을 `/data/nav_model/`에도 하드 링크로 유지한다. 업데이트로 설치 파일이 사라지면 이전 빌드를 다시 검증해 복원한다. 하드 링크가 지원되지 않아도 정상 파일은 사용할 수 있다. 유효한 파일이 없으면 다시 빌드한다.
 4. 주행 프로세스가 시작되면 검증한 N16을 불러오고 워밍업한다. 대시보드 **TOGGLES → Navigation**에서 빌드 결과와 실제 로드 상태를 확인한다. 실패하면 기본 모델을 사용한다. 원인을 해결한 뒤 재부팅하면 다시 확인한다.
 
 C4에서 원본만 확인하려면 다음 명령을 사용한다. LFS 포인터만 남았거나 크기·체크섬이 다르면 설치한 브랜치의 LFS 원본을 확인한다.
@@ -42,7 +42,7 @@ MICI와 대화면(`big_ui`)에서 **Navigation**을 켜고 Navdy 안내를 시�
 
 기본 모델로 복귀하려면 Navigation을 끈 뒤 기기를 재시작한다. 저장된 ONNX와 빌드 결과는 그대로 둔다.
 
-## 화면용 한국 오프라인 지도
+## 안내 화면과 N16에 쓰는 한국 오프라인 지도
 
 1. C4를 네트워크에 연결하고 대시보드 **TOGGLES → Navigation → 한국 오프라인 지도**에서 **다운로드**를 누른다. 대시보드에서는 시동 상태와 관계없이 다운로드와 업데이트를 시작할 수 있다. 파일이 크므로 Wi-Fi를 권장한다.
 2. [Geofabrik 한국 지도](https://download.geofabrik.de/asia/south-korea.html)(약 483 MB)를 먼저 요청한다. HTTP 403 등으로 다운로드를 시작할 수 없으면 [BBBike 한국 지도](https://data.bbbike.org/osm/region/asia/south-korea/)(주간 배포, ZIP 약 254 MB)로 자동 전환한다. 두 곳 모두 OSM 기반 Shortbread 벡터 타일을 제공한다. 보조 서버를 사용할 때는 진행 상태에 **BBBike**가 표시된다. 최종적으로 HTTP 403이 표시되면 잠시 후 **재시도**를 누른다.
@@ -61,11 +61,15 @@ BBBike 파일은 압축을 푸는 동안 약 550 MB가 필요하다. 이때도 �
 
 새 경로의 지도가 처음 보이면 오른쪽 아래에 `© OpenStreetMap`이 5초간 표시된다. 이후에도 MICI에서는 **한국 지도** 버튼을 길게 누르고, 대화면에서는 **Community → Toggle → Navigation** 항목의 제목을 눌러 출처를 확인할 수 있다. 지도 데이터는 [© OpenStreetMap 기여자](https://www.openstreetmap.org/copyright), [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/)이다.
 
-화면용 렌더러는 안내 패널이 보일 때만 동작한다. 별도 프로세스에서 지도를 읽고 초당 최대 4장의 화면을 UI 전용 소켓으로 전달한다. N16과 ATC는 기존 `mapsd` 지도와 유효성 판단을 그대로 사용한다. 화면에 OSM 지도가 보여도 모델의 지도 입력이 유효하다는 뜻은 아니다. 아래 `[MAPSD]` 로그는 모델 측 지도 상태를 나타낸다.
+화면용 렌더러는 안내 패널이 보일 때만 동작한다. 별도 프로세스에서 지도를 읽고 초당 최대 4장의 화면을 UI 전용 소켓으로 전달한다.
+
+N16의 `mapsd`도 설치된 한국 지도를 먼저 연다. 같은 파일의 차량 통행 도로와 현재 경로를 모델 규격에 맞춰 256×256 흑백 영상으로 그린다. 화면의 색상·확대율·지명은 모델 입력에 포함하지 않는다. 현재 경로와 GPS가 맞지 않거나 필요한 타일이 누락·손상되면 유효한 지도를 발행하지 않는다. 화면 표시 여부와 모델의 지도 유효 여부는 별개다.
+
+지도 파일이 없을 때만 기존 원격 타일을 요청한다. 이 경우 서버 인증이 필요하다. 처음 다운로드가 완료되면 원격 요청을 재시도하는 중에도 약 2초 간격으로 설치 여부를 확인한다. 이미 사용 중인 로컬 지도를 교체하면 다음에 렌더러를 열 때 바뀐 파일을 읽는다.
 
 ## ATC가 요청하는 동작
 
-- Navdy가 보내는 네이버와 일부 TMAP 회전·분기 코드, 남은 거리와 경로 좌표가 필요하다. GPS와 인증된 comma 지도 타일을 사용해 같은 경로의 지도가 갱신되어야 한다. comma connect 경로에는 ATC가 동작하지 않는다.
+- Navdy가 보내는 네이버와 일부 TMAP 회전·분기 코드, 남은 거리와 경로 좌표가 필요하다. GPS와 설치된 한국 지도 또는 사용 가능한 원격 타일로 같은 경로의 지도가 갱신되어야 한다. comma connect 경로에는 ATC가 동작하지 않는다.
 - 지원되는 현대차그룹 CAN-FD CCNC 차량에서 전방 및 측후방 감지 정보, 순정 사각지대 경고, SPAS 응답과 실제 방향지시등 점등을 확인한다. 방향지시등이 확인된 뒤 최소 1초가 지나야 주행 모델에 기동을 요청한다.
 - 좌·우회전은 시속 35 km 미만에서 해당 방향의 바깥 차로로 판단되고 회전 지점까지 20 m 이내일 때 요청한다. 비보호 좌회전으로 표시된 안내와 미지원 코드는 제외한다.
 - 우측 분기·출구에서는 시속 50 km 이상이고 흰색 점선과 옆 차로 상태가 확인될 때 한 지점당 한 번만 우측 차로변경을 요청한다. 좌측 자동 차로변경과 ATC 전용 감속은 구현하지 않았다.
@@ -79,6 +83,7 @@ BBBike 파일은 압축을 푸는 동안 약 550 MB가 필요하다. 이때도 �
 - [TBT OPTIONS]는 사용자가 선택한 설정이다. [ATC] modeld.atc_status는 모델의 실제 상태를 기록한다. 방향이나 요청이 바뀌면 즉시, 그 밖의 조건은 1초 간격으로 확인하며 같은 상태는 30초 간격으로 요약한다.
 - prep은 부팅 준비와 로드 상태, model은 이번 주행의 실제 모델이다. `prep=prepared`는 빌드 확인 완료, `prep=ready`는 워밍업 완료를 뜻한다. disabled는 Navigation 꺼짐, missing은 준비 파일 없음, load_failed는 검증·로드 실패, loaded는 N16 로드 완료, small·fallback은 소형 모델 사용을 뜻한다.
 - requested는 ATC 스위치, available은 로드된 모델과 차량 구성의 지원 여부, armed는 제어기의 스위치 조건 충족 여부다. active는 유효한 모델 메시지에 ATC 방향 요청이 들어간 상태다. 실제 점등과 차량의 기동 완료는 구분해서 확인한다.
-- no_model, unsupported, no_guidance, no_map 순으로 모델, 지원 차량, 안내, 지도를 확인한다.
-- [MAPSD] mapsd.input_status는 N16이 로드되지 않아도 최근 2초 이내 유효한 GPS 위치(gps_fix), 경로 좌표 수신(route), 지도 출력(rendered)을 기록한다. 위치 좌표는 포함하지 않는다. 지도 타일 요청 실패 시 mapsd.tiles_unavailable에서 요청 단계와 HTTP 상태를 확인한다.
+- no_model, unsupported, no_guidance, no_map 순으로 모델, 지원 차량, 안내, 지도를 확인한다. 부팅 실패 단계는 prep의 `source_failed`, `compile_failed`, `test_failed`, `verify_failed`, `install_failed`로 구분한다.
+- `tbt_source`는 TMAP 0, 네이버 1이며 `tbt_turn`은 휴대폰의 원본 안내 코드다. `tbt=unsupported`는 제어 대상에서 제외되는 안내, `stale`은 만료된 안내, `route_mismatch`는 경로 불일치다. 예를 들어 TMAP의 117과 151은 화면에 표시되지만 ATC 요청을 만들지 않는다. `supported`여도 거리, 차로, 센서와 램프 조건을 모두 충족해야 한다.
+- [MAPSD] mapsd.input_status는 N16이 로드되지 않아도 최근 2초 이내 유효한 GPS 위치(gps_fix), 경로 좌표 수신(route), 지도 출력(rendered)을 기록한다. `source=osm`은 한국 지도, `remote`는 원격 타일, `none`은 지도 선택 전이다. 위치 좌표는 포함하지 않는다. 지도 타일 요청 실패 시 mapsd.tiles_unavailable에서 요청 단계와 HTTP 상태를 확인한다.
 - wait_lamp와 signal은 방향등 확인 과정, turn과 lane_change는 실제 모델 요청이다. direction은 없음 0, 좌측 1, 우측 2다. signal_active는 SPAS 세션, lamp는 차량 램프 상태다. ended는 요청이 종료된 시점이고 reason은 해당 프레임의 판단이다.

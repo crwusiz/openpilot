@@ -3,6 +3,7 @@
 LABELS = {
   "connecting": ("Waiting for Chestnut", "Chestnut 연결 대기"),
   "checking": ("Checking saved model", "저장 모델 확인 중"),
+  "restoring": ("Checking previous build", "이전 빌드 검증·복원 중"),
   "source": ("1/4 Checking ONNX", "1/4 ONNX 원본 검증"),
   "compiling": ("2/4 tinygrad build", "2/4 tinygrad 빌드"),
   "testing": ("3/4 JIT reload test", "3/4 추론 테스트"),
@@ -20,8 +21,20 @@ LABELS = {
   "timeout": ("Build timed out", "빌드 시간 초과"),
   "interrupted": ("Build interrupted", "빌드 중단"),
   "failed": ("Build failed", "빌드 실패"),
+  "check_failed": ("Model check failed", "저장 모델 확인 실패"),
+  "source_failed": ("ONNX read failed", "ONNX 읽기 실패"),
+  "compile_failed": ("tinygrad build failed", "tinygrad 빌드 실패"),
+  "test_failed": ("JIT reload test failed", "추론 테스트 실패"),
+  "verify_failed": ("Output validation failed", "빌드 결과 검증 실패"),
+  "install_failed": ("Model install failed", "모델 설치 실패"),
   "load_failed": ("Load failed", "모델 로드 실패"),
 }
+
+BUILD_ERRORS = {
+  "checking": "check_failed", "restoring": "check_failed", "source": "source_failed", "compiling": "compile_failed",
+  "testing": "test_failed", "verifying": "verify_failed", "installing": "install_failed",
+}
+REJECTED_BUILD = frozenset(("source_invalid", "space", "failed", "timeout", "interrupted", *BUILD_ERRORS.values()))
 
 
 def preparation_label(value: str, korean: bool) -> str:

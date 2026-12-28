@@ -17,7 +17,7 @@ class TestPrepareNavModel(unittest.TestCase):
     self.output = self.root / nav.DEFAULT_OUTPUT.name
     self.output.write_bytes(b"previous")
     self.stages = []
-    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, TINYGRAD_DIR=self.root, DEFAULT_SOURCE=self.source,
+    self.enterContext(patch.multiple(nav, DEFAULT_OUTPUT=self.output, SAVED_OUTPUT=None, TINYGRAD_DIR=self.root, DEFAULT_SOURCE=self.source,
                                      ONNX_SIZE=self.source.stat().st_size, ONNX_SHA256=hashlib.sha256(self.source.read_bytes()).hexdigest()))
     self.compiler = self.root / "examples/openpilot/compile_onnx.py"
     self.compiler.parent.mkdir(parents=True)
@@ -74,6 +74,41 @@ Path(sys.argv[2]).write_bytes(len(header).to_bytes(8, "little") + header + bytes
       nav.verified_nav_model_path()
     self.build()
     self.assertEqual(nav.verified_nav_model_path(), self.output)
+
+  def test_verified_c4_build_survives_a_checkout_replacement(self):
+    saved = self.root / "cache" / self.output.name
+    with patch.object(nav, "SAVED_OUTPUT", saved):
+      self.build()
+      self.assertTrue(saved.samefile(self.output))
+      self.output.unlink()
+      nav._manifest_path(self.output).unlink()
+      with patch.object(nav, "_compile", side_effect=AssertionError("Should restore without compiling")):
+        self.build()
+        self.assertEqual(nav.verified_nav_model_path(), self.output)
+        self.assertTrue(saved.samefile(self.output))
+        self.assertTrue(nav._manifest_path(saved).samefile(nav._manifest_path(self.output)))
+        self.assertEqual(self.stages[-1], "restoring")
+
+  def test_corrupt_or_incompatible_previous_build_is_never_restored(self):
+    saved = self.root / "cache" / self.output.name
+    with patch.object(nav, "SAVED_OUTPUT", saved):
+      self.build()
+      self.output.unlink()
+      saved.write_bytes(saved.read_bytes()[:-1] + b"!")
+      self.build()
+      self.assertEqual(nav.verified_nav_model_path(), self.output)
+      self.output.unlink()
+      self.compiler.write_text(self.compiler.read_text() + "\n# different runtime\n")
+      self.build()
+      self.assertEqual(nav.verified_nav_model_path(), self.output)
+      self.assertEqual(self.stages.count("installing"), 3)
+
+  def test_unsupported_hard_links_do_not_break_local_loading(self):
+    saved = self.root / "cache" / self.output.name
+    with patch.object(nav, "SAVED_OUTPUT", saved), patch.object(nav.os, "link", side_effect=OSError("unsupported")):
+      self.build()
+      self.assertEqual(nav.verified_nav_model_path(), self.output)
+      self.assertFalse(saved.exists())
 
   def test_missing_or_bad_bundled_onnx_never_starts_compiler(self):
     self.source.unlink()

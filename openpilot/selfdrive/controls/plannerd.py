@@ -22,13 +22,18 @@ def main():
     ldw = LaneDepartureWarning()
     longitudinal_planner = LongitudinalPlanner(CP)
     pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance'])
-    sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters'],
-                             poll='modelV2')
+    # Phone navigation is optional. Its loss must never invalidate the longitudinal plan or LDW.
+    sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters', 'naviData'],
+                             poll='modelV2', ignore_alive=['naviData'], ignore_valid=['naviData'])
 
     while True:
       sm.update()
       if sm.updated['modelV2']:
-        longitudinal_planner.update(sm)
+        nav = None
+        if (CP.openpilotLongitudinalControl and sm['carControl'].longActive and sm.valid['naviData'] and sm.alive['naviData']
+            and abs(sm.logMonoTime['modelV2'] - sm.logMonoTime['naviData']) <= 500_000_000 and sm.all_checks()):
+          nav = sm['naviData']
+        longitudinal_planner.update(sm, nav=nav)
         longitudinal_planner.publish(sm, pm)
 
         ldw.update(sm.frame, sm['modelV2'], sm['carState'], sm['carControl'])

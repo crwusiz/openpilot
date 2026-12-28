@@ -10,6 +10,10 @@ class RouteLogConfig:
   route_pattern: re.Pattern[str] = re.compile(r"[0-9a-f]{8}--[0-9a-f]{10}")
   segment_pattern: re.Pattern[str] = re.compile(r"(?:0|[1-9][0-9]{0,9})")
   suffixes: tuple[str, ...] = (".zst", ".bz2")
+  result_pattern: re.Pattern[str] = re.compile(
+    r"^ROUTE_LOG_UPLOAD_RESULT uploaded=([0-9]{1,10}) failed=([0-9]{1,10}) skipped=([0-9]{1,10}) "
+    + r"issue=(?P<issue>none|recording|missing|missing_rlog|missing_qlog|changed|transfer) "
+    + r"segment=([0-9]{1,10}|unknown) curl=([0-9]{1,3})\r?$", re.MULTILINE)
 
 
 ROUTE_LOG = RouteLogConfig()

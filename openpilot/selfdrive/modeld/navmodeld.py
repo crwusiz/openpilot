@@ -1,5 +1,6 @@
 """One-shot C4 boot preparation, after the base build and before manager starts any driving processes."""
 from dataclasses import dataclass
+import errno
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,7 +8,7 @@ import time
 
 from openpilot.common.spinner import Spinner
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled, chestnut_present
-from openpilot.selfdrive.modeld.nav_model_status import preparation_label
+from openpilot.selfdrive.modeld.nav_model_status import BUILD_ERRORS, preparation_label
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT, ONNX_SIZE, InvalidSource, prepare_nav_model
 
 
@@ -105,7 +106,8 @@ class Preparation:
       report(self.params, "source_invalid")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
       print(f"[N16] {self.state} failed ({exc})", flush=True)
-      report(self.params, "failed")
+      reason = "space" if isinstance(exc, OSError) and exc.errno == errno.ENOSPC else BUILD_ERRORS.get(self.state, "failed")
+      report(self.params, reason)
     except KeyboardInterrupt:
       report(self.params, "interrupted")
       raise

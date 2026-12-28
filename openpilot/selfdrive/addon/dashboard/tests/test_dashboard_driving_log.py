@@ -27,6 +27,16 @@ def swag_record(created, message):
   return SwagLogFileFormatter(None).format(json.dumps({'created': created, 'level': 'INFO', 'msg': message}))
 
 
+def test_atc_export_distinguishes_unsupported_guidance_without_phone_text(tmp_path):
+  message = {"event": "modeld.atc_status", "state": "no_guidance", "tbt_source": 0, "tbt_turn": 117, "tbt": "unsupported"}
+  write_log(tmp_path, 'swaglog.0001', '\n'.join([swag_record(1700000000, {**message, "title": "private"}),
+                                               swag_record(1700000001, {**message, "tbt": "private"})]))
+  text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+  rows = [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line]
+  assert len(rows) == 1 and rows[0]["tbt"] == "unsupported" and rows[0]["tbt_turn"] == 117
+  assert "private" not in text
+
+
 def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monkeypatch):
   monkeypatch.setattr(dashboard_driving_log, 'PRIORITY', replace(dashboard_driving_log.PRIORITY, atc=3))
   monkeypatch.setattr(dashboard_driving_log, 'EXPORT', replace(dashboard_driving_log.EXPORT, max_entries=3))
@@ -389,12 +399,15 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
   assert '12.5' in snapshot.text
 
 
-def test_map_input_status_only_accepts_boolean_fields(tmp_path):
+@pytest.mark.parametrize('source', [None, 'osm', 'remote', 'none'])
+def test_map_input_status_only_accepts_boolean_fields_and_known_sources(tmp_path, source):
   created = datetime.fromisoformat("2026-12-25 20:00:00").timestamp()
   fields = {"gps_fix": False, "route": True, "rendered": False}
+  if source is not None:
+    fields['source'] = source
   event = dict(event="mapsd.input_status", latitude=37., detail="private", **fields)
   write_log(tmp_path, "swaglog.1", "\n".join(swag_record(created, item) for item in (
-    event, dict(event, route="private"), dict(event, gps_fix=0), {"event": "mapsd.input_status"},
+    event, dict(event, route="private"), dict(event, gps_fix=0), dict(event, source='private'), {"event": "mapsd.input_status"},
   )) + "\n")
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 1

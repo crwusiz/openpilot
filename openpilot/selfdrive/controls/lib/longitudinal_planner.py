@@ -7,6 +7,7 @@ from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.addon.traffic_controller import TrafficState, XState
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
@@ -49,7 +50,7 @@ class LongitudinalPlanner:
     self.a_desired_trajectory = np.zeros(CONTROL_N)
     self.j_desired_trajectory = np.zeros(CONTROL_N)
 
-  def update(self, sm):
+  def update(self, sm, *, nav=None):
     car_state = sm['carState']
     controls_state = sm['controlsState']
     model = sm['modelV2']
@@ -118,7 +119,10 @@ class LongitudinalPlanner:
     if reset_state or force_decel or output_should_stop_e2e:
       self.accel_boost.reset()
     else:
-      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+      traffic = self.mpc.traffic_controller
+      if self.fcw or traffic.x_state != XState.e2eCruise or traffic.traffic_state != TrafficState.green:
+        nav = None
+      output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset, nav=nav)
 
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)

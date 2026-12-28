@@ -1,6 +1,9 @@
+import gzip
+import sqlite3
 import struct
 import sys
 import time
+from contextlib import closing
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -11,8 +14,11 @@ from openpilot.cereal import log
 from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.mapsd import MAPSD, MapInputStatus, MapsD
 from openpilot.selfdrive.navigation.pmtiles import TileFetchError
+from openpilot.selfdrive.navigation.renderer import MapRenderer
 from openpilot.selfdrive.navigation.route import TRACKING, cumulative_distance
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
+from openpilot.selfdrive.navigation.tests.test_offline_map import SEOUL, archive, tile
+from openpilot.selfdrive.navigation.vector_tile import Road
 
 
 class Messages(dict):
@@ -60,19 +66,97 @@ def test_map_status_uses_render_input_and_reports_missing_gps_with_a_valid_route
     monkeypatch.setattr(time, 'monotonic', lambda: now)
     sm.recv_time['navInstruction'] = now
     _, stamp = mapsd.update(sm)
-    status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(stamp))
+    status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(stamp), 'osm')
 
   update(100.)
-  publish.assert_called_once_with('mapsd.input_status', gps_fix=True, route=True, rendered=True)
+  publish.assert_called_once_with('mapsd.input_status', gps_fix=True, route=True, rendered=True, source='osm')
   sm['gpsLocationExternal'].hasFix = False
   update(100.5)
   assert publish.call_count == 1
   update(101.)
-  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False)
+  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False, source='osm')
   update(130.)
   assert publish.call_count == 2
   update(131.)
   assert publish.call_count == 3
+
+
+@pytest.fixture
+def installed_map(tmp_path, monkeypatch, frame):
+  sm, mapsd = frame
+  path = tmp_path / 'korea.mbtiles'
+  monkeypatch.setattr('openpilot.selfdrive.navigation.mapsd.map_path', lambda: path)
+  sm['gpsLocationExternal'].longitude, sm['gpsLocationExternal'].latitude = SEOUL.lon, float(SEOUL.lat)
+  sm['gpsLocationExternal'].speed = 0.
+  sm['navInstruction'].routeId = sm['navRoute'].routeId
+  sm['navRoute'].coordinates = [{'longitude': float(lon), 'latitude': float(lat)} for lon, lat in SEOUL.route]
+  mapsd.close()
+
+  def install(data, name='Shortbread'):
+    archive(path, data).close()
+    with closing(sqlite3.connect(path)) as db:
+      db.execute('CREATE TABLE metadata(name TEXT, value TEXT)')
+      db.executemany('INSERT INTO metadata VALUES (?,?)', [('name', name), ('format', 'pbf'), ('maxzoom', '14')])
+      db.commit()
+  yield sm, mapsd, install
+  mapsd.close()
+
+
+def test_local_osm_supplies_training_style_map_without_remote_metadata(installed_map, monkeypatch):
+  sm, mapsd, install = installed_map
+  install(gzip.compress(tile()))
+  remote = MagicMock(side_effect=AssertionError('No network access for an installed map'))
+  monkeypatch.setitem(sys.modules, 'openpilot.selfdrive.navigation.tiles', stub(RemoteTiles=remote))
+  image, stamp = mapsd.update(sm)
+  assert stamp == sm.logMonoTime['gpsLocationExternal'] and mapsd.tile_source == 'osm'
+  assert mapsd.route_id == sm['navInstruction'].routeId
+  assert image.shape == FRAME.shape and image.dtype == np.uint8
+  # Equivalent Protomaps geometry must paint the very same pixels, including the bridge and route.
+  road = Road(np.array([[.5, 0.], [.5, 1.]]), 'highway', 'primary', False, True)
+  reference = MapRenderer(stub(min_zoom=14, max_zoom=14, get=lambda *_: b'road'), lambda _: [road])
+  expected, valid = reference.render(*mapsd.tracker.pose(mapsd.tracker.progress), mapsd.tracker.route)
+  assert valid
+  np.testing.assert_array_equal(image, expected)
+  sm['gpsLocationExternal'].hasFix = False
+  assert_blank(sm, mapsd)
+  sm['gpsLocationExternal'].hasFix = True
+  sm['navInstruction'].routeId = 99
+  assert_blank(sm, mapsd)
+  remote.assert_not_called()
+
+
+@pytest.mark.parametrize('data', [tile(b'footway'), tile(flag=b'rail'), tile(layer=b'street_labels')], ids=['footway', 'rail', 'labels'])
+def test_local_osm_must_have_vehicle_roads(installed_map, data):
+  sm, mapsd, install = installed_map
+  install(gzip.compress(data))
+  assert_blank(sm, mapsd)
+
+
+def test_first_installation_replaces_remote_reader_during_retry(installed_map):
+  sm, mapsd, install = installed_map
+  remote = MagicMock()
+  mapsd.renderer = remote
+  mapsd.tile_source, mapsd.retry_at = 'remote', 160.
+  assert_blank(sm, mapsd)
+  install(gzip.compress(tile()))
+  mapsd.next_installation_check = 100.
+  image, stamp = mapsd.update(sm)
+  assert stamp and image.any() and mapsd.tile_source == 'osm'
+  remote.archive.close.assert_called_once()
+  remote.render.assert_not_called()
+
+
+@pytest.mark.parametrize('data,name', [(b'broken', 'Shortbread'), ('not a blob', 'Shortbread'), (gzip.compress(tile()), 'unknown')],
+                         ids=['broken', 'wrong_type', 'wrong_schema'])
+def test_corrupt_archive_does_not_publish_route_only_map(installed_map, data, name, monkeypatch):
+  sm, mapsd, install = installed_map
+  install(data, name)
+  logger = MagicMock()
+  monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', stub(cloudlog=logger))
+  assert_blank(sm, mapsd)
+  assert mapsd.renderer is None
+  logger.event.assert_called_once_with('mapsd.tiles_unavailable', error=True, stage='osm', reason='invalid_response',
+                                       http_status=None, retry_seconds=MAPSD.retry_s)
 
 
 def test_instruction_selects_cached_route_and_compensates_for_gps_age(frame):

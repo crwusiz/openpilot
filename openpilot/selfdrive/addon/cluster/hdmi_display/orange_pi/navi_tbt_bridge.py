@@ -16,10 +16,24 @@ from time import monotonic, process_time
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-if TYPE_CHECKING or __package__:
-  from .navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, live_body_fits, read_frame
+if TYPE_CHECKING:
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_confirmation import GuidanceTitles
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol import (
+    COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, guidance_title, live_body_fits, read_frame,
+  )
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance
+elif __package__:
+  from .navdy_confirmation import GuidanceTitles
+  from .navdy_protocol import (
+    COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, guidance_title, live_body_fits, read_frame,
+  )
+  from .tbt_icons import cluster_guidance
 else:
-  from navdy_protocol import COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, live_body_fits, read_frame
+  from navdy_confirmation import GuidanceTitles
+  from navdy_protocol import (
+    COMMAND, LIVE, WIRE, compact_guidance, encode_frame, encode_header, encode_live, guidance_log_fields, guidance_title, live_body_fits, read_frame,
+  )
+  from tbt_icons import cluster_guidance
 
 
 LOG = logging.getLogger("navi_tbt_bridge")
@@ -207,6 +221,7 @@ class NavdySession:
     self.stats = RelayStats(monotonic(), process_time())
     self.last_guidance_key = None
     self.last_guidance_log = float("-inf")
+    self.titles = GuidanceTitles()
     self.phone_started_at = None
     self.phone_guidance_at = None
     self.phone_source: tuple[int, int] | None = None
@@ -255,6 +270,7 @@ class NavdySession:
     # Count original Bluetooth frames, including identical samples and updates coalesced for forwarding.
     if command == COMMAND.active:
       if payload == b"\x01" and self.phone_started_at is None:
+        self.titles.clear()
         self.phone_started_at = now
         self.phone_guidance_at = None
         self.phone_guidance_count = self.phone_progress_count = self.phone_route_count = 0
@@ -264,14 +280,24 @@ class NavdySession:
     elif command == COMMAND.guidance:
       self.phone_guidance_count += 1
       self.phone_guidance_at = now
+      if (caption := guidance_title(payload)) is not None:
+        guide, title = caption
+        assert guide.navi_type is not None
+        turn, _, _ = cluster_guidance(guide.navi_type, guide.turn_type, guide.distance, guide.next_turn_type, guide.next_distance,
+                                      unprotected_left=bool(guide.unprotected_left), guide_hint=guide.guide_hint)
+        self.titles.update(now, guide.navi_type, turn, guide.distance, guide.destination_distance, title)
+      else:
+        self.titles.clear()
       self.log_guidance(payload, now)
     elif command == COMMAND.progress:
       self.phone_progress_count += 1
     elif command == COMMAND.route:
+      self.titles.clear()
       self.phone_route_count += 1
       LOG.info("Navdy route frame points=%d bytes=%d", len(payload) // WIRE.route_point.size, len(payload))
 
   def log_phone_end(self, reason, now):
+    self.titles.clear()
     self.stopped_source = None
     if self.phone_started_at is not None:
       duration = round((now - self.phone_started_at) * 1000)
@@ -438,6 +464,9 @@ class NavdySession:
       self._send_pending(link, endpoint)
     finally:
       link.close()
+      # Finish the old stream cleanly on peer changes, without waiting for more phone traffic.
+      with suppress(OSError):
+        conn.shutdown(socket.SHUT_WR)
 
   def _send_pending(self, link, endpoint):
     send_heartbeat_at = monotonic() + RELAY.heartbeat_s
@@ -456,6 +485,9 @@ class NavdySession:
       if monotonic() >= send_heartbeat_at:
         if self.get_endpoint() != endpoint:
           return
+        # A write may succeed after C4 has closed its side. Leave any late UDP offer for _check_offer.
+        if select.select([link.tcp], [], [], 0)[0] and not link.tcp.recv(1, socket.MSG_PEEK):
+          raise ConnectionError("C4 closed the guidance session")
         link.tcp.sendall(encode_frame(COMMAND.heartbeat, b""))
         send_heartbeat_at = monotonic() + RELAY.heartbeat_s
       if frame is not None:

@@ -1,6 +1,8 @@
 """Rate-limited ATC diagnostics from the controller and the actual modelV2 output."""
 from dataclasses import dataclass
 
+from openpilot.selfdrive.navigation.tbt import TBT, guidance_age, tbt_maneuver, tbt_route_id
+
 
 @dataclass(frozen=True, slots=True)
 class StatusConfig:
@@ -10,6 +12,21 @@ class StatusConfig:
 
 
 STATUS = StatusConfig()
+
+
+def _phone_status(sm, now_ns):
+  tbt = sm["naviTbt"]
+  if not tbt.connected or not tbt.active:
+    return "inactive"
+  if not sm.valid["naviTbt"] or guidance_age(tbt, sm.logMonoTime["naviTbt"], now_ns) >= TBT.max_age_s:
+    return "stale"
+  if not sm.valid["navInstruction"] or sm["navInstruction"].routeId != tbt_route_id(tbt):
+    return "route_mismatch"
+  if tbt.distance <= 0 or (tbt.destinationDistance >= 0 and tbt.destinationDistance < tbt.distance):
+    return "invalid_distance"
+  if tbt.unprotectedLeft or (tbt.naviType == 1 and tbt.turnType == 1008):
+    return "unprotected"
+  return "supported" if tbt_maneuver(tbt) is not None else "unsupported"
 
 
 class AtcStatus:
@@ -54,6 +71,12 @@ class AtcStatus:
       "map": meta.navMapValid, "command": meta.navCommand, "direction": direction, "desire": request[1],
       "lat_active": sm["carControl"].latActive, "ended": ended,
     }
+    if nav is not None:
+      # Explain no_guidance without recording road names, coordinates or a changing distance.
+      fields["tbt"] = _phone_status(sm, now_ns)
+      phone = sm["naviTbt"]
+      if phone.connected and phone.active and phone.naviType in (0, 1) and 0 < phone.turnType <= 255:
+        fields.update(tbt_source=phone.naviType, tbt_turn=phone.turnType)
     if atc is not None:
       sensors = sm["atcSensors"]
       fields.update(reason=atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,

@@ -15,6 +15,7 @@ from openpilot.common.testing import stub
 from openpilot.selfdrive.addon.cluster import cluster_renderer
 from openpilot.selfdrive.addon.cluster.cluster_renderer import ICONS, ClusterRenderer
 from openpilot.selfdrive.addon.cluster.cluster_render_support import park_pairing_button_bounds
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi import scene_layers
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_scene import H264Scene, source_panel_geometry
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.scene_layers import LayeredRenderer
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT
@@ -670,6 +671,35 @@ def test_naver_duration_uses_the_reported_minutes(scene, seconds, expected):
   assert scene.renderer._tbt_duration(seconds, naver=True) == expected
 
 
+def test_current_junction_replaces_only_the_first_title_and_invalidates_caches(scene, monkeypatch):
+  state = snapshot()
+  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_navi_type=0,
+                      navdy_turn_type=117, navdy_distance=19304, navdy_destination_distance=35010,
+                      navdy_next_turn_type=13, navdy_next_distance=2910)
+  label = Mock(return_value=("유성JC", float("inf")))
+  monkeypatch.setattr(scene_layers, "read_guidance_title", label)
+  renderer = scene.renderer
+  centered = Mock(wraps=renderer._centered)
+  monkeypatch.setattr(renderer, "_centered", centered)
+  scene.update(state)
+  first = scene.render_layers().overlay
+  assert label.call_args.args[0] == (0, 117, 19304, 35010)
+  names = {call.args[3] for call in centered.call_args_list}
+  assert {"유성JC", "19.3 km", "다음 안내", "2.9 km"} <= names
+  assert "현재 안내" not in names and "_tbt_title" not in state["hud"]
+  for title in ("아주긴도로이름이계속이어지는시험고속도로진입로", ""):
+    label.return_value = title, float("inf")
+    renderer._title_refresh = 0.
+    centered.reset_mock()
+    assert scene.render_layers().overlay is not first
+    names = {call.args[3] for call in centered.call_args_list}
+    assert "유성JC" not in names
+    if title:
+      assert any(isinstance(name, str) and name.endswith("…") for name in names)
+    else:
+      assert "현재 안내" in names
+
+
 def test_remaining_time_reuses_hud_until_displayed_minute_changes(scene):
   state = snapshot()
   hud = state["hud"]
@@ -939,7 +969,8 @@ def test_renderer_and_scene_run_from_standalone_pi_bundle_without_openpilot(tmp_
                  CLUSTER.parents[1] / "color_support.py",
                  CLUSTER / "hdmi_display/orange_pi/h264_scene.py", CLUSTER / "hdmi_display/orange_pi/h264_protocol.py",
                  CLUSTER / "hdmi_display/orange_pi/scene_layers.py", CLUSTER / "hdmi_display/orange_pi/path_worker.py",
-                 CLUSTER / "hdmi_display/orange_pi/camera_frame.py", CLUSTER / "hdmi_display/orange_pi/tbt_icons.py"):
+                 CLUSTER / "hdmi_display/orange_pi/camera_frame.py", CLUSTER / "hdmi_display/orange_pi/tbt_icons.py",
+                 CLUSTER / "hdmi_display/orange_pi/navdy_confirmation.py"):
     shutil.copyfile(source, tmp_path / source.name)
   manifest = Path(__file__).resolve().parents[1] / "receiver_assets.txt"
   shutil.copyfile(manifest, tmp_path / manifest.name)

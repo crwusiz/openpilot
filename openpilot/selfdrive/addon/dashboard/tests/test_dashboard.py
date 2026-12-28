@@ -1078,6 +1078,14 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         with self.subTest(read_error=failed):
           await check(failed)
 
+  def test_route_upload_detail_only_includes_summary_fields(self):
+    result = b'private path\nROUTE_LOG_UPLOAD_RESULT uploaded=52 failed=1 skipped=0 issue=missing_rlog segment=26 curl=0\n'
+    assert dashboard.route_upload_detail(result, True) == '전송 52건, 실패 1건, 제외 0건 · 26번 구간 rlog 없음'
+    assert dashboard.route_upload_detail(result, False).endswith('segment 26 missing rlog')
+    assert dashboard.route_upload_detail(result.replace(b'missing_rlog', b'private'), True) == ''
+    failed = result.replace(b'missing_rlog', b'transfer').replace(b'curl=0', b'curl=56')
+    assert dashboard.route_upload_detail(failed, True).endswith('26번 구간 전송 실패 (curl 56)')
+
   async def test_route_upload_waits_for_completion_and_reports_partial_failure(self):
     client = Client(ui.page('/test-dashboard-route-upload'))
     self.addCleanup(client.delete)
@@ -1102,6 +1110,7 @@ class TestDashboardDrivingLog(unittest.IsolatedAsyncioTestCase):
         await callbacks['ROUTE UPLOAD']()
         wait.assert_awaited_once()
         assert launch.call_args.args[-1] == 'drive--0'
+        assert '--wait-closed' in launch.call_args.args
         assert [call.kwargs['type'] for call in notify.call_args_list] == ['info', expected]
 
   async def test_route_list_is_loaded_on_tab_entry_and_preserves_an_existing_selection(self):

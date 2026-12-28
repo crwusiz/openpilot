@@ -60,9 +60,10 @@ def upload_command(tmp_path):
   (tmp_path / "ftp_upload_utils.sh").write_bytes(rb"""
 readonly FTP_DEFAULT_DIR="tmux_log"
 log() { printf '%s %s\n' "$1" "$2"; }
-check_network() { return 0; }
+check_network() { echo 'Unexpected dependency on a GitHub probe' >&2; return 1; }
 get_param() { printf '%s\n' "$1"; }
 sleep() {
+  if [[ $1 == 2 ]]; then return 0; fi
   if [[ $TEST_CLOSE == finish ]]; then
     printf 'CLOSED\n'
     rm -- "$TEST_RECORDING/rlog.lock"
@@ -72,6 +73,10 @@ sleep() {
 }
 ftp_upload_file() {
   printf 'UPLOAD %s\n' "$2"
+  if [[ -n $TEST_INTERRUPT && ! -f "$TEST_RECORDING/attempt" ]]; then
+    touch "$TEST_RECORDING/attempt"
+    return "$TEST_INTERRUPT"
+  fi
   if [[ ${TEST_CLOSE:-} == relock && $1 == "$TEST_RECORDING/qlog.zst" ]]; then
     touch "$TEST_RECORDING/rlog.lock"
   fi
@@ -79,15 +84,35 @@ ftp_upload_file() {
 }
 """)
 
-  def run(*paths, logs_only=True, fail_file="", wait_closed=""):
+  def run(*paths, logs_only=True, fail_file="", wait_closed="", interrupt=""):
     args = ["--logs-only"] if logs_only else []
     if wait_closed:
       args.append("--wait-closed")
     return subprocess.run([BASH, script.as_posix(), *args, *(path.as_posix() for path in paths)],
                           capture_output=True, text=True, timeout=15,
-                          env={**os.environ, "TEST_FAIL_FILE": fail_file, "TEST_CLOSE": wait_closed,
+                          env={**os.environ, "TEST_FAIL_FILE": fail_file, "TEST_CLOSE": wait_closed, "TEST_INTERRUPT": interrupt,
                                "TEST_RECORDING": paths[-1].as_posix()})
   return run
+
+
+@pytest.mark.parametrize("code", ["6", "7", "18", "55", "56"])
+def test_route_retries_interrupted_file_without_github(tmp_path, upload_command, code):
+  folder = segment(tmp_path, ROUTE + "--26")
+  result = upload_command(folder, interrupt=code)
+  assert result.returncode == 0, result.stderr
+  attempts = [line for line in result.stdout.splitlines() if line.startswith("UPLOAD ")]
+  assert len(attempts) == 3 and attempts[0] == attempts[1]
+  assert "uploaded=2 failed=0 skipped=0" in result.stdout
+
+
+def test_dashboard_waits_for_locked_tail_and_reports_ftp_login_failure(tmp_path, upload_command):
+  folder = segment(tmp_path, ROUTE + "--26", ("qlog.zst", "rlog.zst", "qcamera.ts", "rlog.lock"))
+  result = upload_command(folder, logs_only=False, wait_closed="finish")
+  assert result.returncode == 0 and "uploaded=3 failed=0 skipped=0" in result.stdout
+  assert result.stdout.index("CLOSED") < result.stdout.index("UPLOAD ")
+  result = upload_command(folder, logs_only=False, interrupt="67")
+  assert result.returncode == 1 and "issue=transfer segment=26 curl=67" in result.stdout
+  assert result.stdout.count("UPLOAD ") == 1
 
 
 def test_combined_upload_sends_closed_segments_then_waits_for_tail(tmp_path, upload_command):
@@ -95,6 +120,7 @@ def test_combined_upload_sends_closed_segments_then_waits_for_tail(tmp_path, upl
   tail = segment(tmp_path, ROUTE + "--1", ("rlog.zst", "qlog.zst", "rlog.lock", "qcamera.ts"))
   stalled = upload_command(complete, tail, wait_closed="timeout")
   assert stalled.returncode == 2 and "uploaded=2 failed=0 skipped=1" in stalled.stdout
+  assert "issue=recording segment=1" in stalled.stdout
   assert f"/{tail.name}/" not in stalled.stdout
   closed = upload_command(complete, tail, wait_closed="finish")
   assert closed.returncode == 0, closed.stderr

@@ -870,6 +870,34 @@ def test_active_cruise_without_buttons_polls_navigation_once(monkeypatch, stock_
   assert controller.v_cruise_cluster_kph == pytest.approx(85.0)
 
 
+@pytest.mark.parametrize("source", ["camera", "section"])
+def test_lower_applied_speed_survives_high_display_set_until_restriction_ends(monkeypatch, source):
+  controller, cs, sm, _, limiter = make_full_controller(monkeypatch, road=110.)
+  cs.vEgoCluster = cs.vEgo = 100. / 3.6
+  cs.cruiseState.speed = 121. / 3.6
+  nav = limiter.naviData
+  limiter.get_camera_limit_active = lambda: nav.camLimitSpeedLeftDist > 0
+  limiter.get_max_speed = lambda speed: (nav.camLimitSpeed, nav.camLimitSpeed > 0)
+  controller.update_v_cruise(cs, sm, True)
+  assert controller.v_cruise_kph == pytest.approx(121.)
+
+  if source == "camera":
+    nav.camLimitSpeed, nav.camLimitSpeedLeftDist = 100., 200.
+  else:
+    nav.sectionLimitSpeed, nav.sectionLeftDist = 100., 2000.
+  for _ in range(100):
+    controller.update_v_cruise(cs, sm, True)
+    assert controller.v_cruise_kph == pytest.approx(100.)
+  assert controller.v_cruise_cluster_kph == pytest.approx(121.)
+
+  nav.camLimitSpeed = nav.camLimitSpeedLeftDist = 0.
+  nav.sectionLimitSpeed = nav.sectionLeftDist = 0.
+  controller.update_v_cruise(cs, sm, True)
+  step = cruise_controller.SPEED_LIMIT.release_rise_rate_kph * cruise_controller.TIMING.control_dt_s
+  assert controller.v_cruise_kph == pytest.approx(100. + step)
+  assert controller.v_cruise_cluster_kph == pytest.approx(121.)
+
+
 @pytest.mark.parametrize("is_metric", [True, False])
 @pytest.mark.parametrize("source", ['road', 'section'])
 def test_automatic_set_speed_respects_maximum(monkeypatch, is_metric, source):

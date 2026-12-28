@@ -64,9 +64,10 @@ class FieldsConfig:
   atc: frozenset[str] = frozenset({
     'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
     'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
+    'tbt', 'tbt_source', 'tbt_turn',
   })
   tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
-  map_inputs: frozenset[str] = frozenset({'gps_fix', 'route', 'rendered'})
+  map_inputs: frozenset[str] = frozenset({'gps_fix', 'route', 'rendered', 'source'})
   lag: frozenset[str] = frozenset({
     'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
     'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
@@ -272,18 +273,21 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
       label, allowed_fields = LOG.swaglog_events[event]
       fields = {name: value for key, value in msg.items() if (name := key.split('$', 1)[0]) in allowed_fields}
       if event == EVENT.atc:
+        if 'tbt' in fields and fields['tbt'] not in ('inactive', 'stale', 'route_mismatch', 'invalid_distance', 'unprotected', 'supported', 'unsupported'):
+          continue
         if 'state' not in fields or any(
-          not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value)) if key in ('state', 'reason', 'model', 'prep')
+          not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value)) if key in ('state', 'reason', 'model', 'prep', 'tbt')
           else not (type(value) in (bool, int) and 0 <= value <= 255) for key, value in fields.items()
         ):
           continue
         # Preserve short requests and withdrawals ahead of routine heartbeats.
         priority_ms = float(bool(fields.get('direction') or fields.get('ended')))
-      if event == EVENT.map_inputs and (fields.keys() != FIELDS.map_inputs or not all(type(v) is bool for v in fields.values())):
+      if event == EVENT.map_inputs and (not all(type(fields.get(k)) is bool for k in ('gps_fix', 'route', 'rendered'))
+                                        or fields.get('source', 'none') not in ('none', 'osm', 'remote')):
         continue
       if event == EVENT.tiles:
         # Never copy a URL, exception string or server response into the upload.
-        if (fields.get('stage') not in ('token', 'metadata', 'range')
+        if (fields.get('stage') not in ('token', 'metadata', 'range', 'osm')
             or fields.get('reason') not in ('http', 'tls', 'timeout', 'connection', 'unavailable', 'invalid_response')
             or type(fields.get('retry_seconds')) is not int
             or (fields.get('http_status') is not None and type(fields['http_status']) is not int)):

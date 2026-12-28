@@ -898,6 +898,9 @@ def test_interrupted_upload_retains_stable_pair_and_retries_with_bounded_ftp(san
   history = (sandbox.parent / ".cluster-pi-pending/history.log").read_text()
   assert "retry_pi_uploaded" in history
   assert "new drive" not in history
+  if interrupt == "MOCK_INTERRUPT_C4":
+    assert "CLUSTER_PI_LOG_HISTORY:" in retry.stdout
+    assert "CLUSTER_PI_LOG_WARNING:" not in retry.stdout
 
 
 def test_pending_retry_failure_keeps_report_without_preventing_new_c4_upload(sandbox):

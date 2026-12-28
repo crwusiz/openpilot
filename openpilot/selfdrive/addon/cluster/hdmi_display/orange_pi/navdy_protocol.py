@@ -238,6 +238,33 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   return _guidance_values(_guidance_fields(payload))
 
 
+def guidance_title(payload: bytes) -> tuple[Guidance, str] | None:
+  """Extract only the current guide point for the local display, before numeric relay encoding."""
+  if len(payload) > 64 * 1024:
+    return None
+  try:
+    data = _guidance_fields(payload)
+  except ValueError:
+    return None
+  guide = _guidance_values(data)
+  if guide is None or guide.navi_type not in (0, 1) or guide.turn_type == 201:
+    return None
+  point = data["stGuidePoint"]
+  for key in ("szCrossName", "szRoadName", "szTBTMainText"):
+    value = point.get(key)
+    if not isinstance(value, str) or len(value) > 128:
+      continue
+    name = " ".join(value.split())
+    if not name or not name.isprintable() or name in ("-", "없음", "null", "현재 안내", "다음 안내", "좌회전", "우회전", "직진", "유턴"):
+      continue
+    if key == "szTBTMainText":
+      # A bare junction can be the entire instruction. Never echo a turn sentence or destination.
+      if not name.isalnum() or name.isascii() or not name.endswith(("JC", "JCT", "IC", "분기점", "나들목", "교차로")):
+        continue
+    return guide, name[:32]
+  return None
+
+
 def guidance_log_fields(payload: bytes) -> dict[str, int | None]:
   """Read only numeric phone fields, before validation or relay coalescing."""
   if len(payload) > 64 * 1024:
