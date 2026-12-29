@@ -188,10 +188,17 @@ class ModelState:
     self.copy_outputs = compile_copy(self.outputs['outputs'].to('CPU'))
     self.parser = Parser()
 
+  def _empty_queue(self, name: str) -> Tensor:
+    shape, dtype = self.input_shapes[name]
+    return Tensor(np.zeros(shape, dtype=dtype), device=self.model_device).realize()
+
   def pack_inputs(self) -> None:
+    self.input_queues = {name: self._empty_queue(name) for name in self.state_pairs}
+    # Each JIT input needs distinct storage, even when both route histories have the same shape.
+    self.empty_route_queues = {name: self._empty_queue(name) for name in ('state_map_features_q', 'state_navigation_features_q')
+                               if self.navigation and name in self.state_pairs}
+
     # Pack host inputs into one upload to reduce USB transfer overhead for the eGPU.
-    self.input_queues = {name: Tensor(np.zeros(shape, dtype=dtype), device=self.model_device).realize()
-                         for name, (shape, dtype) in self.input_shapes.items() if name in self.state_pairs}
     shapes = {'tfm': ((2, 3, 3), np.dtype(np.float32))} | {name: spec for name, spec in self.input_shapes.items()
                                                           if name not in self.state_pairs and name != 'new_img'}
     npy_size = sum(round_up(math.prod(shape) * dtype.itemsize, 128) for shape, dtype in shapes.values())
@@ -213,22 +220,16 @@ class ModelState:
   def slice_outputs(self, model_outputs: np.ndarray, output_slices: dict[str, slice]) -> dict[str, np.ndarray]:
     return {k: model_outputs[np.newaxis, v] for k,v in output_slices.items()}
 
-  def _clear_queue(self, key: str):
-    # Copy zeros directly so a route change never compiles a kernel during a drive.
-    buf = self.input_queues[key]._buffer()
-    buf.copy_from(Tensor(np.zeros(buf.nbytes, dtype=np.uint8), device='NPY')._buffer())
-
-  def set_route(self, route_id: int):
-    if self.route_id != route_id:
-      # Discard history from a previous route without disturbing the vision or desire queues.
-      for key in ('state_map_features_q', 'state_navigation_features_q'):
-        if key in self.state_pairs:
-          self._clear_queue(key)
-      self.route_id = route_id
+  def _run_network(self, route_id: int) -> None:
+    # On a route boundary, read zeros for one inference without synchronous USB uploads.
+    # Keep the zero buffers out of the input/output swap so they can never become outputs.
+    queues = self.input_queues if self.route_id == route_id else self.input_queues | self.empty_route_queues
+    self.run_model(output_buffers=self.outputs, **queues)
+    self.route_id = route_id
 
   def run(self, bufs: Mapping[str, VisionBuf | np.ndarray], transforms: dict[str, np.ndarray],
           inputs: dict[str, np.ndarray], after_enqueue: Callable[[], None] | None = None, *,
-          automatic_desire=False, clear_atc=False) -> dict[str, np.ndarray]:
+          route_id: int = 0, automatic_desire=False, clear_atc=False) -> dict[str, np.ndarray]:
     for i, key in enumerate(self.vision_input_names):
       np.copyto(self.frames[i], np.frombuffer(bufs[key].data, dtype=np.uint8, count=self.frame_copy_size))
       self.npy['tfm'][i] = transforms[key]
@@ -249,7 +250,7 @@ class ModelState:
 
     self.copy_inputs()
     self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
-    self.run_model(output_buffers=self.outputs, **self.input_queues)
+    self._run_network(route_id)
     if self.chestnut and (err := Device[cast(str, self.outputs['outputs'].device)].error_state.host.view(fmt='q')[0]):
       raise RuntimeError(f"chestnut failed with {err}")
     if after_enqueue is not None:
@@ -272,7 +273,8 @@ class ModelState:
     self.run(dummy_frames, dict.fromkeys(self.vision_input_names, eye), {k: np.zeros(v, dtype=np.float32) for k, v in dims.items()})
     self.packed_input[:] = 0
     for key in self.state_pairs:
-      self._clear_queue(key)
+      buf = self.input_queues[key]._buffer()
+      buf.copy_from(Tensor(np.zeros(buf.nbytes, dtype=np.uint8), device='NPY')._buffer())
     self.prev_desire[:] = 0
 
 
@@ -517,11 +519,10 @@ def main(demo=False):
 
     mt1 = time.perf_counter()
     try:
-      if nav is not None:
-        model.set_route(nav.cue.route_id if nav.cue else 0)
       send_chestnut = (chestnut_state is not None and
                        run_count % round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None,
+                               route_id=nav.cue.route_id if nav is not None and nav.cue is not None else 0,
                                automatic_desire=atc is not None and bool(atc.desire),
                                clear_atc=nav is not None and nav.clear_atc)
     except Exception:

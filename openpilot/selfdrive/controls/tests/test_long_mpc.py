@@ -13,6 +13,7 @@ from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, TURN
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib import long_mpc
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.tests.test_auto_turn import set_turn_geometry
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.navigation.model_input import Guidance
 
@@ -365,8 +366,7 @@ class TestLongitudinalMpc(unittest.TestCase):
     planner, sm, nav, _ = self.turn_approach()
     self.enterContext(patch.object(planner.mpc, 'update'))
     cs, model = sm['carState'], sm['modelV2']
-    model.roadEdges = [{'x': [0., 10.], 'y': [y, y]} for y in (-2., 2.)]
-    model.roadEdgeStds, model.laneLineProbs = [.2, .2], [.1, .9, .9, .1]
+    set_turn_geometry(model)
     cs.vCluRatio = 1.
     speed = planner.v_desired_filter.x = 60. / 3.6
     distance = 200.
@@ -419,6 +419,29 @@ class TestLongitudinalMpc(unittest.TestCase):
     planner.update(sm, nav=nav)
     self.assertEqual(planner.output_a_target, -2.5)
     self.assertTrue(planner.output_should_stop)
+
+  def test_atc_speed_cap_with_an_occupied_side_and_no_signal(self):
+    planner, sm, nav, _ = self.turn_approach()
+    self.enterContext(patch.object(planner.mpc, 'update'))
+    cs, model = sm['carState'], sm['modelV2']
+    set_turn_geometry(model)
+    sm['radarState'].leadsLeft = [{'present': True, 'dRel': 8.5, 'vRel': -1.73}]
+    atc = AutoTurn(planner.CP.longitudinalActuatorDelay)
+    for i in range(19):
+      now = 1_000_000_000 + round(i * planner.dt * 1e9)
+      sm.logMonoTime = dict.fromkeys(sm.logMonoTime, now)
+      cue = Guidance(1, TURN.left_command, 85. - i * planner.dt * cs.vEgo, 1000, now)
+      atc.update(sm, cue, model, now, 50. / 3.6)
+      model.meta.atcTurnSpeed = atc.turn_speed
+      planner.update(sm, nav=nav)
+      self.assertFalse(atc.direction or atc.desire or atc.owns_signal)
+    self.assertGreater(planner.atc_turn_speed, 0.)
+    self.assertLess(planner.atc_turn_speed, cs.vEgo)
+    self.assertLess(planner.output_a_target, 0.)
+    self.assertEqual(cs.vCruise, 60.)
+    cs.brakePressed = True
+    planner.update(sm, nav=nav)
+    self.assertEqual(planner.atc_turn_speed, 0.)
 
   def test_atc_cap_release_and_control_exclusions(self):
     planner, sm, nav, _ = self.turn_approach()

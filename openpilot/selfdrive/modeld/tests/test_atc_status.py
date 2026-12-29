@@ -5,6 +5,7 @@ import pytest
 from openpilot.common.testing import stub
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
+from openpilot.selfdrive.controls.tests.test_auto_turn import set_turn_geometry
 from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
@@ -111,9 +112,7 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
       tbt.destinationDistance = tbt.distance + 1000
     inputs = control.update(sm, cs.vEgo, now)
     model = log.ModelDataV2.new_message()
-    model.roadEdges = [{"x": [0., 10.], "y": [y, y]} for y in (-2., 2.)]
-    model.roadEdgeStds = [.2, .2]
-    model.laneLineProbs = [.1, .9, .9, .1]
+    set_turn_geometry(model)
     control.fill_meta(model, True)
     logger.update(now, control, sm, model.meta, True)
     if inputs:

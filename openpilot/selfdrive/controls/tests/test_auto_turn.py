@@ -2,7 +2,19 @@ import pytest
 
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn, Desire, Direction, TURN, turn_speed_limit
+from openpilot.selfdrive.controls.lib.turn_side import SIDE, TurnSide, target_front_clear
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.navigation.model_input import Guidance
+
+
+def set_turn_geometry(model, *, edge=7., outer=5.25):
+  def line(y):
+    return {'x': ModelConstants.X_IDXS, 'y': [y] * ModelConstants.IDX_N}
+
+  model.laneLines = [line(y) for y in (-outer, -1.75, 1.75, outer)]
+  model.roadEdges = [line(y) for y in (-edge, edge)]
+  model.roadEdgeStds = [1.65, 1.65]
+  model.laneLineProbs = [.1, .9, .9, .1]
 
 
 class Approach(dict):
@@ -22,9 +34,7 @@ class Approach(dict):
     self.sensors = self['atcSensors']
     self.sensors.laneValid = self.sensors.signalsValid = self.sensors.rearValid = True
     self.model = log.ModelDataV2.new_message()
-    self.model.roadEdges = [{'x': [0., 10.], 'y': [y, y]} for y in (-2., 2.)]
-    self.model.roadEdgeStds = [.2, .2]
-    self.model.laneLineProbs = [.1, .9, .9, .1]
+    set_turn_geometry(self.model)
     self.model.meta.laneChangeAvailableRight = True
     self.model.meta.desireState = [0., 0., 0., 0., .9, 0., 0., 0.]
     self.distance = 30. if self.turn else 190.
@@ -83,11 +93,11 @@ def test_preview_precedes_speed_and_signal_gates(command):
   a.step(6)
   assert a.atc.direction and not a.atc.desire and a.atc.turn_speed == TURN.target_speed_mps
   a.step(55)
-  assert a.atc.canceled and a.atc.used
-  assert not a.atc.turn_speed and not a.atc.direction and not a.atc.desire
+  assert a.atc.used and not a.atc.direction and not a.atc.desire
+  assert a.atc.turn_speed == TURN.target_speed_mps  # no lamp feedback, still approaching
 
 
-@pytest.mark.parametrize('reason', ['map', 'stale', 'disabled', 'long', 'brake', 'gas', 'cancel', 'steer', 'blindspot', 'route', 'fault'])
+@pytest.mark.parametrize('reason', ['map', 'stale', 'disabled', 'long', 'brake', 'gas', 'cancel', 'steer', 'route', 'fault'])
 def test_turn_preview_withdrawal(reason):
   a = Approach(15)
   a['carControl'].longActive = True
@@ -102,8 +112,6 @@ def test_turn_preview_withdrawal(reason):
     a.route += 1
   elif reason == 'fault':
     a.cs.accFaulted = True
-  elif reason == 'blindspot':
-    a.cs.leftBlindspot = True
   elif reason in ('brake', 'gas', 'steer'):
     setattr(a.cs, {'brake': 'brakePressed', 'gas': 'gasPressed', 'steer': 'steeringPressed'}[reason], True)
   a.step(map_ok=reason != 'map', stale='radarState' if reason == 'stale' else '', enabled=reason != 'disabled')
@@ -277,7 +285,7 @@ def test_junction_evidence_and_right_only_policy():
   a.cs.vEgo = TURN.max_speed_mps + .1
   assert a.step(20) == Desire.none and not a.atc.direction
   a = Approach(10)
-  a.model.roadEdgeStds = []
+  a.model.roadEdges = []
   assert a.step(24) == Desire.none and not a.atc.direction
   a = Approach()
   assert a.step(24, move=False) == Desire.none and not a.atc.direction
@@ -395,3 +403,155 @@ def test_driver_veto_while_confirming_prevents_same_point_retry(command, reason)
   a.tail -= 150
   a.distance = 30. if a.turn else 190.
   a.signal()
+
+
+@pytest.mark.parametrize('command', [10, 15])
+@pytest.mark.parametrize('obstruction', ['blindspot', 'rear', 'object', 'closing', 'side_fault', 'geometry', 'missing'])
+def test_turn_speed_is_independent_of_lateral_admission(command, obstruction):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 60.
+  side = 'left' if command == TURN.left_command else 'right'
+  match obstruction:
+    case 'blindspot':
+      setattr(a.cs, side + 'Blindspot', True)
+    case 'rear':
+      setattr(a.sensors, side + 'Blocked', True)
+    case 'object':
+      setattr(a['radarState'], 'lead' + side.title(), {'present': True, 'dRel': -3., 'vRel': 2.})
+    case 'closing':
+      setattr(a['radarState'], 'leads' + side.title(), [{'present': True, 'dRel': 8.5, 'vRel': -1.73}])
+    case 'side_fault':
+      a.sensors.rearValid = False
+    case 'geometry':
+      set_turn_geometry(a.model, edge=5.)
+    case 'missing':
+      a.model.laneLines = []
+
+  assert a.step(46) == Desire.none
+  assert a.atc.turn_speed == TURN.target_speed_mps
+  assert not a.atc.owns_signal and not a.atc.used and not a.atc.desire
+
+  a.cs.brakePressed = True
+  a.step()
+  assert not a.atc.turn_speed
+
+
+@pytest.mark.parametrize('command', [10, 15])
+def test_signal_withdrawal_preserves_preview_and_driver_cancel_stops_it(command):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 50.
+  a.step(17)
+  assert a.atc.direction and not a.atc.desire
+  side = 'Left' if command == TURN.left_command else 'Right'
+  setattr(a['radarState'], 'lead' + side, {'present': True, 'dRel': 8.5, 'vRel': -1.73})
+  assert not a.step() and not a.atc.direction
+  assert a.atc.status == 'front_gap' and not a.atc.canceled
+  assert a.atc.used and a.atc.turn_speed == TURN.target_speed_mps
+  setattr(a['radarState'], 'lead' + side, {'present': False})
+  assert not a.step(7) and not a.atc.direction and a.atc.turn_speed
+  a.sensors.cancelButtonCount += 1
+  assert not a.step() and not a.atc.turn_speed
+  assert not a.step(7) and not a.atc.turn_speed and not a.atc.direction
+  a.tail -= 150
+  a.distance = 30.
+  a.step(17)
+  assert a.atc.direction and a.atc.turn_speed
+
+
+@pytest.mark.parametrize('command', [10, 15])
+def test_side_block_during_turn_withdraws_the_live_desire(command):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 50.
+  a.signal()
+  assert a.step(25) and a.atc.turn_speed
+  setattr(a.sensors, 'leftBlocked' if command == 15 else 'rightBlocked', True)
+  assert not a.step() and not a.atc.direction and a.atc.withdraw_desire
+  assert a.atc.used and a.atc.canceled and not a.atc.turn_speed
+  assert not a.step(6) and not a.atc.direction and not a.atc.withdraw_desire
+
+
+@pytest.mark.parametrize('left', [False, True])
+def test_turn_geometry_matches_opening_and_near_corner_conditions(left):
+  a = Approach(15 if left else 10)
+  side = TurnSide(left)
+  set_turn_geometry(a.model, edge=5.75)
+  for _ in range(SIDE.history_frames):
+    side.update_geometry(a.model)
+  assert side.far_gap == 4. and side.lane_available
+  assert not side.turn_candidate(False) and not side.turn_candidate(True)
+  # Only the far sample opens, with an adjacent lane still visible.
+  a.model.roadEdges[0 if left else 1].y = [5.75 * (-1 if left else 1)] * 13 + [7. * (-1 if left else 1)] * 20
+  side.update_geometry(a.model)
+  assert side.lane_available and side.turn_candidate(False)
+  set_turn_geometry(a.model, edge=2.1)
+  side.update_geometry(a.model)
+  assert side.lane_available and not side.turn_candidate(True)
+  for _ in range(SIDE.history_frames):
+    side.update_geometry(a.model)
+  assert not side.lane_available
+  assert side.turn_candidate(True) and not side.turn_candidate(False)
+
+
+@pytest.mark.parametrize('malformed', ['missing', 'short', 'nan', 'zero'])
+def test_invalid_geometry_cannot_qualify_as_no_adjacent_lane(malformed):
+  a = Approach(15)
+  a.distance = 18.
+  if malformed == 'missing':
+    a.model.roadEdges = []
+  elif malformed == 'short':
+    a.model.laneLines[1].y = [1.]
+  elif malformed == 'nan':
+    a.model.laneLines[0].y = [float('nan')] * ModelConstants.IDX_N
+  else:
+    for line in (*a.model.laneLines, *a.model.roadEdges):
+      line.y = [0.] * ModelConstants.IDX_N
+  assert not a.step(25) and not a.atc.direction
+
+
+@pytest.mark.parametrize('command', [10, 15])
+def test_imminent_turn_only_with_no_adjacent_lane(command):
+  a = Approach(command)
+  set_turn_geometry(a.model, edge=2.2)
+  assert not a.step(39) and not a.atc.direction and a.distance > TURN.request_distance_m
+  a.step(5)
+  assert a.atc.direction and not a.atc.desire
+  a.sensors.signalActive, a.cs.blinkerLamp = True, a.atc.direction
+  assert not a.step(20)
+  assert a.step(2) == (Desire.turnLeft if command == 15 else Desire.turnRight)
+
+
+@pytest.mark.parametrize('distance,relative,clear', [(5., 0., True), (5.01, -.1, False), (8., -1., True), (8., -1.01, False),
+                                                      (-1., 0., True), (float('nan'), 1., False), (7., float('nan'), False)])
+def test_reference_front_gap_handles_all_leads_and_boundary(distance, relative, clear):
+  radar = Approach()['radarState']
+  radar.leadsLeft = [{'present': False, 'dRel': 0.}, {'present': True, 'dRel': distance, 'vRel': relative}]
+  assert target_front_clear(radar, True) == clear
+  assert target_front_clear(radar, False)
+  radar.radarErrors.radarFault = True
+  assert not target_front_clear(radar, False)
+
+
+@pytest.mark.parametrize('interruption', ['none', 'id', 'other', 'reversal'])
+def test_bsd_hold_early_release_requires_the_same_receding_corner_track(interruption):
+  a = Approach(10)
+  radar = a['radarState']
+  side = TurnSide(False)
+  side.update_traffic(radar, 5., True)
+  for i in range(SIDE.receding_frames):
+    d = 4.5 + .25 * i
+    tracks = [{'present': True, 'radarTrackId': 200, 'dRel': d, 'vRel': 4.}]
+    if i == 3:
+      if interruption == 'id':
+        tracks[0]['radarTrackId'] = 201
+      elif interruption == 'other':
+        tracks.append({'present': True, 'radarTrackId': 201, 'dRel': 2., 'vRel': -1.})
+      elif interruption == 'reversal':
+        tracks[0]['dRel'] = d - 1.
+    radar.leadsRight = tracks
+    side.update_traffic(radar, 5., False)
+  assert bool(side.bsd_hold) == (interruption != 'none')
+  assert bool(side.blocked_reason(radar, False)) == (interruption != 'none')
+  assert side.blocked_reason(radar, True)  # current vehicle veto still wins

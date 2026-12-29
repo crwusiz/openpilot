@@ -6,6 +6,7 @@ from openpilot.cereal import log
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.atc_checks import CLEARANCE, COMMAND, LANE_LINE, SIGNAL, front_gap_blocked
 from openpilot.selfdrive.controls.lib.lane_change_availability import LaneChangeAvailability
+from openpilot.selfdrive.controls.lib.turn_side import TurnSide, radar_fault
 from openpilot.selfdrive.navigation.model_input import Guidance, fresh
 
 Direction = log.LaneChangeDirection
@@ -23,11 +24,6 @@ class TurnConfig:
   buffer_s: float = 2.
   signal_distance_m: float = 45.0
   request_distance_m: float = 20.0
-  edge_sample_m: float = 5.0
-  min_edge_distance_m: float = 1.0
-  max_edge_distance_m: float = 4.0
-  max_edge_std: float = 0.5
-  max_adjacent_line_prob: float = 0.5
 
 
 TURN = TurnConfig()
@@ -83,20 +79,8 @@ def turn_speed_limit(distance_m: float, delay_distance_m: float = 0.) -> float:
   return math.sqrt(target**2 + 2. * TURN.decel_mps2 * remaining)
 
 
-def outer_lane(model, left):
-  # A missing adjacent lane alone is not evidence of an outer lane.
-  index, side = (0, -1) if left else (1, 1)
-  if len(model.roadEdges) != 2 or len(model.roadEdgeStds) != 2 or len(model.laneLineProbs) != 4:
-    return False
-  edge = LaneChangeAvailability._sample_y(model.roadEdges[index], TURN.edge_sample_m)
-  return (edge is not None and TURN.min_edge_distance_m < side * edge < TURN.max_edge_distance_m
-          and 0. <= model.roadEdgeStds[index] < TURN.max_edge_std
-          and 0. <= model.laneLineProbs[0 if left else 3] < TURN.max_adjacent_line_prob)
-
-
 def clear_side(radar, speed, left):
-  errors = radar.radarErrors
-  if errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary:
+  if radar_fault(radar):
     return False
   leads = (radar.leadLeft, *radar.leadsLeft) if left else (radar.leadRight, *radar.leadsRight)
   # Check the entire target side. The nearest selected lead may be pulling
@@ -118,7 +102,9 @@ class AutoTurn:
     self.desire = Desire.none
     self.turn_speed = 0.
     self.point: Guidance | None = None
-    self.used = False
+    # A signal may be spent at a junction while its speed cap is still needed.
+    self.used = self.vetoed = False
+    self.left, self.right = TurnSide(True), TurnSide(False)
     self.approaching = False
     self.last_fix = 0
     self.travel = 0.
@@ -143,13 +129,14 @@ class AutoTurn:
   def owns_signal(self):
     return self.direction != Direction.none or self.last_time < self.feedback_until
 
-  def _stop(self, status="tracking", *, completed=False):
+  def _stop(self, status="tracking", *, completed=False, lateral_only=False):
     self.status = status
     if self.direction:
-      self.turn_speed = 0.
       self.feedback_until = self.last_time + SIGNAL.feedback_hold_s
-      self.canceled = not completed
-      self.withdraw_desire = self.canceled and self.desire != Desire.none
+      self.withdraw_desire = not completed and self.desire != Desire.none
+      self.canceled = not completed and (not lateral_only or self.withdraw_desire)
+      if self.canceled:
+        self.turn_speed = 0.
     self.direction = Direction.none
     self.desire = Desire.none
     self.clear_since = self.clear_frames = self.first_lane_stamp = self.last_lane_stamp = 0
@@ -163,12 +150,12 @@ class AutoTurn:
         or (point.route_id != cue.route_id and abs(point.tail - cue.tail) > TRACKING.new_junction_m)):
       self._stop()
       self.point = cue
-      self.used = self.approaching = self.canceled = False
+      self.used = self.vetoed = self.approaching = self.canceled = False
       self.last_fix, self.travel = cue.fix, 0.
       return False
     if (point.route_id != cue.route_id or point.command != cue.command or abs(point.tail - cue.tail) > TRACKING.tail_tolerance_m
         or cue.fix < self.last_fix):
-      self.used = True
+      self.used = self.vetoed = True
       return False
     if 0 < elapsed <= TIMING.max_frame_gap_s and math.isfinite(speed):
       self.travel += speed * elapsed
@@ -188,6 +175,13 @@ class AutoTurn:
       self.last_fix = cue.fix
     return self.approaching
 
+  def _preview_turn(self, cs, cc, cue: Guidance) -> float:
+    if self.vetoed or self.canceled or not cc.longActive or cs.accFaulted:
+      return 0.
+    # Guidance already projects the age of the phone fix. Account only for actuator delay here.
+    limit = turn_speed_limit(cue.distance, cs.vEgo * self.longitudinal_delay_s)
+    return limit if 0. < limit <= max(cs.vEgo, cs.vCruise / 3.6) else 0.
+
   def update(self, sm, cue: Guidance | None, model, now_ns: int, lane_change_min: float, *, enabled=True):
     self.withdraw_desire = False
     was_limiting = self.turn_speed > 0.
@@ -205,6 +199,8 @@ class AutoTurn:
       # A pending approach must be established again from new fixes.
       self.last_time = now
       self._stop("disabled")
+      self.left.reset()
+      self.right.reset()
       if not self.used:
         self.point = None
       self.approaching = False
@@ -217,18 +213,28 @@ class AutoTurn:
     cancel = cancel or any(event.pressed and str(event.type) == 'cancel' for event in cs.buttonEvents)
     override = lever or cs.steeringPressed or cs.brakePressed or cs.gasPressed or cc.cruiseControl.cancel or cancel
     continuous = 0 < now - self.last_time <= TIMING.max_frame_gap_s
+    if not continuous or model is None:
+      self.left.reset()
+      self.right.reset()
     turn = cue is not None and cue.command in (TURN.right_command, TURN.left_command)
+    if model is not None:
+      self.left.update_geometry(model)
+      self.right.update_geometry(model)
+      if (fresh(sm, 'radarState', now_ns, TIMING.max_radar_age_ns) and not radar_fault(sm['radarState'])
+          and fresh(sm, 'carState', now_ns, TIMING.max_car_age_ns) and math.isfinite(speed)):
+        self.left.update_traffic(sm['radarState'], speed, cs.leftBlindspot)
+        self.right.update_traffic(sm['radarState'], speed, cs.rightBlindspot)
     tracked = (cue is not None and (turn or cue.command in LANE_CHANGE.right_exit_commands) and cue.tail >= 0 and cue.fix > 0
                and 0 <= now_ns - cue.fix < TIMING.max_fix_age_ns and cue.distance > 0 and self._track(cue, now - self.last_time, speed))
     self.last_time = now
     # Respect a driver's veto during confirmation even if the live map cue
     # disappears in the same frame. Ordinary traffic blocks remain retryable.
-    if (not self.used and self.approaching and self.point is not None and (was_limiting or self.clear_since or in_signal_range(self.point, speed))
+    if (not self.vetoed and self.approaching and self.point is not None and (was_limiting or self.clear_since or in_signal_range(self.point, speed))
         and 0 <= now_ns - self.last_fix < TIMING.max_fix_age_ns and fresh(sm, 'carState', now_ns, TIMING.max_car_age_ns)):
       left = self.point.command == TURN.left_command
       countersteer = cs.steeringPressed and (cs.steeringTorque < 0 if left else cs.steeringTorque > 0)
       if cancel or lever or (cc.latActive and countersteer):
-        self.used = True
+        self.used = self.vetoed = True
     if not continuous or not tracked or model is None or cue is None:
       self._stop("tracking")
       return
@@ -239,7 +245,8 @@ class AutoTurn:
     if not (cc.enabled and cc.latActive and cs.canValid and not cs.canTimeout and str(cs.gearShifter) == 'drive'):
       self._stop("controls")
       return
-    if not sensors.rearValid or not sensors.signalsValid:
+    radar = sm['radarState']
+    if not sensors.signalsValid or radar_fault(radar):
       self._stop("sensors")
       return
     if (not math.isfinite(speed) or speed <= TRACKING.min_speed_mps or cs.steerFaultTemporary or cs.steerFaultPermanent
@@ -249,50 +256,67 @@ class AutoTurn:
 
     left = cue.command == TURN.left_command
     lamp = SIGNAL.left_lamp if left else SIGNAL.right_lamp
-    blocked = (sensors.leftBlocked or cs.leftBlindspot) if left else (sensors.rightBlocked or cs.rightBlindspot)
     opposite = cs.rightBlinker if left else cs.leftBlinker
     changing = model.meta.laneChangeState != log.LaneChangeState.off
-    if changing and not self.direction:
-      self.used = True
-    lane_stamp = sensors.laneMonoTime
-    if (blocked or opposite or cs.blinkerLamp not in (0, lamp) or not clear_side(sm['radarState'], speed, left)
-        or (not turn and speed < lane_change_min)
-        or (not turn and (not sensors.laneValid or not lane_stamp or not 0 <= now_ns - lane_stamp < LANE_LINE.max_age_ns
-                          or lane_stamp < self.last_lane_stamp or cs.rightLaneLine % 10 in LANE_LINE.solid_types))
-        or (not self.direction and (self.used or sensors.signalActive or cs.leftBlinker or cs.rightBlinker or cs.blinkerLamp))):
+    if changing and (turn or not self.direction):
+      self.used = self.vetoed = True
+      self._stop("blocked")
+      return
+    if opposite or cs.blinkerLamp not in (0, lamp) or (not self.owns_signal and (cs.leftBlinker or cs.rightBlinker or cs.blinkerLamp)):
       self._stop("blocked")
       return
 
-    # Preview a confirmed junction before the speed and distance gates for
-    # signaling. A speed request alone never owns a lamp or sends a desire.
-    if turn and cc.longActive and not cs.accFaulted and not changing:
-      # Guidance already accounts for the age of the phone fix. Project only
-      # the extra distance traveled before the longitudinal actuators respond.
-      limit = turn_speed_limit(cue.distance, speed * self.longitudinal_delay_s)
-      if limit <= max(speed, cs.vCruise / 3.6):
-        self.turn_speed = limit
-    if turn and speed >= TURN.max_speed_mps:
-      self._stop("approach" if self.turn_speed and not self.direction else "blocked")
+    # Only verified navigation and driver/vehicle eligibility are shared.
+    # No side, lane, or automatic lamp state is required for a speed preview.
+    if turn:
+      self.turn_speed = self._preview_turn(cs, cc, cue)
+
+    if not sensors.rearValid:
+      self._stop("sensors", lateral_only=turn)
+      return
+    if not self.direction and (self.used or sensors.signalActive or cs.leftBlinker or cs.rightBlinker or cs.blinkerLamp):
+      self._stop("used" if turn and self.used else "blocked")
       return
 
-    self.last_lane_stamp = lane_stamp
-    if not self.executing:
-      ready = outer_lane(model, left) if turn else cs.rightLaneLine == LANE_LINE.white_dashed and model.meta.laneChangeAvailableRight
-      if not ready or not in_signal_range(cue, speed):
-        self._stop("lane" if not ready else "distance")
+    lane_stamp = sensors.laneMonoTime
+    if turn:
+      side = self.left if left else self.right
+      if speed >= TURN.max_speed_mps or not in_signal_range(cue, speed):
+        self._stop("approach" if self.turn_speed else "distance", lateral_only=True)
         return
-      if not self.direction:
-        self.status = "confirming"
-        # Require continuous clearance and fresh dashed evidence. A republished
-        # camera frame cannot by itself establish a newly opened lane.
-        self.clear_since = self.clear_since or now_ns
-        self.clear_frames += 1
-        self.first_lane_stamp = self.first_lane_stamp or lane_stamp
-        if (self.clear_frames < TIMING.clear_frames or now_ns - self.clear_since < CLEARANCE.confirm_ns
-            or (not turn and lane_stamp - self.first_lane_stamp < CLEARANCE.confirm_ns)):
+      if not side.geometry_valid or (not self.executing and not side.turn_candidate(cue.distance <= TURN.request_distance_m)):
+        self._stop("lane", lateral_only=True)
+        return
+      reason = side.blocked_reason(radar, sensors.leftBlocked if left else sensors.rightBlocked)
+      # Preserve the vehicle's additional rear and secondary-lead veto on live requests.
+      if reason or not clear_side(radar, speed, left):
+        self._stop(reason or "side_object", lateral_only=True)
+        return
+    else:
+      if (sensors.rightBlocked or cs.rightBlindspot or not clear_side(radar, speed, False)
+          or speed < lane_change_min or not sensors.laneValid or not lane_stamp or not 0 <= now_ns - lane_stamp < LANE_LINE.max_age_ns
+          or lane_stamp < self.last_lane_stamp or cs.rightLaneLine % 10 in LANE_LINE.solid_types):
+        self._stop("blocked")
+        return
+      if not self.executing:
+        ready = cs.rightLaneLine == LANE_LINE.white_dashed and model.meta.laneChangeAvailableRight
+        if not ready or not in_signal_range(cue, speed):
+          self._stop("lane" if not ready else "distance")
           return
-        self.direction = Direction.left if left else Direction.right
-        self.started, self.used = now, True
+
+    self.last_lane_stamp = lane_stamp
+    if not self.executing and not self.direction:
+      self.status = "confirming"
+      # Require continuous clearance and fresh dashed evidence. A republished
+      # camera frame cannot by itself establish a newly opened lane.
+      self.clear_since = self.clear_since or now_ns
+      self.clear_frames += 1
+      self.first_lane_stamp = self.first_lane_stamp or lane_stamp
+      if (self.clear_frames < TIMING.clear_frames or now_ns - self.clear_since < CLEARANCE.confirm_ns
+          or (not turn and lane_stamp - self.first_lane_stamp < CLEARANCE.confirm_ns)):
+        return
+      self.direction = Direction.left if left else Direction.right
+      self.started, self.used = now, True
 
     # Wait for the acknowledged SPAS session and actual lamp feedback. Never treat
     # the software request itself as confirmation, or feed its lamp into manual LC.
@@ -301,7 +325,7 @@ class AutoTurn:
       self.last_lamp = now
     if (now - self.started >= TIMING.max_duration_s or (not self.first_lamp and now - self.started >= SIGNAL.timeout_s)
         or (self.first_lamp and (not sensors.signalActive or now - self.last_lamp >= SIGNAL.max_lamp_gap_s))):
-      self._stop("lamp_timeout" if not self.first_lamp else "timeout")
+      self._stop("lamp_timeout" if not self.first_lamp else "timeout", lateral_only=turn)
       return
     self.status = "signal" if self.first_lamp else "wait_lamp"
     if not self.first_lamp or now - self.first_lamp < SIGNAL.min_time_s:
