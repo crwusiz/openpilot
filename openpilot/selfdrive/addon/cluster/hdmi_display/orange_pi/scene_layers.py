@@ -286,6 +286,7 @@ class LayeredRenderer(ClusterRenderer):
     self._sync_path = None
     self._async_path_failed = False
     self._hud_cache_key = self._hud_cache_image = None
+    self._barrier_sides = ()
     self.overlay_update = None
     self._overlay_storage = None
     self._shared_rgba = self._can_share_rgba()
@@ -845,6 +846,9 @@ class LayeredRenderer(ClusterRenderer):
     # instruments or rejects the result on a warning or layout change.
     if self._hud_prefetch is not None and self._parallel_path:
       hud = self._with_guidance_title(hud)
+      # Predict only the icon visibility. Publication checks the current projection.
+      if self._barrier_sides:
+        hud = hud | dict.fromkeys(self._barrier_sides, False)
       key = self._hud_key(hud, True, preparing=True)
       if key is not None and key != self._hud_cache_key:
         # Only share the immutable pixels of a published HUD. The worker
@@ -862,13 +866,15 @@ class LayeredRenderer(ClusterRenderer):
     self._source_to_panel[1, 2] += self.camera_y
     model_valid, hud, path = models.get_render_data()
     hud = self._with_guidance_title(hud)
+    barriers, display_hud = self._prepare_blind_spots(path, hud) if has_camera and model_valid else ({}, hud)
+    self._barrier_sides = tuple(barriers)
     self._update_long_indicator(hud, started)
     snapshot_at = time.monotonic()
     # Camera and metadata arrive independently. Reuse a complete immutable HUD
     # while its current values are unchanged, including across path updates.
     # Blinkers animate on the renderer's clock; stale-data text is drawn by the
     # scene after this call. The longitudinal indicator uses its current pixels.
-    hud_key = self._hud_key(hud, has_camera)
+    hud_key = self._hud_key(display_hud, has_camera)
     cacheable = hud_key is not None
     hud_reused = cacheable and self._hud_cache_image is not None and hud_key == self._hud_cache_key
     # SDL damage is relative to the last published image, even if the
@@ -939,7 +945,7 @@ class LayeredRenderer(ClusterRenderer):
     try:
       if not hud_reused:
         if prepared is None or damage:
-          self._draw_hud(image, hud, has_camera, damage, hud_key.blinker_steps if hud_key is not None else None)
+          self._draw_hud(image, display_hud, has_camera, damage, hud_key.blinker_steps if hud_key is not None else None)
         self._hud_cache_key = deepcopy(hud_key) if cacheable else None
         self._hud_cache_image = image if cacheable else None
     finally:
@@ -974,6 +980,11 @@ class LayeredRenderer(ClusterRenderer):
       lead_elapsed = self._lead_elapsed
       if eligible:
         self._sync_path = request, (path_pixels, {"path": path_elapsed, "path_cpu": path_cpu, "path_labels": lead_elapsed})
+    if barriers:
+      # The worker can retain an older path. Apply this frame's warnings without
+      # mutating that shared layer or waiting for the next path to complete.
+      path_pixels = path_pixels.copy() if path_pixels is not None else np.zeros((self.camera_h, self.camera_w, 4), np.uint8)
+      self._draw_blind_spot_barriers(path_pixels, barriers)
     self.last_frame_timings = {"camera_copy": copied_at - snapshot_at, "snapshot": snapshot_at - started,
                                "path": path_elapsed, "path_cpu": path_cpu, "hud": hud_elapsed, "hud_cpu": hud_cpu,
                                "hud_reused": int(hud_reused), "hud_prepared": int(prepared is not None), "hud_prepare_jobs": jobs,

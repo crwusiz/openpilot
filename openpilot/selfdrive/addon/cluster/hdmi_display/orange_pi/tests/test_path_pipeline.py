@@ -66,6 +66,82 @@ def block_path(monkeypatch):
   return entered, release, requests
 
 
+@pytest.mark.parametrize("engaged", [False, True])
+def test_blind_spot_wall_follows_each_inner_lane_in_rgb_and_layered_views(scene, engaged):
+  value, _ = scene
+  update = state()
+  update["path"]["calib_transform"][0][1] = 910  # Device y points right.
+  update["hud"].update(enabled=engaged, lat_active=engaged, left_blindspot=False, right_blindspot=False)
+  value.update(update)
+  normal = value.render_layers()
+  x, y, width, height = normal.camera_rect
+  original = np.asarray(normal.to_image())[y:y + height, x:x + width]
+  for left, right in ((True, False), (False, True), (True, True), (False, False)):
+    update["hud"].update(left_blindspot=left, right_blindspot=right)
+    value.update(update)
+    layers = value.render_layers()
+    assert layers.overlay.tobytes() == normal.overlay.tobytes()  # No duplicate HUD icons.
+    camera = np.asarray(layers.to_image())[y:y + height, x:x + width]
+    rgb = np.asarray(value.render())[y:y + height, x:x + width]
+    np.testing.assert_allclose(camera, rgb, atol=2)
+    for direction, active in ((-1, left), (1, right)):
+      column = width // 2 + direction * 230
+      red = camera[:, column, 0].astype(int) - original[:, column, 0]
+      if active:
+        rows = np.flatnonzero(red > 20)
+        assert len(rows) > 40
+        assert red[rows[-3]] > red[rows[3]] + 80
+      else:
+        assert not red.any()
+    np.testing.assert_array_equal(camera[:, width // 2], original[:, width // 2])
+
+
+@pytest.mark.parametrize("missing", ["empty", "invisible", "collapsed", "zero_probability", "stale"])
+def test_blind_spot_icon_fallback_is_per_side(scene, monkeypatch, missing):
+  value, _ = scene
+  update = state()
+  update["hud"].update(left_blindspot=True, right_blindspot=True)
+  path = update["path"]
+  if missing == "empty":
+    path["lane_lines"][1] = [[], [], []]
+  elif missing in ("invisible", "collapsed"):
+    path["lane_lines"][1][1] = [-100.0 if missing == "invisible" else 0.0] * len(path["path_x"])
+  elif missing == "zero_probability":
+    path["lane_line_probs"][1] = 0.0
+  else:
+    update["model_age_ms"] = 501
+  icons = []
+  monkeypatch.setattr(value.renderer, "_icon", lambda _image, name, *_args, **_kwargs: icons.append(name))
+  value.update(update)
+  for render in (value.render, value.render_layers):
+    icons.clear()
+    render()
+    assert "blind_spot_left" in icons
+    assert ("blind_spot_right" in icons) == (missing == "stale")
+
+
+def test_blind_spot_changes_do_not_wait_for_or_modify_a_retained_path(scene, monkeypatch):
+  value, _ = scene
+  first = value.render_layers()
+  original = first.path.copy()
+  entered, release, _ = block_path(monkeypatch)
+  try:
+    value.set_gpu_camera(True)
+    value.render_layers()
+    assert entered.wait(3)
+    update = state()
+    update["hud"]["left_blindspot"] = True
+    value.update(update)
+    warning = value.render_layers()
+    assert np.any(warning.path != original)
+    value.update(state())
+    np.testing.assert_array_equal(value.render_layers().path, original)
+    np.testing.assert_array_equal(first.path, original)
+    assert np.any(warning.path != original)
+  finally:
+    release.set()
+
+
 def test_gpu_camera_and_current_hud_continue_while_path_is_blocked(scene, monkeypatch):
   value, now = scene
   first = value.render_layers()

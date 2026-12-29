@@ -106,6 +106,11 @@ BLINKER = BlinkerConfig()
 class PathDrawConfig:
   gradient_bands: int = 8
   blend_strip_height: int = 64
+  blind_spot_distance_m: float = 40.0
+  blind_spot_base_m: float = 0.05
+  blind_spot_height_m: float = 0.60
+  blind_spot_bands: int = 32
+  blind_spot_alpha: int = 230
   radar_to_camera_m: float = 1.52  # Matches radard for the standalone renderer.
   lead_position_rc: float = 0.2
   lead_fade_rc: float = 0.1
@@ -751,6 +756,9 @@ class ClusterRenderer:
     path_cpu_started = thread_time()
     if has_camera and model_valid:
       frame = self._draw_model_path(frame, path_data, hud_data)
+      barriers, hud_data = self._prepare_blind_spots(path_data, hud_data)
+      if barriers:
+        self._draw_blind_spot_barriers(camera_region, barriers)
     else:
       self._reset_leads()
     path_cpu_elapsed = thread_time() - path_cpu_started
@@ -857,7 +865,7 @@ class ClusterRenderer:
     return pixels, valid
 
   def _map_line_to_polygon(self, xs, ys, zs, width, z_offset, calib_transform,
-                           max_distance=model_render_support.MAX_DRAW_DISTANCE, allow_invert=True, *, return_indices=False):
+                           max_distance=model_render_support.MAX_DRAW_DISTANCE, allow_invert=True, *, return_indices=False, right_z_offset=None):
     count = min(len(xs), len(ys), len(zs))
     if count < 2:
       return None
@@ -867,7 +875,7 @@ class ClusterRenderer:
     if len(raw) < 2:
       return None
     left = raw + np.array([0.0, -width, z_offset], dtype=np.float32)
-    right = raw + np.array([0.0, width, z_offset], dtype=np.float32)
+    right = raw + np.array([0.0, width, z_offset if right_z_offset is None else right_z_offset], dtype=np.float32)
     left_px, left_valid = self._project_points(left, calib_transform, model_render_support.CLIP_MARGIN)
     right_px, right_valid = self._project_points(right, calib_transform, model_render_support.CLIP_MARGIN)
     valid = left_valid & right_valid
@@ -890,6 +898,66 @@ class ClusterRenderer:
     if return_indices:
       return polygon, np.flatnonzero(in_range)[valid][keep]
     return polygon
+
+  def _prepare_blind_spots(self, path, hud):
+    """Keep the HUD icon for each warning that cannot be projected onto its lane."""
+    barriers = {}
+    if not (hud.get("left_blindspot") or hud.get("right_blindspot")) or path.get("calib_transform") is None:
+      return barriers, hud
+    lines = path.get("lane_lines") or []
+    probabilities = path.get("lane_line_probs") or []
+    for index, side in ((1, "left_blindspot"), (2, "right_blindspot")):
+      if not hud.get(side) or index >= len(lines) or len(lines[index]) != 3:
+        continue
+      if index < len(probabilities) and probabilities[index] <= 0.0:
+        continue
+      # The old Big UI barrier used two heights on the same lane, with z positive down.
+      polygon = self._map_line_to_polygon(*lines[index], 0.0, -PATH_DRAW.blind_spot_base_m, path["calib_transform"],
+                                          max_distance=PATH_DRAW.blind_spot_distance_m, allow_invert=False,
+                                          right_z_offset=-PATH_DRAW.blind_spot_height_m)
+      if polygon is None or cv2.contourArea(polygon) == 0:
+        continue
+      barrier = self._blind_spot_mask(polygon)
+      if barrier is not None:
+        barriers[side] = barrier
+    if barriers:
+      hud = hud | dict.fromkeys(barriers, False)
+    return barriers, hud
+
+  def _blind_spot_mask(self, polygon):
+    polygon -= (self.camera_x, self.camera_y)
+    x, y, w, h = cv2.boundingRect(polygon)
+    x0, y0 = max(x, 0), max(y, 0)
+    x1, y1 = min(x + w, self.camera_w), min(y + h, self.camera_h)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+      return None
+
+    # Interpolate between the projected edges at each lane sample so the
+    # gradient follows bends and grows taller as the lane approaches the car.
+    polygon -= (x0, y0)
+    base, top = np.split(polygon, 2)
+    bands = PATH_DRAW.blind_spot_bands
+    edges = np.linspace(top[::-1], base, bands + 1).round().astype(np.int32)
+    mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+    for i, strip in enumerate(np.concatenate((edges[:-1], edges[1:, ::-1]), axis=1)):
+      cv2.fillPoly(mask, [strip], round(PATH_DRAW.blind_spot_alpha * (i + 0.5) / bands), lineType=cv2.LINE_AA)
+    # Trim off-screen parts before blending and soften the distant cutoff.
+    left, upper, width, height = cv2.boundingRect(mask)
+    if width < 2 or height < 2:
+      return None
+    alpha = mask[upper:upper + height, left:left + width].astype(np.float32) / 255.0
+    fade = height // 5
+    alpha[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)[:, None]
+    return x0 + left, y0 + upper, alpha
+
+  @staticmethod
+  def _draw_blind_spot_barriers(camera_region, barriers):
+    for x, y, alpha in barriers.values():
+      roi = camera_region[y:y + alpha.shape[0], x:x + alpha.shape[1]]
+      # Opaque source alpha gives the same blend on RGB and premultiplied RGBA.
+      red = np.empty_like(roi)
+      cv2.rectangle(red, (0, 0), (roi.shape[1], roi.shape[0]), (255, 0, 0, 255), -1)
+      cv2.blendLinear(roi, red, 1.0 - alpha, alpha, dst=roi)
 
   @staticmethod
   def _fill_polygon_alpha(image, polygon, color, alpha, blender=None):
