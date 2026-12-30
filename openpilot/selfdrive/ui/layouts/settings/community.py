@@ -39,6 +39,9 @@ DESCRIPTIONS = {
   'canfd_blinkers': tr_noop(
     "Use APRK/SPAS for confirmed lane changes on compatible Hyundai CAN-FD vehicles. Takes effect on the next vehicle start."
   ),
+  'canfd_blinker_sync': tr_noop(
+    "IONIQ 5 PE Camera SCC only. Requires CAN-FD SPAS Blinkers and compatible Panda firmware. Bench test before use. Applies at next start."
+  ),
   'radar_track': tr_noop(
     "Enable the use of Radar Tracks (Note: This disables AEB)."
   ),
@@ -400,6 +403,12 @@ class CommunityLayout(Widget):
         description=lambda: DESCRIPTIONS["canfd_blinkers"],
         initial_state=self._params.get_bool("CanfdBlinkerControl"),
         callback=lambda state: self._params.put_bool("CanfdBlinkerControl", state, block=True),
+      ),
+      toggle_item(
+        lambda: tr("Panda SPAS Sync (Experimental)"),
+        description=lambda: DESCRIPTIONS["canfd_blinker_sync"],
+        initial_state=self._params.get_bool("CanfdBlinkerSync"),
+        callback=lambda state: self._params.put_bool("CanfdBlinkerSync", state, block=True),
       ),
       *self._navigation_toggles.values(),
       toggle_item(

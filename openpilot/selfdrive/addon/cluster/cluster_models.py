@@ -856,7 +856,7 @@ class ClusterModels:
     if self.camera_intrinsics is not None:
       calib_transform = np.asarray(self.camera_intrinsics @ self.view_from_calib, dtype=np.float32)
 
-    return {
+    path = {
       "path_x": self.path_x,
       "path_y": self.path_y,
       "path_z": self.path_z,
@@ -875,6 +875,14 @@ class ClusterModels:
       "camera_height": self.camera_height,
       "calib_transform": calib_transform,
     }
+    # Big and Mici still use radar leadOne for path length when the labels
+    # are showing the end-to-end model's leads. Send that override only then.
+    if self.leads and self.sm['longitudinalPlan'].longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e:
+      lead = self.sm['radarState'].leadOne
+      if lead.present:
+        path["radar_lead"] = {"present": True, "d_rel": float(lead.dRel), "d_camera": float(lead.dRel + RADAR_TO_CAMERA),
+                              "y_rel": float(lead.yRel)}
+    return path
 
   def get_render_data(self):
     """Return model validity, HUD state, and path data from one update cycle."""

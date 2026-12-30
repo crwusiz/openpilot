@@ -162,7 +162,7 @@ class TestDashboardHelpers(unittest.TestCase):
       'Default': ['PcmCruise', 'Cruise State Controls', 'CANFD HDA2', 'CameraSCC', 'Radar Track', 'Alpha Longitudinal'],
       'Hardware': ['Cabin Camera Hardware Missing', 'Language (en/ko)'],
       'Cluster': ['Cluster', 'TBT Guidance Display'],
-      'Navigation': ['Navigation', 'NOO · N16', 'CANFD SPAS Blinkers', 'Auto Turn Control'],
+      'Navigation': ['Navigation', 'NOO · N16', 'CANFD SPAS Blinkers', 'Panda SPAS Sync (Experimental)', 'Auto Turn Control'],
     }
     with client, patch.object(dashboard, 'params', params), patch.object(ui, 'timer'), patch.object(dashboard, 'get_connected_pi_ip', return_value=None):
       dashboard.render_tab_toggles()
@@ -339,6 +339,11 @@ class TestDashboardHelpers(unittest.TestCase):
       blinker = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props.get('aria-label') == 'CANFD SPAS Blinkers')
       self.assertFalse(blinker.value)
       blinker.set_value(True)
+      self.assertTrue(params.get_bool('CanfdBlinkerControl'))
+      sync = next(e for e in client.elements.values() if isinstance(e, ui.switch) and e.props.get('aria-label') == 'Panda SPAS Sync (Experimental)')
+      self.assertFalse(sync.value)
+      sync.set_value(True)
+      self.assertTrue(params.get_bool('CanfdBlinkerSync'))
       self.assertTrue(params.get_bool('CanfdBlinkerControl'))
       self.assertFalse(params.get_bool('ClusterShowTbt'))
 

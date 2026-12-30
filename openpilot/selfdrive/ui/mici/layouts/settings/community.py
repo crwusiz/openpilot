@@ -24,6 +24,7 @@ class CommunityLayoutMici(NavScroller):
     is_hda2 = BigParamControl("CANFD Car HDA2", "IsHda2", toggle_callback=restart_needed_callback)
     camera_scc = BigParamControl("CameraSCC (LongControl)", "CameraSccEnable", toggle_callback=restart_needed_callback)
     canfd_blinkers = BigParamControl("CAN-FD SPAS Blinkers", "CanfdBlinkerControl", toggle_callback=restart_needed_callback)
+    canfd_sync = BigParamControl("Panda SPAS Sync (Experimental)", "CanfdBlinkerSync", toggle_callback=restart_needed_callback)
     navigation_toggles = {key: BigParamControl(title, key, description=description) for key, title, description in NAVIGATION_TOGGLES}
     radar_track = BigParamControl("Radar Track", "RadarTrackEnable", toggle_callback=restart_needed_callback)
     driver_cam_missing = BigParamControl("Driver Camera Hardware Missing", "CabinCameraHardwareMissing", toggle_callback=restart_needed_callback)
@@ -35,6 +36,7 @@ class CommunityLayoutMici(NavScroller):
       is_hda2,
       camera_scc,
       canfd_blinkers,
+      canfd_sync,
       *navigation_toggles.values(),
       KoreaMapButton(),
       radar_track,
@@ -49,6 +51,7 @@ class CommunityLayoutMici(NavScroller):
       ("IsHda2", is_hda2),
       ("CameraSccEnable", camera_scc),
       ("CanfdBlinkerControl", canfd_blinkers),
+      ("CanfdBlinkerSync", canfd_sync),
       *navigation_toggles.items(),
       ("RadarTrackEnable", radar_track),
       ("CabinCameraHardwareMissing", driver_cam_missing),

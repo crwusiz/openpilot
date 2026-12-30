@@ -323,7 +323,7 @@ class AutoTurn:
       self.direction = Direction.left if left else Direction.right
       self.started, self.used = now, True
 
-    # Wait for the acknowledged SPAS session and actual lamp feedback. Never treat
+    # Wait for SPAS transport confirmation and actual lamp feedback. Never treat
     # the software request itself as confirmation, or feed its lamp into manual LC.
     if sensors.signalActive and cs.blinkerLamp == lamp:
       self.first_lamp = self.first_lamp or now

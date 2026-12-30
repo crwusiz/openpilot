@@ -639,6 +639,21 @@ def test_incomplete_e2e_lead_does_not_discard_the_other_vehicle(cluster_models):
   ]
 
 
+def test_e2e_preserves_radar_path_distance_without_changing_the_label(cluster_models):
+  state = cluster_models
+  state.messages['longitudinalPlan'] = stub(longitudinalPlanSource=1)
+  state.messages['carState'] = _car_message(12., 0.)
+  state.messages['modelV2'] = stub(leadsV3=[stub(x=[21.], y=[0.5], v=[12.], prob=0.9)] * 2)
+  state.messages['radarState'] = stub(leadOne=stub(present=True, dRel=14., yRel=-1.))
+  state.models.sm.valid['radarState'] = state.models.sm.alive['radarState'] = True
+  state.models._update_leads()
+  path = state.models.get_path_data()
+  assert path['leads'][0]['d_rel'] == 21.
+  assert path['radar_lead'] == {'present': True, 'd_rel': 14., 'd_camera': 15.52, 'y_rel': -1.}
+  state.models.sm.alive['radarState'] = False
+  assert 'radar_lead' not in state.models.get_path_data()
+
+
 def test_default_render_derives_each_input_update_for_usb(cluster_models):
   state = cluster_models
   assert not state.models._defer_render_updates

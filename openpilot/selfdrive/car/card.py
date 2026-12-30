@@ -304,6 +304,7 @@ class Car:
       session = self.spas_signals.session
       sensors.atcSensors.signalActive = session is not None and session.state == 'active'
       sensors.atcSensors.signalBlock = self.spas_signals.signal_block
+      sensors.atcSensors.signalSync = self.spas_signals.signal_sync
       self.pm.send('atcSensors', sensors)
     if ready:
       self.controls_update(CS, self.sm['carControl'], spas_sends)

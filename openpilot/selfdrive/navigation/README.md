@@ -33,6 +33,8 @@ Navigation이 켜져 있고 검증된 N16이 준비되어 있으면 주행 시�
 | --- | --- |
 | Navigation | Navdy 안내가 활성화되면 우선 사용한다. 휴대폰 안내를 종료하면 comma connect 목적지를 사용할 수 있다. |
 | NOO · N16 | Navigation과 준비된 Chestnut 모델이 필요하다. 인식한 TBT는 지도가 없어도 모델에 전달된다. |
+| CAN-FD SPAS Blinkers | 지원 차량에서 방향지시등 제어를 허용한다. 기본 전송 방식은 APRK의 진단 응답을 확인한다. |
+| Panda SPAS Sync (Experimental) | 기본값은 꺼짐이다. 아이오닉 5 PE Camera SCC에서 CAN-FD SPAS Blinkers와 함께 켜면 다음 시동부터 순정 SPAS 수신에 맞춰 Panda가 처리한다. |
 | Auto Turn Control | NOO와 CAN-FD SPAS Blinkers가 모두 필요하다. SPAS 설정 변경 시 재시작 안내를 따른다. |
 
 ### 주행 화면의 길안내
@@ -70,10 +72,18 @@ N16의 `mapsd`도 설치된 한국 지도를 먼저 연다. 같은 파일의 차
 
 지도 파일이 없을 때만 기존 원격 타일을 요청한다. 이 경우 서버 인증이 필요하다. 처음 다운로드가 완료되면 원격 요청을 재시도하는 중에도 약 2초 간격으로 설치 여부를 확인한다. 이미 사용 중인 로컬 지도를 교체하면 다음에 렌더러를 열 때 바뀐 파일을 읽는다.
 
+## Panda SPAS 동기화 검증
+
+이 실험 기능에는 openpilot, opendbc와 Panda의 변경이 모두 필요하다. 해당 차량의 CAN-FD Camera SCC 구성과 호환되는 Panda 펌웨어를 사용해야 한다. 기존 빌드 정책상 종방향 제어가 비활성화된 릴리스에서는 동기화도 허용되지 않는다. 설정을 바꾸기 전에 먼저 폐쇄된 벤치에서 검증한다.
+
+- 시동 시 한 가지 방식만 선택한다. 동기화 모드에서는 APRK 진단 세션을 열거나 순정 ECU를 중단하지 않는다. 설정이 맞지 않거나 확인이 실패해도 다른 방식으로 재시도하지 않는다.
+- ECAN 0에서 순정 SPAS1·SPAS2와 방향지시등 레버가 정상일 때만 요청을 받는다. Panda는 다음 순정 SPAS2를 받은 시점에 한 번만 응답할 수 있다. 방향, 카운터, 체크섬을 제외한 순정 데이터를 보존한다. 운전자 개입, 차량 상태 이상, 송신 대기열 적체가 있으면 해당 응답을 폐기한다.
+- 벤치에서 레버·페달·조향 개입과 제어 해제 시 중단, 실제 좌우 점등과 소등, 이상 프레임과 버스 오류, 송신 큐 포화 시 지연 송신 여부를 확인한다. 로그 재생만으로 차량이 신호를 수용하는지 알 수 없다.
+
 ## ATC가 요청하는 동작
 
 - Navdy가 보내는 네이버와 일부 TMAP 회전·분기 코드, 남은 거리와 경로 좌표가 필요하다. GPS와 설치된 한국 지도 또는 사용 가능한 원격 타일로 같은 경로의 지도가 갱신되어야 한다. comma connect 경로에는 ATC가 동작하지 않는다.
-- 지원되는 현대차그룹 CAN-FD CCNC 차량에서 전방 및 측후방 감지 정보, 순정 사각지대 경고, SPAS 응답과 실제 방향지시등 점등을 확인한다. 방향지시등이 확인된 뒤 최소 1초가 지나야 주행 모델에 기동을 요청한다.
+- 지원되는 현대차그룹 CAN-FD CCNC 차량에서 전방 및 측후방 감지 정보, 순정 사각지대 경고, SPAS 전송 상태와 실제 방향지시등 점등을 확인한다. 방향지시등이 확인된 뒤 최소 1초가 지나야 주행 모델에 기동을 요청한다.
 - 일반도로의 좌·우회전에서 경로와 접근이 확인되면 ATC가 감속 상한을 먼저 계산한다. 옆 차로가 막혀 있거나 방향지시등이 켜지지 않아도 감속 상한을 적용할 수 있다. 차량의 설정속도는 바꾸지 않으며 기존 속도 제한과 선행차·주행 모델의 더 강한 감속을 우선한다.
 - 좌·우회전 후보는 시속 35 km 미만, 남은 거리 45 m 이내에서 확인한다. 차선에서 앞쪽 도로 경계까지의 여유가 4 m를 넘거나, 20 m 이내에 접근해 회전 방향에 인접 차로가 없는 것으로 판단되면 후보가 된다. 차로 유무는 관측한 폭의 1초 이동평균과 연속 관측 결과로 판단한다. 비보호 좌회전으로 표시된 안내와 미지원 코드는 제외한다.
 - 방향지시등 요청과 회전 실행에는 사각지대, 측방 물체, 현재 및 3초 뒤 예상 간격과 차량의 후측방 차단 상태를 확인한다. 실제 회전 요청은 램프 응답을 확인한 뒤 20 m 이내에서만 보낸다.
@@ -90,9 +100,10 @@ N16의 `mapsd`도 설치된 한국 지도를 먼저 연다. 같은 파일의 차
 - `turn_limit_kph`는 모델이 요청한 감속 상한이다. 방향지시등이나 회전 요청이 없을 때도 값이 나올 수 있다. 플래너 적용 여부는 rlog의 `longitudinalPlan.atcTurnSpeed`(m/s)에서 확인한다. `front_gap`은 해당 방향 전방 간격, `side_object`는 측방 물체, `blindspot`은 사각지대 또는 후측방 차단, `used`는 같은 지점 재요청 제한을 뜻한다.
 - requested는 ATC 스위치, available은 로드된 모델과 차량 구성의 지원 여부, armed는 제어기의 스위치 조건 충족 여부다. active는 유효한 모델 메시지에 ATC 방향 요청이 들어간 상태다. 실제 점등과 차량의 기동 완료는 구분해서 확인한다.
 - `route_changed`는 경로가 바뀌어 기존 교차로의 접근 판단을 보류한 상태다. `override`는 운전자 조작이나 제어 취소를 뜻한다.
-- `signal_block`은 방향지시등 제어가 차단된 동안 기록한다. `timeout`은 차량 응답 시간 초과, `rejected`는 차량의 거부 응답, `restoring`은 순정 상태 복구 중, `failed`는 복구 미확인으로 재요청이 차단된 상태다. rlog에서는 `atcSensors.signalBlock`을 확인한다. 감속 상한과 별개로 `signal_active`와 `lamp`를 함께 확인해야 실제 점등 여부를 알 수 있다.
+- `signal_sync`는 Panda 동기화 선택 여부다. 동기화 중 `signal_active`는 Panda가 CAN 컨트롤러에 제출한 프레임과 요청이 일치할 때 켜진다. 기존 방식에서는 APRK 인계 완료를 뜻한다. 실제 램프 피드백은 `lamp`로 구분한다. 0은 꺼짐, 1은 좌측, 2는 우측, 3은 양쪽이다.
+- `signal_block`은 방향지시등 제어가 차단된 동안 기록한다. 동기화 방식에서 `timeout`은 120ms 동안 송신 확인이 없었고, `rejected`는 Panda가 요청을 거부했거나 확인 데이터가 일치하지 않았다는 뜻이다. 기존 방식에서는 차량 응답 시간 초과 또는 거부를 뜻한다. `restoring`은 순정 복구 중, `failed`는 제어 불가 상태다. rlog에서 `atcSensors.signalSync`, `signalActive`, `signalBlock`과 `carState.blinkerLamp`를 함께 확인한다.
 - no_model, unsupported, no_guidance, no_map 순으로 모델, 지원 차량, 안내, 지도를 확인한다. 부팅 실패 단계는 prep의 `source_failed`, `compile_failed`, `test_failed`, `verify_failed`, `install_failed`로 구분한다.
 - `prep_source`는 부팅 시 확인한 현재 설치본(`local`), 백업(`saved`), 업데이트 직전 설치본(`previous`), 원본 빌드(`onnx`)를 구분한다. 오류가 있으면 `prep_error`에 종류를 기록하고, 확인 가능한 경우 `prep_code`에 종료 코드·시그널 번호·운영체제 오류 번호를 기록한다. `prep_retry=true`와 `prep=ready`가 함께 있으면 재시도 후 로드에 성공한 것이다. 오류 원문과 파일 경로는 기본 로그에 넣지 않는다.
 - `tbt_source`는 TMAP 0, 네이버 1이며 `tbt_turn`은 휴대폰의 원본 안내 코드다. `tbt=unsupported`는 제어 대상에서 제외되는 안내, `stale`은 만료된 안내, `route_mismatch`는 경로 불일치다. 예를 들어 TMAP의 117과 151은 화면에 표시되지만 ATC 요청을 만들지 않는다. `supported`여도 거리, 차로, 센서와 램프 조건을 모두 충족해야 한다.
 - [MAPSD] mapsd.input_status는 N16이 로드되지 않아도 최근 2초 이내 유효한 GPS 위치(gps_fix), 경로 좌표 수신(route), 지도 출력(rendered)을 기록한다. `source=osm`은 한국 지도, `remote`는 원격 타일, `none`은 지도 선택 전이다. 위치 좌표는 포함하지 않는다. 지도 타일 요청 실패 시 mapsd.tiles_unavailable에서 요청 단계와 HTTP 상태를 확인한다.
-- wait_lamp와 signal은 방향등 확인 과정, turn과 lane_change는 실제 모델 요청이다. direction은 없음 0, 좌측 1, 우측 2다. signal_active는 SPAS 세션, lamp는 차량 램프 상태다. ended는 요청이 종료된 시점이고 reason은 해당 프레임의 판단이다.
+- wait_lamp와 signal은 방향등 확인 과정, turn과 lane_change는 실제 모델 요청이다. direction은 없음 0, 좌측 1, 우측 2다. ended는 요청이 종료된 시점이고 reason은 해당 프레임의 판단이다.

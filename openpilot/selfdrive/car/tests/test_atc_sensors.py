@@ -60,7 +60,7 @@ def test_each_fingerprinted_source_and_serialization(config):
   msg = log.Event.new_message(valid=True, atcSensors=fields)
   msg.atcSensors.signalActive = True
   with log.Event.from_bytes(msg.to_bytes()) as event:
-    assert event.atcSensors.to_dict() == fields | {"signalActive": True, "cancelButtonCount": 0, "signalBlock": "none"}
+    assert event.atcSensors.to_dict() == fields | {"signalActive": True, "cancelButtonCount": 0, "signalBlock": "none", "signalSync": False}
 
 
 @pytest.mark.parametrize("alt_lane", [False, True])

@@ -18,8 +18,6 @@ from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.selfdrive.ui import Colors, colors_alpha
 
 
-MIN_DRAW_DISTANCE = 10.0
-
 STOCK_PATH_GRADIENT = Gradient(
   start=(0.0, 1.0),
   end=(0.0, 0.0),
@@ -265,7 +263,7 @@ class ModelRenderer(Widget):
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
-    max_distance = np.clip(path_x_array[-1], MIN_DRAW_DISTANCE, model_render_support.MAX_DRAW_DISTANCE)
+    max_distance = model_render_support.get_model_draw_distance(path_x_array[-1])
     max_idx = self._get_path_length_idx(self._lane_lines[0].raw_points[:, 0], max_distance)
 
     # Update lane lines using raw points
@@ -288,10 +286,7 @@ class ModelRenderer(Widget):
       road_edge.projected_points = self._map_line_to_polygon(road_edge.raw_points, self.ROAD_EDGE_WIDTH, 0.0, max_idx, max_distance)
 
     # Update path using raw points
-    if lead and lead.present:
-      lead_d = lead.dRel * 2.0
-      max_distance = np.clip(lead_d - min(lead_d * 0.35, 10.0), 0.0, max_distance)
-
+    max_distance = model_render_support.get_path_draw_distance(max_distance, lead.dRel if lead and lead.present else None)
     max_idx = self._get_path_length_idx(path_x_array, max_distance)
     self._path.projected_points = self._map_line_to_polygon(
       self._path.raw_points, 0.9, self._path_offset_z, max_idx, max_distance, allow_invert=False

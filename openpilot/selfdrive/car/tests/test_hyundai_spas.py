@@ -4,7 +4,7 @@ import pytest
 
 from openpilot.common.testing import stub
 from opendbc.car import gen_empty_fingerprint, structs
-from opendbc.car.hyundai import interface
+from opendbc.car.hyundai import hyundaicanfd, interface
 from opendbc.car.hyundai.spas import APRK, SPAS, STALK, frame
 from opendbc.car.hyundai.values import CAR, HyundaiExFlags, HyundaiFlags, HyundaiSafetyFlags
 from openpilot.cereal import log
@@ -409,3 +409,103 @@ def test_transport_does_not_take_over_without_live_driving_controls(session, con
     session.sm.panda.controlsAllowed = False
   assert session.step(1.22, initialized=condition != "not_initialized") == []
   assert not session.signals.owns_blinker
+
+
+def sync_params(monkeypatch, *, missing=None, candidate=CAR.HYUNDAI_IONIQ5_PE, wrong_len=False):
+  options = {"CanfdBlinkerControl", "CanfdBlinkerSync", "CameraSccEnable", "IsHda2"} - {missing}
+  params = stub(get_bool=options.__contains__)
+  monkeypatch.setattr(interface, "Params", lambda: params)
+  monkeypatch.setattr(hyundaicanfd, "Params", lambda: params)
+  fingerprint = gen_empty_fingerprint()
+  fingerprint[0] = {0x165: 24, 0x16A: 16 if wrong_len else 32, STALK.addr: 8, 0x1CF: 8}
+  fingerprint[1] = {0x110: 32, 0x165: 16, STALK.addr: 24}
+  return interface.CarInterface.get_params(candidate, fingerprint, [], False, False, False)
+
+
+@pytest.mark.parametrize("case", ["master_off", "camera_off", "wrong_len", "other_car", "both", "legacy", "sync"])
+def test_sync_requires_supported_opt_in_and_matching_panda(monkeypatch, case):
+  missing = {"master_off": "CanfdBlinkerControl", "camera_off": "CameraSccEnable", "legacy": "CanfdBlinkerSync"}
+  cp = sync_params(monkeypatch, missing=missing.get(case), wrong_len=case == "wrong_len",
+                   candidate=CAR.KIA_EV6 if case == "other_car" else CAR.HYUNDAI_IONIQ5_PE)
+  if case == "both":
+    cp.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CANFD_SPAS_BLINKERS.value
+  signals = SpasSignals(cp)
+  if case == "sync":
+    assert signals.signal_sync and cp.safetyConfigs[0].safetyParam == 9373
+  elif case == "legacy":
+    assert signals.session is not None and not signals.signal_sync and cp.safetyConfigs[0].safetyParam == 5277
+  else:
+    assert signals.session is None
+
+
+@pytest.fixture
+def sync_session(monkeypatch):
+  cp = sync_params(monkeypatch)
+  session = make_session(SpasSignals(cp))
+  session.sm.panda.safetyParam = cp.safetyConfigs[0].safetyParam
+  session.ready()
+  session.sm.request_atc(10)
+  assert session.signals.signal_sync
+  return session
+
+
+def stock_tick(counter):
+  return [frame(address, counter, None, 0) for address in SPAS.sizes]
+
+
+def test_sync_needs_panda_echo_and_lamp_is_independent(sync_session):
+  s = sync_session
+  assert s.step(1.21) == [frame(SPAS.indicator_addr, 10, "right", 0)]
+  assert s.step(1.215) == []
+  assert s.signals.session.state == "sync_wait"
+  assert s.step(1.22, *stock_tick(11), frame(SPAS.indicator_addr, 12, "right", 128)) == [frame(SPAS.indicator_addr, 11, "right", 0)]
+  assert s.signals.session.state == "active" and not s.sm.cs.blinkerLamp
+  assert s.step(1.23, atc_allowed=False) == [frame(SPAS.indicator_addr, 11, None, 0)]
+  assert not s.signals.owns_blinker
+  assert s.step(1.24, *stock_tick(12)) == []
+
+
+@pytest.mark.parametrize("case", ["opposite", "checksum", "counter", "rejected", "timeout", "no_return", "late_return"])
+def test_sync_no_diagnostic_retry_after_failed_submission(sync_session, case):
+  s = sync_session
+  s.step(1.21)
+  tick, bus = 11, 192 if case == "rejected" else 128
+  if case in ("timeout", "no_return", "late_return"):
+    for tick in range(11, 17):
+      extras = [frame(SPAS.indicator_addr, 12, "right", 128)] if case == "timeout" and tick == 11 else []
+      s.step(1. + .02 * tick, *stock_tick(tick), *extras)
+    tick = 17 if case != "timeout" else 18
+  data = frame(SPAS.indicator_addr, tick + int(case != "counter"), "left" if case == "opposite" else "right", bus).dat
+  returns = [] if case in ("timeout", "no_return") else [(SPAS.indicator_addr, bytes(32) if case == "checksum" else data, bus)]
+  expected = [] if case == "rejected" else [frame(SPAS.indicator_addr, tick, None, 0)]
+  assert s.step(1. + .02 * tick + .001, *stock_tick(tick), *returns) == expected
+  assert s.signals.signal_block == ("timeout" if case in ("timeout", "no_return", "late_return") else "rejected")
+  assert s.step(1.40, *stock_tick(tick + 1), atc_allowed=False) == []
+  assert s.step(1.42, *stock_tick(tick + 2)) == []
+
+
+@pytest.mark.parametrize("veto", ["gasPressed", "brakePressed", "steeringPressed", "blinkerLever", "leftBlinker", "canTimeout", "stationary",
+                                   "stale", "busOff", "errorPassive", "bad_crc", "missed_frame", "safety_param", "driver_stalk"])
+def test_sync_cancel_is_local_and_does_not_rearm_during_held_atc(sync_session, veto):
+  s = sync_session
+  assert s.step(1.21)
+  frames = stock_tick(11)
+  if veto == "stationary":
+    s.sm.cs.vEgo = 0.
+  elif veto == "bad_crc":
+    frames[0] = (0x165, bytes(24), 0)
+  elif veto == "missed_frame":
+    frames[0] = frame(0x165, 12, None, 0)
+  elif veto == "safety_param":
+    s.sm.panda.safetyParam = 5277
+  elif veto == "driver_stalk":
+    frames.append((STALK.addr, bytes(8), 0))
+  elif veto in ("busOff", "errorPassive"):
+    setattr(s.sm.panda.canState0, veto, True)
+  elif veto != "stale":
+    setattr(s.sm.cs, veto, 1 if veto == "blinkerLever" else True)
+  expected = [] if veto == "safety_param" else [frame(SPAS.indicator_addr, 11, None, 0)]
+  assert s.step(1.22, *frames, stale="modelV2" if veto == "stale" else None) == expected
+  assert not s.signals.owns_blinker
+  s.sm.cs = Inputs().cs
+  assert s.step(1.24, *stock_tick(12)) == []

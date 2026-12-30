@@ -45,7 +45,7 @@ class AtcStatus:
       self.prep_info = {k: info[k] for k in ("prep_source", "prep_error", "prep_code", "prep_retry") if k in info}
     self.next_sample = self.next_report = 0
     self.previous = None
-    self.request = (0, 0, False, 0, False)
+    self.request = (0, 0, False, 0, False, False, 0)
 
   def update(self, now_ns, nav, sm, meta, valid):
     # Capture even a one-frame request or cancellation. A manual desire has no ATC direction.
@@ -54,7 +54,11 @@ class AtcStatus:
     block = sm["atcSensors"].signalBlock if atc is not None else None
     # A later junction may be eligible for less than one second while a prior fault persists.
     blocked = atc is not None and atc.status.startswith("spas_")
-    request = direction, meta.desire.raw if direction else 0, meta.atcTurnSpeed > 0., block.raw if block is not None else 0, blocked
+    signal_active = atc is not None and sm["atcSensors"].signalActive
+    # Capture the first observed lamp edge, even if it falls between periodic reports.
+    lamp = sm["carState"].blinkerLamp if atc is not None and (direction or signal_active) else 0
+    request = (direction, meta.desire.raw if direction else 0, meta.atcTurnSpeed > 0., block.raw if block is not None else 0,
+               blocked, signal_active, lamp)
     if now_ns < self.next_sample and request == self.request:
       return
     self.next_sample = now_ns + STATUS.sample_ns
@@ -95,7 +99,7 @@ class AtcStatus:
       if block is not None and block.raw:
         fields["signal_block"] = str(block)
       fields.update(reason=atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,
-                    signal_active=sensors.signalActive, lamp=sm["carState"].blinkerLamp,
+                    signal_active=signal_active, signal_sync=sensors.signalSync, lamp=sm["carState"].blinkerLamp,
                     turn_limit_kph=round(meta.atcTurnSpeed * 3.6))
     if fields != self.previous or now_ns >= self.next_report:
       self.previous = fields

@@ -184,6 +184,14 @@ msgstr "카메라 보기"
 msgid "CameraSCC"
 msgstr "CameraSCC"
 
+#: openpilot/selfdrive/ui/layouts/settings/community.py
+msgid "Panda SPAS Sync (Experimental)"
+msgstr "Panda SPAS 동기화 (실험용)"
+
+#: openpilot/selfdrive/ui/layouts/settings/community.py
+msgid "IONIQ 5 PE Camera SCC only. Requires CAN-FD SPAS Blinkers and compatible Panda firmware. Bench test before use. Applies at next start."
+msgstr "아이오닉 5 PE Camera SCC 전용입니다. CAN-FD SPAS Blinkers와 호환 Panda 펌웨어가 필요합니다. 벤치 검증 후 사용하세요. 다음 시동부터 적용됩니다."
+
 #: openpilot/selfdrive/ui/layouts/settings/device.py
 msgid "Cabin Camera"
 msgstr "운전자 카메라"

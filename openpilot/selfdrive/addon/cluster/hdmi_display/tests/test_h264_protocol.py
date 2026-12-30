@@ -328,6 +328,7 @@ def test_oversize_or_bad_local_control_is_not_encoded(payload):
   lambda s: s["path"].update(lane_lines=[[[0], [0, 1], [0]]]),
   lambda s: s["path"].update(calib_transform=[[1, 0], [0, 1]]),
   lambda s: s["path"].update(leads=[{"present": "yes"}]), lambda s: s["hud"].update(tpms=[1] * 100),
+  lambda s: s["path"].update(radar_lead=[]), lambda s: s["path"].update(radar_lead={"d_camera": "invalid"}),
   lambda s: s["path"].update(camera_height=[1]), lambda s: s["path"].update(camera_height="1"),
 ])
 def test_remote_geometry_cannot_expand_drawing_allocations(mutation):

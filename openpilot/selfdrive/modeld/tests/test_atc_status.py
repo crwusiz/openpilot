@@ -47,6 +47,21 @@ def test_spas_block_transitions_report_immediately_without_losing_turn_limit():
   assert all(e["turn_limit_kph"] == 20 and not e["signal_active"] and not e["active"] for e in events)
 
 
+def test_sync_sends_and_lamp_edges_report_separately():
+  logger = AtcStatus(stub(get_bool=lambda k: True, get=lambda k: "ready"), Mock(), "loaded")
+  sm = {s: log.Event.new_message().init(s) for s in ("carState", "carControl", "atcSensors", "naviTbt")}
+  sm["atcSensors"].signalSync = True
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  meta = log.ModelDataV2.new_message().meta
+  meta.atcDirection = "right"
+  for i, (active, lamp) in enumerate(((False, 0), (True, 0), (True, 2), (True, 2), (True, 0))):
+    sm["atcSensors"].signalActive, sm["carState"].blinkerLamp = active, lamp
+    logger.update(NOW + i * FRAME, control, sm, meta, True)
+  events = [call.kwargs for call in logger.publish.call_args_list]
+  assert all(e["signal_sync"] for e in events)
+  assert [(e["signal_active"], e["lamp"]) for e in events] == [(False, 0), (True, 0), (True, 2), (True, 0)]
+
+
 def test_optional_boot_diagnostics_do_not_block_model_startup():
   def get(key):
     if key == "NavModelPrepInfo":

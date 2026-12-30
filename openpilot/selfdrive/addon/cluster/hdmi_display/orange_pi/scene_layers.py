@@ -462,6 +462,7 @@ class LayeredRenderer(ClusterRenderer):
     # Project all lane/edge boundaries together instead of entering NumPy's
     # small matrix/validation operations twice per line. Keep their original
     # order, clipping, colors and integer raster coordinates.
+    max_distance, lead = self._model_draw_distance(path_data), self._path_lead(path_data)
     points, draws = [], []
     groups = ((path_data.get("lane_lines") or [], path_data.get("lane_line_probs") or [], False),
               (path_data.get("road_edges") or [], path_data.get("road_edge_stds") or [], True))
@@ -470,11 +471,9 @@ class LayeredRenderer(ClusterRenderer):
         if len(line) != 3:
           continue
         alpha = (1.0 - float(confidence[index]) if edge else float(confidence[index])) if index < len(confidence) else 0.0
-        count = min(map(len, line))
-        if alpha <= 0.0 or count < 2:
+        if alpha <= 0.0:
           continue
-        raw = np.column_stack([values[:count] for values in line]).astype(np.float32)
-        raw = raw[(raw[:, 0] >= 0.0) & (raw[:, 0] <= 100.0)]
+        raw, _ = self._line_points(*line, max_distance, lead)
         if len(raw) < 2:
           continue
         width = model_render_support.ROAD_EDGE_WIDTH if edge else model_render_support.LANE_LINE_WIDTH * alpha
@@ -501,6 +500,14 @@ class LayeredRenderer(ClusterRenderer):
       if worker is None:
         raise RuntimeError("Path worker is not running")
       result = worker.poll(request, now)
+      # A new or closer vehicle can appear while the previous frame is being
+      # painted. Never present an old full-length path over a cut-in.
+      if result is not None and result.request.path is not request.path:
+        lead = self._path_lead(request.path)
+        if lead is not None:
+          previous = self._path_lead(result.request.path)
+          if previous is None or previous.x - lead.x >= PATH_DRAW.lead_separation_m:
+            return None, "incompatible"
       return result, worker.last_reason
     except Exception:
       logging.getLogger("cluster_receiver").exception("[CLUSTER_PATH_PIPELINE] worker failed; fallback=synchronous")

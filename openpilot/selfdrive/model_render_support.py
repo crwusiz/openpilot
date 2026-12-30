@@ -7,6 +7,7 @@ import math
 DISENGAGED_PATH_ALPHA = 90
 FALLBACK_PATH_ALPHA = 30
 CLIP_MARGIN = 500  # px
+MIN_DRAW_DISTANCE = 10.0  # m
 MAX_DRAW_DISTANCE = 100.0  # m
 LANE_LINE_WIDTH = 0.025  # m, half-width at full confidence
 ROAD_EDGE_WIDTH = 0.025  # m, half-width
@@ -29,6 +30,17 @@ class PathStyle(Enum):
   STOCK = auto()
   ACCELERATION = auto()
   FALLBACK = auto()
+
+
+def get_model_draw_distance(path_end: float) -> float:
+  return min(max(path_end, MIN_DRAW_DISTANCE), MAX_DRAW_DISTANCE)
+
+
+def get_path_draw_distance(max_distance: float, lead_d_rel: float | None) -> float:
+  if lead_d_rel is None:
+    return max_distance
+  lead_d = lead_d_rel * 2.0
+  return min(max(lead_d - min(lead_d * 0.35, 10.0), 0.0), max_distance)
 
 
 def get_path_style(*, disengaged: bool, steering_pressed: bool, enabled: bool, has_acceleration_gradient: bool) -> PathStyle:

@@ -112,12 +112,20 @@ class PathDrawConfig:
   blind_spot_bands: int = 32
   blind_spot_alpha: int = 230
   radar_to_camera_m: float = 1.52  # Matches radard for the standalone renderer.
+  lead_separation_m: float = 3.0
+  lead_side_margin_m: float = 0.30  # Allow for mirrors and lateral position error.
   lead_position_rc: float = 0.2
   lead_fade_rc: float = 0.1
   min_interval_s: float = 0.001
 
 
 PATH_DRAW = PathDrawConfig()
+
+
+class PathLead(NamedTuple):
+  d_rel: float
+  x: float  # distance from the camera
+  y: float  # lateral position in model coordinates
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,14 +872,65 @@ class ClusterRenderer:
       )
     return pixels, valid
 
-  def _map_line_to_polygon(self, xs, ys, zs, width, z_offset, calib_transform,
-                           max_distance=model_render_support.MAX_DRAW_DISTANCE, allow_invert=True, *, return_indices=False, right_z_offset=None):
-    count = min(len(xs), len(ys), len(zs))
-    if count < 2:
+  @staticmethod
+  def _path_lead(path) -> PathLead | None:
+    leads = path.get("leads")
+    lead = path.get("radar_lead") or (leads[0] if leads else None)
+    if not lead or not lead.get("present"):
       return None
+    distance = float(lead.get("d_rel", lead.get("d_camera", 0.0)))
+    x, y = float(lead.get("d_camera", distance)), -float(lead.get("y_rel", 0.0))
+    if not (0.0 < x < model_render_support.MAX_DRAW_DISTANCE and 0.0 < distance <= model_render_support.MAX_DRAW_DISTANCE and math.isfinite(y)):
+      return None
+    return PathLead(distance, x, y)
+
+  @staticmethod
+  def _model_draw_distance(path) -> float:
+    xs = path.get("path_x")
+    return model_render_support.get_model_draw_distance(xs[-1]) if xs else model_render_support.MAX_DRAW_DISTANCE
+
+  @staticmethod
+  def _visible_line_distance(points, lead: PathLead) -> float:
+    # A lane is hidden only where it passes behind the lead. In camera space
+    # the two sight lines through the sides of the vehicle are y = slope * x.
+    xs, ys = points[:, 0], points[:, 1]
+    offset = np.interp(lead.x, xs, ys) - lead.y
+    half_width = model_render_support.LEAD_BAR_WIDTH / 2 + PATH_DRAW.lead_side_margin_m
+    if abs(offset) <= half_width:
+      return lead.x
+    side = 1.0 if offset > 0 else -1.0
+    slope = (lead.y + side * half_width) / lead.x
+    gap = side * (ys - slope * xs)
+    hidden = np.flatnonzero((xs >= lead.x) & (gap <= 0.0))
+    if not len(hidden):
+      return model_render_support.MAX_DRAW_DISTANCE
+    i = hidden[0]
+    if i == 0 or gap[i - 1] <= 0.0:
+      return lead.x
+    fraction = gap[i - 1] / (gap[i - 1] - gap[i])
+    return max(lead.x, xs[i - 1] + fraction * (xs[i] - xs[i - 1]))
+
+  @classmethod
+  def _line_points(cls, xs, ys, zs, max_distance, lead=None):
+    count = min(len(xs), len(ys), len(zs))
     raw = np.column_stack((xs[:count], ys[:count], zs[:count])).astype(np.float32)
+    if lead is not None and lead.x < max_distance and count and raw[-1, 0] > lead.x:
+      max_distance = min(max_distance, cls._visible_line_distance(raw, lead))
     in_range = (raw[:, 0] >= 0.0) & (raw[:, 0] <= max_distance)
-    raw = raw[in_range]
+    # Interpolate the last segment like ModelRenderer, retaining the source
+    # indices used by the acceleration gradient even after camera clipping.
+    if count and raw[-1, 0] > max_distance and (indices := np.flatnonzero(in_range)).size:
+      i = indices[-1]
+      if raw[i, 0] < max_distance < raw[i + 1, 0]:
+        fraction = (max_distance - raw[i, 0]) / (raw[i + 1, 0] - raw[i, 0])
+        raw[i + 1] = raw[i] + fraction * (raw[i + 1] - raw[i])
+        in_range[i + 1] = True
+    return raw[in_range], in_range
+
+  def _map_line_to_polygon(self, xs, ys, zs, width, z_offset, calib_transform,
+                           max_distance=model_render_support.MAX_DRAW_DISTANCE, allow_invert=True, *,
+                           return_indices=False, right_z_offset=None, lead=None):
+    raw, in_range = self._line_points(xs, ys, zs, max_distance, lead)
     if len(raw) < 2:
       return None
     left = raw + np.array([0.0, -width, z_offset], dtype=np.float32)
@@ -906,6 +965,7 @@ class ClusterRenderer:
       return barriers, hud
     lines = path.get("lane_lines") or []
     probabilities = path.get("lane_line_probs") or []
+    lead = self._path_lead(path)
     for index, side in ((1, "left_blindspot"), (2, "right_blindspot")):
       if not hud.get(side) or index >= len(lines) or len(lines[index]) != 3:
         continue
@@ -914,17 +974,17 @@ class ClusterRenderer:
       # The old Big UI barrier used two heights on the same lane, with z positive down.
       polygon = self._map_line_to_polygon(*lines[index], 0.0, -PATH_DRAW.blind_spot_base_m, path["calib_transform"],
                                           max_distance=PATH_DRAW.blind_spot_distance_m, allow_invert=False,
-                                          right_z_offset=-PATH_DRAW.blind_spot_height_m)
+                                          right_z_offset=-PATH_DRAW.blind_spot_height_m, lead=lead)
       if polygon is None or cv2.contourArea(polygon) == 0:
         continue
-      barrier = self._blind_spot_mask(polygon)
+      barrier = self._blind_spot_mask(polygon, fade_end=lead is not None)
       if barrier is not None:
         barriers[side] = barrier
     if barriers:
       hud = hud | dict.fromkeys(barriers, False)
     return barriers, hud
 
-  def _blind_spot_mask(self, polygon):
+  def _blind_spot_mask(self, polygon, *, fade_end=False):
     polygon -= (self.camera_x, self.camera_y)
     x, y, w, h = cv2.boundingRect(polygon)
     x0, y0 = max(x, 0), max(y, 0)
@@ -948,6 +1008,15 @@ class ClusterRenderer:
     alpha = mask[upper:upper + height, left:left + width].astype(np.float32) / 255.0
     fade = height // 5
     alpha[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)[:, None]
+    # At a close lead the far end can be a tall vertical edge. Taper that
+    # edge too, but only if it is at the outside of the visible mask.
+    if fade_end:
+      tip_x = base[-1, 0] - left
+      fade = min(width // 4, base[-1, 1] - top[0, 1])
+      if fade > 1 and 0 <= tip_x <= 2:
+        alpha[:, :fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+      elif fade > 1 and width - 3 <= tip_x < width:
+        alpha[:, -fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
     return x0 + left, y0 + upper, alpha
 
   @staticmethod
@@ -1066,9 +1135,14 @@ class ClusterRenderer:
     acceleration_x = path_data.get("acceleration_x")
     use_acceleration = (enabled and not (disengaged or steering_pressed)
                         and acceleration_x is not None and len(acceleration_x) >= 2)
+    lead = self._path_lead(path_data)
+    max_distance = model_render_support.get_path_draw_distance(self._model_draw_distance(path_data), lead.d_rel if lead else None)
+    if lead is not None:
+      # Stop at the projected bumper even when the UI distance extends past it.
+      max_distance = min(max_distance, lead.x)
     projected = self._map_line_to_polygon(
       path_data["path_x"], path_data["path_y"], path_z,
-      0.9, camera_height, calib_transform, allow_invert=False, return_indices=use_acceleration,
+      0.9, camera_height, calib_transform, max_distance=max_distance, allow_invert=False, return_indices=use_acceleration,
     )
     if projected is None:
       return
@@ -1100,6 +1174,7 @@ class ClusterRenderer:
     self._fill_polygon_gradient(camera_region, local_path_poly, colors, stops, blender=blender)
 
   def _draw_lane_lines(self, camera_region, path_data, calib_transform):
+    max_distance, lead = self._model_draw_distance(path_data), self._path_lead(path_data)
     lane_lines = path_data.get("lane_lines") or []
     lane_probs = path_data.get("lane_line_probs") or []
     for index, line in enumerate(lane_lines):
@@ -1111,7 +1186,7 @@ class ClusterRenderer:
       if probability <= 0.0:
         continue
       width = model_render_support.LANE_LINE_WIDTH * probability
-      polygon = self._map_line_to_polygon(*line, width, 0.0, calib_transform)
+      polygon = self._map_line_to_polygon(*line, width, 0.0, calib_transform, max_distance=max_distance, lead=lead)
       if polygon is not None:
         local_polygon = polygon - np.array([self.camera_x, self.camera_y], dtype=np.int32)
         self._fill_polygon_alpha(camera_region, local_polygon, Colors.WHITE, np.clip(probability, 0.0, 0.7),
@@ -1125,7 +1200,8 @@ class ClusterRenderer:
       confidence = 1.0 - float(road_stds[index]) if index < len(road_stds) else 0.0
       if confidence <= 0.0:
         continue
-      polygon = self._map_line_to_polygon(*edge, model_render_support.ROAD_EDGE_WIDTH, 0.0, calib_transform)
+      polygon = self._map_line_to_polygon(*edge, model_render_support.ROAD_EDGE_WIDTH, 0.0, calib_transform,
+                                          max_distance=max_distance, lead=lead)
       if polygon is not None:
         local_polygon = polygon - np.array([self.camera_x, self.camera_y], dtype=np.int32)
         self._fill_polygon_alpha(camera_region, local_polygon, colors_alpha(Colors.RED, 100), np.clip(confidence, 0.0, 1.0),
@@ -1143,7 +1219,7 @@ class ClusterRenderer:
               float(lead.get("y_rel", 0.0))) for lead in lead_info]
 
     # both leads can be the same vehicle
-    if leads[0][0] and abs(leads[1][1] - leads[0][1]) < 3.0:
+    if leads[0][0] and abs(leads[1][1] - leads[0][1]) < PATH_DRAW.lead_separation_m:
       leads[1] = (False, 0.0, 0.0)
 
     lane_lines = path_data.get("lane_lines") or []

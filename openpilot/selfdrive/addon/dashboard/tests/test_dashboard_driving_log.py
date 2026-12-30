@@ -38,14 +38,14 @@ def test_atc_export_distinguishes_unsupported_guidance_without_phone_text(tmp_pa
 
 
 def test_atc_export_keeps_signal_failure_and_independent_speed_limit(tmp_path):
-  message = {"event": "modeld.atc_status", "state": "spas_timeout", "ended": True, "turn_limit_kph": 20}
+  message = {"event": "modeld.atc_status", "state": "spas_timeout", "signal_sync": True, "ended": True, "turn_limit_kph": 20}
   records = [swag_record(1700000000 + i, {**message, "signal_block": block})
              for i, block in enumerate(("timeout", "failed", "private", 1))]
   write_log(tmp_path, 'swaglog.0001', '\n'.join(records))
   text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
   rows = [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line]
   assert [row["signal_block"] for row in rows] == ["timeout", "failed"]
-  assert all(row["turn_limit_kph"] == 20 for row in rows)
+  assert all(row["turn_limit_kph"] == 20 and row["signal_sync"] for row in rows)
 
 
 def test_atc_export_preserves_bounded_model_preparation_diagnostics(tmp_path):

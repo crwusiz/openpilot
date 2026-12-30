@@ -86,6 +86,7 @@ struct AtcSensors @0xda96579883444c35 {
   laneMonoTime @6 :UInt64;  # Receipt of the selected camera lane frame, zero if invalid
   cancelButtonCount @7 :UInt8;  # Driver cancel presses between model frames, wraps at 256
   signalBlock @8 :SignalBlock;  # Lateral requests only. Existing recordings default to none.
+  signalSync @9 :Bool;  # Panda stock-synchronized SPAS transport selected
 
   enum SignalBlock {
     none @0;

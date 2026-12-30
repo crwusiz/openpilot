@@ -57,6 +57,68 @@ def _render_path_samples(renderer_class, acceleration, hud_updates):
   return _render_path(renderer, path, hud)[[68, 35], 77]
 
 
+@pytest.mark.parametrize("path_end,expected", [(3.0, 10.0), (22.5, 22.5), (170.0, 100.0)])
+def test_lane_horizon_matches_the_main_ui_and_interpolates_the_last_segment(path_end, expected):
+  limit = ClusterRenderer._model_draw_distance({"path_x": [0.0, path_end]})
+  points, _ = ClusterRenderer._line_points([-1, 0, 120], [0, 0, 12], [0, 1, 7], limit)
+  np.testing.assert_allclose(points, [[0, 0, 1], [expected, expected / 10, 1 + expected / 20]])
+
+
+@pytest.mark.parametrize("renderer_class", [ClusterRenderer, LayeredRenderer], ids=["usb", "hdmi"])
+@pytest.mark.parametrize("hud", [
+  {"enabled": True, "lat_active": True}, {"enabled": True, "steering_pressed": True},
+  {"cruise_available": True}, {"enabled": False},
+])
+def test_path_interpolates_the_lead_cutoff_and_recovers_without_a_lead(renderer_class, hud):
+  renderer = _make_path_renderer(renderer_class)
+  # One pixel per meter. The lead is between samples at 10 and 30 m.
+  path = {"path_x": [-2, 0, 10, 30, 60], "path_y": [0] * 5, "path_z": [0] * 5, "acceleration_x": [1.0] * 5,
+          "calib_transform": [[0, -10, 81], [-1, 0, 81], [0, 0, 1]]}
+
+  def first_row(**updates):
+    pixels = _render_path(renderer, path | updates, hud)
+    return np.flatnonzero(np.any(pixels[:, 77] != pixels[0, 0], axis=1))[0]
+
+  lead = {"present": True, "d_rel": 15.48, "d_camera": 17.0}
+  assert first_row() == 76 - 60
+  assert first_row(leads=[lead]) == 76 - 17
+  assert first_row(leads=[{"present": True, "d_rel": 2.0, "d_camera": 3.52}]) == int(76 - 2.6)
+  assert first_row(leads=[{"present": True, "d_camera": 35.0}], radar_lead=lead) == 76 - 17
+  assert first_row(leads=[{"present": False}, lead]) == 76 - 60
+  assert first_row(leads=[{"present": True, "d_rel": 0.0}]) == 76 - 60
+  assert first_row(leads=[{"present": True, "d_rel": 110.0}]) == 76 - 60
+  assert first_row(leads=[]) == 76 - 60
+  assert path["path_x"] == [-2, 0, 10, 30, 60]
+
+
+@pytest.mark.parametrize("renderer_class", [ClusterRenderer, LayeredRenderer], ids=["usb", "hdmi"])
+@pytest.mark.parametrize("y_rel", [-0.5, 0.0, 0.5])
+def test_lane_edges_and_blind_spots_leave_the_lead_visible(renderer_class, y_rel):
+  renderer = _make_path_renderer(renderer_class)
+  xs = [2, 8, 22, 60]
+  def line(y):
+    return [xs, [y] * len(xs), [1.0] * len(xs)]
+
+  # At 10 m the camera sees 10 px/m, with the bumper at row 30.
+  path = {"path_x": xs, "calib_transform": [[84, 100, 0], [25, 0, 100], [1, 0, 0]],
+          "lane_lines": [line(-4), line(-1.8), line(1.8), line(4)], "lane_line_probs": [0.9] * 4,
+          "road_edges": [line(-5), line(5)], "road_edge_stds": [0.1] * 2}
+  full = np.zeros((80, 160, 3), dtype=np.uint8)
+  clipped = full.copy()
+  renderer._draw_lane_lines(full, path, path["calib_transform"])
+  path["leads"] = [{"present": True, "d_camera": 10, "y_rel": y_rel}]
+  renderer._draw_lane_lines(clipped, path, path["calib_transform"])
+  barriers, hud = renderer._prepare_blind_spots(path, {"left_blindspot": True, "right_blindspot": True})
+  assert len(barriers) == 2 and not any(hud.values())
+  renderer._draw_blind_spot_barriers(clipped, barriers)
+  center = int(80 - y_rel * 10)
+  vehicle = np.s_[:30, center - 9:center + 10]
+  assert full[vehicle].any() and not clipped[vehicle].any()
+  # Still show both road edges past the bumper and both near-side warnings.
+  assert clipped[:30, :60].any() and clipped[:30, 100:].any()
+  assert clipped[30:, :60, 0].any() and clipped[30:, 100:, 0].any()
+
+
 @pytest.mark.parametrize("renderer_class", [ClusterRenderer, LayeredRenderer], ids=["usb", "hdmi"])
 @pytest.mark.parametrize("acceleration,hud_updates,expected_channels", [
   pytest.param([2.0] * 9, {}, (1, 1), id="accelerating"),

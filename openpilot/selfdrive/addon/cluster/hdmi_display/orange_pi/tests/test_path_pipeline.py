@@ -142,6 +142,39 @@ def test_blind_spot_changes_do_not_wait_for_or_modify_a_retained_path(scene, mon
     release.set()
 
 
+@pytest.mark.parametrize("previous,hide", [(None, True), (30.0, True), (10.2, False)])
+def test_retained_path_does_not_cover_a_new_lead(scene, monkeypatch, previous, hide):
+  value, now = scene
+  update = state()
+  if previous is not None:
+    update["path"]["leads"] = [{"present": True, "d_camera": previous}]
+  value.update(update)
+  original = value.render_layers().path
+  assert original is not None
+  entered, release, _ = block_path(monkeypatch)
+  try:
+    value.set_gpu_camera(True)
+    value.render_layers()
+    assert entered.wait(3)
+    now[0] += 0.05
+    current = state()
+    current["path"]["leads"] = [{"present": True, "d_camera": 10.0}]
+    value.update(current)
+    pending = value.render_layers()
+    if hide:
+      assert pending.path is None and value.last_frame_timings["path_incompatible"]
+    else:
+      np.testing.assert_array_equal(pending.path, original)
+    assert value.last_frame_timings["path_wait"] == 0
+    release.set()
+    wait_done(value.renderer._path_worker)
+    value.render_layers()
+    wait_done(value.renderer._path_worker)
+    assert value.render_layers().path is not None
+  finally:
+    release.set()
+
+
 def test_gpu_camera_and_current_hud_continue_while_path_is_blocked(scene, monkeypatch):
   value, now = scene
   first = value.render_layers()

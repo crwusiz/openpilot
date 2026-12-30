@@ -96,7 +96,7 @@ FEEDBACK = FeedbackConfig()
 class SceneConfig:
   path_keys: tuple[str, ...] = (
     "path_x", "path_y", "path_z", "model_frame_id", "velocity_x", "acceleration_x", "lane_lines", "lane_line_probs",
-    "road_edges", "road_edge_stds", "leads", "camera_height", "calib_transform",
+    "road_edges", "road_edge_stds", "leads", "radar_lead", "camera_height", "calib_transform",
   )
   park_weather_fields: tuple[str, ...] = ("code", "temperature_c", "max_c", "min_c", "dust_grade")
   state_freshness_s: float = 0.5
@@ -429,10 +429,12 @@ def validate_scene(state):
       not isinstance(row, list) or len(row) != 3 or any(type(v) not in (float, int) for v in row) for row in matrix)):
     raise ValueError("Invalid cluster calibration")
   leads = path.get("leads", [])
-  if not isinstance(leads, list) or len(leads) > 2 or any(not isinstance(lead, dict) for lead in leads):
+  if not isinstance(leads, list) or len(leads) > 2:
     raise ValueError("Invalid cluster leads")
+  if "radar_lead" in path:
+    leads = [*leads, path["radar_lead"]]
   for lead in leads:
-    if any(type(value) not in (bool, int, float) for value in lead.values()):
+    if not isinstance(lead, dict) or any(type(value) not in (bool, int, float) for value in lead.values()):
       raise ValueError("Invalid cluster lead data")
   if len({len(path.get(axis, [])) for axis in ("path_x", "path_y", "path_z")}) != 1:
     raise ValueError("Cluster path axes differ in length")
