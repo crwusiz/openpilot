@@ -52,6 +52,19 @@ class SpasSignals:
   def owns_blinker(self):
     return self.session is not None and self.session.state not in ("idle", "failed")
 
+  @property
+  def signal_block(self) -> str:
+    session = self.session
+    if session is None or session.state == "failed":
+      return "failed"
+    if session.state.startswith("restore_"):
+      if session.reason in ("session_timeout", "disable_timeout"):
+        return "timeout"
+      if session.reason == "ecu_rejected":
+        return "rejected"
+      return "restoring"
+    return "none"
+
   def observe(self, can_list, now, can_clock_nanos):
     session = self.session
     if session is None:

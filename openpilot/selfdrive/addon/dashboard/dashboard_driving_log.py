@@ -64,7 +64,7 @@ class FieldsConfig:
   atc: frozenset[str] = frozenset({
     'state', 'reason', 'navigation', 'noo', 'requested', 'model', 'prep', 'available', 'armed', 'active', 'valid',
     'prep_source', 'prep_error', 'prep_code', 'prep_retry',
-    'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'lamp', 'ended',
+    'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'signal_block', 'lamp', 'ended',
     'tbt', 'tbt_source', 'tbt_turn', 'turn_limit_kph',
   })
   tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
@@ -282,14 +282,18 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
           continue
         if 'tbt' in fields and fields['tbt'] not in ('inactive', 'stale', 'route_mismatch', 'invalid_distance', 'unprotected', 'supported', 'unsupported'):
           continue
+        if 'signal_block' in fields and fields['signal_block'] not in ('none', 'restoring', 'timeout', 'rejected', 'failed'):
+          continue
         if 'state' not in fields or any(
           not (isinstance(value, str) and re.fullmatch('[a-z_]{1,24}', value))
-          if key in ('state', 'reason', 'model', 'prep', 'tbt', 'prep_source', 'prep_error')
+          if key in ('state', 'reason', 'model', 'prep', 'tbt', 'signal_block', 'prep_source', 'prep_error')
           else not (type(value) in (bool, int) and 0 <= value <= 255) for key, value in fields.items()
         ):
           continue
         # Keep lamp/turn transitions first, then approach caps ahead of idle heartbeats.
-        priority_ms = 2. if fields.get('direction') or fields.get('ended') else float(bool(fields.get('turn_limit_kph')))
+        transition = (fields.get('direction') or fields.get('ended') or fields.get('signal_block') in ('timeout', 'rejected')
+                      or fields.get('reason') == 'spas_failed')
+        priority_ms = 2. if transition else float(bool(fields.get('turn_limit_kph')))
       if event == EVENT.map_inputs and (not all(type(fields.get(k)) is bool for k in ('gps_fix', 'route', 'rendered'))
                                         or fields.get('source', 'none') not in ('none', 'osm', 'remote')):
         continue

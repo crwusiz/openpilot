@@ -30,6 +30,23 @@ def test_requested_but_missing_model_reports_periodically():
   assert (event["state"], event["model"], event["prep"], event["desire"]) == ("no_model", "missing", "network", 0)
 
 
+def test_spas_block_transitions_report_immediately_without_losing_turn_limit():
+  logger = AtcStatus(stub(get_bool=lambda k: True, get=lambda k: "ready"), Mock(), "loaded")
+  services = ("carState", "carControl", "atcSensors", "naviTbt")
+  sm = {s: log.Event.new_message().init(s) for s in services}
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  meta = log.ModelDataV2.new_message().meta
+  meta.atcTurnSpeed = 20 / 3.6
+  for i, value in enumerate(("none", "timeout", "timeout", "failed", "failed", "none")):
+    sm["atcSensors"].signalBlock = value
+    control.atc.status = "spas_failed" if i == 4 else "approach"
+    logger.update(NOW + i * FRAME, control, sm, meta, True)
+  events = [call.kwargs for call in logger.publish.call_args_list]
+  assert [e.get("signal_block") for e in events] == [None, "timeout", "failed", "failed", None]
+  assert events[-2]["reason"] == "spas_failed"
+  assert all(e["turn_limit_kph"] == 20 and not e["signal_active"] and not e["active"] for e in events)
+
+
 def test_optional_boot_diagnostics_do_not_block_model_startup():
   def get(key):
     if key == "NavModelPrepInfo":

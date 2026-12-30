@@ -18,6 +18,7 @@ class BitrateConfig:
   shared_gap_ms: int = 300
   shared_gap_window_s: float = 8.0
   shared_gap_write_max_ms: int = 100
+  shared_loss_write_fraction: float = 0.5
   pressure_history_s: float = 5.0
   floor_stall_window_s: float = 15.0
   default_bps: int = 5_000_000
@@ -159,7 +160,7 @@ class ClusterBitrateController:
 
   def _note_shared_gap(self, now, payload, writes, within):
     # TCP drain can complete into a local buffer throughout a radio pause.
-    # Match an adjacent pair of native writes to that same Pi receive gap.
+    # Match both native writes to that same Pi receive gap.
     if writes is None:
       return 0
 
@@ -176,10 +177,18 @@ class ClusterBitrateController:
       return 0
 
     elapsed_ms, age_ms = writes
+    max_write_ms = BITRATE.shared_gap_write_max_ms
+    if payload.get("rtp_gap_seq_step", 1) != 1:
+      # Missing packets can span several frames. Require a visible stall,
+      # all three probes unanswered and most of the gap after transmission.
+      if not (within("camera_stalls_500ms", 1, 120) and within("camera_display_gap_max_ms", 500, 60_000)
+              and within("decoded_gap_max_ms", 450, 60_000) and within("rtp_gap_probe_sent", 3, 3)):
+        return 0
+      max_write_ms = min(gap * BITRATE.shared_loss_write_fraction, gap - BITRATE.shared_gap_ms)
     sent_at = now - age_ms / 1000
     # Delayed feedback may arrive in a batch. Require spacing on both C4
     # timelines and reject a replay even after the rate has changed.
-    if (not 0 <= elapsed_ms <= BITRATE.shared_gap_write_max_ms or not -100 <= age_ms - gap <= 2000
+    if (not 0 <= elapsed_ms <= max_write_ms or not -100 <= age_ms - gap <= 2000
         or (self.last_gap_write_at is not None and sent_at - self.last_gap_write_at < BITRATE.delivery_spacing_s)
         or (self.shared_gaps and now - self.shared_gaps[-1] < BITRATE.delivery_spacing_s)):
       return 0

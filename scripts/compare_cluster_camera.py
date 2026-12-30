@@ -179,7 +179,7 @@ def camera_lines(path: Path, *, drive_only: bool = False, feedback: DriveFeedbac
       yield from source
     return
 
-  import capnp
+  import fastcapnp as capnp
   import zstandard
   from openpilot.cereal import log
 

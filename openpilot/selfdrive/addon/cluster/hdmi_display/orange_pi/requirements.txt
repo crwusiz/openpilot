@@ -3,6 +3,6 @@
 pygame==2.6.1
 aiortc==1.18.0
 av==19.1.0
-numpy==2.5.5
+numpy==2.6.0
 Pillow==13.0.0
 opencv-python-headless==5.1.0.95

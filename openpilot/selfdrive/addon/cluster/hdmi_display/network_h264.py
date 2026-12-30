@@ -951,8 +951,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
           fields.append(f"rtp_gap_write_ms={elapsed:.2f}")
           # Only the native write history can validate both packet identities.
           # Use elapsed time on C4, without comparing clocks across devices.
-          if (payload.get("rtp_gap_seq_step") == 1 and (edges[2] - edges[0]) & 0xffff == 1
-              and 0 <= elapsed <= BITRATE.shared_gap_write_max_ms):
+          step = payload.get("rtp_gap_seq_step")
+          if (type(step) is int and 0 < step < 0x8000 and (edges[2] - edges[0]) & 0xffff == step
+              and (0 <= elapsed <= BITRATE.shared_gap_write_max_ms if step == 1 else payload.get("camera_stalls_500ms"))):
             age_ms = match_writes(edges, end_at=VIDEO.probe_clock())
             if isinstance(age_ms, (float, int)) and 0 <= age_ms <= 60_000:
               fields.append(f"rtp_gap_write_age_ms={age_ms:.2f}")

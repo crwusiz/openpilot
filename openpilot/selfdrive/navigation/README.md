@@ -89,6 +89,8 @@ N16의 `mapsd`도 설치된 한국 지도를 먼저 연다. 같은 파일의 차
 - prep은 부팅 준비와 로드 상태, model은 이번 주행의 실제 모델이다. `prep=prepared`는 빌드 확인 완료, `prep=ready`는 워밍업 완료를 뜻한다. disabled는 Navigation 꺼짐, missing은 준비 파일 없음, load_failed는 검증·로드 실패, loaded는 N16 로드 완료, small·fallback은 소형 모델 사용을 뜻한다.
 - `turn_limit_kph`는 모델이 요청한 감속 상한이다. 방향지시등이나 회전 요청이 없을 때도 값이 나올 수 있다. 플래너 적용 여부는 rlog의 `longitudinalPlan.atcTurnSpeed`(m/s)에서 확인한다. `front_gap`은 해당 방향 전방 간격, `side_object`는 측방 물체, `blindspot`은 사각지대 또는 후측방 차단, `used`는 같은 지점 재요청 제한을 뜻한다.
 - requested는 ATC 스위치, available은 로드된 모델과 차량 구성의 지원 여부, armed는 제어기의 스위치 조건 충족 여부다. active는 유효한 모델 메시지에 ATC 방향 요청이 들어간 상태다. 실제 점등과 차량의 기동 완료는 구분해서 확인한다.
+- `route_changed`는 경로가 바뀌어 기존 교차로의 접근 판단을 보류한 상태다. `override`는 운전자 조작이나 제어 취소를 뜻한다.
+- `signal_block`은 방향지시등 제어가 차단된 동안 기록한다. `timeout`은 차량 응답 시간 초과, `rejected`는 차량의 거부 응답, `restoring`은 순정 상태 복구 중, `failed`는 복구 미확인으로 재요청이 차단된 상태다. rlog에서는 `atcSensors.signalBlock`을 확인한다. 감속 상한과 별개로 `signal_active`와 `lamp`를 함께 확인해야 실제 점등 여부를 알 수 있다.
 - no_model, unsupported, no_guidance, no_map 순으로 모델, 지원 차량, 안내, 지도를 확인한다. 부팅 실패 단계는 prep의 `source_failed`, `compile_failed`, `test_failed`, `verify_failed`, `install_failed`로 구분한다.
 - `prep_source`는 부팅 시 확인한 현재 설치본(`local`), 백업(`saved`), 업데이트 직전 설치본(`previous`), 원본 빌드(`onnx`)를 구분한다. 오류가 있으면 `prep_error`에 종류를 기록하고, 확인 가능한 경우 `prep_code`에 종료 코드·시그널 번호·운영체제 오류 번호를 기록한다. `prep_retry=true`와 `prep=ready`가 함께 있으면 재시도 후 로드에 성공한 것이다. 오류 원문과 파일 경로는 기본 로그에 넣지 않는다.
 - `tbt_source`는 TMAP 0, 네이버 1이며 `tbt_turn`은 휴대폰의 원본 안내 코드다. `tbt=unsupported`는 제어 대상에서 제외되는 안내, `stale`은 만료된 안내, `route_mismatch`는 경로 불일치다. 예를 들어 TMAP의 117과 151은 화면에 표시되지만 ATC 요청을 만들지 않는다. `supported`여도 거리, 차로, 센서와 램프 조건을 모두 충족해야 한다.

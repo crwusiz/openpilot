@@ -303,6 +303,7 @@ class Car:
       sensors.atcSensors.cancelButtonCount = self.spas_signals.cancel_button_count
       session = self.spas_signals.session
       sensors.atcSensors.signalActive = session is not None and session.state == 'active'
+      sensors.atcSensors.signalBlock = self.spas_signals.signal_block
       self.pm.send('atcSensors', sensors)
     if ready:
       self.controls_update(CS, self.sm['carControl'], spas_sends)

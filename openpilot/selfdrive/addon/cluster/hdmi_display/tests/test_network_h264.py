@@ -1181,6 +1181,61 @@ async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(
     assert server._state_hz(17) == 20
 
 
+@pytest.mark.parametrize("mode", [
+  "loss", "duplicate", "mismatch", "reordered", "late", "sender", "local", "short", "echo", "unmatched", "no_stall", "two_probes", "hidden",
+])
+@asyncio_test
+async def test_repeated_gaps_with_missing_packets_require_matching_fast_writes(monkeypatch, mode):
+  settings = config()
+  changes = []
+  settings.params = stub(get=lambda _key: 1_500_000, put=lambda _key, value, **_kwargs: changes.append(value))
+  server = network.H264NetworkServer(settings, models())
+  # Dec 30, 14:06:44-50. The TCP state stream paused with RTP, but the
+  # hardware sender kept writing. No corresponding pair was adjacent.
+  reports = iter([(44., 28, 542.84, 144.91, 566.83), (47., 33, 2135.08, 198.65, 2521.93), (50., 48, 894.78, 303.82, 1016.76)])
+  now = elapsed = age = 0.
+
+  def match(edges, *, end_at=None):
+    if mode == "unmatched":
+      return None
+    if end_at is None:
+      return elapsed
+    return age
+
+  async def read(_reader):
+    nonlocal now, elapsed, age
+    record = next(reports, None)
+    if record is None:
+      raise EOFError
+    now, step, gap, elapsed, display = record
+    age = gap + (2500 if mode == "late" else 300)
+    if mode == "duplicate":
+      age = (now - 43.) * 1000
+    if mode == "sender":
+      elapsed = gap * .8
+    if mode == "reordered":
+      step = 65533
+    first = 65520
+    edges = [first, 1234, (first + step) & 0xffff, 10234]
+    payload = visible_camera_report(camera_stalls_500ms=int(mode != "no_stall"), camera_display_gap_max_ms=display,
+                                    decoded_gap_max_ms=90 if mode == "short" else display - 25,
+                                    park_page_visible=0, camera_view_hidden=int(mode == "hidden"), loop_lag_max_ms=15, rtp_gap_max_ms=gap,
+                                    rtp_gap_kernel_ms=gap, rtp_gap_tcp_max_ms=gap, rtp_gap_probe_sent=2 if mode == "two_probes" else 3,
+                                    rtp_gap_probe_acks=int(mode == "echo"), rtp_gap_socket_drops=int(mode == "local"),
+                                    rtp_gap_socket_wait_ms=1, rtp_gap_dispatch_ms=2, rtp_gap_prev_wait_ms=3,
+                                    rtp_gap_seq_step=step + int(mode == "mismatch"), gap_packets=edges)
+    return wire.KIND.feedback, int(now), payload
+
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
+  monkeypatch.setattr(server, "_read_feedback", read)
+  protect = Mock()
+  with pytest.raises(EOFError):
+    await server._feedback(None, stub(), stub(gap_packet_write_ms=match, protect_keyframes_until=protect))
+  assert protect.call_count == (2 if mode == "loss" else 0)
+  server.bitrate.sample(now + .25, None, 0)
+  assert changes == ([1_125_000] if mode == "loss" else [])
+
+
 async def replay_decode_stall_feedback(monkeypatch, reports, track_age_ms=40):
   settings = config()
   writes = []

@@ -85,6 +85,15 @@ struct AtcSensors @0xda96579883444c35 {
   signalActive @5 :Bool;
   laneMonoTime @6 :UInt64;  # Receipt of the selected camera lane frame, zero if invalid
   cancelButtonCount @7 :UInt8;  # Driver cancel presses between model frames, wraps at 256
+  signalBlock @8 :SignalBlock;  # Lateral requests only. Existing recordings default to none.
+
+  enum SignalBlock {
+    none @0;
+    restoring @1;
+    timeout @2;
+    rejected @3;
+    failed @4;
+  }
 }
 
 struct CustomReserved4 @0x80ae746ee2596b11 {

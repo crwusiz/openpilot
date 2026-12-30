@@ -14,7 +14,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import capnp
+import fastcapnp as capnp
 import zstandard as zstd
 
 from openpilot.cereal import log

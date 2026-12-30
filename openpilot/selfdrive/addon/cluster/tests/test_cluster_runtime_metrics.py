@@ -737,6 +737,30 @@ def test_deferred_navigation_retains_transient_zone_markers_between_renders(clus
     assert state.models.get_hud_data()['school_zone'] is expected
 
 
+@pytest.mark.parametrize('cluster_models', [False, True], indirect=True)
+def test_highway_clears_carried_school_sign_without_an_end_marker(cluster_models):
+  state = cluster_models
+  state.updated['naviData'] = True
+
+  def update(highway, limit, marker=0, distance=0, speed=0):
+    state.messages['naviData'] = stub(active=2 if highway else 1, isHighway=highway, roadLimitSpeed=limit, currentRoadName='',
+                                     camType=marker, camLimitSpeedLeftDist=distance, camLimitSpeed=speed)
+    state.models._update_once()
+    return state.models.get_hud_data()
+
+  # Naver can send a start with no road name and no matching end.
+  assert update(False, 50, 20, 190, 50)['school_zone']
+  assert update(False, 60)['school_zone']
+  for limit in (50, 60, 110):
+    assert not update(True, limit)['school_zone']
+  assert not update(False, 50)['school_zone']
+  assert update(True, 110, 1, 1088, 110)['speed_camera']
+  assert update(True, 50, 20, 30, 30)['school_zone']
+  assert not update(True, 50, 20, 0, 30)['school_zone']
+  assert update(False, 30, 20, 197, 30)['school_zone']
+  assert not update(False, 30, 21)['school_zone']
+
+
 @pytest.mark.parametrize('cluster_models', [True], indirect=True)
 def test_deferred_car_speed_retains_cluster_speed_seen_before_zero(cluster_models):
   state = cluster_models

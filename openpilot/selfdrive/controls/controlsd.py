@@ -172,7 +172,7 @@ class Controls:
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
-    hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
+    hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual.raw
     hudControl.alertType = self.sm['selfdriveState'].alertType if self.sm.all_checks(['selfdriveState']) else ""
     hudControl.trafficState = self.sm['longitudinalPlan'].trafficState if self.sm.all_checks(['longitudinalPlan']) else 0
 

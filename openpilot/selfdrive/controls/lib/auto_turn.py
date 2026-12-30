@@ -236,7 +236,8 @@ class AutoTurn:
       if cancel or lever or (cc.latActive and countersteer):
         self.used = self.vetoed = True
     if not continuous or not tracked or model is None or cue is None:
-      self._stop("tracking")
+      rerouted = cue is not None and self.point is not None and self.point.route_id != cue.route_id
+      self._stop("route_changed" if rerouted else "tracking")
       return
     if (not all(fresh(sm, s, now_ns, TIMING.max_car_age_ns) for s in ('carState', 'carControl', 'atcSensors'))
         or not fresh(sm, 'radarState', now_ns, TIMING.max_radar_age_ns)):
@@ -304,6 +305,10 @@ class AutoTurn:
           self._stop("lane" if not ready else "distance")
           return
 
+    # Preserve approach and traffic diagnostics even during a persistent SPAS fault.
+    if sensors.signalBlock.raw:
+      self._stop(f"spas_{sensors.signalBlock}", lateral_only=turn)
+      return
     self.last_lane_stamp = lane_stamp
     if not self.executing and not self.direction:
       self.status = "confirming"

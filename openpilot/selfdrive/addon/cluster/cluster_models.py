@@ -683,14 +683,17 @@ class ClusterModels:
     self.camera_intrinsics = camera.narrow_road.intrinsics.copy() if camera is not None else None
 
   def _update_navi_school_zone(self, navi_data):
-    """Mirror SpeedLimiter's process-local school-zone state from naviData."""
-    if getattr(navi_data, 'active', 0) <= 0:
+    """Keep short school-zone markers between display updates on the same road."""
+    cam_type = int(getattr(navi_data, 'camType', 0) or 0)
+    # Naver may omit both the road name and the end marker on a highway ramp.
+    # Keep an explicit live warning, but never carry the old road's sign onto the highway.
+    highway = getattr(navi_data, 'isHighway', False)
+    if getattr(navi_data, 'active', 0) <= 0 or (highway and not (cam_type == ROAD_EVENT.school_zone_start and camera_limit_active(navi_data))):
       self._navi_school_zone = False
       self._navi_last_road_name = ""
       self._refresh_school_zone()
       return
 
-    cam_type = int(getattr(navi_data, 'camType', 0) or 0)
     if cam_type == ROAD_EVENT.school_zone_start:
       self._navi_school_zone = True
     elif cam_type == ROAD_EVENT.school_zone_end:

@@ -243,6 +243,37 @@ def test_sensor_loss_during_maneuver(service):
   assert a.step(stale=service) == Desire.none and not a.atc.direction
 
 
+@pytest.mark.parametrize("block", ("timeout", "rejected", "restoring", "failed"))
+@pytest.mark.parametrize("command", (10, 15, 20))
+def test_signal_block_stops_lateral_only(command, block):
+  a = Approach(command)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 50.
+  a.sensors.signalBlock = block
+  a.step(17)
+  assert a.atc.status == f"spas_{block}"
+  assert not a.atc.direction and not a.atc.desire
+  assert a.atc.turn_speed == (TURN.target_speed_mps if a.turn else 0.)
+  a.cs.gasPressed = True
+  a.step()
+  assert not a.atc.turn_speed
+
+
+def test_signal_session_timeout_withdraws_pending_request_and_keeps_turn_limit():
+  a = Approach(10)
+  a['carControl'].longActive = True
+  a.cs.vCruise = 50.
+  a.step(17)
+  assert a.atc.direction and a.atc.status == "wait_lamp"
+  a.sensors.signalBlock = "timeout"
+  a.step()
+  assert a.atc.status == "spas_timeout"
+  assert not a.atc.direction and not a.atc.desire and a.atc.turn_speed == TURN.target_speed_mps
+  a.sensors.signalBlock = "none"
+  a.step(20)
+  assert a.atc.used and not a.atc.direction and not a.atc.desire
+
+
 def test_feedback_requires_both_lamp_and_spas_and_times_out():
   for lamp, active in ((0, True), (2, False)):
     a = Approach()
@@ -275,6 +306,17 @@ def test_completed_change_and_cancel_during_signal():
         a.command = 10
     assert a.step(map_ok=change != 'map', fix=a.now - 2_000_000_000 if change == 'fix' else None) == Desire.none
     assert not a.atc.direction
+
+
+def test_reroute_near_previous_junction_is_reported_and_not_rearmed():
+  a = Approach(10)
+  a.distance, a.tail = 280., 772
+  a.step(15)
+  a.route += 1
+  a.distance, a.tail = 83., 794
+  a.step(15)
+  assert a.atc.status == "route_changed"
+  assert a.atc.vetoed and not a.atc.direction and not a.atc.desire and not a.atc.turn_speed
 
 
 def test_junction_evidence_and_right_only_policy():

@@ -320,6 +320,25 @@ def test_card_atc_live_switches_from_disabled_boot(make_car, key, monkeypatch):
   assert car.spas_signals.session.state == "restore_enable"
 
 
+@pytest.mark.parametrize("state,reason,expected", [
+  ("idle", "", "none"), ("active", "", "none"), ("restore_enable", "session_timeout", "timeout"),
+  ("restore_default", "disable_timeout", "timeout"), ("restore_stock", "ecu_rejected", "rejected"),
+  ("restore_enable", "request_ended", "restoring"), ("failed", "restore_unconfirmed", "failed"),
+])
+def test_card_publishes_signal_block_independently_of_lamp(make_car, state, reason, expected):
+  car, _ = make_car()
+  car.sm = sm = Inputs()
+  sm["onroadEvents"] = []
+  sm.seen, sm.updated, sm.frame = {"onroadEvents": True}, {"modelV2": False}, 5
+  car.state_update = lambda: (sm.cs, None)
+  car.state_publish = car.controls_update = Mock()
+  car.spas_signals.update = Mock(return_value=[])
+  car.spas_signals.session.state, car.spas_signals.session.reason = state, reason
+  car.step()
+  sensors = car.pm.send.call_args.args[1].atcSensors
+  assert sensors.signalBlock == expected and sensors.signalActive == (state == "active")
+
+
 def test_card_publishes_one_tick_cancel_between_sensor_snapshots(make_car):
   car, _ = make_car()
   car.sm = sm = Inputs()

@@ -45,19 +45,22 @@ class AtcStatus:
       self.prep_info = {k: info[k] for k in ("prep_source", "prep_error", "prep_code", "prep_retry") if k in info}
     self.next_sample = self.next_report = 0
     self.previous = None
-    self.request = (0, 0, False)
+    self.request = (0, 0, False, 0, False)
 
   def update(self, now_ns, nav, sm, meta, valid):
     # Capture even a one-frame request or cancellation. A manual desire has no ATC direction.
     direction = meta.atcDirection.raw
-    request = direction, meta.desire.raw if direction else 0, meta.atcTurnSpeed > 0.
+    atc = nav.atc if nav else None
+    block = sm["atcSensors"].signalBlock if atc is not None else None
+    # A later junction may be eligible for less than one second while a prior fault persists.
+    blocked = atc is not None and atc.status.startswith("spas_")
+    request = direction, meta.desire.raw if direction else 0, meta.atcTurnSpeed > 0., block.raw if block is not None else 0, blocked
     if now_ns < self.next_sample and request == self.request:
       return
     self.next_sample = now_ns + STATUS.sample_ns
     ended = bool(self.request[0] and not direction)
     self.request = request
     navigation, noo, enabled = (self.params.get_bool(k) for k in STATUS.switches)
-    atc = nav.atc if nav else None
     if not (navigation and noo and enabled):
       state = "disabled"
     elif nav is None:
@@ -89,6 +92,8 @@ class AtcStatus:
         fields.update(tbt_source=phone.naviType, tbt_turn=phone.turnType)
     if atc is not None:
       sensors = sm["atcSensors"]
+      if block is not None and block.raw:
+        fields["signal_block"] = str(block)
       fields.update(reason=atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,
                     signal_active=sensors.signalActive, lamp=sm["carState"].blinkerLamp,
                     turn_limit_kph=round(meta.atcTurnSpeed * 3.6))
