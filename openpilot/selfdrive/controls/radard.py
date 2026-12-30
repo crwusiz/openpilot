@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import numpy as np
 from typing import Any
 
-import capnp
+import fastcapnp as capnp
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
 from openpilot.common.filter_simple import FirstOrderFilter
