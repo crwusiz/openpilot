@@ -298,7 +298,6 @@ def hardware_thread(end_event, hw_queue) -> None:
 
     msg.deviceState.freeSpacePercent = get_available_percent(default=100.0)
     msg.deviceState.memoryUsagePercent = int(round(memory_usage))
-    msg.deviceState.gpuUsagePercent = int(round(HARDWARE.get_gpu_usage_percent()))
     # Keep the list indexed by CPU ID even when some cores go offline.
     cpu_count = max(len(msg.deviceState.cpuTempC), max(cpu_usage, default=-1) + 1)
     msg.deviceState.cpuUsagePercent = [int(round(cpu_usage.get(cpu, 0.))) for cpu in range(cpu_count)]

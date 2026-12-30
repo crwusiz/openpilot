@@ -37,19 +37,20 @@ from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
-from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.modeld.parse_model_outputs import Parser
+from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
+from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+from openpilot.selfdrive.modeld.helpers import chestnut_present, chestnut_compiled, load_model, wait_for_chestnut
+
+from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import DesireHistory, NavControl
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.modeld.navmodeld import report
 from openpilot.selfdrive.modeld.nav_model_status import REJECTED_BUILD
 from openpilot.selfdrive.modeld.prepare_nav_model import DEFAULT_OUTPUT as NAV_MODEL_PATH, verified_nav_model_path, validate_nav_model
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
-from openpilot.selfdrive.modeld.parse_model_outputs import Parser
-from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
-from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.helpers import chestnut_present, chestnut_compiled, load_model, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -207,6 +208,8 @@ class ModelState:
     self.input_device = self.input_host.to(self.model_device)
     self.copy_inputs = compile_copy(self.input_device)
     self.copy_inputs()
+    if not self.chestnut:  # write straight to the GPU's memory
+      self.packed_input = np.frombuffer(self.input_device._buffer().as_memoryview(allow_zero_copy=True), dtype=np.uint8)
     self.npy = {}
     offset = 0
     for name, (shape, dtype) in shapes.items():
@@ -248,7 +251,8 @@ class ModelState:
       if name in self.npy:
         self.npy[name][:] = inputs.get(name, 0)
 
-    self.copy_inputs()
+    if self.chestnut:
+      self.copy_inputs()
     self.input_queues['new_img'] = self.run_warp(**self.warp_inputs)
     self._run_network(route_id)
     if self.chestnut and (err := Device[cast(str, self.outputs['outputs'].device)].error_state.host.view(fmt='q')[0]):
