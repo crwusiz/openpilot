@@ -13,7 +13,7 @@ from typing import NamedTuple
 import numpy as np
 
 from openpilot.selfdrive.navigation import FRAME
-from openpilot.selfdrive.navigation.helpers import latest_gps_source
+from openpilot.selfdrive.navigation.helpers import GPS, map_position
 from openpilot.selfdrive.navigation.mapsd import MAPSD, route_points, selected_route
 from openpilot.selfdrive.navigation.offline_map import MapLabels
 from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
@@ -101,6 +101,7 @@ class DisplayRoute:
     self.tracker: RouteTracker | None = None
     self.route_id = 0
     self.last_fix = 0.
+    self.last_vehicle = False
     self.scale = ZOOM.urban
 
   def frame(self, sm) -> bytes:
@@ -119,7 +120,8 @@ class DisplayRoute:
         self.last_fix = 0.
       self.route_id = route_id
 
-    source = latest_gps_source(sm)
+    selected = map_position(sm, now)
+    source = selected.source
     tracker = self.tracker
     if tracker is None or source is None or not 0 <= start - sm.logMonoTime[source] < DISPLAY.max_age_s * 1e9:
       return PACKET.blank
@@ -127,14 +129,19 @@ class DisplayRoute:
     position = fix.longitude, fix.latitude
     if not np.all(np.abs(position) <= TRACKING.coordinate_limits):
       return PACKET.blank
-    if now - self.last_fix >= DISPLAY.max_age_s:
+    if now - self.last_fix >= DISPLAY.max_age_s or self.last_vehicle != selected.vehicle:
       tracker.progress = -np.inf
+    self.last_vehicle = selected.vehicle
     previous = tracker.progress
     progress = tracker.project(*position)
     pose = tracker.pose(progress)
     if np.linalg.norm(local_meters(position, pose[:2])) > MAPSD.max_off_route_m:
       tracker.progress = previous
       return PACKET.blank
+    if selected.vehicle:
+      # Use the same bounded, along-route advance as mapsd between 1 Hz samples.
+      progress = min(progress + fix.speed * (start - sm.logMonoTime[source]) * 1e-9, tracker.distance[-1])
+      pose = tracker.pose(progress)
     target = _target_scale(fix.speed, _turn_distance(sm, start))
     if not self.last_fix or now - self.last_fix >= DISPLAY.max_age_s:
       self.scale = target
@@ -250,7 +257,7 @@ def main():
   drop_realtime()
   if hasattr(os, 'nice'):
     os.nice(DISPLAY.nice)
-  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute', 'naviTbtRoute', 'navInstruction', 'naviTbt'])
+  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', GPS.vehicle_service, 'navRoute', 'naviTbtRoute', 'navInstruction', 'naviTbt'])
   with socket.socket(fileno=int(sys.argv[1])) as peer, closing(OfflineMap(map_path())) as renderer:
     serve(peer, sm, renderer)
 

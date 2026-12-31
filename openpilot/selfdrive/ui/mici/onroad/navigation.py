@@ -59,20 +59,20 @@ class MapCreditConfig:
   right: int = 8
   bottom: int = 3
   duration_s: float = 5.
-  day: RGBAColor = (9, 24, 37, 205)
+  day: RGBAColor = (244, 249, 255, 235)
   night: RGBAColor = (240, 247, 252, 210)
 
 
 MAP_CREDIT = MapCreditConfig()
-# Night and day colors for the same indexed display frame. Keep the route distinct from motorways and parks.
+# Both ambient-light profiles use a dark base. Increase road contrast in sunlight without changing N16 pixels.
 PALETTE = np.zeros((2, 16, 3), dtype=np.uint16)
 for index, pair in {
-  INK.ground: ('172735', 'dee5e8'), INK.green: ('214d40', 'a6d5af'), INK.water: ('16527b', '79bde9'),
-  INK.building: ('2a3d4b', 'c1cdd5'), INK.stream: ('277db4', '58abe0'), INK.edge: ('0b1a27', '9daeb9'),
-  INK.tunnel: ('495361', 'a0aeb6'), INK.service: ('526574', 'f4f7fa'), INK.street: ('8094a1', 'ffffff'),
-  INK.ramp: ('c7ad7c', 'ffdd95'), INK.secondary: ('b5bec1', 'fff5d6'), INK.primary: ('e4c477', 'ffce64'),
-  INK.trunk: ('f5a94c', 'ffa73f'), INK.motorway: ('ff8047', 'f87835'),
-  INK.route_edge: ('064339', '005245'), INK.route: ('4df6aa', '0ace8a'),
+  INK.ground: ('101b27', '182b3b'), INK.green: ('183e38', '205346'), INK.water: ('123d60', '11547f'),
+  INK.building: ('1e2e3e', '2a4053'), INK.stream: ('236293', '3288bc'), INK.edge: ('07111d', '091723'),
+  INK.tunnel: ('394554', '475967'), INK.service: ('425669', '5c7487'), INK.street: ('6b8196', '8ba6ba'),
+  INK.ramp: ('b79c71', 'dabc83'), INK.secondary: ('a1b2bc', 'bfd1da'), INK.primary: ('dbb967', 'ffda78'),
+  INK.trunk: ('e89c48', 'ffb450'), INK.motorway: ('f18051', 'ff8852'),
+  INK.route_edge: ('03271f', '002d28'), INK.route: ('46efb1', '53ffc2'),
 }.items():
   PALETTE[:, index] = [list(bytes.fromhex(color)) for color in pair]
 # Each byte encodes a pair of 4-bit samples. Blend the palette once, outside the render loop.

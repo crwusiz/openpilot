@@ -8,6 +8,7 @@ from openpilot.selfdrive.controls.lib.auto_turn import AutoTurn
 from openpilot.selfdrive.controls.tests.test_auto_turn import set_turn_geometry
 from openpilot.selfdrive.modeld.atc_status import AtcStatus
 from openpilot.selfdrive.modeld.nav_control import NavControl
+from openpilot.selfdrive.navigation import FRAME as MAP_FRAME
 from openpilot.selfdrive.navigation.model_input import NavigationInput
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
@@ -34,7 +35,7 @@ def test_spas_block_transitions_report_immediately_without_losing_turn_limit():
   logger = AtcStatus(stub(get_bool=lambda k: True, get=lambda k: "ready"), Mock(), "loaded")
   services = ("carState", "carControl", "atcSensors", "naviTbt")
   sm = {s: log.Event.new_message().init(s) for s in services}
-  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True, wait_for_gps=False)
   meta = log.ModelDataV2.new_message().meta
   meta.atcTurnSpeed = 20 / 3.6
   for i, value in enumerate(("none", "timeout", "timeout", "failed", "failed", "none")):
@@ -51,7 +52,7 @@ def test_sync_sends_and_lamp_edges_report_separately():
   logger = AtcStatus(stub(get_bool=lambda k: True, get=lambda k: "ready"), Mock(), "loaded")
   sm = {s: log.Event.new_message().init(s) for s in ("carState", "carControl", "atcSensors", "naviTbt")}
   sm["atcSensors"].signalSync = True
-  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True, wait_for_gps=False)
   meta = log.ModelDataV2.new_message().meta
   meta.atcDirection = "right"
   for i, (active, lamp) in enumerate(((False, 0), (True, 0), (True, 2), (True, 2), (True, 0))):
@@ -102,7 +103,7 @@ def test_diagnostics_distinguish_tmap_turn_from_map_availability(turn, age, rout
   tbt.guidanceMonoTime, tbt.guidanceAge = NOW, age
   tbt.turnType, tbt.distance, tbt.destinationDistance = turn, 325, 610
   data["navInstruction"].routeId = tbt_route_id(tbt) if route else 1
-  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True)
+  control = stub(atc=AutoTurn(), cue=None, atc_enabled=True, wait_for_gps=False)
   logger.update(NOW, control, sm, log.ModelDataV2.new_message().meta, True)
   event = logger.publish.call_args.kwargs
   assert (event["tbt"], event["tbt_source"], event["tbt_turn"]) == (expected, 0, turn)
@@ -110,7 +111,8 @@ def test_diagnostics_distinguish_tmap_turn_from_map_availability(turn, age, rout
 
 
 @pytest.mark.parametrize("code,command,direction,desire", [(13, 10, 2, log.Desire.turnRight), (12, 15, 1, log.Desire.turnLeft)])
-def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire):
+@pytest.mark.parametrize("cancel", ["brake", "vehicle_position"])
+def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire, cancel):
   params = stub(get_bool=lambda k: True, get=lambda k: "ready")
   publish = Mock()
   logger = AtcStatus(params, publish, "loaded")
@@ -129,7 +131,7 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   tbt.sessionId, tbt.routeEpoch, tbt.naviType, tbt.turnType = 10, 1, 0, code
   route = tbt_route_id(tbt)
   data["navInstruction"].external, data["navInstruction"].routeId = True, route
-  client = Mock(timestamp_sof=route)
+  client = Mock(timestamp_sof=route, frame_id=1)
   client.recv.return_value = stub(width=256, height=256, data=bytes(65536))
   control = NavControl(params, NavigationInput(client), AutoTurn())
 
@@ -165,6 +167,15 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
   assert frame(52).desire == desire
   assert frame(53).desire == desire
   assert publish.call_args.kwargs["state"] == "turn"
+  if cancel == "vehicle_position":
+    client.frame_id = MAP_FRAME.frame_id(54, True)
+    held = frame(54)
+    assert held.navMapValid and held.navCommand == command and control.clear_atc
+    assert not held.atcDirection.raw and not held.atcTurnSpeed and held.desire == log.Desire.none
+    assert not control.atc_enabled and control.last_model is None
+    assert control.atc is not None and not control.atc.direction and not control.atc.desire
+    assert publish.call_args.kwargs["ended"] and publish.call_args.kwargs["state"] == "wait_receiver_gps"
+    return
   cs.brakePressed = True
   canceled = frame(54)
   assert not canceled.atcDirection.raw and not canceled.navCommand and control.clear_atc

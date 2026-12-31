@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import sys
 import time
+import math
 import signal
 import struct
 import threading
@@ -26,6 +27,8 @@ UBLOX_SOS_ACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x01\x00\x00\x00"
 UBLOX_SOS_NACK = b"\xb5\x62\x09\x14\x08\x00\x02\x00\x00\x00\x00\x00\x00\x00"
 UBLOX_BACKUP_RESTORE_MSG = b"\xb5\x62\x09\x14\x08\x00\x03"
 UBLOX_ASSIST_ACK = b"\xb5\x62\x13\x60\x08\x00"
+UBLOX_STOP = b"\xb5\x62\x06\x04\x04\x00\x00\x00\x08\x00\x16\x74"
+UBLOX_BACKUP = b"\xB5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xEC"
 
 def set_power(enabled: bool) -> None:
   gpio_init(GPIO.UBLOX_SAFEBOOT_N, True)
@@ -151,8 +154,8 @@ def send_time(pigeon: TTYPigeon) -> None:
   pigeon.send_with_ack(msg, ack=UBLOX_ASSIST_ACK)
 
 def save_almanac(pigeon: TTYPigeon) -> None:
-  # store almanac in flash
-  pigeon.send(b"\xB5\x62\x09\x14\x04\x00\x00\x00\x00\x00\x21\xEC")
+  # UBX-UPD-SOS is a save-on-shutdown operation, after a controlled GNSS stop.
+  pigeon.send(UBLOX_BACKUP)
   try:
     if pigeon.wait_for_ack(ack=UBLOX_SOS_ACK, nack=UBLOX_SOS_NACK):
       cloudlog.info("Done storing almanac")
@@ -176,8 +179,13 @@ def send_position(pigeon: TTYPigeon) -> None:
     return
 
   with log.Event.from_bytes(position) as evt:
+    if not evt.valid or evt.which() != 'gpsLocationExternal':
+      return
     gps = evt.gpsLocationExternal
-    if datetime.now(UTC).timestamp() - gps.unixTimestampMillis / 1000 > 7 * 24 * 3600:
+    age = datetime.now(UTC).timestamp() - gps.unixTimestampMillis / 1000
+    if not gps.hasFix or not 0 <= age <= 7 * 24 * 3600:
+      return
+    if not (-90 <= gps.latitude <= 90 and -180 <= gps.longitude <= 180 and math.isfinite(gps.altitude)):
       return
     cloudlog.warning("Sending last position to ublox")
 
@@ -252,17 +260,19 @@ def init_pigeon(pigeon: TTYPigeon) -> bool:
   return True
 
 def deinitialize_and_exit(pigeon: TTYPigeon | None):
-  if pigeon is not None:
-    # controlled GNSS stop
-    pigeon.send(b"\xB5\x62\x06\x04\x04\x00\x00\x00\x08\x00\x16\x74")
-
-  # turn off power and exit cleanly
-  set_power(False)
+  try:
+    if pigeon is not None:
+      pigeon.send(UBLOX_STOP)
+      save_almanac(pigeon)
+  except OSError:
+    cloudlog.exception("failed to shut down ublox cleanly")
+  finally:
+    set_power(False)
   sys.exit(0)
 
-def init(pigeon: TTYPigeon) -> None:
-  # register exit handler
-  signal.signal(signal.SIGINT, lambda sig, frame: deinitialize_and_exit(pigeon))
+def init(pigeon: TTYPigeon) -> bool:
+  # A partial initialization must not overwrite the receiver's backup.
+  signal.signal(signal.SIGINT, lambda sig, frame: deinitialize_and_exit(None))
 
   # power cycle ublox
   set_power(False)
@@ -271,23 +281,30 @@ def init(pigeon: TTYPigeon) -> None:
   time.sleep(0.5)
 
   init_baudrate(pigeon)
-  init_pigeon(pigeon)
+  if not init_pigeon(pigeon):
+    return False
+  signal.signal(signal.SIGINT, lambda sig, frame: deinitialize_and_exit(pigeon))
+  return True
 
-  if system_time_valid():
-    try:
-      send_time(pigeon)
-      send_position(pigeon)
-    except Exception:
-      cloudlog.exception("failed to send time and position to ublox")
+def send_initial_aid(pigeon: TTYPigeon) -> bool:
+  # The clock can become valid after receiver startup, even without an AssistNow download.
+  if not system_time_valid():
+    return False
+  try:
+    send_time(pigeon)
+    send_position(pigeon)
+  except Exception:
+    cloudlog.exception("failed to send time and position to ublox")
+  return True
 
 def run_receiving(duration: int = 0):
   pm = messaging.PubMaster(['ubloxRaw'])
 
   pigeon = TTYPigeon()
-  init(pigeon)
+  initialized = init(pigeon)
 
   start_time = time.monotonic()
-  last_almanac_save = time.monotonic()
+  next_aid_check = start_time if initialized else None
   assist_attempted = False
   assist_messages = None
 
@@ -305,7 +322,10 @@ def run_receiving(duration: int = 0):
   threading.Thread(target=download_assistnow, daemon=True).start()
 
   while (duration == 0) or (time.monotonic() - start_time < duration):
-    if assist_messages is not None and not assist_attempted:
+    if next_aid_check is not None and time.monotonic() >= next_aid_check:
+      next_aid_check = None if send_initial_aid(pigeon) else time.monotonic() + 1.
+
+    if initialized and assist_messages is not None and not assist_attempted:
       assist_attempted = True
       try:
         for msg in assist_messages:
@@ -319,7 +339,8 @@ def run_receiving(duration: int = 0):
     if len(dat) > 0:
       if dat[0] == 0x00:
         cloudlog.warning("received invalid data from ublox, re-initing!")
-        init(pigeon)
+        initialized = init(pigeon)
+        next_aid_check = time.monotonic() if initialized else None
         assist_attempted = False
         continue
 
@@ -327,11 +348,6 @@ def run_receiving(duration: int = 0):
       msg = messaging.new_message('ubloxRaw', len(dat), valid=True)
       msg.ubloxRaw = dat[:]
       pm.send('ubloxRaw', msg)
-
-      # save almanac every 5 minutes
-      if (time.monotonic() - last_almanac_save) > 60*5:
-        save_almanac(pigeon)
-        last_almanac_save = time.monotonic()
     else:
       # prevent locking up a CPU core if ublox disconnects
       time.sleep(0.001)

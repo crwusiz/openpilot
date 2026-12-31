@@ -11,6 +11,8 @@ import numpy as np
 @dataclass(frozen=True, slots=True)
 class GpsConfig:
   max_age_s: float = 2.
+  max_accuracy_m: float = 25.
+  vehicle_service: str = 'navVehiclePosition'
 
 
 GPS = GpsConfig()
@@ -28,6 +30,53 @@ def latest_gps_source(sm) -> str | None:
   sources = [s for s in ('gpsLocation', 'gpsLocationExternal')
              if sm.valid[s] and sm[s].hasFix and 0 <= now - sm.recv_time[s] < GPS.max_age_s]
   return max(sources, key=lambda s: sm.logMonoTime[s]) if sources else None
+
+
+@dataclass(frozen=True, slots=True)
+class MapPosition:
+  source: str | None = None
+  receiver: str | None = None
+  gps_state: str = 'no_gps'
+
+  @property
+  def vehicle(self) -> bool:
+    return self.source == GPS.vehicle_service
+
+
+def _recent(sm, key: str, now: float) -> bool:
+  # A queued or replayed message cannot become fresh just because SubMaster read it now.
+  stamp = sm.logMonoTime[key]
+  return stamp > 0 and 0 <= now - sm.recv_time[key] < GPS.max_age_s and 0 <= round(now * 1e9) - stamp < GPS.max_age_s * 1e9
+
+
+def _valid_position(fix) -> bool:
+  return -180. <= fix.longitude <= 180. and -85. <= fix.latitude <= 85. and math.isfinite(fix.speed)
+
+
+def map_position(sm, now: float) -> MapPosition:
+  """Select a position only for the N16 and display renderers. Leave system GNSS and routing alone."""
+  receivers = [s for s in ('gpsLocation', 'gpsLocationExternal') if sm.valid[s] and _recent(sm, s, now)]
+  receivers.sort(key=lambda s: sm.logMonoTime[s], reverse=True)
+  receiver = receivers[0] if receivers else None
+  reason = 'no_fix' if receiver else 'no_gps'
+  for key in receivers:
+    gps = sm[key]
+    if not gps.hasFix:
+      continue
+    if not _valid_position(gps):
+      reason = 'invalid_fix'
+    elif not 0. <= gps.horizontalAccuracy <= GPS.max_accuracy_m:
+      reason = 'poor_accuracy'
+    else:
+      return MapPosition(key, key, 'ready')
+    receiver = key
+
+  key = GPS.vehicle_service
+  if sm.valid.get(key) and _recent(sm, key, now):
+    fix = sm[key]
+    if fix.status == 'ready' and _valid_position(fix) and fix.latitude > 0. and fix.longitude > 0. and fix.speed >= 0.:
+      return MapPosition(key, receiver, reason)
+  return MapPosition(None, receiver, reason)
 
 
 # Mapbox steps to the Valhalla classes used to train N16.

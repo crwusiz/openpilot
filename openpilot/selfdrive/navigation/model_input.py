@@ -40,6 +40,7 @@ class NavigationInput:
       from openpilot.cereal.visionipc import VisionStreamType
       client = VisionIpcClient('mapsd', VisionStreamType.VISION_STREAM_MAP, True)
     self.client = client
+    self.last_vehicle_time = 0
     self.reset()
 
   def reset(self):
@@ -47,6 +48,7 @@ class NavigationInput:
     self.image = None
     self.route_id = 0
     self.image_time = 0
+    self.vehicle_map = False
 
   def poll_map(self, now):
     if not self.client.is_connected():
@@ -61,6 +63,13 @@ class NavigationInput:
       self.image = None
       self.route_id = self.client.timestamp_sof
       self.image_time = self.client.timestamp_eof
+      self.vehicle_map = bool(self.client.frame_id & FRAME.vehicle_mask)
+      # A delayed receiver frame from before the handover cannot re-arm ATC,
+      # even if the user toggled navigation or the route still matches.
+      if self.vehicle_map:
+        self.last_vehicle_time = now
+      elif self.image_time <= self.last_vehicle_time:
+        return
       if self.route_id and (frame.width, frame.height) == FRAME.shape and len(frame.data) >= FRAME.pixels:
         self.image = np.frombuffer(frame.data, dtype=np.uint8, count=FRAME.pixels).reshape(FRAME.shape).copy()
 

@@ -68,7 +68,9 @@ class FieldsConfig:
     'tbt', 'tbt_source', 'tbt_turn', 'turn_limit_kph',
   })
   tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
-  map_inputs: frozenset[str] = frozenset({'gps_fix', 'route', 'rendered', 'source'})
+  map_inputs: frozenset[str] = frozenset({
+    'gps_fix', 'route', 'rendered', 'source', 'reason', 'satellites', 'first_fix_s', 'position', 'gps_state', 'vehicle_state',
+  })
   lag: frozenset[str] = frozenset({
     'loop_avg_ms', 'cpu_usage_percent', 'cpu_sample_age_ms',
     'car_state_receive_max_ms', 'processing_max_ms', 'car_state_timeouts',
@@ -294,9 +296,25 @@ def _swaglog_entries(data: bytes, camera: CameraSummary) -> Iterator[tuple[str, 
         transition = (fields.get('direction') or fields.get('ended') or fields.get('signal_block') in ('timeout', 'rejected')
                       or fields.get('reason') == 'spas_failed')
         priority_ms = 2. if transition else float(bool(fields.get('turn_limit_kph')))
-      if event == EVENT.map_inputs and (not all(type(fields.get(k)) is bool for k in ('gps_fix', 'route', 'rendered'))
-                                        or fields.get('source', 'none') not in ('none', 'osm', 'remote')):
-        continue
+      if event == EVENT.map_inputs:
+        if not all(type(fields.get(k)) is bool for k in ('gps_fix', 'route', 'rendered')) or fields.get('source', 'none') not in ('none', 'osm', 'remote'):
+          continue
+        if 'reason' in fields and fields['reason'] not in (
+          'ready', 'no_gps', 'no_fix', 'no_route', 'invalid_fix', 'poor_accuracy', 'off_route', 'no_roads', 'retry', 'tile_error', 'render_error',
+        ):
+          continue
+        if 'position' in fields and fields['position'] not in ('none', 'c4', 'vehicle'):
+          continue
+        if 'gps_state' in fields and fields['gps_state'] not in ('ready', 'no_gps', 'no_fix', 'invalid_fix', 'poor_accuracy'):
+          continue
+        if 'vehicle_state' in fields and fields['vehicle_state'] not in (
+          'absent', 'stale', 'checking', 'ready', 'invalid', 'discontinuity', 'frozen', 'jump', 'canError',
+        ):
+          continue
+        if 'satellites' in fields and (type(fields['satellites']) is not int or not 0 <= fields['satellites'] <= 127):
+          continue
+        if (wait := fields.get('first_fix_s')) is not None and (type(wait) is not int or not 0 <= wait <= 86400):
+          continue
       if event == EVENT.tiles:
         # Never copy a URL, exception string or server response into the upload.
         if (fields.get('stage') not in ('token', 'metadata', 'range', 'osm')

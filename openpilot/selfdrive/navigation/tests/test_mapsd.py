@@ -59,6 +59,10 @@ def assert_blank(sm, mapsd):
 
 def test_map_status_uses_render_input_and_reports_missing_gps_with_a_valid_route(frame, monkeypatch):
   sm, mapsd = frame
+  mapsd.tile_source = 'osm'
+  sm.valid['gpsLocation'] = False
+  gps = sm['gpsLocationExternal']
+  gps.satelliteCount = 9
   publish = MagicMock()
   status = MapInputStatus(publish)
 
@@ -66,19 +70,59 @@ def test_map_status_uses_render_input_and_reports_missing_gps_with_a_valid_route
     monkeypatch.setattr(time, 'monotonic', lambda: now)
     sm.recv_time['navInstruction'] = now
     _, stamp = mapsd.update(sm)
-    status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(stamp), 'osm')
+    status.update(sm, mapsd, bool(stamp))
 
   update(100.)
-  publish.assert_called_once_with('mapsd.input_status', gps_fix=True, route=True, rendered=True, source='osm')
-  sm['gpsLocationExternal'].hasFix = False
+  publish.assert_called_once_with('mapsd.input_status', gps_fix=True, route=True, rendered=True, source='osm', reason='ready',
+                                  satellites=9, first_fix_s=0, position='c4', gps_state='ready', vehicle_state='absent')
+  gps.hasFix, gps.satelliteCount = False, 3
   update(100.5)
   assert publish.call_count == 1
   update(101.)
-  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False, source='osm')
-  update(130.)
+  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False, source='osm', reason='no_fix',
+                             satellites=3, first_fix_s=0, position='none', gps_state='no_fix', vehicle_state='absent')
+  gps.satelliteCount = 2
+  sm.recv_time['gpsLocationExternal'] = 102.
+  sm.logMonoTime['gpsLocationExternal'] = 102_000_000_000
+  update(102.)
   assert publish.call_count == 2
-  update(131.)
+  update(104.)
+  publish.assert_called_with('mapsd.input_status', gps_fix=False, route=True, rendered=False, source='osm', reason='no_gps',
+                             satellites=0, first_fix_s=0, position='none', gps_state='no_gps', vehicle_state='absent')
+  update(133.)
   assert publish.call_count == 3
+  update(134.)
+  assert publish.call_count == 4
+  mapsd.renderer.render.assert_called_once()
+
+
+def test_map_status_keeps_first_fix_wait_even_if_the_first_fix_is_brief(frame, monkeypatch):
+  sm, mapsd = frame
+  publish = MagicMock()
+  status = MapInputStatus(publish)
+  sm.valid['navInstruction'] = False
+  for now, fix, expected in ((100., False, None), (1505., False, None), (1505.2, True, None), (1506., False, 1405), (1540., True, 1405)):
+    monkeypatch.setattr(time, 'monotonic', lambda now=now: now)
+    sm.recv_time['gpsLocationExternal'] = now
+    sm.logMonoTime['gpsLocationExternal'] = round(now * 1e9)
+    sm['gpsLocationExternal'].hasFix = fix
+    assert_blank(sm, mapsd)
+    status.update(sm, mapsd, False)
+    assert publish.call_args.kwargs['first_fix_s'] == expected
+  assert publish.call_args.kwargs['reason'] == 'no_route'
+
+
+def test_map_status_distinguishes_invalid_position_from_off_route(frame):
+  sm, mapsd = frame
+  gps = sm['gpsLocationExternal']
+  gps.longitude = float('nan')
+  assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'invalid_fix'
+  gps.longitude = 127.01
+  assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'off_route'
+  gps.longitude = 127.
+  assert mapsd.update(sm)[1] and mapsd.render_reason == 'ready'
 
 
 @pytest.fixture
@@ -122,6 +166,7 @@ def test_local_osm_supplies_training_style_map_without_remote_metadata(installed
   sm['gpsLocationExternal'].hasFix = True
   sm['navInstruction'].routeId = 99
   assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'no_route'
   remote.assert_not_called()
 
 
@@ -130,6 +175,7 @@ def test_local_osm_must_have_vehicle_roads(installed_map, data):
   sm, mapsd, install = installed_map
   install(gzip.compress(data))
   assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'no_roads'
 
 
 def test_first_installation_replaces_remote_reader_during_retry(installed_map):
@@ -138,6 +184,7 @@ def test_first_installation_replaces_remote_reader_during_retry(installed_map):
   mapsd.renderer = remote
   mapsd.tile_source, mapsd.retry_at = 'remote', 160.
   assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'retry'
   install(gzip.compress(tile()))
   mapsd.next_installation_check = 100.
   image, stamp = mapsd.update(sm)
@@ -154,6 +201,7 @@ def test_corrupt_archive_does_not_publish_route_only_map(installed_map, data, na
   logger = MagicMock()
   monkeypatch.setitem(sys.modules, 'openpilot.common.swaglog', stub(cloudlog=logger))
   assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'tile_error'
   assert mapsd.renderer is None
   logger.event.assert_called_once_with('mapsd.tiles_unavailable', error=True, stage='osm', reason='invalid_response',
                                        http_status=None, retry_seconds=MAPSD.retry_s)
@@ -257,12 +305,14 @@ def test_fetch_backoff_starts_after_failure_and_resets_after_recovery(frame, mon
   monkeypatch.setattr(mapsd, '_render', render)
   for index, delay in enumerate((10, 20, 40, 60, 60), 1):
     sm.recv_time.update(dict.fromkeys(sm, now[0]))
+    sm.logMonoTime['gpsLocationExternal'] = round(now[0] * 1e9)
     assert_blank(sm, mapsd)
     assert mapsd.retry_at == now[0] + delay
     logger.event.assert_called_with('mapsd.tiles_unavailable', error=True, stage='metadata', reason='timeout',
                                     http_status=None, retry_seconds=delay)
     now[0] = mapsd.retry_at - .01
     sm.recv_time.update(dict.fromkeys(sm, now[0]))
+    sm.logMonoTime['gpsLocationExternal'] = round(now[0] * 1e9)
     assert_blank(sm, mapsd)
     assert render.call_count == logger.event.call_count == index
     now[0] = mapsd.retry_at
@@ -281,3 +331,101 @@ def test_replay_without_instructions_uses_the_native_route(frame):
   assert mapsd.renderer.render.call_args.args[2] == pytest.approx(90.)
   sm['navRoute'].coordinates = []
   assert_blank(sm, mapsd)
+
+
+def set_vehicle(sm, *, longitude=127., latitude=37., speed=6., status='ready', stamp=99_500_000_000):
+  key = 'navVehiclePosition'
+  sm[key] = log.Event.new_message().init(key)
+  sm[key].longitude, sm[key].latitude, sm[key].speed, sm[key].status = longitude, latitude, speed, status
+  sm.valid[key] = sm.updated[key] = True
+  sm.recv_time[key], sm.logMonoTime[key] = 99.99, stamp
+
+
+@pytest.mark.parametrize('problem', ['missing', 'no_fix', 'old_receipt', 'old_stamp', 'future_stamp', 'poor_accuracy',
+                                     'invalid_accuracy', 'invalid_position', 'invalid_speed'])
+def test_auxiliary_position_only_when_receiver_unusable(frame, problem):
+  sm, mapsd = frame
+  key = 'gpsLocationExternal'
+  gps = sm[key]
+  set_vehicle(sm)
+  if problem == 'missing':
+    sm.valid[key] = False
+  elif problem == 'no_fix':
+    gps.hasFix = False
+  elif problem == 'old_receipt':
+    sm.recv_time[key] = 98.
+  elif problem == 'old_stamp':
+    sm.logMonoTime[key] = 98_000_000_000
+  elif problem == 'future_stamp':
+    sm.logMonoTime[key] = 100_000_000_001
+  elif problem == 'poor_accuracy':
+    gps.horizontalAccuracy = 26.
+  elif problem == 'invalid_accuracy':
+    gps.horizontalAccuracy = float('nan')
+  elif problem == 'invalid_position':
+    gps.latitude = float('nan')
+  else:
+    gps.speed = float('inf')
+  image, stamp = mapsd.update(sm)
+  assert image.any() and mapsd.position.vehicle and stamp == sm.logMonoTime['navVehiclePosition']
+  # Project from the original CAN timestamp, not the later receipt.
+  assert (mapsd.renderer.render.call_args.args[1] - 37.) * TRACKING.meters_per_degree == pytest.approx(3.)
+  # A good C4 fix wins even when another receiver and the vehicle have newer reports.
+  receiver = sm['gpsLocation']
+  receiver.longitude, receiver.latitude, receiver.hasFix = 127., 37., True
+  sm.logMonoTime['gpsLocation'] = 99_100_000_000
+  assert mapsd.update(sm)[1] == sm.logMonoTime['gpsLocation']
+  assert not mapsd.position.vehicle and mapsd.position.gps_state == 'ready'
+
+
+@pytest.mark.parametrize('values', [
+  {'longitude': 0.}, {'latitude': -1.}, {'longitude': 181.}, {'latitude': float('nan')}, {'speed': -3.},
+  {'status': 'checking'}, {'status': 'jump'}, {'stamp': 0}, {'stamp': 98_000_000_000}, {'stamp': 100_000_000_001},
+])
+def test_bad_or_stale_vehicle_position_cannot_supply_a_map(frame, values):
+  sm, mapsd = frame
+  sm['gpsLocationExternal'].hasFix = False
+  set_vehicle(sm, **values)
+  assert_blank(sm, mapsd)
+  mapsd.renderer.render.assert_not_called()
+
+
+def test_vehicle_requires_matching_route_and_never_overrides_good_off_route_gps(frame):
+  sm, mapsd = frame
+  gps = sm['gpsLocationExternal']
+  gps.longitude = 127.01
+  set_vehicle(sm)
+  assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'off_route' and not mapsd.position.vehicle
+  gps.hasFix = False
+  sm['navVehiclePosition'].longitude = 127.01
+  assert_blank(sm, mapsd)
+  assert mapsd.render_reason == 'off_route' and mapsd.position.vehicle
+  sm['navVehiclePosition'].longitude = 127.
+  sm['navInstruction'].routeId = 8
+  assert_blank(sm, mapsd)
+  mapsd.renderer.render.assert_not_called()
+
+
+def test_vehicle_fix_does_not_set_gnss_timing_or_advance_restored_receiver(frame, monkeypatch):
+  sm, mapsd = frame
+  sm.valid['gpsLocation'] = False
+  gps = sm['gpsLocationExternal']
+  gps.hasFix = False
+  set_vehicle(sm, latitude=37.00015, speed=0.)
+  publish = MagicMock()
+  status = MapInputStatus(publish)
+  assert mapsd.update(sm)[1] and mapsd.position.vehicle
+  status.update(sm, mapsd, True)
+  values = publish.call_args.kwargs
+  assert values['position'] == 'vehicle' and values['gps_state'] == 'no_fix' and not values['gps_fix']
+  assert values['first_fix_s'] is None and values['reason'] == 'ready' and values['vehicle_state'] == 'ready'
+  assert mapsd.tracker.progress > 15.
+  monkeypatch.setattr(time, 'monotonic', lambda: 101.)
+  gps.hasFix, gps.horizontalAccuracy = True, 4.
+  sm.recv_time['gpsLocationExternal'] = 101.
+  sm.logMonoTime['gpsLocationExternal'] = 101_000_000_000
+  assert mapsd.update(sm)[1] and not mapsd.position.vehicle
+  assert mapsd.tracker.progress == 0.
+  status.update(sm, mapsd, True)
+  assert publish.call_args.kwargs['first_fix_s'] == 1 and publish.call_args.kwargs['position'] == 'c4'

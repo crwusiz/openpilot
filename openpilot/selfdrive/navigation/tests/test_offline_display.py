@@ -75,6 +75,30 @@ def test_frame_uses_original_fix_and_switches_routes(inputs):
   assert renderer.render.call_args.args[2] == pytest.approx(90.)
 
 
+def test_display_shares_fallback_age_projection_and_receiver_priority(inputs):
+  sm, renderer = inputs
+  view = display.DisplayRoute(renderer)
+  key = 'navVehiclePosition'
+  sm[key] = log.Event.new_message().init(key)
+  sm[key].status, sm[key].latitude, sm[key].longitude, sm[key].speed = 'ready', FIX.lat + .00005, FIX.lon, 8.
+  sm.recv_time[key] = FIX.now
+  sm.logMonoTime[key] = FIX.stamp
+  sm.valid[key] = True
+  gps = sm['gpsLocation']
+  gps.horizontalAccuracy = 31.
+  assert display.unpack_frame(view.frame(sm)).stamp == pytest.approx(FIX.stamp * 1e-9)
+  assert renderer.render.call_args.args[1] == pytest.approx(FIX.lat + .00005 + 4. / display.TRACKING.meters_per_degree, abs=1e-8)
+  sm.valid[key] = False
+  assert view.frame(sm) == display.PACKET.blank
+  sm.valid[key] = True
+  gps.horizontalAccuracy = 5.
+  assert view.frame(sm) != display.PACKET.blank
+  assert view.tracker is not None and view.tracker.progress == 0.
+  gps.hasFix = False
+  sm.logMonoTime[key] -= 1_500_000_000
+  assert view.frame(sm) == display.PACKET.blank
+
+
 def test_invalid_inputs_clear_the_display(inputs):
   sm, renderer = inputs
   view = display.DisplayRoute(renderer)
@@ -116,6 +140,7 @@ def test_auto_zoom_eases_in_and_resets_after_gps_loss(inputs, monkeypatch):
   assert display.ZOOM.close < renderer.render.call_args.args[-1] < display.ZOOM.highway
   monkeypatch.setattr(time, 'monotonic_ns', lambda: 103_000_000_000)
   sm.recv_time['navInstruction'] = 103.
+  sm.recv_time['gpsLocation'] = 103.
   sm.logMonoTime['gpsLocation'] = 103_000_000_000
   view.frame(sm)
   assert renderer.render.call_args.args[-1] == display.ZOOM.close

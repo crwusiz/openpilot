@@ -36,6 +36,7 @@ class NavControl:
     self.enabled = self.atc_enabled = False
     self.cue: Guidance | None = None
     self.map_valid = False
+    self.wait_for_gps = False
     self.last_model = None
 
   @property
@@ -49,7 +50,13 @@ class NavControl:
     self.enabled = enabled
     inputs, self.cue = self.navigation.update(sm, speed, now_ns) if enabled else ({}, None)
     if self.atc is not None:
-      self.atc_enabled = enabled and self.params.get_bool("AutoTurnControl")
+      # Do not re-arm on a gap, cached phone instruction or switch toggle. Only a
+      # matching fresh map built from receiver GPS can end a vehicle-position hold.
+      if self.navigation.vehicle_map:
+        self.wait_for_gps = True
+      elif 'nav_map' in inputs and self.cue is not None:
+        self.wait_for_gps = False
+      self.atc_enabled = enabled and not self.wait_for_gps and self.params.get_bool("AutoTurnControl")
       self.atc.update(sm, self.cue if 'nav_map' in inputs else None, self.last_model, now_ns, LANE_CHANGE_SPEED_MIN, enabled=self.atc_enabled)
       if not self.atc_enabled:
         self.last_model = None

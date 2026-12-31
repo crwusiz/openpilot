@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from openpilot.selfdrive.navigation import FRAME
-from openpilot.selfdrive.navigation.helpers import latest_gps_source
+from openpilot.selfdrive.navigation.helpers import GPS, MapPosition, map_position
 from openpilot.selfdrive.navigation.offline_download import map_path
 from openpilot.selfdrive.navigation.offline_map import ShortbreadTiles, model_roads, valid_metadata
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError
@@ -47,19 +47,36 @@ class MapInputStatus:
   """Explain an unavailable map even when the navigation model is not loaded."""
   def __init__(self, publish):
     self.publish = publish
+    self.started = time.monotonic()
+    self.first_fix_s: int | None = None
     self.next_sample = self.next_report = 0.
     self.previous = None
 
-  def update(self, gps_fix: bool, route: bool, rendered: bool, source: str):
+  def update(self, sm, mapsd: 'MapsD', rendered: bool):
     now = time.monotonic()
+    # Later heartbeats survive a bounded driving-log export even when the initial wait does not.
+    position = mapsd.position
+    gps = position.receiver
+    gps_fix = gps is not None and sm[gps].hasFix
+    if self.first_fix_s is None and gps_fix:
+      self.first_fix_s = round(now - self.started)
     if now < self.next_sample:
       return
     self.next_sample = now + STATUS.sample_s
-    state = gps_fix, route, rendered, source
+    reason = mapsd.render_reason
+    route, source = mapsd.tracker is not None, mapsd.tile_source
+    origin = 'vehicle' if position.vehicle else 'c4' if position.source else 'none'
+    vehicle = 'absent'
+    if stamp := sm.logMonoTime.get(GPS.vehicle_service):
+      vehicle = str(sm[GPS.vehicle_service].status) if 0 <= now - stamp * 1e-9 < GPS.max_age_s else 'stale'
+    # Satellite count varies continuously. Only report it on transitions and heartbeats.
+    state = gps_fix, route, rendered, source, reason, self.first_fix_s, origin, position.gps_state, vehicle
     if state != self.previous or now >= self.next_report:
       self.previous = state
       self.next_report = now + STATUS.heartbeat_s
-      self.publish('mapsd.input_status', gps_fix=gps_fix, route=route, rendered=rendered, source=source)
+      self.publish('mapsd.input_status', gps_fix=gps_fix, route=route, rendered=rendered, source=source,
+                   reason=reason, satellites=max(0, sm[gps].satelliteCount) if gps is not None else 0,
+                   first_fix_s=self.first_fix_s, position=origin, gps_state=position.gps_state, vehicle_state=vehicle)
 
 
 def selected_route(sm, now: float) -> tuple[str | None, int]:
@@ -94,7 +111,8 @@ def route_points(service: str, msg) -> np.ndarray | None:
 
 class MapsD:
   def __init__(self):
-    self.gps_fix = False
+    self.position = MapPosition()
+    self.render_reason = 'no_route'
     self.tile_source = 'none'
     self.next_installation_check = 0.
     self.renderer = None
@@ -102,6 +120,7 @@ class MapsD:
     self.route_id = 0
     self.prefetch_at = 0.
     self.last_render = 0.
+    self.last_vehicle = False
     self.retry_at = 0.0
     self.tile_retry_seconds = MAPSD.retry_s
 
@@ -137,11 +156,13 @@ class MapsD:
   def _render(self, tracker: RouteTracker, gps, age: float):
     position = gps.longitude, gps.latitude
     if not np.isfinite(gps.speed) or not np.all(np.abs(position) <= TRACKING.coordinate_limits):
+      self.render_reason = 'invalid_fix'
       return None
     previous = tracker.progress
     progress = tracker.project(*position)
     if np.linalg.norm(local_meters(position, tracker.pose(progress)[:2])) > MAPSD.max_off_route_m:
       tracker.progress = previous  # a bad fix must not advance the search window
+      self.render_reason = 'off_route'
       return None
 
     # As in training, center and orient on the route, advancing from the GPS fix to now.
@@ -157,14 +178,16 @@ class MapsD:
       self.prefetch_at = progress + MAPSD.prefetch_m / 2
     first, last = np.searchsorted(tracker.distance, [progress - MAPSD.route_radius_m, progress + MAPSD.route_radius_m])
     image, valid = self.renderer.render(*tracker.pose(progress), tracker.route[max(0, first - 1):last + 1])
+    self.render_reason = 'ready' if valid else 'no_roads'
     return image if valid else None
 
   def update(self, sm) -> tuple[np.ndarray, int]:
     """The map frame for the latest messages: black with a zero timestamp without a usable map, never stale."""
     now = time.monotonic()
     self._update_route(sm, now)
-    source = latest_gps_source(sm)
-    self.gps_fix = source is not None
+    self.position = map_position(sm, now)
+    source = self.position.source
+    self.render_reason = self.position.gps_state if source is None else 'no_route' if self.tracker is None else 'retry'
     try:
       if self.tile_source == 'remote' and now >= self.next_installation_check:
         # The dashboard can atomically install a local map while the remote reader is backing off.
@@ -175,22 +198,25 @@ class MapsD:
           self.retry_at = 0.
           self.tile_retry_seconds = MAPSD.retry_s
       if self.tracker is not None and source is not None and now >= self.retry_at:
-        if now - self.last_render > MAPSD.reset_after_s:
-          # The car can move beyond the 100 m projection window during a tile or GPS outage.
+        if now - self.last_render > MAPSD.reset_after_s or self.last_vehicle != self.position.vehicle:
+          # A newly restored GNSS fix must not inherit progress from the vehicle position.
           self.tracker.progress = -np.inf
           self.prefetch_at = 0.
-        self.last_render = now
+        self.last_vehicle = self.position.vehicle
         try:
-          image = self._render(self.tracker, sm[source], now - sm.recv_time[source])
+          fix_time = sm.logMonoTime[source] * 1e-9 if self.position.vehicle else sm.recv_time[source]
+          image = self._render(self.tracker, sm[source], now - fix_time)
         except (sqlite3.Error, OSError, ValueError) as exc:
           if self.tile_source != 'osm':
             raise
           raise TileFetchError('osm', 'invalid_response') from exc
         if image is not None:
+          self.last_render = now
           self.tile_retry_seconds = MAPSD.retry_s
           return image, sm.logMonoTime[source]
     except TileFetchError as error:
       from openpilot.common.swaglog import cloudlog
+      self.render_reason = 'tile_error'
       self.close()
       # A request can consume the whole initial delay. Measure the pause
       # from its completion and never publish the last successful image.
@@ -201,6 +227,7 @@ class MapsD:
                      http_status=error.status, retry_seconds=delay)
     except Exception:  # a failed fetch, or a corrupt cached tile
       from openpilot.common.swaglog import cloudlog
+      self.render_reason = 'render_error'
       cloudlog.exception('mapsd.render_failed')
       self.close()  # a changed archive needs a fresh reader
       self.retry_at = time.monotonic() + MAPSD.retry_s
@@ -221,7 +248,7 @@ def main():
   from openpilot.common.swaglog import cloudlog
 
   rk = Ratekeeper(MAPSD.frequency_hz)
-  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', 'navRoute', 'naviTbtRoute', 'navInstruction'])
+  sm = messaging.SubMaster(['gpsLocation', 'gpsLocationExternal', GPS.vehicle_service, 'navRoute', 'naviTbtRoute', 'navInstruction'])
   server = VisionIpcServer('mapsd')
   server.create_buffers_with_sizes(VisionStreamType.VISION_STREAM_MAP, MAPSD.buffer_count, FRAME.size, FRAME.size,
                                    FRAME.pixels, FRAME.size, FRAME.pixels)
@@ -234,8 +261,9 @@ def main():
       # Map frames carry their route ID in SOF. Age EOF from before potentially blocking tile requests.
       start_ns = time.monotonic_ns()
       image, timestamp = mapsd.update(sm)
-      server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), rk.frame, mapsd.route_id if timestamp else 0, start_ns)
-      status.update(mapsd.gps_fix, mapsd.tracker is not None, bool(timestamp), mapsd.tile_source)
+      frame_id = FRAME.frame_id(rk.frame, mapsd.position.vehicle)
+      server.send(VisionStreamType.VISION_STREAM_MAP, image.tobytes(), frame_id, mapsd.route_id if timestamp else 0, start_ns)
+      status.update(sm, mapsd, bool(timestamp))
       rk.keep_time()
   finally:
     mapsd.close()

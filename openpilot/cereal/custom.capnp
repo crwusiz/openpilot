@@ -97,7 +97,22 @@ struct AtcSensors @0xda96579883444c35 {
   }
 }
 
-struct CustomReserved4 @0x80ae746ee2596b11 {
+struct NavVehiclePosition @0x80ae746ee2596b11 {
+  # Read-only OEM position for route rendering. Never publish this as a GNSS fix.
+  latitude @0 :Float64;
+  longitude @1 :Float64;
+  speed @2 :Float32;  # m/s from carState at CAN receipt
+  status @3 :Status;
+
+  enum Status {
+    checking @0;
+    ready @1;
+    invalid @2;
+    discontinuity @3;
+    frozen @4;
+    jump @5;
+    canError @6;
+  }
 }
 
 struct CustomReserved5 @0xa5cd762cd951a455 {

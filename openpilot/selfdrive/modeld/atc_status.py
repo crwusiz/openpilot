@@ -71,6 +71,8 @@ class AtcStatus:
       state = "no_model"
     elif atc is None:
       state = "unsupported"
+    elif nav.wait_for_gps:
+      state = "wait_receiver_gps"
     elif atc.canceled:
       state = "canceled"
     elif nav.cue is None:
@@ -98,7 +100,7 @@ class AtcStatus:
       sensors = sm["atcSensors"]
       if block is not None and block.raw:
         fields["signal_block"] = str(block)
-      fields.update(reason=atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,
+      fields.update(reason=state if state == "wait_receiver_gps" else atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,
                     signal_active=signal_active, signal_sync=sensors.signalSync, lamp=sm["carState"].blinkerLamp,
                     turn_limit_kph=round(meta.atcTurnSpeed * 3.6))
     if fields != self.previous or now_ns >= self.next_report:

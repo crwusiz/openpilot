@@ -14,7 +14,7 @@ NOW = 100_000_000_000
 
 def test_noo_can_start_off_and_reenable_without_reusing_the_map():
   flags = {'NavigationEnabled': True, 'NavModelEnabled': False, 'AutoTurnControl': True}
-  client = Mock(timestamp_sof=1, timestamp_eof=NOW)
+  client = Mock(timestamp_sof=1, timestamp_eof=NOW, frame_id=1)
   client.recv.return_value = stub(width=256, height=256, data=bytes(65536))
   nav = NavControl(stub(get_bool=flags.get), NavigationInput(client), None)
   instruction = log.NavInstruction.new_message(routeId=1, allManeuvers=[{'type': 'fork', 'modifier': 'right', 'distance': 90.}])
@@ -49,7 +49,7 @@ def test_noo_can_start_off_and_reenable_without_reusing_the_map():
 def test_disable_withdraws_automatic_request_and_keeps_lamp_guard(switch, command, desire):
   flags = dict.fromkeys(('NavigationEnabled', 'NavModelEnabled', 'AutoTurnControl'), True)
   cue = Guidance(1, command, 15., 100, NOW)
-  source = Mock()
+  source = Mock(vehicle_map=False)
   source.update.return_value = ({'nav_map': np.zeros((256, 256)), 'navigation': np.zeros(47)}, cue)
   atc = AutoTurn()
   nav = NavControl(stub(get_bool=flags.get), source, atc)
@@ -109,7 +109,7 @@ def test_atc_cancellation_removes_automatic_pulse_before_inference(reason):
   if a.atc.desire:
     history.update(pulses[a.atc.desire], True, False)
 
-  source = Mock()
+  source = Mock(vehicle_map=False)
   nav = NavControl(stub(get_bool=lambda _: True), source, a.atc)
   nav.last_model = a.model
   if reason in ('countersteer', 'signal_only'):
@@ -132,3 +132,65 @@ def test_atc_cancellation_removes_automatic_pulse_before_inference(reason):
     np.testing.assert_equal(restored[-2, 0], manual)
   nav.update(a, a.cs.vEgo, now + 50_000_000)
   assert not nav.clear_atc
+
+
+def test_vehicle_map_survives_in_noo_but_only_receiver_map_rearms_atc():
+  from openpilot.selfdrive.navigation import FRAME
+  from openpilot.selfdrive.navigation.tbt import tbt_route_id
+
+  flags = dict.fromkeys(('NavigationEnabled', 'NavModelEnabled', 'AutoTurnControl'), True)
+  keys = ('navInstruction', 'naviTbt', 'carState', 'carControl', 'atcSensors', 'radarState')
+  data = {key: log.Event.new_message().init(key) for key in keys}
+  sm = Mock(valid=dict.fromkeys(keys, True))
+  sm.__getitem__ = Mock(side_effect=data.__getitem__)
+  tbt = data['naviTbt']
+  tbt.connected = tbt.active = tbt.guidanceValid = True
+  tbt.sessionId, tbt.routeEpoch, tbt.naviType, tbt.turnType = 1, 1, 1, 12
+  tbt.guidanceSeq, tbt.guidanceMonoTime, tbt.guidanceAge = 2, NOW, 0.
+  tbt.distance, tbt.destinationDistance = 25, 3025
+  route = tbt_route_id(tbt)
+  data['navInstruction'].external, data['navInstruction'].routeId = True, route
+  client = Mock(timestamp_sof=route, timestamp_eof=NOW, frame_id=FRAME.frame_id(1, True))
+  image = stub(width=256, height=256, data=bytes([17]) * 65536)
+  client.recv.return_value = image
+  atc = AutoTurn()
+  control = NavControl(stub(get_bool=flags.get), NavigationInput(client), atc)
+
+  def step(index, have_map, armed=False):
+    now = NOW + index * 50_000_000
+    sm.logMonoTime = dict.fromkeys(keys, now)
+    inputs = control.update(sm, 5., now)
+    result = log.ModelDataV2.new_message()
+    control.fill_meta(result, True)
+    assert control.atc_enabled is armed and result.meta.navMapValid is have_map
+    assert not result.meta.atcTurnSpeed and not result.meta.atcDirection.raw and not atc.desire
+    if have_map:
+      assert result.meta.navCommand == 15 and inputs['nav_map'][0, 0] == 17
+
+  step(0, True)
+  client.recv.return_value = None
+  step(1, True)  # retained frame must retain its source
+  step(10, False)  # expiry is not a return to receiver GPS
+  flags['NavModelEnabled'] = False
+  step(11, False)
+  flags['NavModelEnabled'] = True
+  step(12, False)
+  client.recv.return_value = image
+  client.frame_id = FRAME.frame_id(13, False)
+  client.timestamp_sof = route + 1
+  client.timestamp_eof = NOW + 650_000_000
+  step(13, False)
+  client.timestamp_sof = route
+  step(14, True, armed=True)
+  assert not atc.approaching
+  client.frame_id = FRAME.frame_id(15, True)
+  client.timestamp_sof = 0
+  client.timestamp_eof = NOW + 750_000_000
+  step(15, False)  # vehicle GPS selected while the route has no usable raster
+  client.timestamp_sof = route
+  client.frame_id = FRAME.frame_id(14, False)
+  client.timestamp_eof = NOW + 700_000_000
+  step(16, False)  # delayed receiver frame, younger than 500 ms but older than the handover
+  client.timestamp_eof = NOW + 850_000_000
+  step(17, True, armed=True)
+  assert FRAME.frame_id(1 << 31, False) == 0

@@ -455,6 +455,49 @@ def test_chunked_route_uses_the_same_wire_format_and_size_limit(monkeypatch):
   conn.sendall.assert_not_called()
 
 
+def test_phone_stop_finishes_writes_once_and_drains_a_late_offer_in_tcp_worker(monkeypatch):
+  monkeypatch.setattr(bridge, "monotonic", lambda: 0.)
+  conn = Mock()
+  endpoint = ("127.0.0.1", 1234)
+  conn.getpeername.return_value = endpoint
+  session = bridge.NavdySession(Mock(), endpoint)
+  offer = LIVE.offer.pack(LIVE.magic, bytes(16))
+  conn.recv.side_effect = [offer[:2], offer[2:], b""]
+
+  def stop(link, peer):
+    session.stop()
+    session.stop()
+    conn.recv.assert_not_called()
+
+  monkeypatch.setattr(session, "_send_pending", stop)
+  session.send_frames(conn, endpoint)
+  conn.shutdown.assert_called_once_with(socket.SHUT_WR)
+  assert [call.args[0] for call in conn.recv.call_args_list] == [len(offer) + 1, len(offer) - 1, 1]
+  assert [call.args[0] for call in conn.settimeout.call_args_list] == [bridge.RELAY.close_timeout_s] * 3
+  assert session.tcp_socket is None and session.stopped
+
+
+def test_late_offer_cannot_extend_close_deadline(monkeypatch):
+  now = 0.
+  monkeypatch.setattr(bridge, "monotonic", lambda: now)
+  conn = Mock()
+  endpoint = ("127.0.0.1", 1234)
+  conn.getpeername.return_value = endpoint
+  session = bridge.NavdySession(Mock(), endpoint)
+  monkeypatch.setattr(session, "_send_pending", lambda link, peer: None)
+
+  def slow_read(size):
+    nonlocal now
+    now += bridge.RELAY.close_timeout_s
+    return b"B"
+
+  conn.recv.side_effect = slow_read
+  session.send_frames(conn, endpoint)
+  conn.shutdown.assert_called_once_with(socket.SHUT_WR)
+  conn.recv.assert_called_once()
+  assert session.tcp_socket is None
+
+
 def test_bridge_keeps_phone_connected_until_cluster_discovers_or_changes_comma(tmp_path, monkeypatch):
   monkeypatch.setattr(bridge, "RELAY", replace(bridge.RELAY, heartbeat_s=0.05, retry_s=0.01))
   peer_file = tmp_path / "c4-address"

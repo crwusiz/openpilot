@@ -26,6 +26,7 @@ from openpilot.selfdrive.addon.navi_controller import log as navi_log, navi_debu
 from openpilot.selfdrive.car.atc_sensors import AtcSensors
 from openpilot.selfdrive.car.can_diagnostics import CanFaultDiagnostics
 from openpilot.selfdrive.car.hyundai_spas import SpasSignals
+from openpilot.selfdrive.car.vehicle_position import VehiclePosition, supports_vehicle_position
 
 REPLAY = "REPLAY" in os.environ
 CAN_CLOCK = getattr(time, "CLOCK_BOOTTIME", None)
@@ -172,8 +173,12 @@ class Car:
         self.atc_sensors = sensors
         self.pm.sock['atcSensors'] = messaging.pub_sock('atcSensors')
     self.navi_can_diagnostics = None
+    self.vehicle_position = None
     if not REPLAY and self.CP.brand == "hyundai" and self.CP.flags & HyundaiFlags.CANFD:
       self.navi_can_diagnostics = NaviCanDiagnostics()
+      if supports_vehicle_position(self.CI):
+        self.vehicle_position = VehiclePosition()
+        self.pm.sock['navVehiclePosition'] = messaging.pub_sock('navVehiclePosition')
 
   def state_update(self) -> tuple[car.CarState, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
@@ -194,6 +199,12 @@ class Car:
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
+    if self.vehicle_position is not None:
+      mono_ns = time.monotonic_ns()
+      boot_ns = time.clock_gettime_ns(CAN_CLOCK) if CAN_CLOCK is not None else mono_ns
+      position = self.vehicle_position.update(can_list, can_strs, CS, mono_ns, boot_ns)
+      if position is not None:
+        self.pm.send('navVehiclePosition', position)
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)

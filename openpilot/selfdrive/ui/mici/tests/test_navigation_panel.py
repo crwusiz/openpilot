@@ -181,6 +181,18 @@ class TestNavigationPanel(unittest.TestCase):
     self.assertTrue(widget._daylight(-1., 18.))
     self.assertFalse((panel.MAP_COLORS[0] == panel.MAP_COLORS[1]).all())
 
+  def test_map_stays_dark_in_sunlight_and_at_night(self):
+    for colors in panel.MAP_COLORS:
+      # Equal samples in the high and low nibbles give the unblended display color.
+      ground, building, park, water, street, route, edge = (
+        colors[ink * 17] for ink in (panel.INK.ground, panel.INK.building, panel.INK.green, panel.INK.water,
+                                     panel.INK.street, panel.INK.route, panel.INK.route_edge))
+      for surface in (ground, building, park, water):
+        self.assertLess(surface.mean(), 80)
+      self.assertGreater(street.mean(), building.mean() + 50)
+      self.assertGreater(route[1], street[1])
+      self.assertGreater(route[1], edge[1] + 150)
+
   def test_map_credit_has_no_backdrop_and_stays_in_lower_right(self):
     self.enterContext(patch.object(rl, 'draw_texture_pro'))
     self.enterContext(patch.object(rl, 'draw_triangle_fan'))
@@ -196,7 +208,7 @@ class TestNavigationPanel(unittest.TestCase):
       self.assertEqual(text, '© OpenStreetMap')
       self.assertLess(size, 12)
       self.assertTrue(0 < color.a < 255)
-      self.assertEqual(color.r < 128, day)
+      self.assertGreater(color.r, 200)
       self.assertEqual((horizontal, vertical), (panel.TextAlignment.RIGHT, panel.TextAlignmentVertical.BOTTOM))
       self.assertEqual(area.x + area.width, rect.x + rect.width - panel.MAP_CREDIT.right)
       self.assertEqual(area.y + area.height, rect.y + rect.height - panel.MAP_CREDIT.bottom)

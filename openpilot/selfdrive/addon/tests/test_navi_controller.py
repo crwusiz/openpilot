@@ -10,21 +10,19 @@ import pytest
 
 from openpilot.common.testing import mutable_stub, stub
 from openpilot.common.constants import UnitConverter
+from openpilot.selfdrive.addon.navi_helpers import camera_limit_active
 
 
 REAR_CAMERA_TYPES = (75, 76, 86, 87, 88, 89)
 
 
 def load_navi_controller():
-  cereal = ModuleType("openpilot.cereal")
-  cereal.messaging = mutable_stub(sub_sock=lambda service, **kwargs: None)
-  realtime = ModuleType("openpilot.common.realtime")
-  realtime.Ratekeeper = type("Ratekeeper", (), {})
   stubs = {
-    "openpilot.cereal": cereal,
-    "openpilot.common.realtime": realtime,
+    "openpilot.cereal": stub(messaging=mutable_stub(sub_sock=lambda service, **kwargs: None)),
+    "openpilot.common.realtime": stub(Ratekeeper=type("Ratekeeper", (), {})),
     "fcntl": ModuleType("fcntl"),
   }
+  # Keep navi_helpers imported outside the patch so the controller and reader share the same configuration.
   with patch.dict(sys.modules, stubs):
     path = Path(__file__).resolve().parents[1] / "navi_controller.py"
     spec = spec_from_file_location("_navi_controller_under_test", path)
@@ -815,8 +813,6 @@ def rear_road_limit(distance):
 
 
 def test_publisher_compensates_source_age_and_keeps_negative_distance(monkeypatch):
-  from openpilot.selfdrive.addon.navi_helpers import camera_limit_active
-
   published = run_publisher(monkeypatch, rear_road_limit(10.0))
   assert [n.camLimitSpeedLeftDistPrecise for n in published[:-1]] == pytest.approx([0.0, -10.0, -20.0, -30.0, -40.0])
   assert [n.camLimitSpeedLeftDist for n in published[:-1]] == [0, -10, -20, -30, -40]
@@ -856,8 +852,6 @@ def test_publisher_legacy_duplicate_does_not_restart_passed_camera(monkeypatch):
 
 
 def test_publisher_releases_when_rear_camera_payload_disappears(monkeypatch):
-  from openpilot.selfdrive.addon.navi_helpers import camera_limit_active
-
   def remove(server, frame, now):
     server.json_road_limit = None
 

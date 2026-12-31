@@ -57,6 +57,7 @@ class RelayConfig:
   heartbeat_s: float = 2.0
   retry_s: float = 2.0
   io_timeout_s: float = 3.0
+  close_timeout_s: float = 0.1
   max_pending_frames: int = 32
   max_pending_bytes: int = 2 * WIRE.max_frame_size
   send_chunk_bytes: int = 65_536
@@ -231,16 +232,20 @@ class NavdySession:
     self.phone_route_count = 0
     self.worker = Thread(target=self.run, name="navdy-rfcomm", daemon=True)
 
+  def _finish_writes(self):
+    # Called under self.changed. The phone and TCP workers can observe the same disconnect.
+    if self.tcp_socket is not None:
+      with suppress(OSError):
+        self.tcp_socket.shutdown(socket.SHUT_WR)
+      self.tcp_socket = None
+
   def stop(self):
     with self.changed:
       self.stopped = True
-      conn = self.tcp_socket
+      self._finish_writes()
       self.changed.notify_all()
     with suppress(OSError):
       self.bt_socket.shutdown(socket.SHUT_RDWR)
-    if conn is not None:
-      with suppress(OSError):
-        conn.shutdown(socket.SHUT_RDWR)
 
   def run(self):
     LOG.info("Navdy Bluetooth connected")
@@ -464,9 +469,19 @@ class NavdySession:
       self._send_pending(link, endpoint)
     finally:
       link.close()
-      # Finish the old stream cleanly on peer changes, without waiting for more phone traffic.
+      with self.changed:
+        self._finish_writes()
+      # Only the TCP worker waits for EOF. Drain at most one late UDP offer so that
+      # closing with unread data cannot reset an otherwise complete guidance stream.
       with suppress(OSError):
-        conn.shutdown(socket.SHUT_WR)
+        deadline = monotonic() + RELAY.close_timeout_s
+        remaining = LIVE.offer.size - len(link.offer)
+        while remaining >= 0 and (timeout := deadline - monotonic()) > 0:
+          conn.settimeout(timeout)
+          chunk = conn.recv(remaining + 1)
+          if not chunk:
+            break
+          remaining -= len(chunk)
 
   def _send_pending(self, link, endpoint):
     send_heartbeat_at = monotonic() + RELAY.heartbeat_s

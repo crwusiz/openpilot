@@ -36,7 +36,7 @@ class Messages(dict):
 @pytest.fixture
 def sample():
   sm = Messages()
-  client = MagicMock()
+  client = MagicMock(frame_id=1)
   client.is_connected.return_value = True
   client.recv.return_value = mutable_stub(width=256, height=256, data=bytearray([128] * 65536))
   client.timestamp_sof = sm['navInstruction'].routeId

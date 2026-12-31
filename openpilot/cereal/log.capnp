@@ -2697,7 +2697,7 @@ struct Event {
     naviTbt @108 :Custom.NaviTbt;
     naviTbtRoute @109 :Custom.NaviTbtRoute;
     atcSensors @110 :Custom.AtcSensors;
-    customReserved4 @111 :Custom.CustomReserved4;
+    navVehiclePosition @111 :Custom.NavVehiclePosition;
     customReserved5 @112 :Custom.CustomReserved5;
     customReserved6 @113 :Custom.CustomReserved6;
     customReserved7 @114 :Custom.CustomReserved7;

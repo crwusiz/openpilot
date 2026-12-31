@@ -27,6 +27,18 @@ def swag_record(created, message):
   return SwagLogFileFormatter(None).format(json.dumps({'created': created, 'level': 'INFO', 'msg': message}))
 
 
+def test_vehicle_map_and_atc_hold_survive_export_without_coordinates(tmp_path):
+  position = {'gps_fix': True, 'route': True, 'rendered': True, 'source': 'osm', 'position': 'vehicle',
+              'gps_state': 'poor_accuracy', 'vehicle_state': 'ready', 'reason': 'ready'}
+  atc = {'state': 'wait_receiver_gps', 'reason': 'wait_receiver_gps', 'armed': False, 'active': False, 'map': True, 'turn_limit_kph': 0}
+  events = [('mapsd.input_status', position), ('modeld.atc_status', atc)]
+  write_log(tmp_path, 'swaglog.0001', '\n'.join(swag_record(1700000000 + i, dict(fields, event=name, latitude=37., longitude=127.))
+                                               for i, (name, fields) in enumerate(events)) + '\n')
+  text = dashboard_driving_log.read_driving_log(tmp_path, tmp_path).text
+  for name, fields in events:
+    assert [json.loads(line.split(name + ' ')[1]) for line in text.splitlines() if name in line] == [fields]
+
+
 def test_atc_export_distinguishes_unsupported_guidance_without_phone_text(tmp_path):
   message = {"event": "modeld.atc_status", "state": "no_guidance", "tbt_source": 0, "tbt_turn": 117, "tbt": "unsupported"}
   write_log(tmp_path, 'swaglog.0001', '\n'.join([swag_record(1700000000, {**message, "title": "private"}),
@@ -425,14 +437,18 @@ def test_driving_log_keeps_lag_events_when_debug_records_fill_the_export(tmp_pat
 
 
 @pytest.mark.parametrize('source', [None, 'osm', 'remote', 'none'])
-def test_map_input_status_only_accepts_boolean_fields_and_known_sources(tmp_path, source):
+def test_map_input_status_only_accepts_known_fields_and_sources(tmp_path, source):
   created = datetime.fromisoformat("2026-12-25 20:00:00").timestamp()
   fields = {"gps_fix": False, "route": True, "rendered": False}
   if source is not None:
-    fields['source'] = source
+    fields.update(source=source, reason='no_fix', satellites=3, first_fix_s=None if source == 'none' else 1405)
+    fields.update(position='vehicle', gps_state='no_fix', vehicle_state='ready')
   event = dict(event="mapsd.input_status", latitude=37., detail="private", **fields)
   write_log(tmp_path, "swaglog.1", "\n".join(swag_record(created, item) for item in (
     event, dict(event, route="private"), dict(event, gps_fix=0), dict(event, source='private'), {"event": "mapsd.input_status"},
+    dict(event, reason="private"), dict(event, satellites=-1), dict(event, satellites=True), dict(event, satellites=256),
+    dict(event, first_fix_s=-1), dict(event, first_fix_s='private'), dict(event, first_fix_s=True),
+    dict(event, position='private'), dict(event, gps_state='private'), dict(event, vehicle_state='private'),
   )) + "\n")
   snapshot = dashboard_driving_log.read_driving_log(tmp_path, tmp_path)
   assert snapshot.entry_count == 1
