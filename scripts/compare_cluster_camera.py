@@ -537,6 +537,8 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
   startup, peaks = Counter(), []
   backlog_reports = backlog_waits = 0
   backlog_ms = 0.0
+  state_rates: dict[int, list[float]] = {}
+  state_write_gaps = []
   over4 = attempts = overdue = 0
   longest_gap = 0.0
   longest_clock = None
@@ -605,10 +607,16 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
       if match[2] == "PERF":
         encoding = fields.get("state_encoding")
         state_kbps, state_fps = number(fields, "state_kbps"), number(fields, "state_fps")
-        if encoding in ("json", "zlib", "zlib-prev", "zlib-prev-d2") and state_kbps and state_fps:
+        if encoding in ("json", "zlib", "zlib-prev", "zlib-prev-d2", "zlib-prev-d2b") and state_kbps and state_fps:
           size = 125 * state_kbps / state_fps
           if 0 < size <= 65552:
             state_sizes.setdefault(encoding, []).append(size)
+        target = counter(fields, "state_target_hz")
+        if target and target <= 20 and state_fps is not None and state_fps <= 30:
+          state_rates.setdefault(target, []).append(state_fps)
+        gap = number(fields, "state_write_gap_max_ms")
+        if gap is not None and gap <= 1e9:
+          state_write_gaps.append(gap)
         if (value := number(fields, "video_fps")) is not None:
           input_rates.append(value)
         if (value := number(fields, "source_seq_gaps")) is not None and value.is_integer():
@@ -836,6 +844,11 @@ def compare(lines: Iterable[str | None], window: tuple[str, str] | None = None, 
     rows.append(f"C4 input sequence gaps: {sum(source_gaps)} ({len(source_gaps)} reports)")
   for encoding, sizes in sorted(state_sizes.items()):
     rows.append(f"TCP scene {encoding}: median estimated {median(sizes):.0f} bytes per update ({len(sizes)} reports)")
+  for target, samples in sorted(state_rates.items()):
+    rows.append(f"C4 HUD target {target} Hz, measured mean {fmean(samples):.2f} Hz, min {min(samples):.2f} Hz ({len(samples)} reports)")
+  if state_write_gaps:
+    rows.append(f"C4 HUD write gap per window, median peak {median(state_write_gaps):.2f} ms, max {max(state_write_gaps):.2f} ms "
+                + f"({len(state_write_gaps)} reports)")
   for key, label in JITTER_COUNTERS:
     if jitter_intervals[key]:
       rows.append(f"{label}: {jitter_totals[key]} over {jitter_intervals[key]} observed report intervals")

@@ -50,6 +50,7 @@ class RtpConfig:
   parameter_copy_slot: int = 4
   parameter_packet_bytes: int = 192
   burst_packets: int = 4
+  burst_window_ns: int = 1_000_000
   burst_interval_s: float = 0.004
   # Large access units need more time even with balanced fragments.
   # Spread the excess bytes while keeping at least half a frame period free.
@@ -342,6 +343,8 @@ class RtpFramePacer:
     payload_span = max(0, len(data) - RTP.burst_credit_bytes) / RTP.excess_bytes_per_s
     deadline = started + min(budget, max(slots * interval, payload_span))
     waited = 0.0
+    resume_at = None
+    hard_deadline = started + budget
     paced = overdue = False
     # The native packetizer allocates the whole sequence range up front.
     # Feedback polled between batches can only refer to packets already sent.
@@ -354,6 +357,19 @@ class RtpFramePacer:
         # must not collapse missed slots into a single catch-up burst.
         now = time.perf_counter()
         delay = max(0.0, (deadline - now) / slots)
+        # Reserve the last wakeup and send cost, capped at one window. Keep
+        # at least half the nominal spacing after an isolated late wakeup.
+        overhead = 0.0 if resume_at is None else min(max(0.0, now - resume_at), RTP.burst_window_ns * 1e-9)
+        delay -= min(delay / 2, overhead)
+        # If the next batch would exceed four writes in a rolling millisecond,
+        # spread it using only this slot's share of the remaining frame budget.
+        batch = min(batch_limit, len(packets) - index)
+        back = RTP.burst_packets - batch + 1
+        if len(self._recent_writes) >= back:
+          ready = (self._recent_writes[-back] + RTP.burst_window_ns) * 1e-9
+          delay = max(delay, min(ready - now, (hard_deadline - now) / slots - overhead))
+        delay = max(0.0, min(delay, hard_deadline - now - overhead))
+        resume_at = now + delay
         slots -= 1
         if delay:
           paced = True
@@ -370,12 +386,12 @@ class RtpFramePacer:
       # A zero-duration yield need not space writes. Measure actual attempts
       # across both batch and frame boundaries, including transport pressure.
       written_ns = round(written * 1e9)
-      while self._recent_writes and self._recent_writes[0] <= written_ns - 1_000_000:
+      while self._recent_writes and self._recent_writes[0] <= written_ns - RTP.burst_window_ns:
         self._recent_writes.popleft()
       self._recent_writes.append(written_ns)
       count = len(self._recent_writes)
       self.peak_1ms = max(self.peak_1ms, count)
-      self.over4_1ms += count > 4
+      self.over4_1ms += count > RTP.burst_packets
       self.not_ready += not accepted
       if repeat and index == slot:
         self.parameter_copies += accepted

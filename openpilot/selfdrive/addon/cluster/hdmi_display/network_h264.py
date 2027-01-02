@@ -30,7 +30,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.control_socket imp
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.hdmi_profiles import normalize_hdmi_profile
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.receiver_resources import GapInterfaceSampler
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.h264_protocol import (
-  CONTROL, GAP_PROBE, KIND, SCENE, SceneDictionary,
+  CONTROL, DICTIONARY_ENCODINGS, GAP_PROBE, KIND, SCENE, SceneDictionary,
   decode_payload, discovery_reply, pack_control, pack_scene, unpack_control_header, validate_scene,
 )
 
@@ -42,13 +42,8 @@ class StateConfig:
   drain_grace_s: float = 3.0
   send_buffer_bytes: int = 16 * 1024
   invalid_log_interval_s: float = 5.0
-  congestion_hz: int = 10
-  backlog_poll_s: float = 0.010
-  congestion_hold_s: float = 4.0
-  # Keep fresh HUD snapshots every 200 ms when the link remains congested
-  # even below the normal encoder floor. Step through 10 Hz on recovery.
-  low_bandwidth_hz: int = 5
-  low_bandwidth_hold_s: float = 12.0
+  driving_hz: int = 20
+  idle_hz: int = 5
 
 
 STATE = StateConfig()
@@ -112,7 +107,7 @@ def configure_state_transport(writer):
 
 
 def _state_tcp_info(writer) -> dict[str, int]:
-  """Read the scene socket for snapshot pacing and delivery diagnostics."""
+  """Read the scene socket for delivery diagnostics."""
   if sys.platform != "linux" or not hasattr(socket, "TCP_INFO"):
     return {}
   try:
@@ -136,19 +131,11 @@ def _state_tcp_fields(writer):
   return _tcp_fields(_state_tcp_info(writer), "state_tcp")
 
 
-async def wait_for_state_slot(writer, started, hz, packet_size):
-  await asyncio.sleep(max(0.0, started + 1.0 / max(hz, 1) - time.monotonic()))
-  if hz <= STATE.congestion_hz:
-    return 0.0
-  # drain() can finish with a complete snapshot still unsent in the kernel.
-  # Take a fresh snapshot once space opens, at latest at the next 10 Hz slot.
-  # Never discard an encoded update: the next one uses its zlib dictionary.
-  deadline = started + 1.0 / STATE.congestion_hz
-  now = ready = time.monotonic()
-  while deadline - now >= 0.001 and _state_tcp_info(writer).get("notsent_bytes", 0) >= packet_size:
-    await asyncio.sleep(min(STATE.backlog_poll_s, deadline - now))
-    now = time.monotonic()
-  return now - ready
+def next_state_slot(scheduled, started, hz):
+  # Keep a stable phase through small scheduler delays. Rebase after a late
+  # wakeup or blocked write so missed slots never create a catch-up burst.
+  period = 1.0 / max(hz, 1)
+  return (scheduled if abs(started - scheduled) < period / 2 else started) + period
 
 
 async def wait_for_control_progress(task, started, timeout_s, grace_s, progressing, stage, *, address_changed=None):
@@ -237,6 +224,8 @@ def scene_snapshot(config, models, health, degraded=False):
   hud.pop("atc", None)  # Do not forward a legacy nested HUD object.
   if not getattr(config, "show_tbt", True) and "navdy_connected" in hud:
     hud = {key: value for key, value in hud.items() if not key.startswith("navdy_")}
+  # Keep the HUD wire values numeric for older receivers. They ignore optional top-level metadata.
+  current_road = hud.pop("navdy_current_road", "")
   arrival = hud.get("navdy_arrival_time")
   if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:
     # Use the C4 clock and timezone that produced the ETA.
@@ -273,6 +262,8 @@ def scene_snapshot(config, models, health, degraded=False):
     "car_state_age_ms": parked_age_ms if parked_age_ms is not None else health.get("car_state_age_ms"),
     "state_created_mono_ns": time.monotonic_ns(),
   }
+  if current_road and all(hud.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
+    scene["tbt_current_road"] = current_road
   return scene
 
 
@@ -620,8 +611,6 @@ class H264NetworkServer(asyncio.DatagramProtocol):
     self.bitrate = ClusterBitrateController(getattr(config, "params", None))
     self.state_drain_started = None
     self.last_state_drained_at = self.last_display_report_at = None
-    self.state_congestion_until = 0.0
-    self.state_low_bandwidth_until = 0.0
     self.receiver_stall_at = None
     self.receiver_stall_pending = False
     self._bitrate_sample_requested = asyncio.Event()
@@ -760,20 +749,30 @@ class H264NetworkServer(asyncio.DatagramProtocol):
   def _receiver_stalled(self, now):
     return self.receiver_stall_at is not None and 0 <= now - self.receiver_stall_at <= VIDEO.receiver_stall_feedback_ttl_s
 
-  def _state_hz(self, now):
-    if self.degraded or self.screen_off:
-      return 5
-    if now < self.state_low_bandwidth_until:
-      return min(self.config.fps, STATE.low_bandwidth_hz)
-    return min(self.config.fps, STATE.congestion_hz if now < self.state_congestion_until else 20)
+  def _state_hz(self):
+    # Speed and projected geometry share this cadence. Congestion is handled
+    # by video pacing/bitrate and scene compression, never by decimating them.
+    return min(self.config.fps, STATE.idle_hz if self.degraded or self.screen_off else STATE.driving_hz)
 
-  def _reduce_state_rate(self, now, reason, *, allow_low_bandwidth=True):
-    previous = self._state_hz(now)
-    if allow_low_bandwidth and not self.bitrate.disabled and self.bitrate.current < min(BITRATE.minimum_bps, self.bitrate.ceiling):
-      self.state_low_bandwidth_until = now + STATE.low_bandwidth_hold_s
-    self.state_congestion_until = max(now, self.state_low_bandwidth_until) + STATE.congestion_hold_s
-    if self._state_hz(now) < previous:
-      flog(f"[CLUSTER_H264_STATE_RATE] hz={self._state_hz(now)} | reason={reason}")
+  def _shared_stall_active(self, now, rtp_stall, payload):
+    # A video_stale request can precede the regular display report by up to
+    # one second. Require the same freeze to advance on both clocks, even
+    # when the local TCP buffer kept accepting writes during the outage.
+    freeze = self.bitrate.delivery_freeze
+    if rtp_stall is None or freeze is None or freeze.at != now or not freeze.shared or self.bitrate.disabled:
+      return False
+    started, video_age_ms = rtp_stall
+    elapsed_ms = (now - started) * 1000
+    state_age_ms = payload.get("state_age_ms")
+    age_delta_ms = freeze.age_ms - video_age_ms
+    return (type(state_age_ms) in (int, float) and 450 <= state_age_ms <= 60_000
+            and 100 <= elapsed_ms <= 1100 and age_delta_ms >= 100 and abs(age_delta_ms - elapsed_ms) <= 250)
+
+  @staticmethod
+  def _protect_keyframes(stream, now):
+    protect = getattr(stream, "protect_keyframes_until", None)
+    if callable(protect):
+      protect(now + BITRATE.shared_gap_window_s)
 
   def _request_bitrate_sample(self, now):
     # Notify once either the TCP drain threshold or stale Pi feedback arrives
@@ -815,16 +814,16 @@ class H264NetworkServer(asyncio.DatagramProtocol):
           continue
         get_send_pressure = getattr(stream, "get_send_pressure_age", None)
         send_pressure_age = get_send_pressure(now) if callable(get_send_pressure) else None
+        previous_bps = self.bitrate.current
         visible_pressure = self.bitrate.sample(now, report, queued_bytes, drain_age_s=drain_age, send_pressure_age_s=send_pressure_age,
                                                receiver_stalled=receiver_stalled, receiver_stall_observed=self.receiver_stall_pending,
                                                degraded=self.degraded)
-        # Stall feedback can arrive after the scene socket drains.
-        if ((shared_pressure or visible_pressure) and not self.degraded and not self.screen_off and not self.bitrate.disabled
-            and self.bitrate.current <= min(BITRATE.minimum_bps, self.bitrate.ceiling)):
-          scene_pressure = "receiver_tcp_at_bitrate_floor" if shared_pressure else "decode_stall_rtcp_at_bitrate_floor"
-          if self.bitrate.recovery_blocked in ("repeated_delivery_stall", "prolonged_delivery_stall", "delivery_rtcp_loss", "repeated_shared_gap"):
-            scene_pressure = self.bitrate.recovery_blocked
-          self._reduce_state_rate(now, scene_pressure)
+        # RTP can keep arriving while missing packets prevent picture assembly.
+        # On a confirmed cut for repeated decode stalls, use part of the freed
+        # bandwidth for the existing bounded SPS/PPS copy on upcoming IDRs.
+        active = not self.degraded and not self.screen_off and not self.bitrate.disabled
+        if active and visible_pressure and self.bitrate.recovery_blocked == "decode_stall_rtcp_loss" and self.bitrate.current < previous_bps:
+          self._protect_keyframes(stream, now)
         self.receiver_stall_pending = False
     except Exception as error:
       # An auxiliary tuning failure cannot end FIRST_COMPLETED and tear down
@@ -867,6 +866,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
   async def _feedback(self, reader, track, stream=None):
     last_keyframe_request = None
     visible_decode_at = None
+    rtp_stall = None
     while True:
       kind, _sequence, payload = await self._read_feedback(reader)
       if kind != KIND.feedback:
@@ -885,6 +885,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
                                and not payload.get("park_page_visible"))
       if self.screen_off or self.degraded or (type(hidden_fps) in (int, float) and hidden_fps > 0):
         visible_decode_at = None
+        rtp_stall = None
         self.bitrate.clear_decode_stalls()
       elif (decode_progress and payload.get("screen_off") is False and type(hidden_fps) in (int, float) and hidden_fps == 0
             and type(camera_fps) in (int, float) and 0 < camera_fps <= 1e9):
@@ -921,9 +922,11 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         # resume without decoded pictures, or when the sender has no fresh IDR.
         rtp_age_ms = payload.get("latest_rtp_age_ms")
         idr_at = getattr(track, "last_submitted_idr_at", None)
-        wait_for_rtp = (recovery_reason == "video_stale" and type(rtp_age_ms) in (int, float)
-                        and VIDEO.receiver_stall_min_ms <= rtp_age_ms <= 10_000
-                        and idr_at is not None and type(idr_at) in (int, float) and 0 <= (now - idr_at) * 1000 <= VIDEO.receiver_stall_min_ms)
+        rtp_quiet = (recovery_reason == "video_stale" and type(rtp_age_ms) in (int, float)
+                     and VIDEO.receiver_stall_min_ms <= rtp_age_ms <= 10_000)
+        if not rtp_quiet:
+          rtp_stall = None
+        wait_for_rtp = (rtp_quiet and type(idr_at) in (int, float) and 0 <= (now - idr_at) * 1000 <= VIDEO.receiver_stall_min_ms)
         if not wait_for_rtp and (last_keyframe_request is None or now - last_keyframe_request >= 0.5):
           resync = getattr(track, "request_recovery", None)
           if callable(resync):
@@ -968,16 +971,21 @@ class H264NetworkServer(asyncio.DatagramProtocol):
             fields.append(probe_fields)
       if not recovery_requested and not self.degraded and "camera_display_fps" in payload:
         count = self.bitrate.note_delivery_report(now, payload, writes=writes)
+        pressure = "video_and_state_stalled" if self._shared_stall_active(now, rtp_stall, payload) else None
+        rtp_stall = None
         if count:
           fields.append(f"rtp_shared_gaps={count}")
-          if count >= 2:
-            protect = getattr(stream, "protect_keyframes_until", None)
-            if callable(protect):
-              protect(now + BITRATE.shared_gap_window_s)
-            # First reduce competing scene traffic. A third independent
-            # observation is needed to reduce the shared hardware stream.
-            self._reduce_state_rate(now, "shared_gap", allow_low_bandwidth=False)
-        fields.append(f"state_target_hz={self._state_hz(now)}")
+          # A single confirmed half-second gap below the normal floor is
+          # sufficient to protect the next small keyframe headers.
+          stalls = payload.get("camera_stalls_500ms")
+          if (self.bitrate.current < BITRATE.minimum_bps and type(stalls) in (int, float) and 1 <= stalls <= 120
+              and payload["camera_display_gap_max_ms"] >= 500):
+            pressure = "shared_gap_low_bandwidth"
+        if pressure or count >= 2:
+          self._protect_keyframes(stream, now)
+        if pressure:
+          fields.append(f"state_pressure={pressure}")
+        fields.append(f"state_target_hz={self._state_hz()}")
       if recovery_requested and recovery_reason in ("video_stale", "video_startup", "decoder_error"):
         fields.append(f"recovery_reason={recovery_reason}")
         if wait_for_rtp:
@@ -1000,6 +1008,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
               decode_age_ms = payload.get("decode_age_ms")
               if type(decode_age_ms) in (int, float) and VIDEO.receiver_stall_min_ms <= decode_age_ms <= VIDEO.receiver_stall_max_ms:
                 self.bitrate.note_decode_stall(now)
+          elif (fresh_stall and rtp_quiet and rtp_age_ms <= VIDEO.receiver_stall_max_ms
+                and payload.get("screen_off") is False and track_age_ms <= VIDEO.decoder_media_max_age_ms):
+            rtp_stall = now, video_age_ms
       # RSSI is the only signed receiver metric.
       signal_dbm = payload.get("pi_wifi_signal_dbm")
       if type(signal_dbm) is int and -150 <= signal_dbm < 0:
@@ -1056,13 +1067,14 @@ class H264NetworkServer(asyncio.DatagramProtocol):
 
   async def _states(self, writer, track, stream, compression=None):
     address_changed = watch_wifi_address(writer.get_extra_info("socket"), "wlan0") if self.wifi_power is not None else None
-    dictionary = SceneDictionary() if compression in (SCENE.dictionary_encoding, SCENE.delta_encoding) else None
+    dictionary = SceneDictionary() if compression in DICTIONARY_ENCODINGS else None
     sequence, total_bytes = 0, 0
     started = time.monotonic()
     last_frames = last_video_bytes = 0
     state_frames = 0
-    backlog_waits = 0
-    backlog_wait_s = 0.0
+    scheduled = started
+    last_write = None
+    max_write_gap = 0.0
     state_cpu = state_wall = max_drain_s = 0.0
     invalid_total = invalid_streak = 0
     last_invalid_log = None
@@ -1092,6 +1104,9 @@ class H264NetworkServer(asyncio.DatagramProtocol):
           invalid_streak = 0
       writer.write(packet)
       self.state_drain_started = time.monotonic()
+      if last_write is not None:
+        max_write_gap = max(max_write_gap, self.state_drain_started - last_write)
+      last_write = self.state_drain_started
       try:
         drain_s = await drain_state(writer, on_backpressure=self._request_bitrate_sample, peer_progress=self._state_peer_progress,
                                     address_changed=address_changed)
@@ -1099,8 +1114,6 @@ class H264NetworkServer(asyncio.DatagramProtocol):
         max_drain_s = max(max_drain_s, drain_s)
         if drain_s >= BITRATE.video_tcp_pressure_s and not self.degraded and not self.screen_off:
           self.bitrate.note_state_pressure(self.last_state_drained_at)
-        if drain_s >= BITRATE.tcp_pressure_s:
-          self._reduce_state_rate(self.last_state_drained_at, "recovered_slow_state_write")
       finally:
         self.state_drain_started = None
       sequence = (sequence + 1) & 0xFFFFFFFF
@@ -1108,7 +1121,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       total_bytes += len(packet)
       state_wall += time.monotonic() - before
       now = time.monotonic()
-      hz = self._state_hz(now)
+      hz = self._state_hz()
       if self.peer_ip is not None and now - self.status_updated >= 1.0:
         publish_status(self.peer_ip)
         self.status_updated = now
@@ -1146,7 +1159,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
              + f" | video_payload_kbps={(track.video_bytes - last_video_bytes) * 8 / (1000 * elapsed):.1f}"
              + f" | state_fps={state_frames / elapsed:.2f} | state_target_hz={hz} | state_kbps={total_bytes * 8 / (1000 * elapsed):.1f}"
              + f" | state_avg={state_wall * 1000 / state_frames:.1f}ms | state_cpu_avg={state_cpu * 1000 / state_frames:.1f}ms"
-             + f" | state_backlog_waits={backlog_waits} | state_backlog_wait_ms={backlog_wait_s * 1000:.2f}"
+             + f" | state_write_gap_max_ms={max_write_gap * 1000:.2f}"
              + f" | state_drain_max_ms={max_drain_s * 1000:.2f}" + _state_tcp_fields(writer)
              + f" | video_source_age_ms={video_age} | resyncs={track.resyncs} | guard={int(self.degraded)}"
              + f" | state_encoding={compression or 'json'}" + source_details
@@ -1154,12 +1167,10 @@ class H264NetworkServer(asyncio.DatagramProtocol):
              + " | encoder=existing_livestream | camera_rgb=0 | cluster_render=0")
         started, last_frames, last_video_bytes = now, track.video_frames, track.video_bytes
         total_bytes = state_frames = 0
-        backlog_waits = 0
-        backlog_wait_s = 0.0
+        max_write_gap = 0.0
         state_cpu = state_wall = max_drain_s = 0.0
-      extra = await wait_for_state_slot(writer, before, hz, len(packet))
-      backlog_waits += extra > 0
-      backlog_wait_s += extra
+      scheduled = next_state_slot(scheduled, before, hz)
+      await asyncio.sleep(max(0.0, scheduled - time.monotonic()))
 
   async def _client(self, reader, writer):
     task = asyncio.current_task()
@@ -1183,8 +1194,8 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       await write_control(writer, KIND.hello, {"protocol": CONTROL.version, "codec": "h264", "transport": "webrtc", "camera": "road",
                                         "width": self.config.width, "height": self.config.height, "fps": min(self.config.fps, 20),
                                         "display_profile": self.config.hdmi_profile,
-                                        "state_hz": 20, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
-                                        "state_path_delta": SCENE.delta_encoding, "scene_prepare": True,
+                                        "state_hz": STATE.driving_hz, "state_compression": "zlib", "state_dictionary": SCENE.dictionary_encoding,
+                                        "state_path_delta": SCENE.delta_encoding, "state_path_packed": SCENE.packed_encoding, "scene_prepare": True,
                                         "receiver_timing": True}, budget_s=SESSION.handshake_write_timeout_s)
       phase = "offer"
       # The Pi prepares fonts/scene assets and imports its decoder before
@@ -1196,7 +1207,7 @@ class H264NetworkServer(asyncio.DatagramProtocol):
       if kind != KIND.offer or offer.get("type") != "offer" or not isinstance(offer.get("sdp"), str) or not offer["sdp"].startswith("v=0"):
         raise ValueError("Expected a WebRTC H.264 offer")
       compression = offer.get("state_compression")
-      if compression not in ("zlib", SCENE.dictionary_encoding, SCENE.delta_encoding):
+      if compression not in ("zlib", *DICTIONARY_ENCODINGS):
         compression = None
       phase = "start_stream"
       stream, track = self.stream_factory(offer["sdp"])
@@ -1277,8 +1288,6 @@ class H264NetworkServer(asyncio.DatagramProtocol):
             self.active = None
             self.peer_ip = None
             self.screen_off = False
-            self.state_congestion_until = 0.0
-            self.state_low_bandwidth_until = 0.0
             self.receiver_stall_at = None
             self.receiver_stall_pending = False
             self._bitrate_sample_requested.clear()
@@ -1330,7 +1339,7 @@ def run_h264_cluster(config):
     # Unwind first; logging here would deadlock that same owner thread.
     raise KeyboardInterrupt
   signal.signal(signal.SIGTERM, stop)
-  models = ClusterModels(defer_render_updates=True)
+  models = ClusterModels(defer_render_updates=True, tbt_enabled=lambda: getattr(config, "show_tbt", True))
   try:
     asyncio.run(serve_h264(config, models))
   except KeyboardInterrupt:

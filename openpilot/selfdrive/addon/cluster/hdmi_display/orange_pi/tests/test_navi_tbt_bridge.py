@@ -72,6 +72,30 @@ def test_naver_fork_signpost_excludes_commands_and_goals(text):
   assert navdy_protocol.guidance_title(json.dumps({"rgData": data}).encode()) is None
 
 
+@pytest.mark.parametrize(("turn", "main", "expected"), [
+  (118, "공주", "공주"), (118, "시청 방면", "시청 방면"), (13, "시청", "시청"),
+  (117, "오른쪽 방향", "한밭대로"), (12, "비보호 좌회전", "한밭대로"), (12, "학교", "한밭대로"),
+  (118, "지하차도 진입", "한밭대로"), (118, "지하차도", "한밭대로"), (151, "휴게소", "한밭대로"),
+])
+def test_naver_signpost_precedes_duplicate_road_fields_without_using_commands_or_goal(turn, main, expected):
+  rg = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": 6203, "szGoPosName": "학교",
+        "stGuidePoint": {"nTBTTurnType": turn, "nTBTDist": 718, "szTBTMainText": main, "szCrossName": "한밭대로", "szRoadName": "한밭대로"}}
+  assert navdy_protocol.guidance_title(json.dumps({"rgData": rg}).encode())[1] == expected
+
+
+def test_bt_road_and_signpost_diagnostics_do_not_log_the_labels(caplog, monkeypatch, tmp_path):
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
+  session = bridge.NavdySession(Mock(), None)
+  rg = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": 6203, "stGuidePoint": {"nTBTTurnType": 118, "nTBTDist": 718}}
+  with caplog.at_level("INFO", logger="navi_tbt_bridge"):
+    for i, name in enumerate(("", "한밭대로")):
+      rg["szPosRoadName"] = name
+      rg["stGuidePoint"]["szTBTMainText"] = "공주" if name else ""
+      session.record_phone_frame(COMMAND.guidance, json.dumps({"rgData": rg}, ensure_ascii=False).encode(), 10. + i)
+  assert "has_road=0 has_title=0" in caplog.text and "has_road=1 has_title=1" in caplog.text
+  assert "한밭대로" not in caplog.text and "공주" not in caplog.text
+
+
 def test_current_title_matches_in_flight_hud_until_the_junction_changes(monkeypatch, tmp_path):
   monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
   session = bridge.NavdySession(Mock(), None)

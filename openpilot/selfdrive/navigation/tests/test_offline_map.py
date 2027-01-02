@@ -8,7 +8,7 @@ import pytest
 
 from openpilot.selfdrive.navigation import FRAME
 from openpilot.selfdrive.navigation.helpers import readonly_array
-from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, MapLabels, OfflineMap, decode_tile, street_lines
+from openpilot.selfdrive.navigation.offline_map import SHORTBREAD, MapLabels, OfflineMap, current_road_name, decode_tile, street_lines
 from openpilot.selfdrive.navigation.offline_render import INK
 from openpilot.selfdrive.navigation.renderer import VIEW
 
@@ -143,6 +143,24 @@ def test_label_direction_junction_proximity_and_road_number(tmp_path):
     assert east == MapLabels('교차도로')
     _, _, away = offline.render(SEOUL.lon + .0004, SEOUL.lat, 0., north)
     assert not away.road
+
+
+def test_cluster_road_only_uses_nearby_aligned_label_and_reloads_installed_map(tmp_path):
+  path = tmp_path / 'korea.mbtiles'
+  for north in ('한밭대로', '바뀐도로'):
+    data = (tile() + feature(b'street_labels', [[(-500, 0), (500, 0)]], kind='primary', name='교차도로')
+            + feature(b'street_labels', [[(8, -500), (8, 500)]], kind='primary', name=north)
+            + feature(b'street_labels_points', [[(0, -30)]], kind='motorway_junction', name='다음분기점'))
+    staged = tmp_path / 'new.mbtiles'
+    archive(staged, gzip.compress(data)).close()
+    with closing(sqlite3.connect(staged)) as db:
+      db.execute('CREATE TABLE metadata(name TEXT, value TEXT)')
+      db.executemany('INSERT INTO metadata VALUES (?, ?)', [('name', 'Shortbread'), ('format', 'pbf'), ('maxzoom', '14')])
+      db.commit()
+    staged.replace(path)
+    assert current_road_name(path, SEOUL.lon, SEOUL.lat, 0.) == north
+    assert current_road_name(path, SEOUL.lon, SEOUL.lat, 90.) == '교차도로'
+    assert not current_road_name(path, SEOUL.lon + .0004, SEOUL.lat, 0.)
 
 
 def test_non_road_details_cannot_establish_coverage(tmp_path):

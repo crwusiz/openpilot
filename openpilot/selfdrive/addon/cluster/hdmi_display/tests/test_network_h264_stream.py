@@ -529,6 +529,52 @@ def test_pacer_redistributes_late_slots_within_the_original_deadline(sender, mon
   assert pacer.peak_1ms == pacer.max_batch == 4 and not pacer.overdue_frames
 
 
+def test_late_small_frame_uses_spare_time_without_bursting_or_adding_latency_to_the_next_frame(sender, monkeypatch):
+  now, sent = [0.0], []
+  packets = [bytes([i]) for i in range(16)]
+
+  async def sleep(seconds):
+    # The first wakeup misses the small frame's 14 ms target, with 8 ms
+    # still available within the 25 ms pacing budget.
+    now[0] += seconds + (0.015 if len(sent) == 2 else 0.)
+
+  def send(packet):
+    sent.append((packet, now[0]))
+    return True
+
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
+  pacer = sender.RtpFramePacer(lambda _: packets, object())
+  track = stub(send=send, is_open=lambda: True)
+  result, _ = asyncio.run(pacer.send(track, stub(readyState="live"), stub(sequence_number=42, timestamp=7), START + PFRAME))
+  assert result and [packet for packet, _ in sent] == packets
+  assert pacer.peak_1ms == 4 and pacer.over4_1ms == 0
+  assert 0.017 < now[0] <= 0.025 and pacer.next_sequence == 58
+
+
+def test_pacing_reserves_wakeup_and_write_cost_before_the_last_batch(sender, monkeypatch):
+  now = 0.
+
+  async def sleep(seconds):
+    nonlocal now
+    if seconds:
+      now += seconds + .00055
+
+  def send(_packet):
+    nonlocal now
+    now += .00007
+    return True
+
+  monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now))
+  monkeypatch.setattr(sender, "asyncio", stub(sleep=sleep))
+  pacer = sender.RtpFramePacer(lambda _: [b"packet"] * 56, object())
+  track = stub(send=send, is_open=lambda: True)
+  result, cpu = asyncio.run(pacer.send(track, stub(readyState="live"), stub(sequence_number=42, timestamp=7), START + IDR))
+  assert result and cpu == pytest.approx(56 * .00007)
+  assert now == pytest.approx(.025)
+  assert pacer.peak_1ms == 4 and not pacer.overdue_frames
+
+
 def test_one_ms_counts_span_frame_and_report_boundaries(sender, monkeypatch):
   now = [0.0]
   monkeypatch.setattr(sender, "time", stub(perf_counter=lambda: now[0]))

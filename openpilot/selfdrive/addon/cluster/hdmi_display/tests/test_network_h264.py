@@ -95,51 +95,52 @@ def test_scene_tcp_info_is_optional(monkeypatch):
   assert network._state_tcp_fields(stub()) == ""
 
 
-@pytest.mark.parametrize("hz,queue,expect", [
-  (20, {}, .05),
-  (20, {"unacked": 12, "notsent_bytes": 1499}, .05),
-  (20, {"notsent_bytes": 1500}, .10),
-  (10, {"notsent_bytes": 3000}, .10),
-  (5, {"notsent_bytes": 3000}, .20),
-])
-@asyncio_test
-async def test_scene_slot_only_waits_for_a_whole_unsent_snapshot(monkeypatch, hz, queue, expect):
-  now = 0.012  # Includes snapshot/encoding time.
-  info = Mock(return_value=queue)
-
-  async def sleep(delay):
-    nonlocal now
-    assert delay > 0 and now < .201
-    now += delay
-
-  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
-  monkeypatch.setattr(network, "_state_tcp_info", info)
-  monkeypatch.setattr(network, "asyncio", stub(sleep=sleep))
-  extra = await network.wait_for_state_slot(None, 0., hz, 1500)
-  assert now == pytest.approx(expect)
-  assert extra == pytest.approx(expect - 1 / hz)
-  assert info.called == (hz == 20)
+@pytest.mark.parametrize("hz", [5, 20])
+def test_scene_slots_absorb_scheduler_jitter_and_rebase_after_a_blocked_drain(hz):
+  scheduled = 0.
+  for i in range(hz * 10):
+    scheduled = network.next_state_slot(scheduled, scheduled + (i % 5) * .004, hz)
+  assert scheduled == pytest.approx(10)
+  assert network.next_state_slot(scheduled, 10 + .6 / hz, hz) == pytest.approx(10 + 1.6 / hz)
+  assert network.next_state_slot(scheduled, 10.38, hz) == pytest.approx(10.38 + 1 / hz)
 
 
 @asyncio_test
-async def test_scene_slot_resumes_when_kernel_queue_drains_and_propagates_cancellation(monkeypatch):
+async def test_scene_sender_keeps_20hz_without_waiting_for_acknowledgements(monkeypatch):
   now = 0.
+  writes, messages = [], []
+  server = network.H264NetworkServer(config(), models())
+  server.bitrate.current = 600_000
+  track = stub(video_frame_id=0, video_timestamp_eof=0, video_frames=0, video_bytes=0, resyncs=0)
+  info = Mock(return_value={"notsent_bytes": 3000})
+
+  async def encode(_function, _frame, _timestamp, sequence, _compression, _dictionary):
+    nonlocal now
+    now += .012
+    return sequence.to_bytes(4, "big"), 0.003, None
+
+  async def drain(_writer, **_kwargs):
+    return 0.
 
   async def sleep(delay):
     nonlocal now
-    now += delay
+    if len(writes) == 202:
+      raise asyncio.CancelledError
+    now += delay + .002
 
-  info = Mock(side_effect=[{"notsent_bytes": 2000}, {"notsent_bytes": 0}])
   monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
+  monkeypatch.setattr(network, "asyncio", stub(sleep=sleep, to_thread=encode))
+  monkeypatch.setattr(network, "flog", messages.append)
+  monkeypatch.setattr(network, "drain_state", drain)
   monkeypatch.setattr(network, "_state_tcp_info", info)
-  monkeypatch.setattr(network, "asyncio", mutable_stub(sleep=sleep))
-  extra = await network.wait_for_state_slot(None, 0., 20, 1500)
-  assert extra == pytest.approx(.01) and now == pytest.approx(.06)
-  info.side_effect = None
-  info.return_value = {"notsent_bytes": 3000}
-  network.asyncio.sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+  writer = stub(write=lambda packet: writes.append((int.from_bytes(packet, "big"), now)))
   with pytest.raises(asyncio.CancelledError):
-    await network.wait_for_state_slot(None, now, 20, 1500)
+    await server._states(writer, track, stub())
+
+  assert [seq for seq, _ in writes] == list(range(202))
+  assert writes[-1][1] - writes[1][1] == pytest.approx(10.)
+  assert info.call_count == 1  # The regular diagnostic sample only.
+  assert any("state_target_hz=20" in line and "state_write_gap_max_ms=52.00" in line for line in messages)
 
 
 def models():
@@ -476,7 +477,6 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
     assert (await network.read_control(reader))[0] == wire.KIND.state
     server.receiver_stall_at = time.monotonic()
     server.receiver_stall_pending = True
-    server.state_congestion_until = time.monotonic() + network.STATE.congestion_hold_s
     server._bitrate_sample_requested.set()
     await server.close()
   finally:
@@ -488,7 +488,7 @@ async def test_shutdown_checkpoints_identify_native_stop_without_reordering_clea
   assert events == expected + ["producer_stop", "network_close_end"]
   assert not server.clients and server.active is None and server.receiver_stall_at is None
   assert not server.receiver_stall_pending
-  assert server.state_congestion_until == 0.0
+  assert server._state_hz() == 20
   assert not server._bitrate_sample_requested.is_set()
 
 
@@ -616,6 +616,26 @@ def test_scene_snapshot_keeps_path_motion_but_excludes_unused_duplicate_lines():
   assert not network.scene_snapshot(config(), data, {})["model_valid"]
 
 
+def test_tbt_current_road_is_optional_and_keeps_legacy_hud_numeric():
+  source, settings = models(), config()
+  hud = source.get_render_data.return_value[1]
+  hud.update(navdy_current_road="한밭대로", navdy_connected=True, navdy_active=True, navdy_guidance_valid=True)
+  scene = network.scene_snapshot(settings, source, {})
+  packet = wire.pack_scene(scene, compression="zlib")
+  kind, _, _ = wire.unpack_control_header(packet[:wire.CONTROL.header.size])
+  decoded = wire.decode_state_payload(kind, packet[wire.CONTROL.header.size:])
+  assert decoded["tbt_current_road"] == hud["navdy_current_road"] == "한밭대로"
+  assert "navdy_current_road" not in decoded["hud"]
+  for bad in ("", 1, True, ["road"], "공주\u202e", " 한밭대로", "한" * 33, "a\nb"):
+    with pytest.raises(ValueError, match="road name"):
+      wire.pack_scene({**scene, "tbt_current_road": bad})
+  hud["navdy_guidance_valid"] = False
+  assert "tbt_current_road" not in network.scene_snapshot(settings, source, {})
+  hud["navdy_guidance_valid"] = True
+  settings.show_tbt = False
+  assert "tbt_current_road" not in network.scene_snapshot(settings, source, {})
+
+
 def test_legacy_atc_card_is_excluded_from_the_scene():
   source, settings = models(), config()
   settings.show_tbt = False
@@ -734,7 +754,7 @@ def test_fast_float_list_rounding_cannot_bypass_wire_numeric_checks(bad):
     wire.pack_scene(network.scene_snapshot(config(), source, {}))
 
 
-@pytest.mark.parametrize("compression", [None, "zlib", "zlib-prev"])
+@pytest.mark.parametrize("compression", [None, "zlib", "zlib-prev", "zlib-prev-d2b"])
 @pytest.mark.parametrize("model_valid", [False, True])
 @pytest.mark.parametrize("bad_field", ["path_nan", "calibration_inf", "oversized_path", "hud_speed", "hud_tpms",
                                        "model_age_ms", "car_state_age_ms", "source_size", "camera_contrast"])
@@ -772,12 +792,13 @@ async def test_invalid_current_scene_recovers_over_same_real_socket(monkeypatch,
   await server.start()
   reader, writer = await asyncio.open_connection(*server.server.sockets[0].getsockname())
 
-  dictionary = wire.SceneDictionary() if compression == "zlib-prev" else None
+  dictionary = wire.SceneDictionary() if compression in wire.DICTIONARY_ENCODINGS else None
 
   async def read_scene():
     kind, sequence, size = wire.unpack_control_header(await asyncio.wait_for(reader.readexactly(wire.CONTROL.header.size), 1))
-    assert kind in (wire.KIND.state, wire.KIND.state_zlib)
-    payload = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary)
+    assert kind in (wire.KIND.state, wire.KIND.state_zlib, wire.KIND.state_packed_zlib)
+    payload = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary,
+                                        allow_packed=compression == wire.SCENE.packed_encoding)
     return sequence, wire.validate_scene(payload)
 
   try:
@@ -936,8 +957,9 @@ async def test_invalid_scene_diagnostics_are_rate_limited_and_transport_failures
   assert sum("[CLUSTER_H264_STATE_VALID]" in line for line in messages) == (1 if alternating else 0)
 
 
+@pytest.mark.parametrize("compression", ["zlib-prev", "zlib-prev-d2b"])
 @asyncio_test
-async def test_backlog_wait_preserves_zlib_history_and_takes_fresh_snapshots(monkeypatch):
+async def test_unsent_bytes_do_not_delay_fresh_snapshots_or_break_dictionary_history(monkeypatch, compression):
   now = 0.
   stream, track = factory()
   source = models()
@@ -954,7 +976,7 @@ async def test_backlog_wait_preserves_zlib_history_and_takes_fresh_snapshots(mon
     offset = wire.CONTROL.header.size
     kind, seq, size = wire.unpack_control_header(packet[:offset])
     assert size == len(packet) - offset
-    payload = wire.decode_state_payload(kind, packet[offset:], dictionary=dictionary)
+    payload = wire.decode_state_payload(kind, packet[offset:], dictionary=dictionary, allow_packed=compression == "zlib-prev-d2b")
     received.append((seq, payload["state_seq"], payload["video_frame_id"]))
     if len(received) == 4:
       raise ConnectionError("end of test")
@@ -964,8 +986,8 @@ async def test_backlog_wait_preserves_zlib_history_and_takes_fresh_snapshots(mon
   monkeypatch.setattr(network, "drain_state", AsyncMock(return_value=0.))
   monkeypatch.setattr(network, "_state_tcp_info", lambda _: {"notsent_bytes": 8192 if now < .155 else 0})
   with pytest.raises(ConnectionError, match="end of test"):
-    await server._states(stub(write=write), track, stream, compression="zlib-prev")
-  assert received == [(0, 0, 10), (1, 1, 20), (2, 2, 26), (3, 3, 31)]
+    await server._states(stub(write=write), track, stream, compression=compression)
+  assert received == [(0, 0, 10), (1, 1, 15), (2, 2, 20), (3, 3, 25)]
   assert source.get_render_data.call_count == 4
 
 
@@ -1102,6 +1124,68 @@ def stalled_camera_report(**changes):
           "decode_age_ms": 364, "latest_rtp_age_ms": 0.28, "decoder_errors": 3, "screen_off": False, **changes}
 
 
+@pytest.mark.parametrize("case", [
+  "normal_rate", "low_rate", "track_stale", "rtp_fresh", "decoder", "no_request", "no_previous_frame", "duplicate",
+  "late", "batched", "different_gap", "state_fresh", "lag", "hidden", "park", "screen_off", "guard", "disabled", "recovered", "rtp_resumed",
+])
+@asyncio_test
+async def test_state_rate_during_a_shared_video_and_scene_stall(monkeypatch, case):
+  settings = config()
+  writes = Mock()
+  settings.params = stub(get=lambda _key: 5_000_000, put=writes)
+  server = network.H264NetworkServer(settings, models())
+  server.bitrate.current = 5_000_000 if case == "normal_rate" else 600_000
+  server.bitrate.disabled = case == "disabled"
+  server.degraded = case == "guard"
+  track = mutable_stub(last_video_at=None)
+  healthy = visible_camera_report(park_page_visible=0, camera_view_hidden=0)
+  request = stalled_camera_report(latest_rtp_age_ms=20 if case == "rtp_fresh" else 360,
+                                  recovery_reason="decoder_error" if case == "decoder" else "video_stale")
+  # 13:56:26. The C4 sender was current but the Pi was missing both UDP video
+  # and TCP scenes. Its second IDR request belongs to the same interruption.
+  changes = {"duplicate": {"video_age_ms": 550, "camera_display_age_ms": 550},
+             "different_gap": {"video_age_ms": 1900, "camera_display_age_ms": 1900},
+             "state_fresh": {"state_age_ms": 40, "state_gap_max_ms": 800}, "lag": {"loop_lag_max_ms": 150},
+             "hidden": {"camera_view_hidden": 1}, "park": {"park_page_visible": 1}, "screen_off": {"screen_off": True}}
+  freeze = healthy | {"decoded_fps": 3, "camera_display_fps": 5, "video_age_ms": 855, "camera_display_age_ms": 800,
+                      "state_age_ms": 837, "loop_lag_max_ms": 5} | changes.get(case, {})
+  reports = []
+  if case != "no_previous_frame":
+    reports.append((9.5, healthy))
+  if case != "no_request":
+    reports.append((10, request))
+  if case == "recovered":
+    reports.append((10.2, healthy))
+  if case == "low_rate":
+    reports.append((10.49, stalled_camera_report(latest_rtp_age_ms=861, video_age_ms=853)))
+  if case == "rtp_resumed":
+    reports.append((10.49, stalled_camera_report(latest_rtp_age_ms=12, video_age_ms=853)))
+  end = {"batched": 10.02, "late": 11.3, "duplicate": 10.6}.get(case, 10.5)
+  reports.extend([(end, freeze), (end + 0.2, freeze)])
+  messages = []
+  now = 0
+
+  async def read(_reader):
+    nonlocal now
+    if not reports:
+      raise EOFError
+    now, payload = reports.pop(0)
+    track.last_video_at = now - (0.3 if case == "track_stale" else 0.026)
+    return wire.KIND.feedback, 0, payload
+
+  monkeypatch.setattr(network, "flog", messages.append)
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
+  monkeypatch.setattr(server, "_read_feedback", read)
+  protect = Mock()
+  with pytest.raises(EOFError):
+    await server._feedback(None, track, stub(protect_keyframes_until=protect))
+  writes.assert_not_called()
+  accepted = case in ("normal_rate", "low_rate")
+  assert sum("state_pressure=video_and_state_stalled" in msg for msg in messages) == int(accepted)
+  assert protect.call_args_list == ([call(end + network.BITRATE.shared_gap_window_s)] if accepted else [])
+  assert server._state_hz() == (5 if case in ("screen_off", "guard") else 20)
+
+
 @pytest.mark.parametrize("mode", ["visible", "guard", "recovery", "hidden", "no_pressure"])
 @asyncio_test
 async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
@@ -1130,6 +1214,48 @@ async def test_completed_delivery_stalls_after_scene_drain(monkeypatch, mode):
     await server._feedback(None, stub())
   server.bitrate.sample(13.1, None, 0, degraded=server.degraded)
   assert writes == ([1_125_000] if mode == "visible" else [])
+
+
+@pytest.mark.parametrize("case", ["matched", "unverified", "old", "short", "normal_rate", "ack", "screen_off"])
+@asyncio_test
+async def test_matched_half_second_stall_protects_headers_without_slowing_the_scene(monkeypatch, case):
+  settings = config()
+  writes = Mock()
+  settings.params = stub(get=lambda _key: 5_000_000, put=writes)
+  server = network.H264NetworkServer(settings, models())
+  server.bitrate.current = 1_500_000 if case == "normal_rate" else 600_000
+  # 13:56:50. Lost packets do not invalidate a verified delay after transmission.
+  gap = visible_camera_report(camera_stalls_500ms=int(case != "short"), camera_display_gap_max_ms=400 if case == "short" else 2429,
+                              decoded_gap_max_ms=2420, park_page_visible=0, camera_view_hidden=0, loop_lag_max_ms=15,
+                              screen_off=case == "screen_off", rtp_gap_max_ms=2416, rtp_gap_kernel_ms=2416,
+                              rtp_gap_tcp_max_ms=2402, rtp_gap_probe_sent=3, rtp_gap_probe_acks=int(case == "ack"),
+                              rtp_gap_socket_wait_ms=2, rtp_gap_dispatch_ms=1, rtp_gap_prev_wait_ms=3, rtp_gap_socket_drops=0,
+                              rtp_gap_seq_step=57, gap_packets=[100, 0, 157, 4500])
+  now = 9
+  messages = []
+
+  def match(_edges, *, end_at=None):
+    if case == "unverified":
+      return None
+    return 1116 if end_at is None else (5500 if case == "old" else 2720)
+
+  async def read(_reader):
+    nonlocal now
+    now += 1
+    if now > 10:
+      raise EOFError
+    return wire.KIND.feedback, 0, gap
+
+  monkeypatch.setattr(network, "flog", messages.append)
+  monkeypatch.setattr(network, "time", stub(monotonic=lambda: now))
+  monkeypatch.setattr(server, "_read_feedback", read)
+  protect = Mock()
+  with pytest.raises(EOFError):
+    await server._feedback(None, stub(), stub(gap_packet_write_ms=match, protect_keyframes_until=protect))
+  writes.assert_not_called()
+  assert protect.call_args_list == ([call(10 + network.BITRATE.shared_gap_window_s)] if case == "matched" else [])
+  assert any("state_pressure=shared_gap_low_bandwidth" in msg for msg in messages) == (case == "matched")
+  assert server._state_hz() == (5 if case == "screen_off" else 20)
 
 
 @pytest.mark.parametrize("mode", ["normal", "no_match", "lost", "guard", "stale", "spoof"])
@@ -1175,12 +1301,11 @@ async def test_feedback_uses_matched_adjacent_writes_to_limit_competing_traffic(
   assert protect.call_args_list == ([call(20), call(21)] if mode == "normal" else [])
   server.bitrate.sample(13.25, None, 0, degraded=server.degraded)
   assert changes == ([1_125_000] if mode == "normal" else [])
-  assert server._state_hz(13.25) == (5 if mode == "guard" else 10 if mode == "normal" else 20)
+  assert server._state_hz() == (5 if mode == "guard" else 20)
   assert all("999" not in msg for msg in messages)
   if mode == "normal":
     assert "rtp_shared_gaps=1 | state_target_hz=20" in messages[0]
-    assert "rtp_shared_gaps=3 | state_target_hz=10" in messages[-1]
-    assert server._state_hz(17) == 20
+    assert "rtp_shared_gaps=3 | state_target_hz=20" in messages[-1]
 
 
 @pytest.mark.parametrize("mode", [
@@ -1542,7 +1667,7 @@ async def test_real_control_socket_negotiates_video_separately_and_streams_state
   assert display_readiness.call_args == call("network", False)
 
 
-@pytest.mark.parametrize("offered", [None, "zlib", "zlib-prev", "zlib-prev-d2", "unsupported"])
+@pytest.mark.parametrize("offered", [None, "zlib", "zlib-prev", "zlib-prev-d2", "zlib-prev-d2b", "unsupported"])
 @asyncio_test
 async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(monkeypatch, offered):
   monkeypatch.setattr(network, "write_network_status", lambda _ip: None)
@@ -1555,20 +1680,22 @@ async def test_state_compression_is_negotiated_and_legacy_peers_stay_on_json(mon
     assert kind == wire.KIND.hello and hello["state_compression"] == "zlib"
     assert hello["state_dictionary"] == "zlib-prev"
     assert hello["state_path_delta"] == "zlib-prev-d2"
+    assert hello["state_path_packed"] == "zlib-prev-d2b"
     offer = {"type": "offer", "sdp": "v=0\r\noffer"}
     if offered is not None:
       offer["state_compression"] = offered
     await network.write_control(writer, wire.KIND.offer, offer)
     kind, _, answer = await network.read_control(reader)
     assert kind == wire.KIND.answer
-    delta = offered == "zlib-prev-d2"
-    compressed = delta or offered in ("zlib", "zlib-prev")
-    dictionary = wire.SceneDictionary() if delta or offered == "zlib-prev" else None
+    delta, packed = offered == "zlib-prev-d2", offered == "zlib-prev-d2b"
+    compressed = offered in ("zlib", *wire.DICTIONARY_ENCODINGS)
+    dictionary = wire.SceneDictionary() if offered in wire.DICTIONARY_ENCODINGS else None
     assert answer.get("state_compression") == (offered if compressed else None)
     for _ in range(2):
       kind, sequence, size = wire.unpack_control_header(await reader.readexactly(wire.CONTROL.header.size))
-      assert kind == (wire.KIND.state_delta_zlib if delta else wire.KIND.state_zlib if compressed else wire.KIND.state)
-      scene = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary, allow_deltas=delta)
+      expected = {"zlib-prev-d2": wire.KIND.state_delta_zlib, "zlib-prev-d2b": wire.KIND.state_packed_zlib}
+      assert kind == expected.get(offered, wire.KIND.state_zlib if compressed else wire.KIND.state)
+      scene = wire.decode_state_payload(kind, await reader.readexactly(size), dictionary=dictionary, allow_deltas=delta, allow_packed=packed)
       assert scene["path"]["path_x"] == [1.0, 2.0]
       assert scene["state_seq"] == sequence and scene["hud"]["v_ego"] == 12.5
       assert wire.validate_scene(scene)
@@ -1716,9 +1843,8 @@ async def test_short_state_pause_keeps_video_session_and_resumes_with_latest_mod
     assert sum("[CLUSTER_H264_CONNECTED]" in line for line in messages) == 1
     assert any("STATE_BACKPRESSURE" in line for line in messages)
     assert any("STATE_RECOVERED" in line for line in messages)
-    assert any("reason=recovered_slow_state_write" in line for line in messages)
-    assert server._state_hz(time.monotonic()) == 10
-    assert server._state_hz(server.state_congestion_until) == 20
+    assert server.bitrate.state_pressure_at is not None
+    assert server._state_hz() == 20
     assert not stream.stopped
   finally:
     writer.close()
@@ -1936,7 +2062,7 @@ async def test_network_budget_runs_while_state_drain_is_pending_and_survives_rec
 @pytest.mark.parametrize("condition", ["overlap", "above_floor", "tcp_only", "receiver_only", "short_drain",
                                        "expired_feedback", "unqueued", "guard", "screen_off"])
 @asyncio_test
-async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bitrate_floor(monkeypatch, condition):
+async def test_receiver_and_tcp_pressure_can_lower_video_bitrate_without_slowing_the_scene(monkeypatch, condition):
   clock = [10.0]
   monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
@@ -1961,52 +2087,46 @@ async def test_scene_rate_limit_requires_current_receiver_and_tcp_pressure_at_bi
   monitor = asyncio.create_task(server._network_budget(writer, Stream()))
   try:
     await asyncio.wait_for(sampled.wait(), 1)
+    assert server._state_hz() == (5 if condition in ("guard", "screen_off") else 20)
+    log.assert_not_called()
     if condition != "overlap":
-      assert server.state_congestion_until == 0.0
-      assert server._state_hz(clock[0]) == (5 if condition in ("guard", "screen_off") else 20)
-      log.assert_not_called()
       return
+    assert server.bitrate.current == network.BITRATE.minimum_bps
 
-    assert server.state_congestion_until == 14.0
-    assert server._state_hz(clock[0]) == 10
-    log.assert_called_once_with("[CLUSTER_H264_STATE_RATE] hz=10 | reason=receiver_tcp_at_bitrate_floor")
-
-    # New stall feedback without a queued drain must not extend the hold.
+    # A second stall without TCP backpressure leaves the video rate alone.
     sampled.clear()
     clock[0] = 12.0
     server.receiver_stall_at = 12.0
     server.state_drain_started = None
     await asyncio.wait_for(sampled.wait(), 1)
-    assert server.state_congestion_until == 14.0
+    assert server.bitrate.current == network.BITRATE.minimum_bps
+    assert server._state_hz() == 20
 
-    # Repeated overlap cuts the encoder below its normal floor. Give video
-    # more bandwidth, then return through 10 Hz to the regular scene rate.
+    # Repeated overlap cuts the encoder below its normal floor.
     sampled.clear()
     clock[0] = 13.0
     server.receiver_stall_at = 13.0
     server.state_drain_started = 12.75
     await asyncio.wait_for(sampled.wait(), 1)
     assert server.bitrate.current < network.BITRATE.minimum_bps
-    assert server._state_hz(24.99) == 5
-    assert server._state_hz(25.0) == 10
-    assert server._state_hz(29.0) == 20
-    assert log.call_args.args[0] == "[CLUSTER_H264_STATE_RATE] hz=5 | reason=receiver_tcp_at_bitrate_floor"
+    assert server._state_hz() == 20
+    log.assert_not_called()
   finally:
     monitor.cancel()
     with pytest.raises(asyncio.CancelledError):
       await monitor
 
 
-@pytest.mark.parametrize("case", ["quiet_loss", "severe_loss", "no_loss", "single_stall", "above_floor", "guard", "screen_off"])
+@pytest.mark.parametrize("case", ["quiet_loss", "severe_loss", "no_loss", "single_stall", "above_floor", "loss_only", "guard", "screen_off"])
 @asyncio_test
-async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drained(monkeypatch, case):
+async def test_decode_stalls_and_loss_do_not_reduce_the_scene_rate_at_the_video_floor(monkeypatch, case):
   clock = [10.0]
   monkeypatch.setattr(network, "time", stub(monotonic=lambda: clock[0]))
   monkeypatch.setattr(network, "BITRATE", replace(network.BITRATE, sample_interval_s=0.005))
   log = Mock()
   monkeypatch.setattr(network, "flog", log)
   settings = config()
-  bitrate = 3_000_000 if case == "above_floor" else network.BITRATE.minimum_bps
+  bitrate = 3_000_000 if case in ("above_floor", "loss_only") else network.BITRATE.minimum_bps
   settings.params = stub(get=lambda _key: bitrate, put=Mock())
   server = network.H264NetworkServer(settings, models())
   server.degraded, server.screen_off = case == "guard", case == "screen_off"
@@ -2020,46 +2140,44 @@ async def test_floor_can_temporarily_release_scene_bandwidth_after_tcp_has_drain
     return {"road": report}
 
   writer = stub(transport=stub(get_write_buffer_size=lambda: 0))
-  monitor = asyncio.create_task(server._network_budget(writer, stub(get_receiver_report_stats=get_reports)))
+  protect = Mock()
+  monitor = asyncio.create_task(server._network_budget(writer, stub(get_receiver_report_stats=get_reports, protect_keyframes_until=protect)))
   try:
     await asyncio.wait_for(sampled.wait(), 1)
     sampled.clear()
-    server.bitrate.note_decode_stall(10.2)
-    if case != "single_stall":
+    if case != "loss_only":
+      server.bitrate.note_decode_stall(10.2)
+    if case not in ("single_stall", "loss_only"):
       server.bitrate.note_decode_stall(10.9)
     clock[0] = 11
     report.highest_seq_no = 200
     report.packets_lost += int(case != "no_loss")
-    report.fraction_lost = 64 if case == "severe_loss" else 0
+    report.fraction_lost = 64 if case in ("severe_loss", "loss_only") else 0
     await asyncio.wait_for(sampled.wait(), 1)
+    assert protect.call_args_list == ([call(11 + network.BITRATE.shared_gap_window_s)] if case == "above_floor" else [])
+    if case in ("above_floor", "loss_only"):
+      assert server.bitrate.current == 2_250_000
     if case in ("quiet_loss", "severe_loss"):
-      assert server._state_hz(11) == 10 and server._state_hz(15) == 20
-      log.assert_called_once_with("[CLUSTER_H264_STATE_RATE] hz=10 | reason=decode_stall_rtcp_at_bitrate_floor")
       settings.params.put.assert_not_called()
-    else:
-      assert server.state_congestion_until == 0
+    assert server._state_hz() == (5 if case in ("guard", "screen_off") else 20)
+    log.assert_not_called()
   finally:
     monitor.cancel()
     with pytest.raises(asyncio.CancelledError):
       await monitor
 
 
-def test_scene_traffic_steps_down_at_emergency_bitrate_then_recovers():
-  settings = config()
-  settings.params = stub(get=lambda _key: None, put=Mock())
-  server = network.H264NetworkServer(settings, models())
-  server.bitrate.current = 1_000_000
-  assert server._state_hz(2) == 20
-  server._reduce_state_rate(2, "receiver_tcp_at_bitrate_floor")
-  assert server._state_hz(2) == 5
-  server._reduce_state_rate(10, "recovered_slow_state_write")
-  assert server._state_hz(20) == 5
-  assert server._state_hz(23) == 10
-  assert server._state_hz(27) == 20
-  # A user-selected low ceiling on a healthy link is not an emergency cut.
-  server.bitrate.ceiling = 1_000_000
-  server._reduce_state_rate(30, "recovered_slow_state_write")
-  assert server._state_hz(30) == 10
+@pytest.mark.parametrize("ceiling,current", [(5_000_000, 5_000_000), (5_000_000, 600_000), (1_000_000, 1_000_000)])
+def test_scene_rate_is_independent_of_the_encoder_and_recovers_immediately_after_idle(ceiling, current):
+  server = network.H264NetworkServer(config(), models())
+  server.bitrate.ceiling = ceiling
+  server.bitrate.current = current
+  assert server._state_hz() == 20
+  for flag in ("degraded", "screen_off"):
+    setattr(server, flag, True)
+    assert server._state_hz() == 5
+    setattr(server, flag, False)
+    assert server._state_hz() == 20
 
 
 @pytest.mark.parametrize("feedback_first", [False, True])

@@ -534,17 +534,19 @@ def test_camera_display_count_excludes_metadata_only_stale_and_unpresented_frame
 
 
 @pytest.mark.parametrize("acknowledged", [False, True])
-@pytest.mark.parametrize("compression", ["zlib", "zlib-prev", "zlib-prev-d2"])
+@pytest.mark.parametrize("compression", ["zlib", "zlib-prev", "zlib-prev-d2", "zlib-prev-d2b"])
 def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, acknowledged, compression):
   c4_sock, pi_sock = socket.socketpair()
   c4_sock.settimeout(2)
   hello = {**HELLO_DATA, "state_compression": "zlib"}
   dictionary = None
-  if compression in ("zlib-prev", "zlib-prev-d2"):
+  if compression in ("zlib-prev", "zlib-prev-d2", "zlib-prev-d2b"):
     hello["state_dictionary"] = "zlib-prev"
     dictionary = SceneDictionary()
-  if compression == "zlib-prev-d2":
-    hello["state_path_delta"] = compression
+  if compression in ("zlib-prev-d2", "zlib-prev-d2b"):
+    hello["state_path_delta"] = "zlib-prev-d2"
+  if compression == "zlib-prev-d2b":
+    hello["state_path_packed"] = compression
   receiver = h264_receiver.H264Receiver(pi_sock, hello)
   snapshot = {"model_valid": True, "source_size": [1344, 760], "hud": {"v_ego": 25},
               "path": {"path_x": [1.0, 2.0], "path_y": [0.0, 0.0], "path_z": [0.0, 0.0]}}
@@ -557,7 +559,8 @@ def test_compressed_scene_requires_capability_offer_and_answer(fake_aiortc, ackn
       answer["state_compression"] = compression
     c4_sock.sendall(pack_control(KIND.answer, answer))
     packet = pack_scene(snapshot, compression=compression, dictionary=dictionary)
-    expected = KIND.state_delta_zlib if compression == "zlib-prev-d2" else KIND.state_zlib
+    kinds = {"zlib-prev-d2": KIND.state_delta_zlib, "zlib-prev-d2b": KIND.state_packed_zlib}
+    expected = kinds.get(compression, KIND.state_zlib)
     assert unpack_control_header(packet[:CONTROL.header.size])[0] == expected
     c4_sock.sendall(packet)
     if acknowledged:

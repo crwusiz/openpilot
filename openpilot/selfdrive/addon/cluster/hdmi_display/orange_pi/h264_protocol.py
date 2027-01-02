@@ -42,6 +42,7 @@ class KindConfig:
   state_zlib: int = 7
   prepare: int = 8
   state_delta_zlib: int = 9
+  state_packed_zlib: int = 10
 
 
 KIND = KindConfig()
@@ -102,12 +103,17 @@ class SceneConfig:
   state_freshness_s: float = 0.5
   dictionary_encoding: str = "zlib-prev"
   delta_encoding: str = "zlib-prev-d2"
+  packed_encoding: str = "zlib-prev-d2b"
+  # The packed stream is ordered and lossless. Reset at connection start
+  # and every ten seconds at 20 Hz, avoiding a large TCP write every second.
+  packed_reset_interval: int = 200
   delta_scale: int = 1000
   delta_limit: int = 1_000_000_000
   dictionary_reset_interval: int = 20
 
 
 SCENE = SceneConfig()
+DICTIONARY_ENCODINGS = (SCENE.dictionary_encoding, SCENE.delta_encoding, SCENE.packed_encoding)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,7 +219,7 @@ def decode_payload(data, *, kind=None):
 def pack_control(kind, payload, sequence=0):
   if kind not in CONTROL.kinds:
     raise ValueError("Unknown cluster control kind")
-  if kind in (KIND.state_zlib, KIND.state_delta_zlib):
+  if kind in (KIND.state_zlib, KIND.state_delta_zlib, KIND.state_packed_zlib):
     raise ValueError("Compressed cluster state must use pack_scene")
   if not isinstance(payload, dict):
     raise ValueError("Cluster control must be an object")
@@ -252,17 +258,17 @@ class SceneDictionary:
   def remember(self, data):
     self.previous = bytes(data[-32768:])  # One DEFLATE window, including plain fallback snapshots.
 
-  def compress(self, data, sequence):
+  def compress(self, data, sequence, *, reset_interval=SCENE.dictionary_reset_interval):
     # Each packet remains an independently checksummed zlib stream. Refresh
     # periodically with no dictionary, including at connection/sequence reset.
-    previous = self.previous if sequence % SCENE.dictionary_reset_interval else b""
+    previous = self.previous if sequence % reset_interval else b""
     encoder = zlib.compressobj(level=5, zdict=previous)
     compressed = encoder.compress(data) + encoder.flush()
     self.remember(data)
     return compressed
 
 
-def _path_deltas(values):
+def _path_deltas(values, bias=0):
   # The C4 has already rounded model samples to thousandths. Difference
   # adjacent steps along each axis, independently of any previous frame.
   result = []
@@ -271,18 +277,18 @@ def _path_deltas(values):
     current = round(value * SCENE.delta_scale)
     if abs(current) > SCENE.delta_limit or current / SCENE.delta_scale != value:
       raise ValueError("Path requires full precision")
-    result.append(current - last - step)
+    result.append(current - last - step + bias)
     last, step = current, current - last
   return result
 
 
-def _path_samples(values):
+def _path_samples(values, bias=0):
   result = []
   current = step = 0
   for delta in values:
     if type(delta) is not int:
       raise ValueError("Invalid path difference")
-    step += delta
+    step += delta - bias
     current += step
     if abs(current) > SCENE.delta_limit:
       raise ValueError("Invalid reconstructed path coordinate")
@@ -301,23 +307,84 @@ def _map_path(state, transform):
   return {**state, "path": path}
 
 
+def _pack_path(state):
+  # Keep the JSON structure and all non-geometry fields. A zero byte cannot
+  # occur in the encoded JSON. Store each axis as count, low bytes, high bytes.
+  # Bias small signed differences so -128..127 share an all-zero high plane.
+  body = bytearray()
+
+  def axis(values):
+    steps = _path_deltas(values, bias=128)
+    try:
+      words = struct.pack(f"<{len(steps)}h", *steps)
+    except struct.error:
+      # Highway velocities can start above 32.6 m/s. Widen just that axis
+      # without losing precision or discarding the other packed coordinates.
+      body.append(0x80 | len(steps))
+      body.extend(struct.pack(f"<{len(steps)}i", *steps))
+    else:
+      body.append(len(steps))
+      body.extend(words[::2])
+      body.extend(words[1::2])
+    return []
+
+  metadata = _encode_validated_payload(_map_path(state, axis))
+  return metadata + b"\0" + body
+
+
+def _unpack_path(data):
+  metadata, separator, body = data.partition(b"\0")
+  if not separator:
+    raise ValueError("Missing packed path")
+  # Bound lane and edge counts before reading any axes from the binary tail.
+  state = validate_scene(_decode_object(metadata))
+  offset = 0
+
+  def axis(empty):
+    nonlocal offset
+    if empty or offset >= len(body):
+      raise ValueError("Invalid packed axis")
+    wide, size = body[offset] & 0x80, body[offset] & 0x7F
+    offset += 1
+    end = offset + (4 if wide else 2) * size
+    if size > 64 or end > len(body):
+      raise ValueError("Invalid packed axis length")
+    if wide:
+      steps = struct.unpack_from(f"<{size}i", body, offset)
+    else:
+      words = bytearray(2 * size)
+      words[::2], words[1::2] = body[offset:offset + size], body[offset + size:end]
+      steps = struct.unpack(f"<{size}h", words)
+    offset = end
+    return _path_samples(steps, bias=128)
+
+  restored = _map_path(state, axis)
+  if offset != len(body):
+    raise ValueError("Trailing packed path data")
+  return validate_scene(restored)
+
+
 def pack_scene(state, sequence=0, *, compression=None, dictionary=None):
   # validate_scene includes the same recursive numeric/nesting checks as
   # pack_control, plus geometry limits. Avoid walking every coordinate twice
   # on the C4's 20 Hz path while retaining the full checks before encoding.
-  supported = (None, "zlib") if dictionary is None else (SCENE.dictionary_encoding, SCENE.delta_encoding)
+  supported = (None, "zlib") if dictionary is None else DICTIONARY_ENCODINGS
   if compression not in supported:
     raise ValueError("Unsupported cluster state compression")
   validate_scene(state)
-  if dictionary is not None and compression == SCENE.delta_encoding and state["path"].get("path_x"):
+  if dictionary is not None and compression in (SCENE.delta_encoding, SCENE.packed_encoding) and state["path"].get("path_x"):
+    binary = compression == SCENE.packed_encoding
     try:
-      packed = _encode_validated_payload(_map_path(state, _path_deltas))
-    except ValueError:
+      packed = _pack_path(state) if binary else _encode_validated_payload(_map_path(state, _path_deltas))
+    except (ValueError, struct.error):
       pass  # Preserve extra precision and uncommon ranges in the original format.
     else:
       # Leave enough room for all 23 x 64 samples to expand back to decimal
       # JSON within the original control limit. Only advance the dictionary once.
       if len(packed) <= CONTROL.max_size // 2:
+        if binary:
+          compressed = dictionary.compress(packed, sequence, reset_interval=SCENE.packed_reset_interval)
+          return _pack_encoded_control(KIND.state_packed_zlib, compressed, sequence)
         return _pack_encoded_control(KIND.state_delta_zlib, dictionary.compress(packed, sequence), sequence)
   data = _encode_validated_payload(state)
   if compression is not None:
@@ -327,18 +394,20 @@ def pack_scene(state, sequence=0, *, compression=None, dictionary=None):
   return _pack_encoded_control(KIND.state, data, sequence)
 
 
-def decode_state_payload(kind, data, *, dictionary=None, allow_deltas=False):
+def decode_state_payload(kind, data, *, dictionary=None, allow_deltas=False, allow_packed=False):
   """Decode one bounded state without increasing the JSON limit."""
   if kind == KIND.state_delta_zlib and (not allow_deltas or dictionary is None):
     raise ValueError("Differential state was not negotiated")
-  if kind in (KIND.state_zlib, KIND.state_delta_zlib):
+  if kind == KIND.state_packed_zlib and (not allow_packed or dictionary is None):
+    raise ValueError("Packed state was not negotiated")
+  if kind in (KIND.state_zlib, KIND.state_delta_zlib, KIND.state_packed_zlib):
     data = _decompress_state(data, dictionary)
   elif kind != KIND.state:
     raise ValueError("Expected cluster scene state")
-  if kind == KIND.state_delta_zlib:
+  if kind in (KIND.state_delta_zlib, KIND.state_packed_zlib):
     if len(data) > CONTROL.max_size // 2:
       raise ValueError("Oversized differential scene")
-    state = _map_path(validate_scene(_decode_object(data)), _path_samples)
+    state = _unpack_path(data) if kind == KIND.state_packed_zlib else _map_path(validate_scene(_decode_object(data)), _path_samples)
   else:
     state = decode_payload(data)
   if dictionary is not None:
@@ -380,6 +449,10 @@ def validate_scene(state):
                            any(type(v) is not int or not 2 <= v <= 8192 for v in size)):
     raise ValueError("Invalid camera source dimensions")
   hud, path = state["hud"], state["path"]
+  if "tbt_current_road" in state:
+    road = state["tbt_current_road"]
+    if not isinstance(road, str) or not 0 < len(road) <= 32 or not road.isprintable() or road != road.strip():
+      raise ValueError("Invalid cluster road name")
   height = path.get("camera_height")
   if height is not None and (type(height) not in (int, float) or not 0.1 <= height <= 10.0):
     raise ValueError("Invalid cluster camera height")

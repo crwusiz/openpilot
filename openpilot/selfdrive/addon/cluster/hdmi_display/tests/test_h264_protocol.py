@@ -149,6 +149,66 @@ def test_differential_scene_preserves_paths_and_dictionary_across_resets_and_fal
   assert size < previous_size
 
 
+def test_packed_scene_preserves_every_axis_across_legacy_fallback_resets_and_sequence_wrap():
+  tx, rx, legacy = wire.SceneDictionary(), wire.SceneDictionary(), wire.SceneDictionary()
+  size = previous_size = 0
+  for i in [*range(202), 0xFFFFFFFF, 0]:
+    original = realistic_scene()
+    original.update(state_seq=i, tbt_current_road="유성대로")
+    original["path"]["path_y"] = [round(y - (i % 31) * .001, 3) for y in original["path"]["path_y"]]
+    if i == 1:
+      original["path"]["velocity_x"] = [round(36 - j * .01, 3) for j in range(33)]
+    if i == 2:
+      original["path"]["road_edges"][1][0][2] = .000123
+    if i == 3:
+      original["path"]["velocity_x"][0] = 1e8
+    if i == 4:
+      original["path"] = {}
+    if i == 5:
+      original["path"].update(velocity_x=[], lane_lines=[[[], [], []]], road_edges=[])
+    if i == 6:
+      original["path"] = {k: [round((j - 32) * .128, 3) for j in range(64)] for k in ("path_x", "path_y", "path_z")}
+    before = json.dumps(original)
+    packet = wire.pack_scene(original, i, compression=wire.SCENE.packed_encoding, dictionary=tx)
+    assert json.dumps(original) == before
+    kind, sequence, length = wire.unpack_control_header(packet[:wire.CONTROL.header.size])
+    assert (kind == wire.KIND.state_packed_zlib) == (i not in (2, 3, 4))
+    assert i == sequence and length == len(packet) - wire.CONTROL.header.size
+    if i in (200, 0):
+      rx = wire.SceneDictionary()
+    restored = wire.decode_state_payload(kind, packet[wire.CONTROL.header.size:], dictionary=rx, allow_packed=True)
+    assert wire.validate_scene(restored) == original
+    assert tx.previous == rx.previous
+    size += len(packet)
+    previous_size += len(wire.pack_scene(original, i, compression=wire.SCENE.delta_encoding, dictionary=legacy))
+  assert size < previous_size
+
+
+def test_packed_scene_requires_negotiation_and_rejects_invalid_axes_before_remembering():
+  tx, rx = wire.SceneDictionary(), wire.SceneDictionary()
+  kind = wire.KIND.state_packed_zlib
+  with pytest.raises(ValueError):
+    wire.pack_control(kind, scene())
+  with pytest.raises(ValueError):
+    wire.pack_scene(scene(), compression=wire.SCENE.packed_encoding)
+  packet = wire.pack_scene(scene(), compression=wire.SCENE.packed_encoding, dictionary=tx)
+  data = packet[wire.CONTROL.header.size:]
+  with pytest.raises(ValueError, match="not negotiated"):
+    wire.decode_state_payload(kind, data, dictionary=rx, allow_deltas=True)
+  with pytest.raises(ValueError, match="not negotiated"):
+    wire.decode_state_payload(kind, data, allow_packed=True)
+  assert wire.decode_state_payload(kind, data, dictionary=rx, allow_packed=True) == scene()
+  original = rx.previous
+  header, body = original.split(b"\0", 1)
+  for damaged in (header, header + b"\0", original[:-1], original + b"\0", b" " * 32769,
+                  header + b"\0\x41" + body[1:], header + b"\0\xc1" + body[1:],
+                  header + b"\0\x82" + body[1:5], json.dumps(scene()).encode() + b"\0" + body,
+                  header + b"\0\x01" + body[1:3] + body[5:]):
+    with pytest.raises(ValueError):
+      wire.decode_state_payload(kind, zlib.compress(damaged), dictionary=rx, allow_packed=True)
+    assert rx.previous == original
+
+
 def test_differential_scene_requires_negotiation_and_valid_bounded_integer_steps():
   dictionary = wire.SceneDictionary()
   with pytest.raises(ValueError, match="pack_scene"):

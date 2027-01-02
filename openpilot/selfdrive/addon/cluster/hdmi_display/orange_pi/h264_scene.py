@@ -176,6 +176,8 @@ class H264Scene:
     source_size = snapshot.get("source_size")
     if not take_ownership:
       snapshot = deepcopy(snapshot)
+    if road := snapshot.pop("tbt_current_road", ""):
+      snapshot["hud"]["_tbt_current_road"] = road
     snapshot["source_size"] = None if source_size is None else tuple(source_size)
     path = snapshot["path"]
     for name in ("path_x", "path_y", "path_z"):

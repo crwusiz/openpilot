@@ -238,6 +238,18 @@ def decode_guidance(payload: bytes) -> Guidance | None:
   return _guidance_values(_guidance_fields(payload))
 
 
+def _naver_signpost(name: str, guide: Guidance) -> bool:
+  # nMirror2 puts getDirections()/getNextRoadName() in the main text, but falls
+  # back to a spoken instruction. Never display arbitrary instructions as places.
+  if guide.guide_hint or guide.turn_type in (151, 152, 155, 156, 185, 201, 249):
+    return False
+  place = name.removesuffix(" 방면")
+  return (2 <= len(place) <= 8 and all("가" <= c <= "힣" for c in place)
+          and not place.startswith(("왼쪽", "오른쪽", "좌측", "우측", "전방", "잠시", "비보호", "안내"))
+          and not place.endswith(("방향", "회전", "직진", "유턴", "진입", "옆길", "출구", "도착", "목적지", "도착지", "세요", "니다"))
+          and place not in ("교량", "터널", "고가차도", "지하차도", "분기도로", "경유지", "회전교차로", "로터리", "톨게이트", "방면"))
+
+
 def guidance_title(payload: bytes) -> tuple[Guidance, str] | None:
   """Extract only the current guide point for the local display, before numeric relay encoding."""
   if len(payload) > 64 * 1024:
@@ -250,22 +262,21 @@ def guidance_title(payload: bytes) -> tuple[Guidance, str] | None:
   if guide is None or guide.navi_type not in (0, 1) or guide.turn_type == 201:
     return None
   point = data["stGuidePoint"]
-  for key in ("szCrossName", "szRoadName", "szTBTMainText"):
+  # In Naver frames the two road fields can both describe the approach road.
+  # A usable signpost is more informative. Preserve TMAP's junction-first order.
+  order = ("szTBTMainText", "szCrossName", "szRoadName") if guide.navi_type == NAVER.source else ("szCrossName", "szRoadName", "szTBTMainText")
+  for key in order:
     value = point.get(key)
     if not isinstance(value, str) or len(value) > 128:
       continue
     name = " ".join(value.split())
     if not name or not name.isprintable() or name in ("-", "없음", "null", "현재 안내", "다음 안내", "좌회전", "우회전", "직진", "유턴"):
       continue
+    if any(name.removesuffix(" 방면") == data.get(field) for field in ("szGoalName", "szGoPosName")):
+      continue
     if key == "szTBTMainText":
-      # On Naver forks the sender can put a single signpost name in the
-      # instruction and leave both road fields empty. Keep this on the Pi.
       junction = name.isalnum() and not name.isascii() and name.endswith(("JC", "JCT", "IC", "분기점", "나들목", "교차로"))
-      signpost = (guide.navi_type == NAVER.source and guide.turn_type == 118 and not guide.guide_hint
-                  and 2 <= len(name) <= 8 and all("가" <= c <= "힣" for c in name)
-                  and not name.startswith(("왼쪽", "오른쪽", "좌측", "우측", "전방"))
-                  and not name.endswith(("방향", "회전", "진입", "옆길", "출구", "도착", "목적지", "도착지", "세요", "니다")))
-      if name == data.get("szGoalName") or not (junction or signpost):
+      if not junction and not (guide.navi_type == NAVER.source and _naver_signpost(name, guide)):
         continue
     return guide, name[:32]
   return None
@@ -280,6 +291,8 @@ def guidance_log_fields(payload: bytes) -> dict[str, int | None]:
   except ValueError:
     return {}
   fields = {key: _navdy_int(data.get(key)) for key in ("naviType", "eRgStatus", "nShowHighway", "roadcate", "nTBTListCount")}
+  road = data.get("szPosRoadName")
+  fields["has_road"] = int(isinstance(road, str) and bool(road.strip()))
   for key, prefix in (("stGuidePoint", ""), ("stGuidePointNext", "next_")):
     point = data.get(key)
     fields[prefix + "type"] = _navdy_int(point.get("nTBTTurnType")) if isinstance(point, dict) else None

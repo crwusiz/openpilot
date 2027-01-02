@@ -30,7 +30,8 @@ if TYPE_CHECKING or __package__:
   from .h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from .hdmi_profiles import PROFILE
   from .h264_protocol import (
-    CONTROL, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, DICTIONARY_ENCODINGS, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control,
+    park_state_deadline, unpack_control_header,
   )
   from .receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
   from .rtp_arrival import GapProbe, MediaEventLoop
@@ -40,7 +41,8 @@ else:
   from h264_jitter import h264_offer_codecs, install_h264_jitter_recovery
   from hdmi_profiles import PROFILE
   from h264_protocol import (
-    CONTROL, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control, park_state_deadline, unpack_control_header,
+    CONTROL, DICTIONARY_ENCODINGS, FEEDBACK, KIND, SCENE, VIDEO, SceneDictionary, decode_payload, decode_state_payload, pack_control,
+    park_state_deadline, unpack_control_header,
   )
   from receiver_resources import RESOURCE_SAMPLE_WORKER, ReceiverResourceSampler, ReceiverUDPSampler, format_receiver_resources
   from rtp_arrival import GapProbe, MediaEventLoop
@@ -807,10 +809,12 @@ class H264Receiver:
     async def read_packet():
       kind, _sequence, size = unpack_control_header(await read_exact(CONTROL.header.size))
       data = await read_exact(size)
-      if kind in (KIND.state, KIND.state_zlib, KIND.state_delta_zlib):
-        if kind == KIND.state_zlib and self.state_compression not in ("zlib", SCENE.dictionary_encoding, SCENE.delta_encoding):
+      if kind in (KIND.state, KIND.state_zlib, KIND.state_delta_zlib, KIND.state_packed_zlib):
+        if kind == KIND.state_zlib and self.state_compression not in ("zlib", *DICTIONARY_ENCODINGS):
           raise ValueError("Compressed state was not negotiated")
-        return KIND.state, decode_state_payload(kind, data, dictionary=self._state_dictionary, allow_deltas=self.state_compression == SCENE.delta_encoding)
+        return KIND.state, decode_state_payload(kind, data, dictionary=self._state_dictionary,
+                                                allow_deltas=self.state_compression == SCENE.delta_encoding,
+                                                allow_packed=self.state_compression == SCENE.packed_encoding)
       return kind, decode_payload(data)
 
     # After negotiation the watchdog owns the deadline for completed state
@@ -1341,7 +1345,9 @@ class H264Receiver:
             offer.update(pi_uptime_s=uptime, pi_h264_age_s=uptime - STREAM.loaded_at_s)
         if getattr(self._jitter_recovery, "arrival", None) is not None:
           offer["rtp_gap_probe"] = True
-        if self.hello.get("state_path_delta") == SCENE.delta_encoding:
+        if self.hello.get("state_path_packed") == SCENE.packed_encoding:
+          offer["state_compression"] = SCENE.packed_encoding
+        elif self.hello.get("state_path_delta") == SCENE.delta_encoding:
           offer["state_compression"] = SCENE.delta_encoding
         elif self.hello.get("state_dictionary") == SCENE.dictionary_encoding:
           offer["state_compression"] = SCENE.dictionary_encoding
@@ -1357,7 +1363,7 @@ class H264Receiver:
             if selected is not None and offer.get("state_compression") != selected:
               raise ValueError("C4 selected unoffered state compression")
             self.state_compression = selected
-            self._state_dictionary = SceneDictionary() if selected in (SCENE.dictionary_encoding, SCENE.delta_encoding) else None
+            self._state_dictionary = SceneDictionary() if selected in DICTIONARY_ENCODINGS else None
             await peer.setRemoteDescription(RTCSessionDescription(sdp=payload["sdp"], type="answer"))
             return payload.get("rtp_gap_probe") if offer.get("rtp_gap_probe") else None
           if kind == KIND.state:

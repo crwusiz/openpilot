@@ -47,6 +47,8 @@ else:
 class LayerConfig:
   path_max_age_s: float = 0.5
   title_refresh_s: float = 0.2
+  title_interval_s: float = 5.
+  title_fixed_m: int = 1000
   palette_cache_size: int = 128
   max_lead_text_bytes: int = 2 * 1024 * 1024
   max_lead_text_entries: int = 64
@@ -294,6 +296,7 @@ class LayeredRenderer(ClusterRenderer):
     self._blinker_cache = {}
     self._tbt_cache_key = self._tbt_cache_image = None
     self._title_key, self._title, self._title_refresh = None, "", 0.
+    self._title_cycle, self._title_start = None, 0.
     self.icons.update(_trip_icons())
     # Leave room for the speed readout and a blind spot warning on narrow screens.
     self._tbt_width = min(round(1.5 * self.panel_w), max(1, int(self.camera_w / 2 - self._bsd_speed_clearance - 40)))
@@ -351,6 +354,7 @@ class LayeredRenderer(ClusterRenderer):
     self._overlay_storage = None
     self._tbt_cache_key = self._tbt_cache_image = None
     self._title_key, self._title, self._title_refresh = None, "", 0.
+    self._title_cycle, self._title_start = None, 0.
 
   def configure_path_pipeline(self, asynchronous, received_at, valid_until, clock=time.monotonic):
     enabled = bool(asynchronous) and self._parallel_path and not self._async_path_failed
@@ -370,6 +374,7 @@ class LayeredRenderer(ClusterRenderer):
       painter.close()
 
   def reset_path_for_park(self):
+    self._title_key = self._title_cycle = None
     self._stop_path_pipeline()
     self._sync_path = self._path_signature = None
     self._last_render_at = None
@@ -595,10 +600,11 @@ class LayeredRenderer(ClusterRenderer):
   def _with_guidance_title(self, hud):
     # Capture once before HUD cache lookup. The asynchronous painter must draw that same label.
     if not all(hud.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")) or hud.get("_state_stale"):
-      self._title_key = None
+      self._title_key = self._title_cycle = None
       return hud
     key = tuple(hud.get(k) for k in ("navdy_navi_type", "navdy_turn_type", "navdy_distance", "navdy_destination_distance"))
-    if any(type(value) is not int for value in key):
+    if any(type(value) is not int for value in key) or key[2] < 0:
+      self._title_key = self._title_cycle = None
       return hud
     now = time.monotonic()
     if key != self._title_key or now >= self._title_refresh:
@@ -607,7 +613,21 @@ class LayeredRenderer(ClusterRenderer):
       self._title_refresh = now + LAYER.title_refresh_s
       if self._title:
         self._title_refresh = min(self._title_refresh, expires)
-    return {**hud, "_tbt_title": self._title} if self._title else hud
+    road = hud.get("_tbt_current_road", "")
+    title = self._title
+    # Anchor to the point, not the continuously changing distance or HUD frame count.
+    # The same sample is used by both the speculative painter and the foreground HUD.
+    cycle = None
+    if title and road and title.removesuffix(" 방면") != road and key[2] > LAYER.title_fixed_m:
+      cycle = key[0], title
+    if self._title_cycle != cycle:
+      self._title_cycle, self._title_start = cycle, now
+    if not title or (cycle and int((now - self._title_start) / LAYER.title_interval_s) % 2):
+      title = road
+    elif key[0] == 1 and title != road and all("가" <= c <= "힣" for c in title) and not title.endswith(
+        ("방면", "로", "길", "분기점", "나들목", "교차로", "거리", "대교", "터널", "차도", "휴게소", "요금소", "졸음쉼터")):
+      title += " 방면"
+    return {**hud, "_tbt_title": title} if title else hud
 
   def _tbt_display_value(self, data):
     if not all(data.get(k) is True for k in ("navdy_connected", "navdy_active", "navdy_guidance_valid")):
@@ -713,6 +733,7 @@ class LayeredRenderer(ClusterRenderer):
     # renderer draws them, and it still receives the complete snapshot.
     values.pop("trip_distance_km", None)
     values.pop("trip_duration_s", None)
+    values.pop("_tbt_current_road", None)  # Only the visible title affects the HUD cache.
     values["gps_satellites"] = hud.get("gps_satellites", 0) > 0
     for name in ("navdy_connected", "navdy_active", "navdy_guidance_valid", "navdy_distance", "navdy_navi_type",
                  "navdy_turn_type", "navdy_guidance_seen", "navdy_route_points", "navdy_next_turn_type",

@@ -705,6 +705,64 @@ def test_current_junction_replaces_only_the_first_title_and_invalidates_caches(s
       assert "현재 안내" in names
 
 
+def test_tbt_alternates_by_clock_and_keeps_the_signpost_at_one_km(scene, monkeypatch):
+  clock = Mock(return_value=10.)
+  monkeypatch.setattr(scene_layers, "time", stub(monotonic=clock))
+  title = Mock(return_value=("공주", float("inf")))
+  monkeypatch.setattr(scene_layers, "read_guidance_title", title)
+  state = snapshot(tbt_current_road="한밭대로")
+  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_navi_type=1,
+                      navdy_turn_type=1064, navdy_distance=1137, navdy_destination_distance=6622)
+  renderer = scene.renderer
+  for when, distance, expected in ((10., 1137, "공주 방면"), (14.999, 1103, "공주 방면"), (15., 1102, "한밭대로"),
+                                   (19.999, 1040, "한밭대로"), (20., 1038, "공주 방면"), (25., 1001, "한밭대로"),
+                                   (25.001, 1000, "공주 방면"), (30., 999, "공주 방면"), (35., 718, "공주 방면")):
+    clock.return_value = when
+    state["hud"].update(navdy_distance=distance, navdy_destination_distance=distance + 5485)
+    scene.update(state)
+    hud = scene._snapshot["hud"]
+    assert renderer._with_guidance_title(hud)["_tbt_title"] == expected
+    assert "_tbt_title" not in state["hud"] and "_tbt_current_road" not in state["hud"]
+
+  # A new far step starts with the new direction. Stop and disconnect reset the timer.
+  for field in ("navdy_active", "navdy_connected", "navdy_guidance_valid"):
+    title.return_value = "시청", float("inf")
+    state["hud"].update(navdy_distance=1564, navdy_destination_distance=5613)
+    scene.update(state)
+    hud = scene._snapshot["hud"]
+    assert renderer._with_guidance_title(hud)["_tbt_title"] == "시청 방면"
+    clock.return_value += 5.
+    assert renderer._with_guidance_title(hud)["_tbt_title"] == "한밭대로"
+    assert "_tbt_title" not in renderer._with_guidance_title({**hud, field: False})
+
+
+def test_road_fallback_and_visible_hud_key(scene, monkeypatch):
+  label = Mock(return_value=("시청", float("inf")))
+  monkeypatch.setattr(scene_layers, "read_guidance_title", label)
+  state = snapshot(tbt_current_road="한밭대로")
+  state["hud"].update(navdy_connected=True, navdy_active=True, navdy_guidance_valid=True, navdy_navi_type=1,
+                      navdy_turn_type=1064, navdy_distance=394, navdy_destination_distance=4443)
+  renderer = scene.renderer
+  centered = Mock(wraps=renderer._centered)
+  monkeypatch.setattr(renderer, "_centered", centered)
+  scene.update(state)
+  first = scene.render_layers().overlay
+  assert "시청 방면" in {call.args[3] for call in centered.call_args_list}
+  state["tbt_current_road"] = "다른도로"
+  scene.update(state)
+  assert scene.render_layers().overlay is first
+  for name, expected in (("시청 방면", "시청 방면"), ("유성JC", "유성JC"), ("다른도로", "다른도로"), ("", "다른도로")):
+    label.return_value = name, float("inf")
+    renderer._title_refresh = 0.
+    assert renderer._with_guidance_title(scene._snapshot["hud"])["_tbt_title"] == expected
+  del state["tbt_current_road"]
+  scene.update(state)
+  assert "_tbt_title" not in renderer._with_guidance_title(scene._snapshot["hud"])
+  centered.reset_mock()
+  scene.render_layers()
+  assert "현재 안내" in {call.args[3] for call in centered.call_args_list}
+
+
 def test_remaining_time_reuses_hud_until_displayed_minute_changes(scene):
   state = snapshot()
   hud = state["hud"]

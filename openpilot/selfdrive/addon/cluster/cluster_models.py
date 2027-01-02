@@ -21,9 +21,11 @@ from openpilot.selfdrive.addon.cluster.cluster_health_guard import GUARD, parse_
 from openpilot.selfdrive.addon.cluster.cluster_modeld_diagnostics import parse_modeld_failure
 from openpilot.selfdrive.addon.cluster.cluster_park_weather import ParkWeather, weather_position
 from openpilot.selfdrive.addon.cluster.cluster_render_support import CALIBRATION
+from openpilot.selfdrive.addon.cluster.cluster_tbt import ClusterRoadName
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import display_guidance
 from openpilot.selfdrive.addon.navi_helpers import ROAD_EVENT, camera_limit_active, camera_limit_distance
 from openpilot.selfdrive.hud_render_support import is_cruise_speed_set, select_vehicle_speed
+from openpilot.selfdrive.navigation.helpers import GPS
 
 GearShifter = structs.CarState.GearShifter
 
@@ -119,10 +121,12 @@ def _initial_health_data():
 
 
 class ClusterModels:
-  def __init__(self, defer_render_updates=False):
+  def __init__(self, defer_render_updates=False, *, tbt_enabled=None):
     cloudlog.info("Initializing ClusterModels ...")
 
-    self.sm = messaging.SubMaster(list(INPUT.services))
+    self._tbt_enabled = tbt_enabled
+    self._tbt_road = ClusterRoadName() if tbt_enabled is not None else None
+    self.sm = messaging.SubMaster(list(INPUT.services) + ([GPS.vehicle_service] if self._tbt_road is not None else []))
 
     self.v_ego = 0.0  # m/s 단위 속도
     self.v_ego_cluster_seen = False
@@ -744,6 +748,8 @@ class ClusterModels:
     self._running = False
     if self._thread is not None:
       self._thread.join(timeout=INPUT.shutdown_timeout_s)
+    if self._tbt_road is not None:
+      self._tbt_road.close()
 
   def is_valid(self):
     with self._state_lock:
@@ -840,6 +846,12 @@ class ClusterModels:
       )
       if navi_tbt.naviType in (0, 1) and navi_tbt.guidanceValid and navi_tbt.remainingSeconds >= 0:
         hud["navdy_remaining_seconds"] = navi_tbt.remainingSeconds
+      if self._tbt_road is not None:
+        show = (self._tbt_enabled() and not parked and hud["navdy_connected"] and navi_tbt.active and navi_tbt.guidanceValid
+                and navi_tbt.naviType in (0, 1) and navi_tbt.turnType > 0 and navi_tbt.distance >= 0)
+        route = (navi_tbt.naviType, navi_tbt.sessionId, navi_tbt.routeEpoch) if show else None
+        if road := self._tbt_road.update(self.sm, now, route):
+          hud["navdy_current_road"] = road
     return hud
 
   def get_path_data(self):

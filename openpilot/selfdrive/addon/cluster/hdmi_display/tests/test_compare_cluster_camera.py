@@ -447,6 +447,20 @@ def test_reconnect_report_gaps_need_visible_reports_on_both_sides(boundary):
   assert "total 6 s, max 6 s" in compare([before, end, start, recovery, after])
 
 
+def test_packed_scene_traffic_and_local_write_gaps_are_separate_from_pi_camera_gaps():
+  prefix = "[10:00:01] [CLUSTER_H264_PERF] codec=h264 | state_encoding=zlib-prev-d2b | "
+  rows = [prefix + "state_kbps=112 | state_target_hz=20 | state_fps=20 | state_write_gap_max_ms=54",
+          prefix + "state_target_hz=20 | state_fps=18 | state_write_gap_max_ms=220",
+          prefix + "state_target_hz=5 | state_fps=5 | state_write_gap_max_ms=nan",
+          prefix + "state_target_hz=20 | state_fps=-2 | state_write_gap_max_ms=-1", report("10:00:02", 20, 51)]
+  result = compare(rows)
+  assert "TCP scene zlib-prev-d2b: median estimated 700 bytes per update" in result
+  assert "C4 HUD target 20 Hz, measured mean 19.00 Hz, min 18.00 Hz (2 reports)" in result
+  assert "C4 HUD target 5 Hz, measured mean 5.00 Hz, min 5.00 Hz (1 reports)" in result
+  assert "C4 HUD write gap per window, median peak 137.00 ms, max 220.00 ms (2 reports)" in result
+  assert "C4 HUD waits for unsent TCP data" not in result
+
+
 def test_only_valid_sender_backlog_windows_contribute_to_hud_wait_total():
   lines = [report("09:00:00", 20, 50)]
   header = "[09:00:02] [CLUSTER_H264_PERF] video_fps=20"

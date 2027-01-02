@@ -3,6 +3,7 @@ import math
 import sqlite3
 import zlib
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -82,12 +83,12 @@ def valid_metadata(db: sqlite3.Connection) -> bool:
   return metadata == {'name': 'Shortbread', 'format': 'pbf', 'maxzoom': str(SHORTBREAD.zoom)}
 
 
-def _features(tile: bytes, *, streets_only: bool = False):
+def _features(tile: bytes, *, only_layer: bytes | None = None):
   for number, wire, layer in fields(tile):
     if (number, wire) != (3, 2):
       continue
     name = next((v for n, w, v in fields(layer) if (n, w) == (1, 2)), None)
-    if name is None or name not in SHORTBREAD.layers or (streets_only and name != b'streets'):
+    if name is None or name not in SHORTBREAD.layers or (only_layer is not None and name != only_layer):
       continue
     entries = list(fields(layer))
     extent = next((v for n, w, v in entries if (n, w) == (5, 0)), SHORTBREAD.extent)
@@ -152,14 +153,14 @@ def _streets(props: dict, geometry: bytes):
 
 def street_lines(tile: bytes):
   """Check a downloaded archive without parsing building, water or label geometry."""
-  for _, props, geometry, extent in _features(tile, streets_only=True):
+  for _, props, geometry, extent in _features(tile, only_layer=b'streets'):
     for line, style, level in _streets(props, geometry):
       yield line / extent, style, level
 
 
 def model_roads(tile: bytes):
   """Give the N16 renderer vehicle roads in tile coordinates, without any UI labels or colors."""
-  for _, props, geometry, extent in _features(tile, streets_only=True):
+  for _, props, geometry, extent in _features(tile, only_layer=b'streets'):
     kind = props.get(b'kind')
     if kind not in SHORTBREAD.styles or props.get(b'rail'):
       continue
@@ -172,8 +173,8 @@ def _text(value) -> str:
   return ' '.join(value.split())[:LABEL.max_length] if isinstance(value, str) else ''
 
 
-def _shapes(tile: bytes):
-  for name, props, geometry, extent in _features(tile):
+def _shapes(tile: bytes, *, labels_only: bool = False):
+  for name, props, geometry, extent in _features(tile, only_layer=b'street_labels' if labels_only else None):
     kind = props.get(b'kind')
     if name == b'streets':
       for line, style, level in _streets(props, geometry):
@@ -205,10 +206,10 @@ def _shapes(tile: bytes):
 
 class _Tile:
   """Cache spatial bounds per path so a moving view only projects nearby geometry."""
-  def __init__(self, tile: bytes, x: int, y: int):
+  def __init__(self, tile: bytes, x: int, y: int, *, labels_only: bool = False):
     paths, colors, levels = [], [], []
     self.names: dict[int, tuple[str, str]] = {}
-    for line, color, level, label in _shapes(tile):
+    for line, color, level, label in _shapes(tile, labels_only=labels_only):
       if label is not None:
         self.names[len(paths)] = label
       paths.append(line)
@@ -235,10 +236,8 @@ class _Tile:
     return self.points[idx], self.points[idx + 1], self.colors[owner], self.levels[owner], names
 
 
-def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[tuple[str, str]], route: np.ndarray, scale: float) -> MapLabels:
+def _road_label(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[tuple[str, str]], scale: float) -> tuple[str, str]:
   # Do not borrow a cross street's name at an intersection. Prefer segments aligned with travel.
-  road = ref = junction = exit_ref = ''
-  x = y = 0
   streets = np.flatnonzero(kinds == LABEL.street)
   if len(streets):
     a = start[streets]
@@ -250,8 +249,14 @@ def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[t
     usable = (length2 > 0) & (lateral < .82) & (distance <= LABEL.road_distance_m)
     if usable.any():
       score = np.where(usable, distance + 9 * lateral, np.inf)
-      road, ref = names[streets[score.argmin()]]
+      return names[streets[score.argmin()]]
+  return '', ''
 
+
+def _labels(start: np.ndarray, end: np.ndarray, kinds: np.ndarray, names: list[tuple[str, str]], route: np.ndarray, scale: float) -> MapLabels:
+  road, ref = _road_label(start, end, kinds, names, scale)
+  junction = exit_ref = ''
+  x = y = 0
   nearest = math.inf
   for i in np.flatnonzero(kinds == LABEL.junction):
     a = start[i]
@@ -288,6 +293,35 @@ class ShortbreadTiles:
   def prefetch(self, tiles):
     # SQLite already has local random access. Only decode tiles inside the view.
     pass
+
+
+@lru_cache(maxsize=SHORTBREAD.cache_tiles)
+def _label_tile(path: Path, version: tuple[int, int], x: int, y: int) -> _Tile | None:
+  # The file can be replaced during a trip. Cache only geometry from that version, never a SQLite handle.
+  with closing(ShortbreadTiles(path)) as archive:
+    tile = archive.get(SHORTBREAD.zoom, x, y) if valid_metadata(archive.db) else None
+  return _Tile(tile, x, y, labels_only=True) if tile else None
+
+
+def current_road_name(path: Path, longitude: float, latitude: float, bearing: float) -> str:
+  """Use the display's road matching without painting a map or decoding unrelated layers."""
+  stat = path.stat()
+  version = stat.st_ino, stat.st_mtime_ns
+  center = mercator(np.array([[longitude, latitude]]))[0]
+  radius = LABEL.road_distance_m / (VIEW.earth_circumference_m * math.cos(math.radians(latitude)))
+  left, top = np.floor((center - radius) * (1 << SHORTBREAD.zoom)).astype(int)
+  right, bottom = np.floor((center + radius) * (1 << SHORTBREAD.zoom)).astype(int)
+  batches = []
+  for x in range(left, right + 1):
+    for y in range(top, bottom + 1):
+      tile = _label_tile(path, version, x, y)
+      if tile is None:
+        return ''
+      batches.append(tile.visible(center, radius))
+  points, ends, colors, _, names = zip(*batches, strict=True)
+  start = project(np.concatenate(points), longitude, latitude, bearing)
+  end = project(np.concatenate(ends), longitude, latitude, bearing)
+  return _road_label(start, end, np.concatenate(colors), [name for group in names for name in group], 1.)[0]
 
 
 class OfflineMap(ShortbreadTiles):

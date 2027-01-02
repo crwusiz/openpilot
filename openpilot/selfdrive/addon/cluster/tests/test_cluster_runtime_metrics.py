@@ -690,6 +690,39 @@ def test_each_render_getter_flushes_infrequent_calibration_params_and_navigation
   assert not state.models._pending_render_services
 
 
+def test_network_road_name_only_uses_fresh_active_phone_data_while_tbt_visible(cluster_models):
+  state = cluster_models
+  visible = Mock(return_value=True)
+  models = state.module.ClusterModels(defer_render_updates=True, tbt_enabled=visible)
+  try:
+    assert "navVehiclePosition" in models.sm.services
+    assert "navVehiclePosition" not in state.models.sm.services
+    guidance = mutable_stub(connected=True, active=True, guidanceValid=True, guidanceAge=0.1, naviType=1, routePoints=25,
+                            turnType=118, distance=1137, nextTurnType=123, nextDistance=2820, destinationDistance=6622,
+                            arrivalTime=0, remainingSeconds=600, unprotectedLeft=False, nextUnprotectedLeft=False,
+                            naverGuideHint=0, nextNaverGuideHint=0, sessionId=3, routeEpoch=5)
+    state.messages["naviTbt"] = guidance
+    state.messages["naviData"] = mutable_stub(active=1, currentRoadName="  한밭대로  ")
+    for key in ("naviTbt", "naviData"):
+      models.sm.valid[key] = models.sm.alive[key] = True
+      models.sm.logMonoTime[key] = int(state.clock.now * 1e9)
+    assert models.get_render_data()[1]["navdy_current_road"] == "한밭대로"
+    visible.return_value = False
+    assert "navdy_current_road" not in models.get_render_data()[1]
+    visible.return_value = True
+    guidance.guidanceValid = False
+    assert "navdy_current_road" not in models.get_render_data()[1]
+    guidance.guidanceValid = True
+    models.sm.valid["naviData"] = False
+    assert "navdy_current_road" not in models.get_render_data()[1]
+    models.sm.valid["naviData"] = True
+    state.clock.now += 2.
+    assert "navdy_current_road" not in models.get_render_data()[1]
+    assert state.messages["naviData"].currentRoadName == "  한밭대로  "
+  finally:
+    models.close()
+
+
 def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(cluster_models):
   state = cluster_models
   guidance = mutable_stub(connected=True, active=True, guidanceValid=True, guidanceAge=0.5, naviType=1, routePoints=25,

@@ -293,7 +293,7 @@ class NavdySession:
         self.titles.update(now, guide.navi_type, turn, guide.distance, guide.destination_distance, title)
       else:
         self.titles.clear()
-      self.log_guidance(payload, now)
+      self.log_guidance(payload, now, has_title=caption is not None)
     elif command == COMMAND.progress:
       self.phone_progress_count += 1
     elif command == COMMAND.route:
@@ -314,8 +314,10 @@ class NavdySession:
       self.phone_started_at = None
     self.phone_source = None
 
-  def log_guidance(self, payload, now):
+  def log_guidance(self, payload, now, *, has_title=False):
     fields = guidance_log_fields(payload)
+    if fields:
+      fields["has_title"] = int(has_title)
     self.stats.totals.guidance_rx += 1
     source, status = fields.get("naviType"), fields.get("eRgStatus")
     self.stats.totals.guidance_status_zero += status == 0
@@ -340,7 +342,7 @@ class NavdySession:
       app = RELAY.navigation_apps.get(source, "unknown") if source is not None else "unknown"
       LOG.info("[NAVDY BT] navi_type=%(naviType)s status=%(eRgStatus)s highway=%(nShowHighway)s roadcate=%(roadcate)s "
                + "count=%(nTBTListCount)s type=%(type)s distance_m=%(m)s next_type=%(next_type)s next_m=%(next_m)s bytes=%(bytes)s "
-               + "app=%(app)s", {**fields, "bytes": len(payload), "app": app})
+               + "has_road=%(has_road)d has_title=%(has_title)d app=%(app)s", {**fields, "bytes": len(payload), "app": app})
     else:
       LOG.info("[NAVDY BT] unavailable bytes=%d", len(payload))
 
