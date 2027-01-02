@@ -148,6 +148,8 @@ function launch {
   # hardware specific init
   if [ -f /AGNOS ]; then
     agnos_init
+    source "$DIR/scripts/common_utils.sh"
+    configure_device_timezone "$PARAMS_ROOT/d"
   fi
 
   # write tmux scrollback to a file

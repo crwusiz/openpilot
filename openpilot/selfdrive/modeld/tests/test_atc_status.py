@@ -111,7 +111,7 @@ def test_diagnostics_distinguish_tmap_turn_from_map_availability(turn, age, rout
 
 
 @pytest.mark.parametrize("code,command,direction,desire", [(13, 10, 2, log.Desire.turnRight), (12, 15, 1, log.Desire.turnLeft)])
-@pytest.mark.parametrize("cancel", ["brake", "vehicle_position"])
+@pytest.mark.parametrize("cancel", ["brake", "vehicle_position", "early_brake", "stalk_and_cancel"])
 def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, command, direction, desire, cancel):
   params = stub(get_bool=lambda k: True, get=lambda k: "ready")
   publish = Mock()
@@ -161,6 +161,21 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
       assert publish.call_args.kwargs["turn_limit_kph"] == 20 and not publish.call_args.kwargs["active"]
   assert meta.atcDirection.raw == direction
   assert publish.call_args.kwargs["state"] == "wait_lamp"
+  if cancel in ("early_brake", "stalk_and_cancel"):
+    if cancel == "early_brake":
+      cs.brakePressed = True
+    else:
+      cs.rightBlinkerStalkCount += 1
+      sensors.cancelButtonCount += 1
+    assert not frame(32).atcDirection.raw
+    event = publish.call_args.kwargs
+    assert event["ended"] and event["reason"] == "override" and not event["lamp"]
+    assert event["brake_pressed"] == (cancel == "early_brake")
+    assert event["blinker_stalk"] == event["cancel_button"] == (cancel == "stalk_and_cancel")
+    assert not (event["gas_pressed"] or event["steering_pressed"] or event["cruise_cancel"])
+    frame(33)
+    assert control.atc is not None and control.atc.override_inputs is None
+    return
   sensors.signalActive, cs.blinkerLamp = True, direction
   for i in range(32, 52):
     assert frame(i).desire == log.Desire.none
@@ -175,9 +190,11 @@ def test_route_to_confirmed_signal_and_actual_turn_request_then_cancel(code, com
     assert not control.atc_enabled and control.last_model is None
     assert control.atc is not None and not control.atc.direction and not control.atc.desire
     assert publish.call_args.kwargs["ended"] and publish.call_args.kwargs["state"] == "wait_receiver_gps"
+    assert "brake_pressed" not in publish.call_args.kwargs
     return
   cs.brakePressed = True
   canceled = frame(54)
   assert not canceled.atcDirection.raw and not canceled.navCommand and control.clear_atc
   assert not canceled.atcTurnSpeed and not publish.call_args.kwargs["turn_limit_kph"]
   assert publish.call_args.kwargs["ended"] and publish.call_args.kwargs["reason"] == "override"
+  assert publish.call_args.kwargs["brake_pressed"]

@@ -45,6 +45,33 @@ def test_current_title_stays_on_pi_and_matches_exact_hud(monkeypatch, tmp_path, 
     assert not confirmation.read_guidance_title(key, 10.3)[0]
 
 
+@pytest.mark.parametrize(("name", "distance", "second", "remaining"), [("시청", 394, 3643, 4443), ("공주", 718, 2401, 6203)])
+def test_confirmed_naver_underpass_keeps_only_the_matching_left_fork_title(monkeypatch, tmp_path, caplog, name, distance, second, remaining):
+  monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
+  data = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": remaining,
+          "stGuidePoint": {"nTBTTurnType": 118, "nTBTDist": distance, "szTBTMainText": name, "szCrossName": "", "szRoadName": ""},
+          "stGuidePointNext": {"nTBTTurnType": 123, "nTBTDist": second}}
+  payload = json.dumps({"rgData": data}, ensure_ascii=False).encode()
+  session = bridge.NavdySession(Mock(), None)
+  with caplog.at_level("INFO"):
+    session.record_phone_frame(COMMAND.guidance, payload, 10.)
+  assert name not in caplog.text
+  assert name.encode() not in encode_live(b"k" * 16, 1, 1, 0, COMMAND.guidance, payload)
+  for turn in (118, 1064):
+    assert confirmation.read_guidance_title((1, turn, distance, remaining), 11.) == (name, 15.)
+  for key in ((0, 1064, distance, remaining), (1, 1065, distance, remaining),
+              (1, 1064, distance - 1, remaining), (1, 1064, distance, remaining + 1)):
+    assert not confirmation.read_guidance_title(key, 11.)[0]
+  assert not confirmation.read_guidance_title((1, 1064, distance, remaining), 15.)[0]
+
+
+@pytest.mark.parametrize("text", ["지하차도 진입", "지하차도옆길", "좌측방향", "왼쪽", "전방에", "목적지", "시험역", "시청, 공주", "123", "공주\u202e"])
+def test_naver_fork_signpost_excludes_commands_and_goals(text):
+  data = {"naviType": 1, "eRgStatus": 1, "nGoPosDist": 6203, "szGoalName": "시험역",
+          "stGuidePoint": {"nTBTTurnType": 118, "nTBTDist": 718, "szTBTMainText": text}}
+  assert navdy_protocol.guidance_title(json.dumps({"rgData": data}).encode()) is None
+
+
 def test_current_title_matches_in_flight_hud_until_the_junction_changes(monkeypatch, tmp_path):
   monkeypatch.setattr(confirmation, "CONFIRMATION", replace(confirmation.CONFIRMATION, runtime_dir=tmp_path))
   session = bridge.NavdySession(Mock(), None)

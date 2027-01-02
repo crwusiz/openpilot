@@ -717,6 +717,26 @@ def test_hud_keeps_the_navigation_source_and_distinguishes_adjacent_left_turns(c
   assert (guidance.distance, guidance.nextDistance) == (158, 1110)
 
 
+@pytest.mark.parametrize(("first", "second", "after", "next_leg"), [(394, 3643, 3242, 140), (718, 2401, 1672, 113)])
+def test_hud_follows_naver_at_the_underpass_and_on_the_first_side_road_frame(cluster_models, first, second, after, next_leg):
+  state = cluster_models
+  guidance = mutable_stub(connected=True, active=True, guidanceValid=True, guidanceAge=0.1, naviType=1, routePoints=233,
+                          turnType=118, distance=first, nextTurnType=123, nextDistance=second, destinationDistance=6203,
+                          arrivalTime=1_800_000_570, remainingSeconds=570, unprotectedLeft=False, nextUnprotectedLeft=False,
+                          naverGuideHint=0, nextNaverGuideHint=0, naverUnderpass=True, nextNaverUnderpass=False)
+  state.messages["naviTbt"] = guidance
+  state.models.sm.logMonoTime["naviTbt"] = int(state.clock.now * 1e9)
+  state.models.sm.alive["naviTbt"] = state.models.sm.valid["naviTbt"] = True
+  keys = ("navdy_turn_type", "navdy_distance", "navdy_next_turn_type", "navdy_next_distance")
+  hud = state.models.get_hud_data()
+  assert tuple(hud[k] for k in keys) == (1064, first, 1074, second - first)
+  guidance.turnType, guidance.distance, guidance.naverUnderpass = 123, after, False
+  guidance.nextTurnType, guidance.nextDistance = 13, after + next_leg
+  hud = state.models.get_hud_data()
+  assert tuple(hud[k] for k in keys) == (1074, after, 1003, next_leg)
+  assert (guidance.turnType, guidance.distance, guidance.nextDistance) == (123, after, after + next_leg)
+
+
 @pytest.mark.parametrize(("current", "following", "points", "expected"), [
   ((117, 53134, 0), (73, 53363, 0), 972, (117, 53134, 1042, 229)),
   ((151, 9166, 85), (117, 53134, 0), 0, (1085, 9166, 117, 43968)),

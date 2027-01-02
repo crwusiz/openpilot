@@ -11,7 +11,7 @@ from openpilot.selfdrive.navigation.offline_download import map_path
 from openpilot.selfdrive.navigation.offline_map import ShortbreadTiles, model_roads, valid_metadata
 from openpilot.selfdrive.navigation.pmtiles import PMTiles, TileFetchError
 from openpilot.selfdrive.navigation.renderer import MapRenderer
-from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters
+from openpilot.selfdrive.navigation.route import TRACKING, RouteTracker, local_meters, navdy_points
 from openpilot.selfdrive.navigation.tbt import tbt_route_id
 
 
@@ -97,8 +97,7 @@ def route_points(service: str, msg) -> np.ndarray | None:
     points = msg.points
     if len(points) % 8 or not 2 <= len(points) // 8 <= MAPSD.max_route_points:
       return None
-    # Navdy sends network-order (latitude, longitude) pairs.
-    route = np.frombuffer(points, dtype='>f4').reshape((-1, 2))[:, ::-1].astype(np.float64)
+    route = navdy_points(points)
   else:
     if not 2 <= len(msg.coordinates) <= MAPSD.max_route_points:
       return None

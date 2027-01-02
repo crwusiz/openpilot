@@ -60,6 +60,31 @@ class TestNavigationPanel(unittest.TestCase):
     self.assertIsNone(tbt_maneuver(self.phone))
     self.assertFalse(self.instruction.maneuverType)
 
+  def test_mapped_entrance_follows_the_phone_step_without_inserting_a_maneuver(self):
+    self.phone.turnType, self.phone.distance = 118, 718
+    self.phone.nextTurnType, self.phone.nextDistance = 123, 2401
+    self.phone.naverUnderpass = True
+    guide = self._guide()
+    self.assertEqual(guide.current, nav.Turn('nav_tbt/direction_underpass_entrance_left.png', 718))
+    self.assertEqual(guide.following, nav.Turn('nav_tbt/direction_underpass_side_road_right.png', 1683))
+    self.assertIsNone(tbt_maneuver(self.phone))
+    self.phone.turnType, self.phone.distance = 123, 1672
+    self.phone.nextTurnType, self.phone.nextDistance = 13, 1785
+    self.phone.naverUnderpass = False
+    guide = self._guide()
+    self.assertEqual(guide.current, nav.Turn('nav_tbt/direction_underpass_side_road_right.png', 1672))
+    self.assertEqual(guide.following, nav.Turn('nav_tbt/direction_turn_right.png', 113))
+    self.assertIsNone(tbt_maneuver(self.phone))
+    self.assertEqual((self.phone.turnType, self.phone.distance), (123, 1672))
+
+  def test_naver_next_leg_rounding_only_affects_kilometer_labels(self):
+    self.assertEqual(nav.format_distance(3249, True), '3.2 km')
+    self.assertEqual(nav.format_distance(3248, True, naver_leg=True), '3.2 km')
+    self.assertEqual(nav.format_distance(3249, True, naver_leg=True), '3.3 km')
+    self.assertEqual(nav.format_distance(3250, True, naver_leg=True), '3.3 km')
+    self.assertEqual(nav.format_distance(999, True, naver_leg=True), '999 m')
+    self.assertEqual(nav.format_distance(3249, False, naver_leg=True), nav.format_distance(3249, False))
+
   def test_symbol_depends_on_source(self):
     self.phone.turnType = 117
     self.assertEqual(self._current().symbol, 'nav_tbt/direction_turn_slight_right.png')

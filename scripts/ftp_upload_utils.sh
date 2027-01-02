@@ -14,6 +14,7 @@ readonly FTP_DEFAULT_DIR="tmux_log"
 
 # Paths
 readonly PARAMS_DIR="/data/params/d"
+export_device_timezone "$PARAMS_DIR" || true
 
 # Safely read a parameter file, defaulting to "Unknown" if missing
 get_param() {

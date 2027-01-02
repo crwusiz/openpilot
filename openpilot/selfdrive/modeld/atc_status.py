@@ -98,6 +98,8 @@ class AtcStatus:
         fields.update(tbt_source=phone.naviType, tbt_turn=phone.turnType)
     if atc is not None:
       sensors = sm["atcSensors"]
+      if ended and atc.override_inputs is not None:
+        fields.update(atc.override_inputs)
       if block is not None and block.raw:
         fields["signal_block"] = str(block)
       fields.update(reason=state if state == "wait_receiver_gps" else atc.status, rear=sensors.rearValid, signals=sensors.signalsValid,

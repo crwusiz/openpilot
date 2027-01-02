@@ -26,6 +26,8 @@ class StatusConfig:
   guidance_timeout_s: float = 5.0
   route_resend_s: float = 10.0
   max_route_points: int = 65536
+  hint_tail_tolerance_m: int = 2
+  left_fork: int = 118
   unknown_guidance_age_s: float = -1.0
   unknown_turn_type: int = 0
   unknown_distance_m: int = -1
@@ -63,6 +65,12 @@ def _log_options(params, navigation: bool, previous):
   return options
 
 
+def _route_hint(route: bytes, tail: int) -> int | None:
+  # Load numpy and read the local map only on a worker, never in the UDP callback.
+  from openpilot.selfdrive.navigation.underpass import underpass_offset
+  return underpass_offset(route, tail)
+
+
 class NaviTbtController(asyncio.DatagramProtocol):
   connected: bool
   active: bool
@@ -95,6 +103,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
     self.pending_live = None
     self.session_id = 0
     self.route_epoch = 0
+    self.route_hints: dict[int, int | None] = {}
     self.guidance_seq = 0
     self.guidance_mono_time = 0
     self.active = False
@@ -110,6 +119,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
     # The cluster can keep its last display until its existing timeout. Observers
     # must wait for a new guidance frame even if a whole reset occurred between publications.
     self.route_epoch = _next_counter(self.route_epoch)
+    self.route_hints = {}
     self.guidance_mono_time = 0
 
   def receive(self, command: int, payload: bytes, now: float):
@@ -260,6 +270,51 @@ class NaviTbtController(asyncio.DatagramProtocol):
     self.published_route = key
     self.route_resend_at = now + STATUS.route_resend_s
 
+  def _underpass_flags(self, guide: navdy_protocol.Guidance | None) -> tuple[bool, bool]:
+    # Match each phone step independently. Once the phone advances, its old
+    # entrance must never displace the new maneuver or change either distance.
+    if guide is None or guide.navi_type != navdy_protocol.NAVER.source or not self.guidance_mono_time:
+      return False, False
+
+    current = following = False
+    if guide.turn_type == STATUS.left_fork and not guide.guide_hint:
+      offset = self.route_hints.get(guide.destination_distance - guide.distance)
+      if offset is not None:
+        current = not (guide.distance < guide.next_distance <= guide.distance + offset)
+    if guide.next_turn_type == STATUS.left_fork and not guide.next_guide_hint and guide.next_distance > guide.distance:
+      following = self.route_hints.get(guide.destination_distance - guide.next_distance) is not None
+    return current, following
+
+  async def _resolve_underpass(self):
+    guide = self.guidance
+    if (not self.connected or not self.active or not self.guidance_mono_time or guide is None
+        or guide.navi_type != navdy_protocol.NAVER.source or self.route_source != guide.navi_type
+        or not 2 <= len(self.route) // navdy_protocol.WIRE.route_point.size <= STATUS.max_route_points):
+      return
+    cache = self.route_hints
+    for turn, distance, hint in ((guide.turn_type, guide.distance, guide.guide_hint),
+                                 (guide.next_turn_type, guide.next_distance, guide.next_guide_hint)):
+      tail = guide.destination_distance - distance
+      if turn != STATUS.left_fork or hint or distance < guide.distance or tail <= 0 or tail in cache:
+        continue
+      try:
+        resolved = await asyncio.to_thread(_route_hint, self.route, tail)
+      except Exception as exc:
+        # A missing or damaged optional map must not interrupt live phone guidance.
+        log.warning("[TBT ICON] offline guidance unavailable: %s", type(exc).__name__)
+        resolved = None
+      if cache is not self.route_hints:
+        return  # Reroute, timeout or disconnect while reading the tile.
+      for delta in range(-STATUS.hint_tail_tolerance_m, STATUS.hint_tail_tolerance_m + 1):
+        cache[tail + delta] = resolved
+      if resolved is not None:
+        log.info("[TBT ICON] source=osm type=%d underpass_offset_m=%d", turn, resolved)
+
+  async def resolve_periodically(self):
+    while True:
+      await self._resolve_underpass()
+      await asyncio.sleep(STATUS.publish_interval_s)
+
   def status(self, now: float) -> dict:
     age = STATUS.unknown_guidance_age_s if self.guidance_at is None else max(now - self.guidance_at, 0.0)
     guidance = self.guidance
@@ -268,6 +323,7 @@ class NaviTbtController(asyncio.DatagramProtocol):
       if self.guidance_mono_time:
         self._advance_route_epoch()
       self.guidance = guidance = None
+    current_underpass, next_underpass = self._underpass_flags(guidance)
     return {
       "connected": self.connected,
       "active": self.active,
@@ -280,6 +336,8 @@ class NaviTbtController(asyncio.DatagramProtocol):
       "nextUnprotectedLeft": guidance is not None and guidance.next_unprotected_left is True,
       "naverGuideHint": guidance.guide_hint if guidance is not None else 0,
       "nextNaverGuideHint": guidance.next_guide_hint if guidance is not None else 0,
+      "naverUnderpass": current_underpass,
+      "nextNaverUnderpass": next_underpass,
       "nextDistance": guidance.next_distance if guidance is not None else STATUS.unknown_distance_m,
       "destinationDistance": guidance.destination_distance if guidance is not None else STATUS.unknown_distance_m,
       "arrivalTime": self.arrival_time if guidance is not None else 0,
@@ -374,7 +432,7 @@ async def serve_controller(receiver: NaviTbtController, host: str, port: int):
 async def run_controller(publish, host: str, port: int, publish_route=None):
   receiver = NaviTbtController(publish, publish_route)
   async with serve_controller(receiver, host, port):
-    await receiver.publish_periodically()
+    await asyncio.gather(receiver.publish_periodically(), receiver.resolve_periodically())
 
 
 def main():

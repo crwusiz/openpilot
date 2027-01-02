@@ -118,6 +118,7 @@ class AutoTurn:
     self.cancel_button_count = None
     self.feedback_until = 0.
     self.canceled = False
+    self.override_inputs: dict[str, bool] | None = None
     self.withdraw_desire = False
     self.status = "idle"
 
@@ -183,6 +184,7 @@ class AutoTurn:
     return limit if 0. < limit <= max(cs.vEgo, cs.vCruise / 3.6) else 0.
 
   def update(self, sm, cue: Guidance | None, model, now_ns: int, lane_change_min: float, *, enabled=True):
+    self.override_inputs = None
     self.withdraw_desire = False
     was_limiting = self.turn_speed > 0.
     self.turn_speed = 0.
@@ -252,6 +254,12 @@ class AutoTurn:
       return
     if (not math.isfinite(speed) or speed <= TRACKING.min_speed_mps or cs.steerFaultTemporary or cs.steerFaultPermanent
         or cs.vehicleSensorsInvalid or cs.steeringDisengage or cs.standstill or cs.lowSpeedAlert or override):
+      if self.direction and override:
+        # Snapshot the cancellation frame, including stalk/button edges between model samples.
+        self.override_inputs = {
+          "brake_pressed": cs.brakePressed, "gas_pressed": cs.gasPressed, "steering_pressed": cs.steeringPressed,
+          "blinker_stalk": bool(lever), "cancel_button": cancel, "cruise_cancel": cc.cruiseControl.cancel,
+        }
       self._stop("override" if override else "vehicle")
       return
 

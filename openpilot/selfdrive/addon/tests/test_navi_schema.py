@@ -103,10 +103,12 @@ def test_tbt_receipt_metadata_is_compatible_with_legacy_messages(schemas):
   display = {"connected": True, "active": True, "guidanceValid": True, "turnType": 118, "distance": 91,
              "guidanceAge": 0.25, "naviType": 1, "naverGuideHint": 63, "nextNaverGuideHint": 64}
   receipt = {"sessionId": 2**64 - 1, "routeEpoch": 2**32 - 1, "guidanceSeq": 2**32 - 1, "guidanceMonoTime": 12_000_000_000}
-  encoded = new.new_message(**display, **receipt).to_bytes()
+  encoded = new.new_message(**display, **receipt, naverUnderpass=True, nextNaverUnderpass=True).to_bytes()
   with new.from_bytes(encoded) as reader:
+    assert reader.naverUnderpass and reader.nextNaverUnderpass
     assert all(getattr(reader, key) == value for key, value in receipt.items())
   with old.from_bytes(encoded) as reader:
     assert all(getattr(reader, key) == value for key, value in display.items())
   with new.from_bytes(old.new_message(**display).to_bytes()) as reader:
     assert all(getattr(reader, key) == 0 for key in receipt)
+    assert not reader.naverUnderpass and not reader.nextNaverUnderpass

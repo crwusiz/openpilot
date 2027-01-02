@@ -66,6 +66,7 @@ class FieldsConfig:
     'prep_source', 'prep_error', 'prep_code', 'prep_retry',
     'map', 'command', 'direction', 'desire', 'lat_active', 'rear', 'signals', 'signal_active', 'signal_sync', 'signal_block', 'lamp', 'ended',
     'tbt', 'tbt_source', 'tbt_turn', 'turn_limit_kph',
+    'brake_pressed', 'gas_pressed', 'steering_pressed', 'blinker_stalk', 'cancel_button', 'cruise_cancel',
   })
   tiles: frozenset[str] = frozenset({'stage', 'reason', 'http_status', 'retry_seconds'})
   map_inputs: frozenset[str] = frozenset({

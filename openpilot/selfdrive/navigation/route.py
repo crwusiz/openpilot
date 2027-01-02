@@ -16,6 +16,11 @@ class TrackingConfig:
 TRACKING = TrackingConfig()
 
 
+def navdy_points(payload: bytes) -> np.ndarray:
+  # Navdy sends network-order (latitude, longitude) pairs.
+  return np.frombuffer(payload, dtype='>f4').reshape((-1, 2))[:, ::-1].astype(np.float64)
+
+
 def local_meters(points, origin) -> np.ndarray:
   """Equirectangular east/north meters of (longitude, latitude) points around an origin."""
   origin = np.asarray(origin, dtype=np.float64)

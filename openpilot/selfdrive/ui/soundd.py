@@ -10,6 +10,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.utils import retry
 from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.controls.lib.atc_checks import COMMAND
 
 from openpilot.system import micd
 from openpilot.common.hardware import HARDWARE
@@ -35,6 +36,12 @@ AudibleAlert = log.SelfdriveState.AudibleAlert
 # internal sound keys, not AudibleAlerts
 CRITICAL_MAX = -1
 DM_CRITICAL_MAX = -2
+ATC_BEEP = -3
+ATC_MAX_AGE_NS = 150_000_000  # three model frames at 20 Hz
+ATC_TURNS = {
+  log.LaneChangeDirection.left: (COMMAND.turn_left, log.Desire.turnLeft),
+  log.LaneChangeDirection.right: (COMMAND.turn_right, log.Desire.turnRight),
+}
 
 
 sound_list: dict[int, tuple[str, int | None, float]] = {
@@ -59,6 +66,7 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
   AudibleAlert.ding: ("ding.wav", 1, MAX_VOLUME),
   AudibleAlert.dong: ("dong.wav", 1, MAX_VOLUME),
   AudibleAlert.beep: ("beep.wav", 1, MAX_VOLUME),
+  ATC_BEEP: ("atc_beep.wav", 1, MAX_VOLUME),
 }
 
 # critical alerts ramp up in volume, then switch to their max sound
@@ -78,6 +86,25 @@ def check_selfdrive_timeout_alert(sm):
   return False
 
 
+def load_atc_beep(path: str) -> np.ndarray:
+  # Prepare the supplied stereo clip once, outside the realtime audio callback.
+  with wave.open(path, 'rb') as wav:
+    channels, rate, frames = wav.getnchannels(), wav.getframerate(), wav.getnframes()
+    if channels not in (1, 2) or rate not in (44100, SAMPLE_RATE) or wav.getsampwidth() != 2:
+      raise ValueError("unsupported ATC sound format")
+    pcm = np.frombuffer(wav.readframes(frames), dtype='<i2')
+  if pcm.size != frames * channels:
+    raise ValueError("truncated ATC sound")
+  # The original starts with about 128 ms of silence.
+  samples = np.trim_zeros(pcm.reshape(-1, channels).mean(axis=1, dtype=np.float32), 'f')
+  if not samples.size:
+    raise ValueError("empty ATC sound")
+  if rate != SAMPLE_RATE:
+    positions = np.arange(round(samples.size * SAMPLE_RATE / rate)) * rate / SAMPLE_RATE
+    samples = np.interp(positions, np.arange(samples.size), samples).astype(np.float32)
+  return samples / 32768.
+
+
 class Soundd:
   def __init__(self):
     self.load_sounds()
@@ -92,6 +119,7 @@ class Soundd:
 
     self.selfdrive_timeout_alert = False
     self.pending_stop = False
+    self.atc_announced = log.LaneChangeDirection.none
 
     self.spl_filter_weighted = FirstOrderFilter(0, 2.5, FILTER_DT, initialized=False)
 
@@ -101,8 +129,16 @@ class Soundd:
     # Load all sounds
     for sound in sound_list:
       filename, _, _ = sound_list[sound]
+      path = BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename
+      if sound == ATC_BEEP:
+        try:
+          self.loaded_sounds[sound] = load_atc_beep(path)
+        except (OSError, EOFError, wave.Error, ValueError) as e:
+          # A missing optional clip must not prevent the regular alerts from starting.
+          cloudlog.warning(f"ATC sound unavailable: {e}")
+        continue
 
-      with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
+      with wave.open(path, 'r') as wavefile:
         assert wavefile.getnchannels() == 1
         assert wavefile.getsampwidth() == 2
         assert wavefile.getframerate() == SAMPLE_RATE
@@ -161,6 +197,39 @@ class Soundd:
       self.current_sound = new_alert
       self.current_sound_frame = 0
 
+  def update_atc_beep(self, sm):
+    if not (sm.updated['modelV2'] and sm.valid['modelV2'] and sm.alive['modelV2']):
+      return
+    meta = sm['modelV2'].meta
+    direction = meta.atcDirection.raw
+    if direction == self.atc_announced:
+      return
+    now = time.monotonic_ns()
+    if not 0 <= now - sm.logMonoTime['modelV2'] < ATC_MAX_AGE_NS:
+      return
+    if direction == log.LaneChangeDirection.none:
+      self.atc_announced = direction
+      return
+
+    # atcDirection starts while waiting for the lamp. AutoTurn only issues a
+    # matching turn desire after confirmed feedback and the signal lead time.
+    if not (meta.navModel and meta.navMapValid):
+      return
+    if ATC_TURNS.get(direction) != (meta.navCommand, meta.desire.raw):
+      return
+
+    # Consume this turn even if another alert wins. Never queue a late beep.
+    self.atc_announced = direction
+    if self.current_alert != AudibleAlert.none or ATC_BEEP not in self.loaded_sounds:
+      return
+    ss = sm['selfdriveState']
+    if not (sm.valid['selfdriveState'] and sm.alive['selfdriveState'] and ss.enabled and ss.active):
+      return
+    if not 0 <= now - sm.logMonoTime['selfdriveState'] < ATC_MAX_AGE_NS:
+      return
+    self.update_alert(ATC_BEEP)
+    cloudlog.event("soundd.atc_beep", direction=direction)
+
   def get_audible_alert(self, sm):
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
@@ -171,6 +240,7 @@ class Soundd:
     elif self.selfdrive_timeout_alert:
       self.update_alert(AudibleAlert.none)
       self.selfdrive_timeout_alert = False
+    self.update_atc_beep(sm)
 
   def calculate_volume(self, weighted_db):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
@@ -188,7 +258,7 @@ class Soundd:
     import sounddevice as sd
     micd.patch_sounddevice(sd)
 
-    sm = messaging.SubMaster(['selfdriveState', 'soundPressure'])
+    sm = messaging.SubMaster(['selfdriveState', 'soundPressure', 'modelV2'])
 
     with self.get_stream(sd) as stream:
       rk = Ratekeeper(20)

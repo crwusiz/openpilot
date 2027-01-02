@@ -307,7 +307,8 @@ class NavigationPanel(Widget):
 
   def _draw_following(self, rect: rl.Rectangle, turn: Turn, compact: bool):
     x, y, w, h = rect.x, rect.y, rect.width, rect.height
-    distance = format_distance(turn.distance, ui_state.is_metric)
+    naver = ui_state.sm['navInstruction'].external and ui_state.sm['naviTbt'].naviType == 1
+    distance = format_distance(turn.distance, ui_state.is_metric, naver_leg=naver)
     if compact:
       self._value(rl.Rectangle(x, y + 5, w, 22), tr("Then"), 16, MUTED)
       self._draw_symbol(turn.symbol, x + w / 2, y + h / 2 - 2, 46)

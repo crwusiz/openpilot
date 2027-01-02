@@ -7,7 +7,7 @@ from importlib.resources import files
 from itertools import pairwise
 
 from openpilot.common.constants import CV
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance, tbt_symbol
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import display_guidance, naver_km, tbt_symbol
 from openpilot.selfdrive.navigation.tbt import guidance_age, tbt_route_id
 from openpilot.system.ui.lib.multilang import multilang, tr
 
@@ -40,10 +40,12 @@ class Guidance:
   arrival: int = 0
 
 
-def format_distance(meters: float, metric: bool) -> str:
+def format_distance(meters: float, metric: bool, *, naver_leg: bool = False) -> str:
   if not math.isfinite(meters) or meters < 0:
     return ''
   if metric:
+    if naver_leg and meters >= GUIDANCE.metric_cutoff_m:
+      return naver_km(round(meters), following=True)
     return f'{round(meters)} m' if meters < GUIDANCE.metric_cutoff_m else f'{meters / 1000:.1f} km'
   return f'{round(meters * CV.METER_TO_FOOT)} ft' if meters < GUIDANCE.imperial_cutoff_m else f'{meters * CV.METER_TO_MILE:.1f} mi'
 
@@ -75,9 +77,7 @@ def _phone_symbol(code: int, source: int) -> str | None:
 
 
 def _phone_guidance(nav) -> Guidance:
-  turn, following, leg = cluster_guidance(nav.naviType, nav.turnType, nav.distance, nav.nextTurnType, nav.nextDistance,
-                                          unprotected_left=nav.unprotectedLeft, next_unprotected_left=nav.nextUnprotectedLeft,
-                                          guide_hint=nav.naverGuideHint, next_guide_hint=nav.nextNaverGuideHint)
+  turn, following, leg = display_guidance(nav)
   # Both phone distances start at the car. Show the second leg only after a usable first point.
   current = second = None
   if turn > 0 and nav.distance >= 0 and (nav.destinationDistance < 0 or nav.distance <= nav.destinationDistance):

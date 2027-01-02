@@ -611,6 +611,11 @@ def test_navdy_uses_three_camera_rows_and_keeps_connectivity_in_right_panel(heig
 
 
 @pytest.mark.parametrize(("turn", "distance", "following", "leg", "total", "expected"), [
+  (1064, 394, 1074, 3249, 4443, ("underpass_entrance_left", "394 m", "underpass_side_road_right", "3.3 km", "4.4 km")),
+  (1064, 409, 1074, 3250, 4458, ("underpass_entrance_left", "409 m", "underpass_side_road_right", "3.3 km", "4.5 km")),
+  (1064, 718, 1074, 1683, 6203, ("underpass_entrance_left", "718 m", "underpass_side_road_right", "1.7 km", "6.2 km")),
+  (1074, 3249, 1003, 140, 4049, ("underpass_side_road_right", "3.2 km", "turn_right", "140 m", "4.0 km")),
+  (1074, 1672, 1003, 113, 5474, ("underpass_side_road_right", "1.7 km", "turn_right", "113 m", "5.5 km")),
   (1055, 1665, 117, 12847, 38505, ("overpass_entrance_straight", "1.7 km", "turn_slight_right", "12.8 km", "38.5 km")),
   (1041, 406, 1041, 3656, 15866, ("keep_left", "406 m", "keep_left", "3.7 km", "15.9 km")),
   (1041, 1354, 117, 3080, 13159, ("keep_left", "1.4 km", "turn_slight_right", "3.1 km", "13.2 km")),

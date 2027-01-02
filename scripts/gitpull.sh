@@ -156,26 +156,6 @@ setup_environment() {
   fi
 }
 
-set_timezone() {
-  local lang_setting
-  lang_setting=$(cat "${PARAMS_DIR}/LanguageSetting" 2>/dev/null || echo "en")
-  local target_zone="America/New_York"
-
-  if [[ "$lang_setting" == "ko" ]]; then
-    target_zone="Asia/Seoul"
-  fi
-
-  log "INFO" "Setting timezone: $target_zone (Language: $lang_setting)"
-
-  # Apply settings quietly
-  sudo mount -o remount,rw / 2>/dev/null || true
-  sudo timedatectl set-timezone "$target_zone" 2>/dev/null || true
-  sudo timedatectl set-ntp true 2>/dev/null || true
-  sudo mount -o remount,ro / 2>/dev/null || true
-
-  log "SUCCESS" "Timezone set."
-}
-
 configure_git() {
   log "INFO" "Optimizing Git config..."
   git config --local remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"
@@ -366,7 +346,8 @@ main() {
     exit 1
   fi
 
-  set_timezone
+  configure_device_timezone "$PARAMS_DIR" America/New_York
+  timeout 3 sudo -n timedatectl set-ntp true || log WARNING "Failed to enable NTP"
   configure_git
 
   if ! update_repository; then

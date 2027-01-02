@@ -30,17 +30,17 @@ if TYPE_CHECKING:
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.camera_frame import YuvCameraFrame
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_confirmation import read_guidance_title
   from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.path_worker import LatestPathWorker, PathRequest
-  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT, TMAP, tbt_symbol
+  from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import TBT, TMAP, naver_km, tbt_symbol
 elif __package__:
   from .camera_frame import YuvCameraFrame
   from .navdy_confirmation import read_guidance_title
   from .path_worker import LatestPathWorker, PathRequest
-  from .tbt_icons import TBT, TMAP, tbt_symbol
+  from .tbt_icons import TBT, TMAP, naver_km, tbt_symbol
 else:
   from camera_frame import YuvCameraFrame
   from navdy_confirmation import read_guidance_title
   from path_worker import LatestPathWorker, PathRequest
-  from tbt_icons import TBT, TMAP, tbt_symbol
+  from tbt_icons import TBT, TMAP, naver_km, tbt_symbol
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,22 +567,20 @@ class LayeredRenderer(ClusterRenderer):
     key = (data.get("traffic_state"), self._long_indicator_alphas, tuple(data.get("tpms") or ()))
     self._paint_column(image, self.right_panel_x, key, super()._draw_right_panel, draw, data, red)
 
-  def _tbt_distance(self, distance, *, destination=False, naver=False):
+  def _tbt_distance(self, distance, *, destination=False, naver=False, following=False):
     if type(distance) is not int or not 0 <= distance < 2**31:
       return
     if self.config.is_metric:
       if distance < 1000:
         return f"{distance / 1000:g} km" if destination else f"{distance} m"
       if naver:
-        if distance >= 99_950:
-          return f"{(distance + 500) // 1000} km"
-        return f"{(distance + 50) // 100 / 10:.1f} km"
+        return naver_km(distance, following=following)
       return f"{distance / 1000:.1f} km"
     miles = distance / 1609.344
     return f"{distance / 0.3048:.0f} ft" if miles < 0.1 else f"{miles:.1f} mi"
 
-  def _tbt_maneuver(self, turn, distance, *, navi_type=-1):
-    label = self._tbt_distance(distance, naver=navi_type == 1)
+  def _tbt_maneuver(self, turn, distance, *, navi_type=-1, following=False):
+    label = self._tbt_distance(distance, naver=navi_type == 1, following=following)
     if type(turn) is int and turn > 0 and label is not None:
       return tbt_symbol(turn, navi_type=navi_type), label
 
@@ -619,7 +617,7 @@ class LayeredRenderer(ClusterRenderer):
     current = self._tbt_maneuver(data.get("navdy_turn_type"), data.get("navdy_distance"), navi_type=navi_type)
     if current is None:
       return
-    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"), navi_type=navi_type)
+    following = self._tbt_maneuver(data.get("navdy_next_turn_type"), data.get("navdy_next_distance"), navi_type=navi_type, following=True)
     arrival, offset = data.get("navdy_arrival_time"), data.get("navdy_utc_offset_s")
     clock = None
     if type(arrival) is int and 0 < arrival <= 0xFFFFFFFF:

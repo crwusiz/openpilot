@@ -87,6 +87,10 @@ def read_guidance_title(key, now):
       if not 0 < len(title) <= 32 or not title.isprintable():
         return "", now
       source, turn = int(fields[0]), int(fields[1])
+      # C4 can disambiguate a Naver left fork from the offline route. The Pi
+      # stores the phone's original symbol, with the same route and step distances.
+      if (source, turn) == (1, 118) and key[:2] == (1, 1064):
+        turn = 1064
       for i in range(3, len(fields), 3):
         when = float(fields[i])
         if 0 <= now - when < CONFIRMATION.title_timeout_s and (source, turn, int(fields[i+1]), int(fields[i+2])) == key:

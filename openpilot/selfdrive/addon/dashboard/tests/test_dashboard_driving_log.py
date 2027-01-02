@@ -78,7 +78,7 @@ def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monk
   records = [
     {"state": "approach", "turn_limit_kph": 42, "direction": 0},
     {"state": "turn", "desire": 2, "direction": 2, "signal_active": True, "turn_limit_kph": 20, "location": "private"},
-    {"state": "canceled", "reason": "override", "ended": True},
+    {"state": "canceled", "reason": "override", "ended": True, "brake_pressed": True, "cancel_button": False},
     *[{"state": "no_map", "command": 10, "map": False} for _ in range(5)],
     {"state": "no_map", "reason": "https://private"}, {"state": "turn", "lamp": {"value": "private"}},
   ]
@@ -89,6 +89,7 @@ def test_atc_actions_survive_export_limits_without_raw_route_data(tmp_path, monk
   rows = [json.loads(line.split("modeld.atc_status ")[1]) for line in text.splitlines() if "[ATC] [INFO]" in line]
   assert [row["state"] for row in rows] == ["approach", "turn", "canceled", "no_map"]
   assert rows[1]["signal_active"] and rows[2]["ended"] and not rows[3]["map"]
+  assert rows[2]["brake_pressed"] and not rows[2]["cancel_button"]
   assert rows[0]["turn_limit_kph"] == 42 and rows[1]["turn_limit_kph"] == 20
 
 

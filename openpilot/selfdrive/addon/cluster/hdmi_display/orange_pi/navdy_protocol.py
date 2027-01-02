@@ -258,8 +258,14 @@ def guidance_title(payload: bytes) -> tuple[Guidance, str] | None:
     if not name or not name.isprintable() or name in ("-", "없음", "null", "현재 안내", "다음 안내", "좌회전", "우회전", "직진", "유턴"):
       continue
     if key == "szTBTMainText":
-      # A bare junction can be the entire instruction. Never echo a turn sentence or destination.
-      if not name.isalnum() or name.isascii() or not name.endswith(("JC", "JCT", "IC", "분기점", "나들목", "교차로")):
+      # On Naver forks the sender can put a single signpost name in the
+      # instruction and leave both road fields empty. Keep this on the Pi.
+      junction = name.isalnum() and not name.isascii() and name.endswith(("JC", "JCT", "IC", "분기점", "나들목", "교차로"))
+      signpost = (guide.navi_type == NAVER.source and guide.turn_type == 118 and not guide.guide_hint
+                  and 2 <= len(name) <= 8 and all("가" <= c <= "힣" for c in name)
+                  and not name.startswith(("왼쪽", "오른쪽", "좌측", "우측", "전방"))
+                  and not name.endswith(("방향", "회전", "진입", "옆길", "출구", "도착", "목적지", "도착지", "세요", "니다")))
+      if name == data.get("szGoalName") or not (junction or signpost):
         continue
     return guide, name[:32]
   return None

@@ -273,3 +273,21 @@ def cluster_guidance(navi_type: int, turn: int, distance: int, next_turn: int, n
   if next_turn <= 0 or distance < 0 or next_distance < distance:
     return turn, 0, -1
   return turn, next_turn, next_distance - distance
+
+
+def naver_km(distance: int, *, following: bool = False) -> str:
+  # Subtracting two independently rounded phone distances can move the same
+  # leg by a metre. Prefer the upper label at that boundary (3249/3250 -> 3.3).
+  upper = distance + int(following)
+  if upper >= 99_950:
+    return f"{(upper + 500) // 1000} km"
+  return f"{(upper + 50) // 100 / 10:.1f} km"
+
+
+def display_guidance(nav) -> tuple[int, int, int]:
+  """Only fill missing Naver icon hints. Both steps and distances come from the phone."""
+  hint = nav.naverGuideHint or (64 if getattr(nav, "naverUnderpass", False) else 0)
+  next_hint = nav.nextNaverGuideHint or (64 if getattr(nav, "nextNaverUnderpass", False) else 0)
+  return cluster_guidance(nav.naviType, nav.turnType, nav.distance, nav.nextTurnType, nav.nextDistance,
+                          unprotected_left=nav.unprotectedLeft, next_unprotected_left=nav.nextUnprotectedLeft,
+                          guide_hint=hint, next_guide_hint=next_hint)

@@ -4,6 +4,7 @@ import json
 import socket
 import struct
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,7 +14,7 @@ from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navdy_protocol imp
   COMMAND, LIVE, WIRE, decode_guidance, decode_route, encode_frame, encode_live, read_frame,
 )
 from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.navi_tbt_bridge import NavdySession
-from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance
+from openpilot.selfdrive.addon.cluster.hdmi_display.orange_pi.tbt_icons import cluster_guidance, display_guidance
 from openpilot.selfdrive.addon.navi_tbt_controller import STATUS, NaviTbtController, serve_controller
 
 
@@ -120,7 +121,7 @@ def test_route_before_navigation_guidance_times_out_and_inactive_clears_state():
     "connected": False, "active": True, "guidanceValid": True, "turnType": 13, "distance": 3, "routePoints": 2, "guidanceAge": 1.0,
     "naviType": -1, "nextTurnType": 12, "nextDistance": 150, "destinationDistance": 400, "arrivalTime": 0,
     "unprotectedLeft": False, "nextUnprotectedLeft": False, "remainingSeconds": -1,
-    "naverGuideHint": 0, "nextNaverGuideHint": 0,
+    "naverGuideHint": 0, "nextNaverGuideHint": 0, "naverUnderpass": False, "nextNaverUnderpass": False,
     "sessionId": 0, "routeEpoch": 2, "guidanceSeq": 1, "guidanceMonoTime": 2_000_000_000,
   }
   stale = receiver.status(2 + STATUS.guidance_timeout_s)
@@ -472,6 +473,75 @@ def test_guide_hints_expire_and_preserve_raw_turns_without_logging_names(caplog)
   receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3)
   assert receiver.status(3)["naverGuideHint"] == 62
   assert receiver.status(3 + STATUS.guidance_timeout_s)["naverGuideHint"] == 0
+
+
+def test_naver_underpass_hint_follows_the_same_junction_without_rewriting_the_phone_turn(monkeypatch):
+  calls = []
+
+  def resolve(route, tail):
+    calls.append(tail)
+    return 270
+
+  monkeypatch.setattr(navi_tbt_controller, "_route_hint", resolve)
+  receiver = NaviTbtController()
+  receiver.connected = True
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.route, struct.pack("!ffff", 37., 127., 37.1, 127.), 2)
+
+  def send(turn, distance, remaining, following, second, text=""):
+    data = {"eRgStatus": 1, "naviType": 1, "nGoPosDist": remaining,
+            "stGuidePoint": {"nTBTTurnType": turn, "nTBTDist": distance, "szTBTMainText": text},
+            "stGuidePointNext": {"nTBTTurnType": following, "nTBTDist": second}}
+    receiver.receive(COMMAND.guidance, json.dumps({"rgData": data}).encode(), 3)
+    asyncio.run(receiver._resolve_underpass())
+    return receiver.status(3)
+
+  preview = send(12, 220, 6852, 118, 1367)
+  assert preview["nextNaverGuideHint"] == 0 and preview["nextTurnType"] == 118
+  assert not preview["naverUnderpass"] and preview["nextNaverUnderpass"]
+  assert display_guidance(SimpleNamespace(**preview)) == (1002, 1064, 1147)
+  current = send(118, 1137, 6621, 123, 2820)
+  assert current["naverGuideHint"] == 0 and current["nextNaverGuideHint"] == 0
+  assert current["naverUnderpass"] and not current["nextNaverUnderpass"]
+  assert (current["turnType"], current["distance"], current["nextTurnType"], current["nextDistance"]) == (118, 1137, 123, 2820)
+  assert display_guidance(SimpleNamespace(**current)) == (1064, 1074, 1683)
+  moved = send(123, 1672, 5474, 13, 1785)
+  assert not moved["naverUnderpass"] and not moved["nextNaverUnderpass"]
+  assert (moved["turnType"], moved["distance"], moved["nextTurnType"], moved["nextDistance"]) == (123, 1672, 13, 1785)
+  assert display_guidance(SimpleNamespace(**moved)) == (1074, 1003, 113)
+  assert not send(118, 1137, 6621, 13, 1200)["naverUnderpass"]  # Intervening maneuver
+  for text, hint in (("고가차도 진입", 62), ("지하차도 옆길", 65), ("왼쪽 방향", 4)):
+    explicit = send(118, 1137, 6621, 123, 2820, text)
+    assert explicit["naverGuideHint"] == hint and not explicit["naverUnderpass"]
+    assert display_guidance(SimpleNamespace(**explicit))[0] == 1000 + hint
+  assert calls == [5485]
+
+
+@pytest.mark.parametrize("outcome", ["reroute", "failure", "no_match"])
+def test_offline_hint_cannot_replace_a_later_route_or_interrupt_phone_guidance(monkeypatch, outcome):
+  receiver = NaviTbtController()
+  receiver.connected = True
+  receiver.receive(COMMAND.active, b"\x01", 1)
+  receiver.receive(COMMAND.route, struct.pack("!ffff", 37., 127., 37.1, 127.), 2)
+  data = json.loads(guidance_payload(turn_type=118, distance=40))
+  data["rgData"]["naviType"] = 1
+  receiver.receive(COMMAND.guidance, json.dumps(data).encode(), 3)
+
+  async def work(function, route, tail):
+    if outcome == "failure":
+      raise OSError("map unavailable")
+    if outcome == "reroute":
+      receiver.receive(COMMAND.route, struct.pack("!ffff", 37., 127., 37.2, 127.), 3.1)
+      return 270
+    return None
+
+  monkeypatch.setattr(asyncio, "to_thread", work)
+  asyncio.run(receiver._resolve_underpass())
+  state = receiver.status(3.2)
+  assert state["turnType"] == 118 and state["naverGuideHint"] == 0 and state["distance"] == 40
+  assert not state["naverUnderpass"] and not state["nextNaverUnderpass"]
+  assert display_guidance(SimpleNamespace(**state))[0] == 118
+  assert state["guidanceValid"] and bool(state["guidanceMonoTime"]) == (outcome != "reroute")
 
 
 def test_repeated_three_meter_guidance_is_distinguishable_from_silence(caplog):
